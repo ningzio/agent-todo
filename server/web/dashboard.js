@@ -34,6 +34,7 @@ const BUCKETS = [
   { id: "running", name: "排队与运行", statuses: ["queued", "running"], icon: "clock" },
   { id: "done", name: "已结束", statuses: ["done", "failed", "cancelled"], icon: "check" },
 ];
+Object.assign(EVENT, { attachment_added: "添加附件", artifact_cleanup: "产物清理" });
 
 // Marked's HTML passthrough is disabled. URL parsing also rejects encoded unsafe schemes.
 function safeUrl(raw) {
@@ -251,6 +252,8 @@ async function showDetail(id) {
     <div class="artifacts">${t.repo ? `<div class="artifact"><span>仓库</span><code>${esc(t.repo)}</code></div>` : ""}
     ${artifacts.branch_name ? `<div class="artifact"><span>分支</span><code>${esc(artifacts.branch_name)}</code></div>` : ""}
     ${prUrl ? `<div class="artifact"><span>交付</span><a href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer">查看合并请求</a></div>` : ""}</div></section>
+    <section class="detail-section"><h3>附件${d.attachments?.length ? `（${d.attachments.length}）` : ""}</h3>
+    ${d.attachments?.length ? `<ul class="attachment-list">${d.attachments.map(a => `<li><a download href="/api/ui/tasks/${encodeURIComponent(t.id)}/attachments/${encodeURIComponent(a.id)}">${esc(a.name)}</a><span class="muted">${esc(a.size_bytes)} 字节 · ${esc(a.media_type)}</span></li>`).join("")}</ul>` : '<p class="muted">暂无附件</p>'}</section>
     ${related("后续提议", d.proposals)}${related("子任务", d.children)}
     <section class="detail-section"><h3>事件</h3>${d.events?.length ? `<ol class="timeline">${d.events.map(e => `<li class="${e.event_type === "progress" ? "is-progress" : ""}"><time datetime="${esc(e.created_at)}">${esc(formatTime(e.created_at))}</time>
       <div class="event-label"><strong>${esc(EVENT[e.event_type] || "任务更新")}</strong><span class="muted"> ${esc(e.actor === "admin" ? "管理员" : e.actor === "system" ? "系统" : e.actor)}</span></div><div class="markdown">${md(e.content)}</div></li>`).join("")}</ol>` : '<p class="muted">暂无事件</p>'}</section>`, t.id);

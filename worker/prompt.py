@@ -19,7 +19,9 @@ def build_prompt(
             f"First call MCP tool `agent_todo.get_my_task(task_id=\"{tid}\")` to read "
             "the latest clarification answer or review feedback.\n"
             "Then address the feedback/requirements and finish by calling "
-            "`agent_todo.submit_stage_result`."
+            "`agent_todo.submit_stage_result`. Put reports in the task summary, "
+            "screenshots/logs in task attachments, never in git."
+            + (f" Writable scratch output directory: {handle.output_dir}" if handle.output_dir else "")
         )
 
     readonly = is_strictly_readonly(task, handle)
@@ -61,6 +63,9 @@ def build_prompt(
         "2. Report brief milestones via `report_progress` only when meaningful.",
         "3. If blocked by missing info or a user decision, call `request_clarification(task_id, question)` and stop immediately.",
         "4. If you notice unrelated tech debt or follow-up bugs, use `propose_followup_task` (creates a draft).",
+        "Reports belong in the task result summary; screenshots/logs belong in task attachments, never in git. "
+        "Upload bytes with `upload_attachment` (filename, content_base64, media_type), or include `attachments` "
+        "in `submit_stage_result`. `output_files` are local references only, not uploads.",
     ]
 
     if stage == "review":
@@ -70,7 +75,7 @@ def build_prompt(
             "verify acceptance criteria, and finish by calling `submit_stage_result` with "
             "`verdict=\"approved\"` or `verdict=\"changes_requested\"` plus concrete feedback in `summary`."
         )
-    elif not handle.is_git or handle.output_dir is not None or stage == "research":
+    elif not handle.is_git or (task.get("permission_mode") == "readonly" and handle.output_dir is not None) or stage == "research":
         out_dir = handle.output_dir or handle.workdir
         lines.append(
             f"5. Write any report or output files into the writable scratch directory `{out_dir}` "

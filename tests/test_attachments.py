@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from server.config import Settings
+from server.db import Database
+from server.engine import EngineError, TaskEngine
+from server.main import create_app
+from shared.models import AttachmentUpload, TaskCreate
+
+from test_mcp_and_api import WORKER, call, rpc
+
+
+def upload(data=b"image-bytes", name="shot.png", mime="image/png"):
+    return AttachmentUpload(filename=name, content_base64=base64.b64encode(data).decode(), media_type=mime)
+
+
+def running(stack):
+    task = stack.engine.create_task(TaskCreate(title="attachments"))
+    stack.engine.claim("mac", ["codex"])
+    return task["id"]
+
+
+def test_attachment_mcp_roundtrip_and_protected_dashboard_download(settings):
+    app = create_app(settings)
+    with TestClient(app) as client:
+        tid = call(client, "/mcp/muse", "muse-tok", "create_task", {"title": "screenshots"})["id"]
+        client.post("/api/workers/claim", headers=WORKER, json={"worker_id": "mac", "capabilities": ["codex"]})
+        payload = upload(b"\x89PNG\r\n\x00image", "../../private\\shot.png").model_dump()
+        first = call(client, "/mcp/agent", "agent-tok", "upload_attachment", {"task_id": tid, **payload})
+        second = call(client, "/mcp/agent", "agent-tok", "upload_attachment", {"task_id": tid, **payload})
+        assert first["name"] == second["name"] == "shot.png"
+        assert first["id"] != second["id"]
+        assert first["size_bytes"] == 12 and first["media_type"] == "image/png"
+        path = Path(settings.attachment_root) / tid / first["id"]
+        assert path.read_bytes() == b"\x89PNG\r\n\x00image"
+        assert (path.stat().st_mode & 0o777) == 0o600
+        listed = call(client, "/mcp/muse", "muse-tok", "list_attachments", {"task_id": tid})
+        assert [a["id"] for a in listed] == [first["id"], second["id"]]
+        data = b""
+        offset = 0
+        while offset is not None:
+            chunk = call(client, "/mcp/muse", "muse-tok", "get_attachment", {
+                "task_id": tid, "attachment_id": first["id"], "offset": offset, "length": 3,
+            })
+            data += base64.b64decode(chunk["content_base64"])
+            offset = chunk["next_offset"]
+        assert data == path.read_bytes()
+        assert chunk["sha256"] == hashlib.sha256(data).hexdigest()
+        detail = call(client, "/mcp/muse", "muse-tok", "get_task_detail", {"task_id": tid})
+        assert len(detail["attachments"]) == 2
+        url = f"/api/ui/tasks/{tid}/attachments/{first['id']}"
+        for token in (None, "agent-tok", "muse-tok", "work-tok"):
+            assert client.get(url, headers={"Authorization": f"Bearer {token}"} if token else {}).status_code == 401
+        client.post("/api/auth/login", json={"token": "adm"})
+        assert len(client.get(f"/api/ui/tasks/{tid}").json()["attachments"]) == 2
+        downloaded = client.get(url)
+        assert downloaded.content == data
+        assert downloaded.headers["content-type"] == "application/octet-stream"
+        assert downloaded.headers["content-disposition"].startswith("attachment;")
+        assert downloaded.headers["x-content-type-options"] == "nosniff"
+        # Lowering upload quotas must not truncate existing downloads.
+        original_limit = settings.attachment_max_file_bytes
+        settings.attachment_max_file_bytes = 1
+        assert client.get(url).content == data
+        settings.attachment_max_file_bytes = original_limit
+        assert client.get(f"/static/{tid}/{first['id']}").status_code == 404
+        # Stage uploads are persisted before the notification is rendered.
+        result = call(client, "/mcp/agent", "agent-tok", "submit_stage_result", {
+            "task_id": tid, "summary": "complete report is stored here",
+            "attachments": [upload(b"secret-log-content", "report.txt", "text/plain").model_dump()],
+        })
+        assert result["status"] == "in_review"
+        body = app.state.db.list_outbox()[0]["body"]
+        assert "Attachments: 3" in body
+        assert "secret-log-content" not in body and "report.txt" not in body
+        other = call(client, "/mcp/muse", "muse-tok", "create_task", {"title": "other"})["id"]
+        bad = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {"name": "get_attachment", "arguments": {
+            "task_id": other, "attachment_id": first["id"],
+        }}).json()["result"]
+        assert bad["isError"] and "not found" in str(bad["content"])
+    app.state.db.close()
+
+
+def test_attachment_limits_and_invalid_data_are_atomic(stack):
+    tid = running(stack)
+    stack.settings.attachment_max_file_bytes = 4
+    stack.settings.attachment_max_task_bytes = 6
+    for value, message in [
+        (upload(b"12345"), "single-file limit"),
+        (AttachmentUpload(filename="log", content_base64="!!"), "valid base64"),
+        (upload(b"hi", mime="text/plain\r\ninjected"), "media type"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            stack.engine.upload_attachment(tid, value)
+    assert stack.engine.list_attachments(tid) == []
+    with pytest.raises(ValueError, match="per-task limit"):
+        stack.engine.submit_stage_result(tid, "rejected", attachments=[upload(b"1234"), upload(b"567")])
+    assert stack.engine.list_attachments(tid) == []
+    assert stack.db.get_task(tid)["status"] == "running"
+    assert stack.db.get_task(tid)["result_summary"] is None
+    first = stack.engine.upload_attachment(tid, upload(b"1234"))
+    with pytest.raises(ValueError, match="per-task limit"):
+        stack.engine.upload_attachment(tid, upload(b"567"))
+    stack.engine.submit_stage_result(tid, "accepted", attachments=[upload(b"56")])
+    assert sum(a["size_bytes"] for a in stack.engine.list_attachments(tid)) == 6
+    assert stack.engine.get_attachment(tid, first["id"])["content_base64"] == "MTIzNA=="
+    with pytest.raises(EngineError, match="expected running"):
+        stack.engine.upload_attachment(tid, upload(b"x"))
+    for offset, length in [(-1, 1), (0, 0), (0, 1024 * 1024 + 1)]:
+        with pytest.raises(EngineError, match="offset"):
+            stack.engine.get_attachment(tid, first["id"], offset, length)
+
+
+def test_upload_rollback_removes_files_if_stage_transition_fails(stack, monkeypatch):
+    tid = running(stack)
+    def fail(*args, **kwargs):
+        raise RuntimeError("notification failure")
+    monkeypatch.setattr(stack.engine, "_advance", fail)
+    with pytest.raises(RuntimeError, match="notification failure"):
+        stack.engine.submit_stage_result(tid, "report", attachments=[upload()])
+    assert stack.engine.list_attachments(tid) == []
+    assert not list(stack.engine.attachments.task_dir(tid).iterdir())
+    assert stack.db.get_task(tid)["result_summary"] is None
+
+
+def test_concurrent_uploads_share_a_transactional_task_quota(stack):
+    tid = running(stack)
+    stack.settings.attachment_max_task_bytes = 6
+    db2 = Database(stack.settings.db_path)
+    other = TaskEngine(db2, stack.settings, stack.notifier)
+    def add(engine):
+        try:
+            return engine.upload_attachment(tid, upload(b"1234"))
+        except ValueError as exc:
+            return str(exc)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(add, [stack.engine, other]))
+        assert sum(isinstance(r, dict) for r in results) == 1
+        assert any("per-task limit" in str(r) for r in results)
+        assert len(stack.engine.list_attachments(tid)) == 1
+        assert len(list(stack.engine.attachments.task_dir(tid).iterdir())) == 1
+    finally:
+        db2.close()
+
+
+def test_attachment_storage_rejects_git_and_symlink_paths(stack, tmp_path):
+    tid = running(stack)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    root = Path(stack.settings.attachment_root)
+    root.mkdir()
+    (root / tid).symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        stack.engine.upload_attachment(tid, upload(name="../escape.png"))
+    assert list(outside.iterdir()) == []
+    (root / tid).unlink()
+    record = stack.engine.upload_attachment(tid, upload(name="<script>bad</script>"))
+    file = root / tid / record["id"]
+    file.unlink()
+    file.symlink_to(tmp_path / "private")
+    with pytest.raises(ValueError, match="symlink"):
+        stack.engine.get_attachment(tid, record["id"])
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    with pytest.raises(ValueError, match="outside git"):
+        TaskEngine(stack.db, Settings(attachment_root=str(repo / "attachments"), _env_file=None), stack.notifier)
+    alias = tmp_path / "alias"
+    alias.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        TaskEngine(stack.db, Settings(attachment_root=str(alias / "attachments"), _env_file=None), stack.notifier)

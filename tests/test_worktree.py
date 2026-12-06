@@ -61,12 +61,21 @@ async def test_dev_worktree_creates_branch_publishes_and_reuses_on_resume(git_en
     _git(h1.workdir, "add", "feature.py")
     _git(h1.workdir, "commit", "-m", "add feature")
 
+    assert h1.output_dir is not None and not h1.output_dir.is_relative_to(h1.workdir)
+    screenshot = h1.output_dir / "screenshot.png"
+    screenshot.write_bytes(b"image")
+    from worker.prompt import build_prompt
+    prompt = build_prompt({**task, "title": "feature", "workflow_type": "simple"}, h1, is_resume=False)
+    assert "Commit your changes" in prompt and "do not modify repository branches" not in prompt
+    assert str(h1.output_dir) in prompt and "task attachments" in prompt
     artifacts = await git_env.mgr.publish(h1, task)
     assert artifacts["branch_name"] == "agent/T-1"
     assert artifacts["auto_committed"] is False
     assert artifacts["pushed"] is True
     assert artifacts["changed_files"] == ["feature.py"]
     assert artifacts["commit_sha"]
+    assert artifacts["output_files"] == [str(screenshot.resolve())]
+    assert "screenshot.png" not in _git(h1.workdir, "ls-files")
 
     # Remote origin now has agent/T-1
     remote_refs = _git(git_env.origin, "branch")

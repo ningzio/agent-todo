@@ -13,11 +13,11 @@ MCP_HEADERS = {
 MUSE_TOOLS = {
     "create_task", "list_tasks", "get_task_detail", "answer_clarification",
     "approve_proposal", "complete_task", "request_rework", "cancel_task",
-    "list_workers",
+    "list_workers", "list_attachments", "get_attachment",
 }
 AGENT_TOOLS = {
     "get_my_task", "report_progress", "request_clarification",
-    "submit_stage_result", "propose_followup_task", "create_subtask",
+    "submit_stage_result", "propose_followup_task", "create_subtask", "upload_attachment",
 }
 
 

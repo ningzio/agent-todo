@@ -110,3 +110,27 @@ class HubClient:
         )
         resp.raise_for_status()
         return resp.json().get("task", {})
+
+    async def cleanup_candidates(self) -> dict[str, Any]:
+        resp = await self._client.get("/api/workers/cleanup/candidates", headers=self.headers)
+        resp.raise_for_status()
+        return resp.json()
+
+    async def begin_cleanup(self, task_id: str, *, worker_id: str, finished_at: str) -> str:
+        resp = await self._client.post(
+            f"/api/workers/tasks/{task_id}/cleanup/begin", headers=self.headers,
+            json={"worker_id": worker_id, "finished_at": finished_at},
+        )
+        resp.raise_for_status()
+        return resp.json()["reservation_id"]
+
+    async def finish_cleanup(
+        self, task_id: str, *, worker_id: str, reservation_id: str,
+        removed: list[dict[str, Any]], errors: list[str], released_bytes: int,
+    ) -> None:
+        resp = await self._client.post(
+            f"/api/workers/tasks/{task_id}/cleanup/finish", headers=self.headers,
+            json={"worker_id": worker_id, "reservation_id": reservation_id,
+                  "removed": removed, "errors": errors, "released_bytes": released_bytes},
+        )
+        resp.raise_for_status()

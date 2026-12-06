@@ -185,6 +185,18 @@ class Database:
                 "CREATE INDEX IF NOT EXISTS idx_events_task ON task_events(task_id)"
             )
             c.execute(
+                "CREATE TABLE IF NOT EXISTS task_attachments ("
+                "id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),"
+                "name TEXT NOT NULL, media_type TEXT NOT NULL, size_bytes INTEGER NOT NULL,"
+                "sha256 TEXT NOT NULL, created_at TEXT NOT NULL)"
+            )
+            c.execute("CREATE INDEX IF NOT EXISTS idx_attachments_task ON task_attachments(task_id)")
+            c.execute(
+                "CREATE TABLE IF NOT EXISTS artifact_cleanup_reservations ("
+                "task_id TEXT PRIMARY KEY REFERENCES tasks(id), reservation_id TEXT UNIQUE NOT NULL,"
+                "worker_id TEXT NOT NULL, created_at TEXT NOT NULL)"
+            )
+            c.execute(
                 "CREATE TABLE IF NOT EXISTS notifications_outbox ("
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,"
                 "trigger_event TEXT NOT NULL, recipient TEXT NOT NULL,"
@@ -279,6 +291,47 @@ class Database:
                 (source_task_id,),
             ).fetchall()
         return [_decode_task(r) for r in rows]  # type: ignore[misc]
+
+    # ----------------------------------------------------------- artifacts
+
+    def insert_attachment(self, fields: dict[str, Any]) -> None:
+        with self.transaction() as c:
+            c.execute(
+                "INSERT INTO task_attachments(id, task_id, name, media_type, size_bytes, sha256, created_at) "
+                "VALUES (:id, :task_id, :name, :media_type, :size_bytes, :sha256, :created_at)", fields,
+            )
+
+    def list_attachments(self, task_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(
+                "SELECT * FROM task_attachments WHERE task_id=? ORDER BY created_at, id", (task_id,)
+            ).fetchall()]
+
+    def get_attachment(self, task_id: str, attachment_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM task_attachments WHERE task_id=? AND id=?", (task_id, attachment_id)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def delete_attachments(self, task_id: str) -> None:
+        with self.transaction() as c:
+            c.execute("DELETE FROM task_attachments WHERE task_id=?", (task_id,))
+
+    def expired_artifact_tasks(self, cutoff: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM tasks WHERE status IN ('done','failed','cancelled') "
+                "AND finished_at IS NOT NULL AND julianday(finished_at) < julianday(?) ORDER BY id", (cutoff,)
+            ).fetchall()
+        return [_decode_task(r) for r in rows]  # type: ignore[misc]
+
+    def cleanup_reservation(self, task_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM artifact_cleanup_reservations WHERE task_id=?", (task_id,)
+            ).fetchone()
+        return dict(row) if row else None
 
     # -------------------------------------------------------------- events
 

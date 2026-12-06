@@ -7,7 +7,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-from shared.models import Priority, TaskCreate, WorkflowType
+from shared.models import AttachmentUpload, Priority, TaskCreate, WorkflowType
 
 from .db import Database
 from .engine import TaskEngine, summarize
@@ -52,6 +52,17 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         return "task blocked; stop now, you will be resumed with the answer"
 
     @mcp.tool()
+    def upload_attachment(
+        task_id: str, filename: str, content_base64: str, media_type: str | None = None
+    ) -> dict[str, Any]:
+        """Upload screenshot/report/log bytes to a running task (strict base64).
+        Files stay on the Hub, outside git. Default limits: 10 MiB/file,
+        50 MiB/task; Hub settings may override these. Never pass local paths."""
+        return engine.upload_attachment(task_id, AttachmentUpload(
+            filename=filename, content_base64=content_base64, media_type=media_type
+        ))
+
+    @mcp.tool()
     def submit_stage_result(
         task_id: str,
         summary: str,
@@ -62,10 +73,14 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         changed_files: list[str] | None = None,
         output_files: list[str] | None = None,
         test_summary: str | None = None,
+        attachments: list[AttachmentUpload] | None = None,
     ) -> dict[str, Any]:
         """Finish the current stage. summary: full report or concise outcome
         describing what was done (long research reports are stored untruncated).
         output_files: absolute paths of any deliverable files written to disk.
+        attachments: optional {filename, content_base64, media_type} uploads;
+        bytes are persisted on the Hub before completing the stage. Reports
+        belong in summary and screenshots in attachments, never in git.
         In a review stage verdict is required: 'approved' or
         'changes_requested' (put concrete required changes in summary)."""
         artifacts = {
@@ -81,7 +96,7 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
             if v is not None
         }
         task = engine.submit_stage_result(
-            task_id, summary, artifacts, verdict, actor="executor"
+            task_id, summary, artifacts, verdict, actor="executor", attachments=attachments
         )
         return summarize(task)
 

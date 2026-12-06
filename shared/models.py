@@ -75,9 +75,35 @@ class EventType(StrEnum):
     CANCELLED = "cancelled"
     NOTIFIED = "notified"
     NOTIFICATION_SUPPRESSED = "notification_suppressed"
+    ATTACHMENT_ADDED = "attachment_added"
+    ARTIFACT_CLEANUP = "artifact_cleanup"
 
 
 # ---------------------------------------------------------------- requests
+
+
+class AttachmentUpload(BaseModel):
+    filename: str = Field(min_length=1, max_length=1024)
+    content_base64: str
+    media_type: str | None = Field(default=None, max_length=128)
+
+
+class CleanupRequest(BaseModel):
+    dry_run: bool = True
+    confirmation: str | None = None
+
+
+class WorkerCleanupBegin(BaseModel):
+    worker_id: str
+    finished_at: str
+
+
+class WorkerCleanupFinish(BaseModel):
+    worker_id: str
+    reservation_id: str
+    removed: list[dict[str, Any]] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+    released_bytes: int = Field(default=0, ge=0)
 
 
 class TaskCreate(BaseModel):

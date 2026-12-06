@@ -1,6 +1,6 @@
 """Repeatable dashboard visual/regression check, using synthetic API fixtures.
 
-Run: uv run --with playwright python tests/browser_dashboard.py
+Run: uv run --with playwright python tests/browser_dashboard.py --output-dir <task-scratch>/dashboard
 Install browser once: uv run --with playwright playwright install chromium
 Use --baseline before changing the UI to capture the same fixtures without checks.
 Screenshots deliberately contain no live task, worker, token, or server data.
@@ -47,8 +47,8 @@ def fixtures():
     return tasks, workers
 
 
-def run(baseline=False, baseline_css=None):
-    output = ROOT / "docs" / "screenshots" / "T-8"
+def run(baseline=False, baseline_css=None, output_dir=None):
+    output = output_dir or Path.home() / ".agent-todo" / "scratch" / "dashboard-checks"
     output.mkdir(parents=True, exist_ok=True)
     prefix = "before" if baseline else "after"
     baseline_html = None
@@ -96,7 +96,11 @@ def run(baseline=False, baseline_css=None):
                         task["status"] = {"complete": "done", "cancel": "cancelled", "rework": "queued",
                                           "approve": "queued", "clarify": "queued"}[action]
                         return route.fulfill(json=task)
-                    return route.fulfill(json={"task": task, "children": [], "proposals": [], "events": [
+                    return route.fulfill(json={"task": task, "children": [], "proposals": [], "attachments": [
+                        dict(id="fixture-shot", name="验收截图.png", size_bytes=2048, media_type="image/png"),
+                        dict(id="fixture-log", name='<img src=x onerror="window.__attachmentXss=1">' + LONG + ".log",
+                             size_bytes=123, media_type="text/plain"),
+                    ], "events": [
                         dict(actor="codex", event_type="stage_completed", content="**执行完成**，等待验收。",
                              created_at="2026-12-06T10:30:00+00:00")]})
                 if path == "/":
@@ -127,6 +131,8 @@ def run(baseline=False, baseline_css=None):
             if not baseline:
                 page.locator(".drawer-body").evaluate("e => e.scrollTop = e.scrollHeight")
                 page.screenshot(path=str(output / f"{prefix}-detail-result-{width}.png"))
+                page.locator(".attachment-list").scroll_into_view_if_needed()
+                page.screenshot(path=str(output / f"{prefix}-attachments-{width}.png"))
                 page.locator(".drawer-body").evaluate("e => e.scrollTop = 0")
                 metrics = check_dashboard(page, width, requests, tasks)
             else:
@@ -158,6 +164,11 @@ def check_dashboard(page, width, requests, tasks):
     assert "###" not in text and "**" not in text and "`" not in text
     expect(drawer.get_by_role("button", name="确认完成")).to_be_visible()
     expect(drawer.get_by_role("button", name="打回重做")).to_be_visible()
+    expect(drawer.locator(".attachment-list li")).to_have_count(2)
+    expect(drawer.locator(".attachment-list")).to_contain_text("2048 字节 · image/png")
+    expect(drawer.locator(".attachment-list a").first).to_have_attribute("href", "/api/ui/tasks/T-8/attachments/fixture-shot")
+    assert drawer.locator(".attachment-list img, .attachment-list [onerror]").count() == 0
+    assert page.evaluate("window.__attachmentXss === undefined")
     close = page.get_by_role("button", name="关闭面板")
     close_box = close.bounding_box()
     assert close_box["width"] >= 32 and close_box["height"] >= 32
@@ -313,5 +324,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", action="store_true")
     parser.add_argument("--baseline-css", type=Path)
+    parser.add_argument("--output-dir", type=Path, help="Screenshots/checks outside git (use the task scratch directory)")
     args = parser.parse_args()
-    run(args.baseline, args.baseline_css)
+    run(args.baseline, args.baseline_css, args.output_dir)

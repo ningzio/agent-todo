@@ -7,6 +7,7 @@ import logging
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
@@ -14,11 +15,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from shared.models import (
+    CleanupRequest,
     TaskCreate,
     WorkerClaimRequest,
     WorkerFinalizeRequest,
     WorkerHeartbeatRequest,
     WorkerProgressRequest,
+    WorkerCleanupBegin,
+    WorkerCleanupFinish,
 )
 
 from .auth import (
@@ -31,6 +35,7 @@ from .auth import (
     tokens_equal,
 )
 from .config import Settings
+from .cleanup import SYSTEM_EVENTS
 from .db import Database
 from .engine import EngineError, TaskEngine, summarize
 from .mcp_agent import create_agent_mcp
@@ -117,6 +122,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.engine = engine
     app.state.notifier = notifier
 
+    @app.exception_handler(ValueError)
     @app.exception_handler(EngineError)
     async def _engine_error(_: Request, exc: EngineError):
         return JSONResponse({"detail": str(exc)}, status_code=400)
@@ -182,9 +188,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def worker_finalize(task_id: str, req: WorkerFinalizeRequest) -> dict[str, Any]:
         return {"task": engine.finalize_from_worker(task_id, req)}
 
+    @app.get("/api/workers/cleanup/candidates", dependencies=[Depends(require_worker_token)])
+    def worker_cleanup_candidates() -> dict[str, Any]:
+        return engine.cleanup.candidates()
+
+    @app.post("/api/workers/tasks/{task_id}/cleanup/begin", dependencies=[Depends(require_worker_token)])
+    def worker_cleanup_begin(task_id: str, req: WorkerCleanupBegin) -> dict[str, Any]:
+        return engine.cleanup.begin_worker(task_id, req.worker_id, req.finished_at)
+
+    @app.post("/api/workers/tasks/{task_id}/cleanup/finish", dependencies=[Depends(require_worker_token)])
+    def worker_cleanup_finish(task_id: str, req: WorkerCleanupFinish) -> dict[str, Any]:
+        return engine.cleanup.finish_worker(task_id, req)
+
     # ----------------------------------------------------------- dashboard
 
     admin = [Depends(require_admin_auth)]
+
+    @app.post("/api/admin/cleanup", dependencies=admin)
+    def admin_cleanup(body: CleanupRequest = CleanupRequest()) -> dict[str, Any]:
+        return engine.cleanup.run(body.dry_run, body.confirmation)
+
+    @app.get("/api/admin/cleanup/events", dependencies=admin)
+    def admin_cleanup_events() -> dict[str, Any]:
+        return {"events": db.list_events(SYSTEM_EVENTS, 100)}
+
+    @app.post("/api/admin/cleanup/reservations/{task_id}/release", dependencies=admin)
+    def admin_release_cleanup(task_id: str, body: CleanupRequest) -> dict[str, Any]:
+        if body.dry_run or not body.confirmation:
+            raise EngineError("release requires dry_run=false and confirmation=reservation_id; stop the worker cleanup process first")
+        return engine.cleanup.release_worker(task_id, body.confirmation)
 
     @app.get("/api/ui/overview", dependencies=admin)
     def ui_overview() -> dict[str, Any]:
@@ -196,6 +228,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/ui/tasks/{task_id}", dependencies=admin)
     def ui_task(task_id: str) -> dict[str, Any]:
         return engine.task_detail(task_id, events_limit=100)
+
+    @app.get("/api/ui/tasks/{task_id}/attachments/{attachment_id}", dependencies=admin)
+    def ui_attachment(task_id: str, attachment_id: str) -> Response:
+        with db.transaction():
+            engine._get(task_id)
+            record, data = engine.attachments.read(
+                task_id, attachment_id, 0, None
+            )
+        return Response(data, media_type="application/octet-stream", headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(record['name'])}",
+            "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
+            "Content-Security-Policy": "sandbox",
+        })
 
     @app.post("/api/ui/tasks", dependencies=admin)
     def ui_create(data: TaskCreate) -> dict[str, Any]:

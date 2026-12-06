@@ -15,6 +15,7 @@ from server.notifier.dispatcher import NotificationDispatcher
 def settings(tmp_path):
     return Settings(
         db_path=str(tmp_path / "t.db"),
+        attachment_root=str(tmp_path / "attachments"),
         admin_token="adm",
         muse_mcp_token="muse-tok",
         agent_mcp_token="agent-tok",

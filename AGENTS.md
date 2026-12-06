@@ -70,3 +70,4 @@ Guidance for coding agents working in `agent-todo`.
 
 - **Tests**: Use temporary SQLite files (`tmp_path`) and `Settings(run_background_loop=False)`. For async ASGI tests exercising the FastMCP lifespan, enter `app.router.lifespan_context(app)` in the test's own async context (not an async generator fixture) to avoid `anyio` cancel-scope task-mismatch errors on teardown.
 - **Public repository**: This repository is public (`ningzio/agent-todo`). Never commit `.env`, `data/`, `.venv/`, real tokens, API keys, or private server IPs.
+- **Task deliverables**: Put task reports in `submit_stage_result.summary` and screenshots/logs in task attachments (`upload_attachment` or `submit_stage_result.attachments`). Generate files in the task's scratch `output_dir`, outside git; `output_files` only records local paths and does not upload bytes. Do not commit task reports or screenshots to this repository.

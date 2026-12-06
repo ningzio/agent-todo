@@ -99,6 +99,20 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         return engine.task_detail(task_id, events_limit)
 
     @mcp.tool()
+    def list_attachments(task_id: str) -> list[dict[str, Any]]:
+        """List task attachments: id, name, media_type, size_bytes and SHA-256."""
+        return engine.list_attachments(task_id)
+
+    @mcp.tool()
+    def get_attachment(
+        task_id: str, attachment_id: str, offset: int = 0, length: int = 65536
+    ) -> dict[str, Any]:
+        """Retrieve attachment bytes as base64 in bounded chunks (max 1 MiB).
+        Continue with next_offset until null; sha256 verifies the complete file.
+        No server filesystem paths or unauthenticated download links are exposed."""
+        return engine.get_attachment(task_id, attachment_id, offset, length)
+
+    @mcp.tool()
     def answer_clarification(task_id: str, answer: str) -> dict[str, Any]:
         """Answer a blocked task's question; it returns to the queue and resumes."""
         return summarize(engine.answer_clarification(task_id, answer, actor="muse"))

@@ -185,6 +185,8 @@ class WorktreeManager:
         # Write stage: dedicated feature branch agent/<task_id>
         workdir = self.worktree_root / repo_name / tid
         workdir.parent.mkdir(parents=True, exist_ok=True)
+        output_dir = self.scratch_root / tid
+        output_dir.mkdir(parents=True, exist_ok=True)
 
         if workdir.exists() and (workdir / ".git").exists():
             return WorktreeHandle(
@@ -192,6 +194,7 @@ class WorktreeManager:
                 repo_path=repo_path,
                 branch_name=branch_name,
                 is_git=True,
+                output_dir=output_dir,
             )
 
         if workdir.exists():
@@ -230,6 +233,7 @@ class WorktreeManager:
             repo_path=repo_path,
             branch_name=branch_name,
             is_git=True,
+            output_dir=output_dir,
         )
 
     async def publish(
@@ -326,6 +330,11 @@ class WorktreeManager:
             "auto_committed": auto_committed,
             "pushed": pushed,
         }
+        if handle.output_dir is not None:
+            output_files = collect_output_files(handle.output_dir)
+            if output_files:
+                artifacts["output_dir"] = str(handle.output_dir.resolve())
+                artifacts["output_files"] = output_files
         return artifacts
 
     async def cleanup(self, handle: WorktreeHandle) -> None:

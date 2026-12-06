@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -14,6 +17,12 @@ class Settings(BaseSettings):
     worker_token: str = "change-me-worker"
 
     db_path: str = "./data/agent_todo.db"
+    attachment_root: str = "~/.agent-todo/attachments"
+    attachment_max_file_bytes: int = Field(default=10 * 1024 * 1024, gt=0)
+    attachment_max_task_bytes: int = Field(default=50 * 1024 * 1024, gt=0)
+    artifact_retention_days: int = Field(default=14, ge=1)
+    # Cleanup deliberately has no mode that deletes task records or their history.
+    task_record_retention: Literal["forever"] = "forever"
 
     email_provider: str = "console"  # console | resend | smtp
     muse_email: str = "muse@example.com"

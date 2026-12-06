@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 from typing import Any
 
 from shared.models import (
     TERMINAL_STATUSES,
+    AttachmentUpload,
     EventType,
     NotifyPolicy,
     ReviewVerdict,
@@ -23,6 +25,8 @@ from shared.workflows import (
 )
 
 from .config import Settings
+from .attachments import AttachmentStore
+from .cleanup import ArtifactCleanup
 from .db import Database, now_iso
 from .notifier.dispatcher import NotificationDispatcher
 
@@ -69,6 +73,8 @@ class TaskEngine:
         self.db = db
         self.settings = settings
         self.notifier = notifier
+        self.attachments = AttachmentStore(db, settings)
+        self.cleanup = ArtifactCleanup(self)
 
     # ------------------------------------------------------------- helpers
 
@@ -424,6 +430,7 @@ class TaskEngine:
         artifacts: dict[str, Any] | None = None,
         verdict: str | None = None,
         actor: str = "executor",
+        attachments: list[AttachmentUpload] | None = None,
     ) -> dict[str, Any]:
         with self.db.transaction():
             task = self._get(task_id)
@@ -432,14 +439,17 @@ class TaskEngine:
                 raise EngineError("verdict is required when submitting the review stage")
             if verdict and verdict not in {v.value for v in ReviewVerdict}:
                 raise EngineError(f"invalid verdict {verdict!r}")
-            merged = self._merge_artifacts(task["artifacts"], artifacts or {})
-            self.db.update_task(task_id, result_summary=summary, artifacts=merged)
-            self.db.add_event(
-                task_id, actor, EventType.STAGE_COMPLETED,
-                f"[{task['current_stage']}] {summary}",
-                {"verdict": verdict, "artifacts": artifacts or {}},
-            )
-            self._advance(self._get(task_id), verdict, allow_missing_verdict=False)
+            with self.attachments.add_many(task_id, attachments or []) as records:
+                self._attachment_events(task_id, records, actor)
+                merged = self._merge_artifacts(task["artifacts"], artifacts or {})
+                self.db.update_task(task_id, result_summary=summary, artifacts=merged)
+                self.db.add_event(
+                    task_id, actor, EventType.STAGE_COMPLETED,
+                    f"[{task['current_stage']}] {summary}",
+                    {"verdict": verdict, "artifacts": artifacts or {},
+                     "attachment_ids": [r["id"] for r in records]},
+                )
+                self._advance(self._get(task_id), verdict, allow_missing_verdict=False)
         return self._get(task_id)
 
     def _advance(
@@ -578,6 +588,8 @@ class TaskEngine:
         with self.db.transaction():
             task = self._get(task_id)
             self._require_status(task, TaskStatus.IN_REVIEW, TaskStatus.FAILED)
+            if self.db.cleanup_reservation(task_id):
+                raise EngineError("artifact cleanup in progress; finish/release the cleanup reservation first")
             first = get_initial_stage(task["workflow_type"])
             ref = task["session_refs"].get(first.name, {})
             self.db.update_task(
@@ -605,12 +617,42 @@ class TaskEngine:
             self.db.add_event(task_id, actor, EventType.CANCELLED, reason or "cancelled")
         return self._get(task_id)
 
+    # --------------------------------------------------------- attachments
+
+    def _attachment_events(self, task_id: str, records: list[dict[str, Any]], actor: str) -> None:
+        for record in records:
+            self.db.add_event(task_id, actor, EventType.ATTACHMENT_ADDED,
+                              f"Attachment: {record['name']} ({record['size_bytes']} bytes)", record)
+
+    def upload_attachment(self, task_id: str, upload: AttachmentUpload) -> dict[str, Any]:
+        with self.db.transaction():
+            self._require_status(self._get(task_id), TaskStatus.RUNNING)
+            with self.attachments.add_many(task_id, [upload]) as records:
+                self._attachment_events(task_id, records, "executor")
+                return records[0]
+
+    def list_attachments(self, task_id: str) -> list[dict[str, Any]]:
+        self._get(task_id)
+        return self.db.list_attachments(task_id)
+
+    def get_attachment(self, task_id: str, attachment_id: str, offset: int = 0, length: int = 65536) -> dict[str, Any]:
+        if offset < 0 or not 1 <= length <= 1024 * 1024:
+            raise EngineError("offset must be nonnegative; length must be 1..1048576 bytes")
+        with self.db.transaction():
+            self._get(task_id)
+            record, data = self.attachments.read(task_id, attachment_id, offset, length)
+            next_offset = offset + len(data)
+            return {**record, "encoding": "base64", "content_base64": base64.b64encode(data).decode(),
+                    "offset": offset, "next_offset": next_offset if next_offset < record["size_bytes"] else None}
+
     # --------------------------------------------------------------- reads
 
     def task_detail(self, task_id: str, events_limit: int = 20) -> dict[str, Any]:
         task = self._get(task_id)
         return {
             "task": task,
+            "attachments": self.list_attachments(task_id),
+            "cleanup_reservation": self.db.cleanup_reservation(task_id),
             "events": self.db.list_events(task_id, events_limit),
             "children": [summarize(c) for c in self.db.children_of(task_id)],
             "proposals": [summarize(p) for p in self.db.proposals_from(task_id)],
@@ -638,5 +680,10 @@ class TaskEngine:
             "review_round": task["review_round"],
             "context_refs": task["context_refs"],
             "artifacts": task["artifacts"],
+            "attachments": self.list_attachments(task_id),
+            "attachment_limits": {
+                "max_file_bytes": self.settings.attachment_max_file_bytes,
+                "max_task_bytes": self.settings.attachment_max_task_bytes,
+            },
             "history": events[-events_limit:],
         }

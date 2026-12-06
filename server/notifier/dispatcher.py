@@ -153,6 +153,9 @@ class NotificationDispatcher:
             lines.append(f"Repo: {task['repo']}  |  Branch: {branch}")
         if task.get("result_summary"):
             lines += ["", "Summary:", task["result_summary"][:1200]]
+        attachment_count = len(self.db.list_attachments(tid))
+        if attachment_count:
+            lines.append(f"Attachments: {attachment_count} (retrieve via MCP or dashboard)")
         pr = (task["artifacts"] or {}).get("pr_url")
         if pr:
             lines.append(f"PR: {pr}")
