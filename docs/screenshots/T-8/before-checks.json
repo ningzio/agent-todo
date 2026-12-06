@@ -1,0 +1,32 @@
+[
+  {
+    "width": 1440,
+    "metrics": {
+      "viewport": 1440,
+      "document": 2002,
+      "maxCardHeight": 218,
+      "cardsOverflow": true,
+      "close": {
+        "x": 1408,
+        "y": 20,
+        "width": 12,
+        "height": 28
+      }
+    }
+  },
+  {
+    "width": 390,
+    "metrics": {
+      "viewport": 390,
+      "document": 952,
+      "maxCardHeight": 186,
+      "cardsOverflow": true,
+      "close": {
+        "x": 358,
+        "y": 20,
+        "width": 12,
+        "height": 28
+      }
+    }
+  }
+]

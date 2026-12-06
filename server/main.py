@@ -10,6 +10,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from shared.models import (
@@ -222,6 +223,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.mount("/mcp/muse", muse_asgi)
     app.mount("/mcp/agent", agent_asgi)
+    app.mount("/static", StaticFiles(directory=WEB_DIR), name="dashboard-static")
     app.add_middleware(BearerTokenMiddleware, settings=settings)
     return app
 
