@@ -60,10 +60,13 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         pr_url: str | None = None,
         commit_sha: str | None = None,
         changed_files: list[str] | None = None,
+        output_files: list[str] | None = None,
         test_summary: str | None = None,
     ) -> dict[str, Any]:
-        """Finish the current stage. summary: 100-300 words, what was done and the
-        outcome. In a review stage verdict is required: 'approved' or
+        """Finish the current stage. summary: full report or concise outcome
+        describing what was done (long research reports are stored untruncated).
+        output_files: absolute paths of any deliverable files written to disk.
+        In a review stage verdict is required: 'approved' or
         'changes_requested' (put concrete required changes in summary)."""
         artifacts = {
             k: v
@@ -72,6 +75,7 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
                 "pr_url": pr_url,
                 "commit_sha": commit_sha,
                 "changed_files": changed_files,
+                "output_files": output_files,
                 "test_summary": test_summary,
             }.items()
             if v is not None

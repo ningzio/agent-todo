@@ -61,6 +61,7 @@ print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", 
     assert "-s" in argv and argv[argv.index("-s") + 1] == "danger-full-access"
     assert "--trust" in argv
     assert 'approval_policy="never"' in argv
+    assert 'mcp_servers.agent_todo.default_tools_approval_mode="approve"' in argv
     assert "-m" in argv and argv[argv.index("-m") + 1] == "o3"
     assert "--json" in argv
     assert 'mcp_servers.agent_todo.url="https://todo.ningzio.com/mcp/agent"' in argv
@@ -104,6 +105,7 @@ print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", 
     assert "-C" not in argv and "-s" not in argv
     assert "--trust" in argv
     assert 'approval_policy="never"' in argv
+    assert 'mcp_servers.agent_todo.default_tools_approval_mode="approve"' in argv
     assert 'sandbox_mode="danger-full-access"' in argv
     assert argv[-2:] == ["th_prev", "fix review"]
     assert rec["cwd"] == str(workdir.resolve())
@@ -128,6 +130,7 @@ def test_codex_sandbox_modes_and_readonly(tmp_path):
     )
     assert "-s" in ro_cmd and ro_cmd[ro_cmd.index("-s") + 1] == "read-only"
     assert "--trust" in ro_cmd and 'approval_policy="never"' in ro_cmd
+    assert 'mcp_servers.agent_todo.default_tools_approval_mode="approve"' in ro_cmd
 
     ws = CodexAdapter(
         hub_url="http://127.0.0.1:8080",
@@ -206,3 +209,114 @@ time.sleep(30)
     # Process should no longer be alive
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+def test_codex_research_and_scratch_tasks_get_writable_sandbox(tmp_path):
+    scratch = tmp_path / "scratch" / "T-10"
+    scratch.mkdir(parents=True)
+    out = tmp_path / "out.txt"
+
+    # Non-repo research task with permission_mode="readonly" gets writable sandbox
+    scratch_handle = WorktreeHandle(
+        workdir=scratch, repo_path=None, branch_name=None, is_git=False, output_dir=scratch
+    )
+    adapter = CodexAdapter(hub_url="http://127.0.0.1:8080", agent_mcp_token="tok")
+    cmd = adapter.build_command(
+        {"id": "T-10", "current_stage": "research", "permission_mode": "readonly"},
+        scratch_handle,
+        "research",
+        out_file=out,
+        is_resume=False,
+        thread_id=None,
+    )
+    assert "-s" in cmd and cmd[cmd.index("-s") + 1] == "danger-full-access"
+    assert 'mcp_servers.agent_todo.default_tools_approval_mode="approve"' in cmd
+
+    # Repo-attached research task with workspace-write adds output_dir via --add-dir
+    repo_wt = tmp_path / "wt" / "T-11-research"
+    repo_path = tmp_path / "repo"
+    out_dir = tmp_path / "scratch" / "T-11"
+    repo_handle = WorktreeHandle(
+        workdir=repo_wt,
+        repo_path=repo_path,
+        branch_name=None,
+        is_git=True,
+        output_dir=out_dir,
+    )
+    ws = CodexAdapter(
+        hub_url="http://127.0.0.1:8080",
+        agent_mcp_token="tok",
+        write_sandbox="workspace-write",
+    )
+    ws_cmd = ws.build_command(
+        {"id": "T-11", "current_stage": "research", "permission_mode": "readonly"},
+        repo_handle,
+        "research repo",
+        out_file=out,
+        is_resume=False,
+        thread_id=None,
+    )
+    assert "-s" in ws_cmd and ws_cmd[ws_cmd.index("-s") + 1] == "workspace-write"
+    add_dirs = [ws_cmd[i + 1] for i, flag in enumerate(ws_cmd) if flag == "--add-dir"]
+    assert str(out_dir) in add_dirs
+
+
+async def test_codex_preserves_long_summary_and_spills_oversized_to_disk(tmp_path):
+    long_report = "A" * 25_000
+    stub = _write_stub(
+        tmp_path,
+        f"""
+import sys
+argv = sys.argv[1:]
+out_path = argv[argv.index("-o") + 1]
+with open(out_path, "w", encoding="utf-8") as f:
+    f.write({long_report!r})
+""",
+    )
+    scratch = tmp_path / "scratch_long"
+    scratch.mkdir()
+    handle = WorktreeHandle(
+        workdir=scratch, repo_path=None, branch_name=None, is_git=False, output_dir=scratch
+    )
+    adapter = CodexAdapter(codex_bin=str(stub), hub_url="http://127.0.0.1:8080", agent_mcp_token="tok")
+    res = await adapter.run(
+        {"id": "T-12", "current_stage": "research", "permission_mode": "readonly"},
+        handle,
+        "write report",
+        is_resume=False,
+        session_ref={},
+    )
+    assert res.exit_code == 0
+    assert len(res.summary) == 25_000
+    assert res.summary == long_report
+    assert res.artifacts == {}
+
+    # Oversized (> 50_000 chars) spills full output to disk with pointer
+    huge_report = "B" * 55_000
+    stub_huge = _write_stub(
+        tmp_path,
+        f"""
+import sys
+argv = sys.argv[1:]
+out_path = argv[argv.index("-o") + 1]
+with open(out_path, "w", encoding="utf-8") as f:
+    f.write({huge_report!r})
+""",
+    )
+    adapter_huge = CodexAdapter(
+        codex_bin=str(stub_huge), hub_url="http://127.0.0.1:8080", agent_mcp_token="tok"
+    )
+    res_huge = await adapter_huge.run(
+        {"id": "T-13", "current_stage": "research", "permission_mode": "readonly"},
+        handle,
+        "write huge report",
+        is_resume=False,
+        session_ref={},
+    )
+    assert res_huge.exit_code == 0
+    assert "summary_file" in res_huge.artifacts
+    saved_path = Path(res_huge.artifacts["summary_file"])
+    assert saved_path.exists()
+    assert saved_path.read_text(encoding="utf-8") == huge_report
+    assert str(saved_path) in res_huge.summary
+    assert str(saved_path) in res_huge.artifacts["output_files"]

@@ -159,3 +159,46 @@ async def test_publish_auto_commits_uncommitted_files_without_git_identity(git_e
     assert artifacts["changed_files"] == ["HELLO.md"]
     assert _git(h.workdir, "status", "--porcelain") == ""
     assert "HELLO.md" in _git(git_env.origin, "ls-tree", "--name-only", "-r", "agent/T-6")
+
+
+async def test_research_and_non_git_publish_collects_output_files(git_env):
+    # 1) Non-repo research task gets writable scratch output_dir and collects created files
+    non_repo = {
+        "id": "T-7",
+        "repo": None,
+        "current_stage": "research",
+        "permission_mode": "readonly",
+    }
+    h1 = await git_env.mgr.prepare(non_repo)
+    assert not h1.is_git
+    assert h1.output_dir == h1.workdir
+    report = h1.workdir / "report.md"
+    report.write_text("# Report\ncontent\n", encoding="utf-8")
+    # Hidden files (like .agents/mcp_config.json or .DS_Store) are ignored
+    (h1.workdir / ".agents").mkdir()
+    (h1.workdir / ".agents" / "mcp_config.json").write_text("{}", encoding="utf-8")
+    (h1.workdir / ".DS_Store").write_text("x", encoding="utf-8")
+
+    art1 = await git_env.mgr.publish(h1, non_repo)
+    assert art1["output_dir"] == str(h1.workdir.resolve())
+    assert art1["output_files"] == [str(report.resolve())]
+
+    # 2) Repo-attached research task has detached git worktree + writable scratch output_dir
+    repo_res = {
+        "id": "T-8",
+        "repo": "app",
+        "base_branch": "main",
+        "current_stage": "research",
+        "permission_mode": "readonly",
+    }
+    h2 = await git_env.mgr.prepare(repo_res)
+    assert h2.is_git and h2.workdir.name == "T-8-research"
+    assert h2.output_dir is not None and h2.output_dir.exists()
+    assert h2.output_dir != h2.workdir
+    out_file = h2.output_dir / "notes.md"
+    out_file.write_text("findings\n", encoding="utf-8")
+
+    art2 = await git_env.mgr.publish(h2, repo_res)
+    assert art2["output_dir"] == str(h2.output_dir.resolve())
+    assert art2["output_files"] == [str(out_file.resolve())]
+    assert "pushed" not in art2

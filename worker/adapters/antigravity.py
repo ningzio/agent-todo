@@ -11,8 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from ..worktree import WorktreeHandle
-from .base import ExecutionResult
+from ..worktree import WorktreeHandle, is_strictly_readonly
+from .base import MAX_SUMMARY_CHARS, ExecutionResult, finalize_summary
 
 SDK_DEFAULT_MODEL = "gemini-4-hydrogen"
 
@@ -132,8 +132,16 @@ class AntigravityCliAdapter:
         *,
         is_resume: bool,
         session_id: str | None,
+        handle: WorktreeHandle | None = None,
     ) -> list[str]:
-        mode = "plan" if task.get("permission_mode") == "readonly" else "auto"
+        if handle is not None:
+            readonly = is_strictly_readonly(task, handle)
+        else:
+            readonly = (
+                task.get("permission_mode") == "readonly"
+                and task.get("current_stage") != "research"
+            )
+        mode = "plan" if readonly else "auto"
         cmd = [
             self.agy_bin,
             "-p",
@@ -144,6 +152,12 @@ class AntigravityCliAdapter:
             mode,
             "--dangerously-skip-permissions",
         ]
+        if (
+            handle is not None
+            and handle.output_dir is not None
+            and handle.output_dir != handle.workdir
+        ):
+            cmd.extend(["--add-dir", str(handle.output_dir)])
         model = task.get("model") or self.default_model
         if model:
             cmd.extend(["--model", str(model)])
@@ -209,6 +223,7 @@ class AntigravityCliAdapter:
             prompt,
             is_resume=is_resume,
             session_id=existing_sid,
+            handle=handle,
         )
         with self._scoped_mcp_config(handle):
             proc = await asyncio.create_subprocess_exec(
@@ -246,8 +261,10 @@ class AntigravityCliAdapter:
 
         if not summary:
             tail = (stderr_text or stdout_text).strip()
-            summary = tail[-1200:] if tail else ""
-        summary = summary[:1200]
+            summary = tail[-MAX_SUMMARY_CHARS:] if tail else ""
+        summary, summary_artifacts = finalize_summary(
+            summary, output_dir=handle.output_dir
+        )
 
         ref: dict[str, Any] = {"executor": "antigravity"}
         if session_id:
@@ -257,6 +274,7 @@ class AntigravityCliAdapter:
             exit_code=rc,
             summary=summary,
             session_ref=ref,
+            artifacts=summary_artifacts,
         )
 
     async def close(self) -> None:
@@ -405,8 +423,11 @@ class AntigravityAdapter:
                 "headers": headers,
             }
 
+        workspaces = [str(handle.workdir)]
+        if handle.output_dir is not None and handle.output_dir != handle.workdir:
+            workspaces.append(str(handle.output_dir))
         kwargs: dict[str, Any] = {
-            "workspaces": [str(handle.workdir)],
+            "workspaces": workspaces,
             "mcp_servers": [mcp_server],
             "model": model,
             "system_instructions": (
@@ -417,7 +438,7 @@ class AntigravityAdapter:
         }
         caps_cls = sdk.get("CapabilitiesConfig")
         builtin_tools = sdk.get("BuiltinTools")
-        if task.get("permission_mode") == "readonly":
+        if is_strictly_readonly(task, handle):
             if caps_cls is not None and builtin_tools is not None:
                 kwargs["capabilities"] = caps_cls(
                     disabled_tools=[
@@ -470,13 +491,17 @@ class AntigravityAdapter:
         else:
             text = str(resp)
 
+        summary, summary_artifacts = finalize_summary(
+            text or "", output_dir=handle.output_dir
+        )
         return ExecutionResult(
             exit_code=0,
-            summary=(text or "").strip()[:1200],
+            summary=summary,
             session_ref={
                 "executor": "antigravity",
                 "session_id": session_id,
             },
+            artifacts=summary_artifacts,
         )
 
     async def close(self) -> None:

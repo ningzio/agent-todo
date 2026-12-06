@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .worktree import WorktreeHandle
+from .worktree import WorktreeHandle, is_strictly_readonly
 
 
 def build_prompt(
@@ -22,10 +22,20 @@ def build_prompt(
             "`agent_todo.submit_stage_result`."
         )
 
+    readonly = is_strictly_readonly(task, handle)
+    if readonly:
+        perm_label = task["permission_mode"]
+    elif not handle.is_git and task.get("permission_mode") == "readonly":
+        perm_label = "workspace-write (scratch)"
+    elif handle.is_git and handle.output_dir is not None and task.get("permission_mode") == "readonly":
+        perm_label = "repo-readonly (writable scratch output)"
+    else:
+        perm_label = task["permission_mode"]
+
     lines = [
         f"You are executing AgentTodo task {tid}.",
         f"Title: {task['title']}",
-        f"Workflow: {task['workflow_type']} | Stage: {stage} | Permission: {task['permission_mode']}",
+        f"Workflow: {task['workflow_type']} | Stage: {stage} | Permission: {perm_label}",
     ]
     if handle.is_git and handle.branch_name:
         base = task.get("base_branch") or "default branch"
@@ -33,6 +43,8 @@ def build_prompt(
             f"Repo: {task.get('repo')} | Feature branch: {handle.branch_name} (base: {base})"
         )
     lines.append(f"Working directory: {handle.workdir}")
+    if handle.output_dir is not None and handle.output_dir != handle.workdir:
+        lines.append(f"Writable output directory: {handle.output_dir}")
 
     if task.get("description"):
         lines += ["", "Description:", task["description"]]
@@ -58,7 +70,15 @@ def build_prompt(
             "verify acceptance criteria, and finish by calling `submit_stage_result` with "
             "`verdict=\"approved\"` or `verdict=\"changes_requested\"` plus concrete feedback in `summary`."
         )
-    elif task["permission_mode"] == "readonly":
+    elif not handle.is_git or handle.output_dir is not None or stage == "research":
+        out_dir = handle.output_dir or handle.workdir
+        lines.append(
+            f"5. Write any report or output files into the writable scratch directory `{out_dir}` "
+            "(do not modify repository branches if inspecting a repo). Finish by calling "
+            "`submit_stage_result` with the complete report in `summary` and any created file paths "
+            "in `output_files`."
+        )
+    elif readonly:
         lines.append(
             "5. Stay strictly read-only. Finish by calling `submit_stage_result` with a clear summary."
         )

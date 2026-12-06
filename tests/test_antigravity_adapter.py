@@ -315,3 +315,61 @@ def test_build_adapters_selects_cli_or_sdk():
 
     sdk_adapters = build_adapters(WorkerConfig(**base, antigravity_mode="sdk"))
     assert isinstance(sdk_adapters["antigravity"], AntigravityAdapter)
+
+
+async def test_agy_cli_research_uses_auto_mode_and_preserves_long_summary(tmp_path):
+    long_report = "R" * 25_000
+    rec_file = tmp_path / "agy_research.json"
+    stub = _write_agy_stub(
+        tmp_path,
+        f"""
+import json, sys
+from pathlib import Path
+Path({str(rec_file)!r}).write_text(json.dumps(sys.argv[1:]))
+print(json.dumps({{
+    "conversation_id": "conv-res",
+    "status": "SUCCESS",
+    "response": {long_report!r},
+}}))
+""",
+    )
+    scratch = tmp_path / "scratch" / "T-20"
+    scratch.mkdir(parents=True)
+    handle = WorktreeHandle(
+        workdir=scratch, repo_path=None, branch_name=None, is_git=False, output_dir=scratch
+    )
+    adapter = AntigravityCliAdapter(
+        agy_bin=str(stub), hub_url="http://127.0.0.1:8080", agent_mcp_token="tok"
+    )
+    res = await adapter.run(
+        {"id": "T-20", "current_stage": "research", "permission_mode": "readonly"},
+        handle,
+        "do research",
+        is_resume=False,
+        session_ref={},
+    )
+    assert res.exit_code == 0
+    assert res.summary == long_report
+    argv = json.loads(rec_file.read_text())
+    assert argv[argv.index("--mode") + 1] == "auto"
+    assert "--dangerously-skip-permissions" in argv
+
+    # Repo-attached research task adds distinct output_dir via --add-dir
+    repo_wt = tmp_path / "wt" / "T-21-research"
+    out_dir = tmp_path / "scratch" / "T-21"
+    repo_handle = WorktreeHandle(
+        workdir=repo_wt,
+        repo_path=tmp_path / "repo",
+        branch_name=None,
+        is_git=True,
+        output_dir=out_dir,
+    )
+    cmd = adapter.build_command(
+        {"id": "T-21", "current_stage": "research", "permission_mode": "readonly"},
+        "inspect repo",
+        is_resume=False,
+        session_id=None,
+        handle=repo_handle,
+    )
+    assert cmd[cmd.index("--mode") + 1] == "auto"
+    assert "--add-dir" in cmd and cmd[cmd.index("--add-dir") + 1] == str(out_dir)

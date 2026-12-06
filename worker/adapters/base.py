@@ -1,11 +1,45 @@
-"""Common ExecutorAdapter protocol and ExecutionResult model."""
+"""Common ExecutorAdapter protocol, ExecutionResult model, and summary helpers."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol
 
 from ..worktree import WorktreeHandle
+
+MAX_SUMMARY_CHARS = 50_000
+
+
+def finalize_summary(
+    text: str,
+    *,
+    output_dir: Path | None = None,
+    max_chars: int = MAX_SUMMARY_CHARS,
+    filename: str = "summary_full.md",
+) -> tuple[str, dict[str, Any]]:
+    """Keep full reports up to max_chars; spill oversized fallback output to disk."""
+    cleaned = (text or "").strip()
+    if len(cleaned) <= max_chars:
+        return cleaned, {}
+
+    artifacts: dict[str, Any] = {}
+    note = f"\n\n[Truncated at {max_chars} chars]"
+    if output_dir is not None:
+        try:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            saved = (output_dir / filename).resolve()
+            saved.write_text(cleaned, encoding="utf-8")
+            saved_str = str(saved)
+            artifacts = {
+                "summary_file": saved_str,
+                "output_dir": str(output_dir.resolve()),
+                "output_files": [saved_str],
+            }
+            note = f"\n\n[Truncated at {max_chars} chars; full output saved to {saved_str}]"
+        except OSError:
+            pass
+    return cleaned[:max_chars] + note, artifacts
 
 
 @dataclass

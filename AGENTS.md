@@ -58,11 +58,13 @@ Guidance for coding agents working in `agent-todo`.
    - Enforce the `repos` allowlist (`WorkerConfig.repos`); reject unlisted repo names.
    - Write stages (`dev`, `execute`) use `<worktree_root>/<repo>/<task_id>` on branch `agent/<task_id>`. `WorktreeManager.publish()` deterministically auto-commits any uncommitted changes (`auto_commit=True`) and pushes `agent/<task_id>`.
    - Readonly stages (`review`, `research`) use detached `<worktree_root>/<repo>/<task_id>-<stage>` so same-machine `dev` + `review` never collide. Never mutate `main`/`master` or force-push.
+   - `research` and non-repo tasks receive a writable scratch directory (`<scratch_root>/<task_id>`) via `WorktreeHandle.output_dir`; `WorktreeManager.publish()` collects persisted files into `artifacts.output_files` (and `artifacts.output_dir`). Only repo `review` stays strictly read-only.
 7. **Adding new agent harnesses (`opencode`, `pi`, etc.)**:
    - Implement `ExecutorAdapter` (`worker/adapters/base.py`), register in `worker/main.py` (`build_adapters`), and keep heavy/platform SDKs as optional extras in `pyproject.toml`.
    - Pass `AGENT_MCP_TOKEN` to child processes via environment variables, never CLI arguments.
-   - Note for Antigravity: `antigravity_mode = "cli"` (default) runs `agy -p --output-format json` (and `--conversation <id>` on resume) with temporary `.agents/mcp_config.json` excluded via `.git/info/exclude`, using subscription quota. `antigravity_mode = "sdk"` uses `google-antigravity` (`GEMINI_API_KEY` / Vertex).
-   - Note for Codex CLI (`0.174.0+`): `codex exec` / `resume` always pass `--trust` and `-c approval_policy="never"`, defaulting write stages to `codex_write_sandbox = "danger-full-access"` (so worktree `.git` metadata & MCP calls work unattended). `codex exec resume` rejects `-C`, `-s`, and `--add-dir` (set `cwd` on the subprocess and sandbox via `-c sandbox_mode=...`).
+   - Worker fallback summaries keep up to `MAX_SUMMARY_CHARS` (`50_000`) chars and spill larger outputs to `summary_full.md` in `output_dir`; `submit_stage_result` stores full reports without truncation.
+   - Note for Antigravity: `antigravity_mode = "cli"` (default) runs `agy -p --output-format json --dangerously-skip-permissions` (`--mode plan` only for strictly read-only repo stages like `review`; `--mode auto` for write/research/scratch runs, plus `--add-dir <output_dir>` when distinct) with temporary `.agents/mcp_config.json` excluded via `.git/info/exclude`, using subscription quota. `antigravity_mode = "sdk"` uses `google-antigravity` (`GEMINI_API_KEY` / Vertex).
+   - Note for Codex CLI (`0.174.0+`): `codex exec` / `resume` always pass `--trust`, `-c approval_policy="never"`, and `-c mcp_servers.agent_todo.default_tools_approval_mode="approve"` (preventing MCP tool approval blocks under `approval_policy=never`), defaulting writable/research/scratch runs to `codex_write_sandbox = "danger-full-access"`. `codex exec resume` rejects `-C`, `-s`, and `--add-dir` (set `cwd` on the subprocess and sandbox via `-c sandbox_mode=...`).
 
 ## Testing & Public-Repo Hygiene
 

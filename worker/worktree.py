@@ -19,6 +19,36 @@ class WorktreeHandle:
     repo_path: Path | None
     branch_name: str | None
     is_git: bool
+    output_dir: Path | None = None
+
+
+def is_strictly_readonly(task: dict[str, Any], handle: WorktreeHandle) -> bool:
+    """True only when the executor must not write files anywhere (e.g. repo review)."""
+    if task.get("permission_mode") != "readonly":
+        return False
+    if (
+        not handle.is_git
+        or handle.output_dir is not None
+        or task.get("current_stage") == "research"
+    ):
+        return False
+    return True
+
+
+def collect_output_files(output_dir: Path) -> list[str]:
+    """Return sorted absolute paths of regular non-hidden files under output_dir."""
+    if not output_dir.exists() or not output_dir.is_dir():
+        return []
+    files: list[str] = []
+    for path in output_dir.rglob("*"):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(output_dir)
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        files.append(str(path.resolve()))
+    files.sort()
+    return files
 
 
 class WorktreeManager:
@@ -95,7 +125,11 @@ class WorktreeManager:
             workdir = self.scratch_root / tid
             workdir.mkdir(parents=True, exist_ok=True)
             return WorktreeHandle(
-                workdir=workdir, repo_path=None, branch_name=None, is_git=False
+                workdir=workdir,
+                repo_path=None,
+                branch_name=None,
+                is_git=False,
+                output_dir=workdir,
             )
 
         if repo_name not in self.repos:
@@ -136,11 +170,16 @@ class WorktreeManager:
             await self._git(
                 repo_path, "worktree", "add", "--detach", str(workdir), target_ref
             )
+            output_dir: Path | None = None
+            if stage == "research":
+                output_dir = self.scratch_root / tid
+                output_dir.mkdir(parents=True, exist_ok=True)
             return WorktreeHandle(
                 workdir=workdir,
                 repo_path=repo_path,
                 branch_name=branch_name if stage == "review" else None,
                 is_git=True,
+                output_dir=output_dir,
             )
 
         # Write stage: dedicated feature branch agent/<task_id>
@@ -197,11 +236,24 @@ class WorktreeManager:
         self, handle: WorktreeHandle, task: dict[str, Any]
     ) -> dict[str, Any]:
         if not handle.is_git or handle.repo_path is None:
+            output_dir = handle.output_dir or handle.workdir
+            output_files = collect_output_files(output_dir)
+            if output_files:
+                return {
+                    "output_dir": str(output_dir.resolve()),
+                    "output_files": output_files,
+                }
             return {}
         if task.get("permission_mode") == "readonly":
+            artifacts: dict[str, Any] = {}
             if task.get("current_stage") == "review" and handle.branch_name:
-                return {"branch_name": handle.branch_name}
-            return {}
+                artifacts["branch_name"] = handle.branch_name
+            if handle.output_dir is not None:
+                output_files = collect_output_files(handle.output_dir)
+                if output_files:
+                    artifacts["output_dir"] = str(handle.output_dir.resolve())
+                    artifacts["output_files"] = output_files
+            return artifacts
 
         auto_committed = False
         if self.auto_commit:

@@ -347,6 +347,21 @@ class TaskEngine:
             self.db.add_event(task_id, actor, EventType.CLARIFICATION_ANSWERED, answer)
         return self._get(task_id)
 
+    def _merge_artifacts(
+        self, existing: dict[str, Any], incoming: dict[str, Any]
+    ) -> dict[str, Any]:
+        merged = {**existing, **incoming}
+        if "output_files" in existing or "output_files" in incoming:
+            seen: list[str] = []
+            for src in (existing.get("output_files"), incoming.get("output_files")):
+                if isinstance(src, list):
+                    for item in src:
+                        if isinstance(item, str) and item and item not in seen:
+                            seen.append(item)
+            if seen:
+                merged["output_files"] = seen
+        return merged
+
     def submit_stage_result(
         self,
         task_id: str,
@@ -362,7 +377,7 @@ class TaskEngine:
                 raise EngineError("verdict is required when submitting the review stage")
             if verdict and verdict not in {v.value for v in ReviewVerdict}:
                 raise EngineError(f"invalid verdict {verdict!r}")
-            merged = {**task["artifacts"], **(artifacts or {})}
+            merged = self._merge_artifacts(task["artifacts"], artifacts or {})
             self.db.update_task(task_id, result_summary=summary, artifacts=merged)
             self.db.add_event(
                 task_id, actor, EventType.STAGE_COMPLETED,
@@ -448,7 +463,9 @@ class TaskEngine:
                     task, stage, {**req.session_ref, "worker_id": req.worker_id}
                 )
             if req.artifacts:
-                updates["artifacts"] = {**task["artifacts"], **req.artifacts}
+                updates["artifacts"] = self._merge_artifacts(
+                    task["artifacts"], req.artifacts
+                )
             if updates:
                 task = self.db.update_task(task_id, **updates)
 

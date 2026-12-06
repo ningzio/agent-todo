@@ -264,3 +264,87 @@ async def _run_abort_timeout(tmp_path, settings, app, hub):
     await asyncio.gather(*list(daemon._running.values()), return_exceptions=True)
     final = app.state.db.get_task(t2["id"])
     assert final["status"] == "failed" and "timed out" in final["result_summary"]
+
+
+async def test_daemon_research_task_persists_file_and_long_summary(tmp_path, settings):
+    async with open_hub(settings) as (app, hub, async_client):
+        long_report = "研究报告段落。\n" * 600  # > 4000 chars
+        assert len(long_report) > 3000
+
+        class FakeResearchAdapter:
+            name = "antigravity"
+
+            async def run(self, task, handle, prompt, *, is_resume, session_ref):
+                assert handle.output_dir is not None
+                out_file = handle.output_dir / "research_report.md"
+                out_file.write_text(long_report, encoding="utf-8")
+                await _mcp_call(
+                    async_client,
+                    settings.agent_mcp_token,
+                    "submit_stage_result",
+                    {
+                        "task_id": task["id"],
+                        "summary": long_report,
+                        "output_files": [str(out_file.resolve())],
+                    },
+                )
+                return ExecutionResult(
+                    exit_code=0,
+                    summary=long_report,
+                    session_ref={"executor": "antigravity", "session_id": "agy-res-1"},
+                )
+
+            async def close(self):
+                pass
+
+        cfg = WorkerConfig(
+            worker_id="mac-local",
+            hub_url="http://hub.test",
+            worker_token=settings.worker_token,
+            agent_mcp_token=settings.agent_mcp_token,
+            capabilities=["antigravity", "macos"],
+            worktree_root=str(tmp_path / "wt"),
+            scratch_root=str(tmp_path / "sc"),
+        )
+        wt = WorktreeManager({}, cfg.worktree_root, cfg.scratch_root)
+        daemon = WorkerDaemon(cfg, hub, wt, {"antigravity": FakeResearchAdapter()})
+
+        task = app.state.engine.create_task(
+            TaskCreate(title="Folo research", workflow_type=WorkflowType.RESEARCH)
+        )
+        assert await daemon.poll_once() is True
+        await asyncio.gather(*list(daemon._running.values()))
+
+        # Read back via /mcp/muse get_task_detail
+        r = await async_client.post(
+            "/mcp/muse",
+            headers={
+                "Authorization": f"Bearer {settings.muse_mcp_token}",
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_task_detail",
+                    "arguments": {"task_id": task["id"]},
+                },
+            },
+        )
+        assert r.status_code == 200, r.text
+        detail = r.json()["result"]["structuredContent"]
+        t_detail = detail["task"]
+        events = detail["events"]
+
+        assert t_detail["status"] == "in_review"
+        assert t_detail["result_summary"] == long_report
+        assert len(t_detail["result_summary"]) > 3000
+        expected_file = str((tmp_path / "sc" / task["id"] / "research_report.md").resolve())
+        assert expected_file in t_detail["artifacts"]["output_files"]
+        assert Path(expected_file).exists()
+        assert any(
+            e["event_type"] == "stage_completed" and e["actor"] == "executor"
+            for e in events
+        )

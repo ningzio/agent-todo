@@ -20,6 +20,22 @@ from .worktree import WorktreeHandle, WorktreeManager
 log = logging.getLogger("agent_todo.worker")
 
 
+def _merge_artifacts(
+    base: dict[str, Any], extra: dict[str, Any]
+) -> dict[str, Any]:
+    merged = {**base, **extra}
+    if "output_files" in base or "output_files" in extra:
+        seen: list[str] = []
+        for src in (base.get("output_files"), extra.get("output_files")):
+            if isinstance(src, list):
+                for item in src:
+                    if isinstance(item, str) and item and item not in seen:
+                        seen.append(item)
+        if seen:
+            merged["output_files"] = seen
+    return merged
+
+
 def build_adapters(config: WorkerConfig) -> dict[str, ExecutorAdapter]:
     adapters: dict[str, ExecutorAdapter] = {}
     caps = set(config.capabilities)
@@ -148,7 +164,7 @@ class WorkerDaemon:
 
             if exit_code == 0:
                 pub = await self.worktrees.publish(handle, task)
-                artifacts = {**pub, **artifacts}
+                artifacts = _merge_artifacts(pub, artifacts)
         except asyncio.TimeoutError:
             exit_code = 124
             summary = f"timed out after {task.get('timeout_sec')}s"

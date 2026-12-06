@@ -9,8 +9,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from ..worktree import WorktreeHandle
-from .base import ExecutionResult
+from ..worktree import WorktreeHandle, is_strictly_readonly
+from .base import MAX_SUMMARY_CHARS, ExecutionResult, finalize_summary
 
 
 def _extract_thread_id(event: dict[str, Any]) -> str | None:
@@ -75,7 +75,7 @@ class CodexAdapter:
         thread_id: str | None,
     ) -> list[str]:
         mcp_url = f"{self.hub_url}/mcp/agent"
-        readonly = task.get("permission_mode") == "readonly"
+        readonly = is_strictly_readonly(task, handle)
         shared_flags = [
             "--json",
             "-o",
@@ -88,6 +88,8 @@ class CodexAdapter:
             f"mcp_servers.agent_todo.url={json.dumps(mcp_url)}",
             "-c",
             'mcp_servers.agent_todo.bearer_token_env_var="AGENT_TODO_MCP_TOKEN"',
+            "-c",
+            'mcp_servers.agent_todo.default_tools_approval_mode="approve"',
         ]
         if task.get("model"):
             shared_flags.extend(["-m", str(task["model"])])
@@ -119,8 +121,11 @@ class CodexAdapter:
             exec_flags.append("--dangerously-bypass-approvals-and-sandbox")
         else:
             exec_flags.extend(["-s", self.write_sandbox])
-            if self.write_sandbox == "workspace-write" and handle.repo_path:
-                exec_flags.extend(["--add-dir", str(handle.repo_path / ".git")])
+            if self.write_sandbox == "workspace-write":
+                if handle.repo_path:
+                    exec_flags.extend(["--add-dir", str(handle.repo_path / ".git")])
+                if handle.output_dir and handle.output_dir != handle.workdir:
+                    exec_flags.extend(["--add-dir", str(handle.output_dir)])
 
         return [
             self.codex_bin,
@@ -199,8 +204,10 @@ class CodexAdapter:
                 summary = last_jsonl_text
             if not summary:
                 tail = (stderr_text or stdout_text).strip()
-                summary = tail[-1200:] if tail else ""
-            summary = summary[:1200]
+                summary = tail[-MAX_SUMMARY_CHARS:] if tail else ""
+            summary, summary_artifacts = finalize_summary(
+                summary, output_dir=handle.output_dir
+            )
 
             ref: dict[str, Any] = {"executor": "codex"}
             if thread_id:
@@ -210,6 +217,7 @@ class CodexAdapter:
                 exit_code=rc,
                 summary=summary,
                 session_ref=ref,
+                artifacts=summary_artifacts,
             )
 
     async def close(self) -> None:
