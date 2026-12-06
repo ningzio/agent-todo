@@ -1,0 +1,317 @@
+"""Repeatable dashboard visual/regression check, using synthetic API fixtures.
+
+Run: uv run --with playwright python tests/browser_dashboard.py
+Install browser once: uv run --with playwright playwright install chromium
+Use --baseline before changing the UI to capture the same fixtures without checks.
+Screenshots deliberately contain no live task, worker, token, or server data.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from playwright.sync_api import expect, sync_playwright
+
+ROOT = Path(__file__).resolve().parents[1]
+LONG = "a9f3e1c7" * 15
+MARKDOWN = f"### 交付记录\n\n**已完成修复**，提交 `{LONG}`。\n\n- 检查移动端布局\n- 验证安全渲染\n\n[查看构建](https://example.com/build/{LONG})\n\n```python\nprint('{LONG}')\n```"
+
+
+def fixtures():
+    rows = [
+        ("T-8", "看板 UI 修复与重新设计", "in_review", MARKDOWN, "P0"),
+        ("T-6", "确认执行环境与发布范围", "blocked", "需要确认 **生产环境** 的发布窗口，等待负责人答复。", "P1"),
+        ("T-7", "适配执行器的会话恢复", "running", "正在检查 `local-dev` 的会话恢复与错误处理。", "P1"),
+        ("T-5", "补充工作流集成测试", "queued", "", "P2"),
+        ("T-4", "完善任务通知与结果归档", "done", MARKDOWN, "P1"),
+        ("T-3", "统一任务状态转换", "done", "已完成 **状态机** 回归测试，所有检查通过。", "P1"),
+    ]
+    tasks = [dict(id=i, title=t, status=s, result_summary=m, priority=p, workflow_type="simple",
+                  stage="execute", current_stage="execute", executor="codex", stage_executor="codex",
+                  repo="agent-todo", needs_human=s == "blocked", review_round=0, max_review_rounds=2,
+                  description=MARKDOWN, acceptance_criteria="- **桌面与移动端** 无溢出\n- 支持 `markdown` 与列表",
+                  artifacts={"branch_name": "agent/T-8", "pr_url": "https://example.com/pull/8"},
+                  blocking_question="### 请确认\n\n本次发布是否使用 **预发布环境**？" if s == "blocked" else None)
+             for i, t, s, m, p in rows]
+    now = datetime.now(timezone.utc)
+    workers = [dict(id=name, capabilities=caps, online=online, running_count=count, max_concurrency=2,
+                    last_heartbeat_at=(now - timedelta(seconds=age)).isoformat())
+               for name, caps, online, count, age in [
+                   ("mac-local", ["codex", "local-dev"], True, 1, 8),
+                   ("linux-build", ["codex"], True, 0, 42),
+                   ("review-node", ["antigravity"], False, 0, 960),
+               ]]
+    return tasks, workers
+
+
+def run(baseline=False, baseline_css=None):
+    output = ROOT / "docs" / "screenshots" / "T-8"
+    output.mkdir(parents=True, exist_ok=True)
+    prefix = "before" if baseline else "after"
+    baseline_html = None
+    if baseline:
+        if not baseline_css:
+            raise ValueError("Baseline requires --baseline-css: compile original utilities with Tailwind 3.4.17 first.")
+        source = subprocess.check_output(["git", "show", "ac92ef1:server/web/index.html"], cwd=ROOT, text=True)
+        baseline_html = source.replace('<script src="https://cdn.tailwindcss.com"></script>',
+            f"<style>{Path(baseline_css).read_text()}</style>")
+    results = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        for width in (1440, 390):
+            context = browser.new_context(viewport={"width": width, "height": 960}, device_scale_factor=1)
+            page = context.new_page()
+            errors, requests = [], []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            tasks, workers = fixtures()
+            logged_in = False
+
+            def route_handler(route):
+                nonlocal logged_in
+                from urllib.parse import urlparse
+                path = urlparse(route.request.url).path
+                if path.startswith("/api/"):
+                    requests.append((path, route.request.post_data_json))
+                    if path == "/api/auth/login":
+                        logged_in = route.request.post_data_json["token"] == "fixture-token"
+                        return route.fulfill(status=200 if logged_in else 401, json={"ok": logged_in})
+                    if path == "/api/auth/logout":
+                        logged_in = False
+                        return route.fulfill(json={"ok": True})
+                    if not logged_in:
+                        return route.fulfill(status=401, json={"detail": "unauthorized"})
+                    if path == "/api/ui/overview":
+                        return route.fulfill(json={"tasks": tasks, "workers": workers})
+                    if path == "/api/ui/outbox":
+                        return route.fulfill(json={"outbox": [dict(subject="任务 T-8 等待验收", status="sent",
+                            recipient="muse@example.com", created_at="2026-12-06T10:30:00+00:00", error=None)]})
+                    if path == "/api/ui/tasks":
+                        return route.fulfill(json={"id": "T-9"})
+                    task = next(t for t in tasks if t["id"] == path.split("/")[4])
+                    if route.request.method == "POST":
+                        action = path.rsplit("/", 1)[1]
+                        task["status"] = {"complete": "done", "cancel": "cancelled", "rework": "queued",
+                                          "approve": "queued", "clarify": "queued"}[action]
+                        return route.fulfill(json=task)
+                    return route.fulfill(json={"task": task, "children": [], "proposals": [], "events": [
+                        dict(actor="codex", event_type="stage_completed", content="**执行完成**，等待验收。",
+                             created_at="2026-12-06T10:30:00+00:00")]})
+                if path == "/":
+                    if baseline:
+                        return route.fulfill(body=baseline_html, content_type="text/html")
+                    return route.fulfill(path=str(ROOT / "server/web/index.html"), content_type="text/html")
+                if path.startswith("/static/"):
+                    target = ROOT / "server/web" / path.removeprefix("/static/")
+                    content_type = "text/javascript" if target.suffix == ".js" else "text/css"
+                    return route.fulfill(path=str(target), content_type=content_type)
+                return route.abort()
+
+            page.route("**/*", route_handler)
+            page.goto("http://dashboard.test/")
+            assert not errors, errors
+            page.locator("#tok").wait_for()
+            page.screenshot(path=str(output / f"{prefix}-login-{width}.png"), full_page=True)
+            page.locator("#tok").fill("fixture-token")
+            page.locator("#go").click()
+            page.locator('.card[data-id="T-8"]').wait_for()
+            page.screenshot(path=str(output / f"{prefix}-board-{width}.png"), full_page=True)
+            before_metrics = page.evaluate("""() => ({viewport: innerWidth, document: document.documentElement.scrollWidth,
+                maxCardHeight: Math.max(...[...document.querySelectorAll('.card')].map(e => e.offsetHeight)),
+                cardsOverflow: [...document.querySelectorAll('.card')].some(e => e.scrollWidth > e.clientWidth + 1)})""")
+            page.locator('.card[data-id="T-8"]').click()
+            page.locator("#ov").wait_for()
+            page.screenshot(path=str(output / f"{prefix}-detail-{width}.png"))
+            if not baseline:
+                page.locator(".drawer-body").evaluate("e => e.scrollTop = e.scrollHeight")
+                page.screenshot(path=str(output / f"{prefix}-detail-result-{width}.png"))
+                page.locator(".drawer-body").evaluate("e => e.scrollTop = 0")
+                metrics = check_dashboard(page, width, requests, tasks)
+            else:
+                before_metrics["close"] = page.locator("#ov button").first.bounding_box()
+                results.append({"width": width, "metrics": before_metrics})
+                page.evaluate("document.querySelector('#modal').innerHTML = ''")
+            page.locator("#new").click()
+            page.locator("#c-title").wait_for()
+            if not baseline:
+                # Keep this screenshot independent of previous action feedback.
+                page.locator("#notice").evaluate("e => e.hidden = true")
+            page.screenshot(path=str(output / f"{prefix}-create-{width}.png"))
+            if not baseline:
+                check_forms(page, requests)
+                results.append({"width": width, "checks": "passed", "metrics": metrics, "console_errors": errors})
+                assert not errors, errors
+            context.close()
+        browser.close()
+    (output / f"{prefix}-checks.json").write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n")
+    print(json.dumps({"screenshots": str(output), "checks": results}, ensure_ascii=False, indent=2))
+
+
+def check_dashboard(page, width, requests, tasks):
+    drawer = page.get_by_role("dialog")
+    expect(drawer.get_by_role("heading", name="描述", exact=True)).to_be_visible()
+    for selector in ("h3", "strong", "code", "pre", "ul li", 'a[href^="https://example.com/build/"]'):
+        assert drawer.locator(f".markdown {selector}").count() > 0, selector
+    text = drawer.inner_text()
+    assert "###" not in text and "**" not in text and "`" not in text
+    expect(drawer.get_by_role("button", name="确认完成")).to_be_visible()
+    expect(drawer.get_by_role("button", name="打回重做")).to_be_visible()
+    close = page.get_by_role("button", name="关闭面板")
+    close_box = close.bounding_box()
+    assert close_box["width"] >= 32 and close_box["height"] >= 32
+    metrics = page.evaluate("""() => ({viewport: innerWidth,
+        document: document.documentElement.scrollWidth,
+        drawer: document.querySelector('.drawer').clientWidth,
+        drawerScroll: document.querySelector('.drawer').scrollWidth,
+        markdownOverflow: [...document.querySelectorAll('.drawer .markdown')].some(e => e.scrollWidth > e.clientWidth + 1),
+        close: {width: document.querySelector('#dialog-close').offsetWidth, height: document.querySelector('#dialog-close').offsetHeight}
+    })""")
+    assert metrics["viewport"] == width
+    assert metrics["document"] <= width
+    assert metrics["drawerScroll"] <= metrics["drawer"] + 1
+    assert not metrics["markdownOverflow"]
+    # Bare URLs, code blocks, and inline code must also fit in the preview.
+    long_url = "https://example.com/" + "long-segment" * 60
+    page.evaluate("""url => {
+        const host = document.createElement('div'); host.id = 'long-url-probe';
+        host.className = 'markdown'; host.innerHTML = md(url + '\\n\\n`' + url + '`\\n\\n```text\\n' + url + '\\n```');
+        document.querySelector('.drawer-body').append(host);
+        document.querySelector('.card-summary').innerHTML = md(url);
+    }""", long_url)
+    assert page.locator('#long-url-probe a').count() == 1
+    assert page.evaluate("""() => [...document.querySelectorAll('#long-url-probe, #long-url-probe pre, .card-summary')]
+        .every(e => e.scrollWidth <= e.clientWidth + 1)""")
+    # A background refresh must not destroy an open dialog.
+    page.evaluate("load()")
+    expect(drawer).to_be_visible()
+    close.focus()
+    page.keyboard.press("Shift+Tab")
+    assert drawer.evaluate("e => e.contains(document.activeElement)")
+    page.keyboard.press("Tab")
+    expect(close).to_be_focused()
+
+    # Raw HTML is displayed literally; unsafe URLs cannot become navigable links.
+    payload = ('<img src=x onerror="window.__xss=1"><script>window.__xss=2</script>\n\n'
+               '[坏链接](javascript:alert%281%29) [编码](jav&#x61;script:alert%281%29) '
+               '[数据](data:text/html,evil) [好链接](https://example.com)\n\n'
+               '![图片](https://example.com/tracker.png)\n\n'
+               '<svg onload="window.__xss=3"></svg>')
+    page.evaluate("""payload => {
+        const host = document.createElement('div'); host.id = 'security-probe';
+        host.innerHTML = md(payload); document.querySelector('.drawer-body').append(host);
+    }""", payload)
+    probe = page.locator("#security-probe")
+    assert probe.locator("img, script, svg, iframe, style, [onerror], [onload]").count() == 0
+    assert probe.locator("a").count() == 1
+    assert page.evaluate("window.__xss === undefined")
+    assert page.evaluate("""() => ['javascript:alert(1)', 'jav&#97;script:alert(1)', 'java\\nscript:alert(1)',
+        'data:text/html,evil', 'vbscript:evil', 'file:///etc/passwd'].every(u => safeUrl(u) === null)""")
+    assert page.evaluate("safeUrl('https://example.com') === 'https://example.com/'")
+    page.keyboard.press("Escape")
+    expect(drawer).not_to_be_visible()
+    expect(page.locator('.card[data-id="T-8"]')).to_be_focused()
+    page.evaluate("load()")
+    expect(page.locator('.card[data-id="T-8"]')).to_be_focused()
+    # Card previews must remain bounded even when the first block contains a long hash.
+    board_metrics = page.evaluate("""() => ({
+        document: document.documentElement.scrollWidth,
+        cardsOverflow: [...document.querySelectorAll('.card')].some(e => e.scrollWidth > e.clientWidth + 1),
+        summaryHeights: [...document.querySelectorAll('.card-summary')].map(e => e.getBoundingClientRect().height),
+        summaryClamps: [...document.querySelectorAll('.card-summary')].map(e => getComputedStyle(e).webkitLineClamp),
+        actionRows: [...document.querySelectorAll('.actions button')].map(e => e.getBoundingClientRect().top + scrollY),
+        workersWrapWords: [...document.querySelectorAll('.worker > span, .worker b, .worker time')].some(e => getComputedStyle(e).whiteSpace !== 'nowrap')
+    })""")
+    assert board_metrics["document"] <= width
+    assert not board_metrics["cardsOverflow"]
+    assert max(board_metrics["summaryHeights"]) <= 110
+    assert set(board_metrics["summaryClamps"]) == {"5"}
+    assert len(set(board_metrics["actionRows"])) == 1
+    assert not board_metrics["workersWrapWords"]
+    expect(page.locator('[data-heartbeat]').first).to_contain_text("心跳")
+    assert page.evaluate("relativeTime(null)") == "时间未知"
+    expect(page.locator('.column[aria-label="待提议"]')).to_have_count(0)
+    page.locator('[data-toggle="draft"]').click()
+    expect(page.locator('.column[aria-label="待提议"]')).to_contain_text("暂无任务")
+    page.locator('[data-toggle="draft"]').click()
+    expect(page.locator('.column[aria-label="待提议"]')).to_have_count(0)
+    # Keyboard activation and feedback use the same existing API paths/payloads.
+    page.locator('.card[data-id="T-8"]').focus()
+    page.keyboard.press("Enter")
+    page.get_by_role("button", name="打回重做").click()
+    page.locator("#feedback-text").fill("补充回归测试")
+    page.get_by_role("button", name="提交反馈").click()
+    expect(page.locator(".detail-meta .status")).to_have_text("排队中")
+    expect(page.locator("#notice")).to_have_text("任务已更新。")
+    assert ("/api/ui/tasks/T-8/rework", {"feedback": "补充回归测试"}) in requests
+    page.keyboard.press("Escape")
+    expect(page.locator('.card[data-id="T-8"]')).to_be_focused()
+    page.locator('.card[data-id="T-6"]').click()
+    expect(page.locator(".question strong")).to_have_text("预发布环境")
+    page.get_by_role("button", name="答复问题").click()
+    page.locator("#feedback-text").fill("使用预发布环境")
+    page.get_by_role("button", name="提交答复").click()
+    expect(page.locator(".detail-meta .status")).to_have_text("排队中")
+    expect(page.locator("#notice")).to_have_text("任务已更新。")
+    assert ("/api/ui/tasks/T-6/clarify", {"answer": "使用预发布环境"}) in requests
+    page.keyboard.press("Escape")
+    page.locator("#ob").click()
+    expect(page.get_by_role("heading", name="发件箱", exact=True)).to_be_visible()
+    expect(page.locator(".outbox-item")).to_contain_text("已发送")
+    page.keyboard.press("Escape")
+    # Exercise the remaining existing actions without changing the API contract.
+    tasks[0]["status"] = "in_review"
+    tasks[3]["status"] = "draft"
+    page.evaluate("load()")
+    page.locator('.card[data-id="T-8"]').click()
+    page.get_by_role("button", name="确认完成").click()
+    expect(page.locator(".detail-meta .status")).to_have_text("已完成")
+    assert ("/api/ui/tasks/T-8/complete", {"note": ""}) in requests
+    page.keyboard.press("Escape")
+    page.locator('.card[data-id="T-5"]').click()
+    page.get_by_role("button", name="批准执行").click()
+    expect(page.locator(".detail-meta .status")).to_have_text("排队中")
+    assert ("/api/ui/tasks/T-5/approve", {}) in requests
+    page.get_by_role("button", name="取消", exact=True).click()
+    page.locator("#feedback-text").fill("范围调整")
+    page.get_by_role("button", name="确认取消").click()
+    expect(page.locator(".detail-meta .status")).to_have_text("已取消")
+    assert ("/api/ui/tasks/T-5/cancel", {"reason": "范围调整"}) in requests
+    page.keyboard.press("Escape")
+    # The completely empty board still provides a usable starting point.
+    page.evaluate("state.tasks = []; state.workers = []; renderBoard()")
+    expect(page.locator(".worker-panel")).to_contain_text("暂无执行节点")
+    expect(page.locator(".workspace > .empty-state")).to_contain_text("暂无任务")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.evaluate("load()")
+    return {**metrics, **board_metrics}
+
+
+def check_forms(page, requests):
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    expect(page.get_by_role("heading", name="新建任务", exact=True)).to_be_visible()
+    page.locator("#c-title").fill("验证中文任务表单")
+    page.locator("#c-desc").fill("**描述**")
+    page.locator("#c-ac").fill("- 通过测试")
+    page.locator("#c-wf").select_option("dev_review")
+    page.locator("#c-pr").select_option("P0")
+    page.locator("#c-repo").fill("agent-todo")
+    page.locator("#c-caps").fill("codex, local-dev, ")
+    page.locator("#c-go").click()
+    expect(page.get_by_role("dialog")).not_to_be_visible()
+    assert ("/api/ui/tasks", {"title": "验证中文任务表单", "description": "**描述**", "acceptance_criteria": "- 通过测试",
+            "workflow_type": "dev_review", "priority": "P0", "repo": "agent-todo", "required_capabilities": ["codex", "local-dev"]}) in requests
+    page.locator("#out").click()
+    expect(page.locator("#tok")).to_be_visible()
+    page.locator("#tok").fill("invalid")
+    page.locator("#go").click()
+    expect(page.locator("#login-error")).to_have_text("管理令牌无效，请重新输入。")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", action="store_true")
+    parser.add_argument("--baseline-css", type=Path)
+    args = parser.parse_args()
+    run(args.baseline, args.baseline_css)

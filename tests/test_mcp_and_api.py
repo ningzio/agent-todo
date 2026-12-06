@@ -210,6 +210,24 @@ def test_dashboard_accepts_admin_bearer(client):
     assert client.get("/api/ui/overview", headers=WORKER).status_code == 401
 
 
+def test_dashboard_assets_are_local_and_available_without_login(client):
+    index = client.get("/")
+    assert 'lang="zh-CN"' in index.text
+    assert "cdn.tailwindcss.com" not in index.text
+    for asset, content_type in (
+        ("dashboard.css", "text/css"),
+        ("dashboard.js", "javascript"),
+        ("vendor/marked.umd.js", "javascript"),
+    ):
+        path = f"/static/{asset}"
+        assert path in index.text
+        response = client.get(path)
+        assert response.status_code == 200
+        assert content_type in response.headers["content-type"]
+    # Static serving must not make the protected task API public.
+    assert client.get("/api/ui/overview").status_code == 401
+
+
 def test_dashboard_task_actions(client):
     client.post("/api/auth/login", json={"token": "adm"})
     created = client.post("/api/ui/tasks", json={"title": "ui task", "draft": True}).json()
