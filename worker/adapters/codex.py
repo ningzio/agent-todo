@@ -6,11 +6,13 @@ import asyncio
 import json
 import os
 import tempfile
+from collections import deque
 from pathlib import Path
 from typing import Any
 
+from ..progress import iter_stream_lines, one_line
 from ..worktree import WorktreeHandle, is_strictly_readonly
-from .base import MAX_SUMMARY_CHARS, ExecutionResult, finalize_summary
+from .base import MAX_SUMMARY_CHARS, ExecutionResult, ProgressCallback, finalize_summary
 
 
 def _extract_thread_id(event: dict[str, Any]) -> str | None:
@@ -38,6 +40,98 @@ def _extract_text(event: dict[str, Any]) -> str | None:
         val = event.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
+    return None
+
+
+def _mcp_tool_label(item: dict[str, Any]) -> tuple[str | None, str | None, str]:
+    server = item.get("server") if isinstance(item.get("server"), str) else None
+    tool = item.get("tool") if isinstance(item.get("tool"), str) else None
+    if server and tool:
+        label = f"{server}.{tool}"
+    else:
+        label = tool or server or "mcp tool"
+    return server, tool, one_line(label, 120)
+
+
+def _extract_progress(event: dict[str, Any]) -> tuple[str, str] | None:
+    ev_type = event.get("type")
+    if ev_type == "thread.started":
+        tid = _extract_thread_id(event)
+        msg = f"codex session started ({tid})" if tid else "codex session started"
+        return (msg, "lifecycle")
+
+    if ev_type in ("error", "turn.failed"):
+        err = event.get("error")
+        err_msg = err.get("message") if isinstance(err, dict) else None
+        raw = err_msg or event.get("message") or ""
+        clean = one_line(str(raw), 180)
+        return (f"error: {clean}", "error") if clean else ("codex turn failed", "error")
+
+    item = event.get("item")
+    if not isinstance(item, dict):
+        return None
+    item_type = item.get("type")
+
+    if ev_type == "item.started":
+        if item_type == "command_execution":
+            cmd = one_line(str(item.get("command") or ""), 140)
+            return (f"running: {cmd}", "command") if cmd else ("running command", "command")
+        if item_type == "mcp_tool_call":
+            server, tool, label = _mcp_tool_label(item)
+            if server == "agent_todo" and tool == "report_progress":
+                return None
+            return (f"calling tool: {label}", "tool")
+        if item_type == "web_search":
+            q = one_line(str(item.get("query") or ""), 140)
+            return (f"searching: {q}", "tool") if q else ("web search", "tool")
+        return None
+
+    if ev_type == "item.completed":
+        if item_type in ("agent_message", "assistant_message", "message"):
+            txt = one_line(str(item.get("text") or ""), 180)
+            return (txt, "message") if txt else None
+        if item_type == "reasoning":
+            txt = one_line(str(item.get("text") or ""), 180)
+            return (f"thinking: {txt}", "reasoning") if txt else None
+        if item_type == "command_execution":
+            cmd = one_line(str(item.get("command") or ""), 120)
+            rc = item.get("exit_code")
+            if rc is not None and rc != 0:
+                return (
+                    f"command failed (exit {rc}): {cmd}" if cmd else f"command failed (exit {rc})",
+                    "command",
+                )
+            return (f"ran: {cmd}", "command") if cmd else None
+        if item_type == "file_change":
+            changes = item.get("changes")
+            paths: list[str] = []
+            if isinstance(changes, list):
+                for ch in changes:
+                    if isinstance(ch, dict) and isinstance(ch.get("path"), str):
+                        paths.append(ch["path"])
+            if paths:
+                shown = ", ".join(paths[:3])
+                if len(paths) > 3:
+                    shown += f" (+{len(paths) - 3} more)"
+                return (f"edited files: {one_line(shown, 160)}", "file_change")
+            return ("edited files", "file_change")
+        if item_type == "mcp_tool_call":
+            server, tool, label = _mcp_tool_label(item)
+            if server == "agent_todo" and tool == "report_progress":
+                return None
+            if item.get("status") == "failed" or item.get("error"):
+                return (f"tool failed: {label}", "error")
+            return (f"called tool: {label}", "tool")
+        if item_type == "todo_list":
+            items = item.get("items")
+            if isinstance(items, list) and items:
+                done = sum(1 for it in items if isinstance(it, dict) and it.get("completed"))
+                return (f"checklist: {done}/{len(items)} done", "plan")
+            return None
+        if item_type == "error":
+            msg = one_line(str(item.get("message") or item.get("text") or ""), 180)
+            return (f"error: {msg}", "error") if msg else None
+
     return None
 
 
@@ -143,6 +237,7 @@ class CodexAdapter:
         *,
         is_resume: bool,
         session_ref: dict[str, Any],
+        on_progress: ProgressCallback | None = None,
     ) -> ExecutionResult:
         existing_tid = session_ref.get("thread_id")
         with tempfile.TemporaryDirectory(prefix="agent-todo-codex-") as tmpdir:
@@ -163,9 +258,65 @@ class CodexAdapter:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
+
+            thread_id = existing_tid
+            last_jsonl_text = ""
+            stdout_tail: deque[str] = deque()
+            stdout_tail_chars = 0
+            stderr_tail = bytearray()
+            max_tail = 65536
+
+            async def _read_stdout() -> None:
+                nonlocal thread_id, last_jsonl_text, stdout_tail_chars
+                if proc.stdout is None:
+                    return
+                async for raw_line in iter_stream_lines(proc.stdout):
+                    stdout_tail.append(raw_line)
+                    stdout_tail_chars += len(raw_line) + 1
+                    while stdout_tail and stdout_tail_chars > max_tail:
+                        dropped = stdout_tail.popleft()
+                        stdout_tail_chars -= len(dropped) + 1
+
+                    line = raw_line.strip()
+                    if not line or not line.startswith("{"):
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    tid = _extract_thread_id(ev)
+                    if tid:
+                        thread_id = tid
+                    txt = _extract_text(ev)
+                    if txt:
+                        last_jsonl_text = txt
+                    if on_progress is not None:
+                        prog = _extract_progress(ev)
+                        if prog is not None:
+                            on_progress(prog[0], prog[1])
+
+            async def _read_stderr() -> None:
+                if proc.stderr is None:
+                    return
+                while True:
+                    chunk = await proc.stderr.read(65536)
+                    if not chunk:
+                        break
+                    stderr_tail.extend(chunk)
+                    if len(stderr_tail) > max_tail:
+                        del stderr_tail[:-max_tail]
+
+            stdout_task = asyncio.create_task(_read_stdout())
+            stderr_task = asyncio.create_task(_read_stderr())
             try:
-                out_b, err_b = await proc.communicate()
+                await asyncio.gather(stdout_task, stderr_task)
+                await proc.wait()
             except asyncio.CancelledError:
+                for rt in (stdout_task, stderr_task):
+                    rt.cancel()
+                await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
                 if proc.returncode is None:
                     proc.terminate()
                     try:
@@ -176,26 +327,8 @@ class CodexAdapter:
                 raise
 
             rc = proc.returncode if proc.returncode is not None else 1
-            stdout_text = out_b.decode(errors="replace")
-            stderr_text = err_b.decode(errors="replace")
-
-            thread_id = existing_tid
-            last_jsonl_text = ""
-            for raw_line in stdout_text.splitlines():
-                line = raw_line.strip()
-                if not line or not line.startswith("{"):
-                    continue
-                try:
-                    ev = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(ev, dict):
-                    tid = _extract_thread_id(ev)
-                    if tid:
-                        thread_id = tid
-                    txt = _extract_text(ev)
-                    if txt:
-                        last_jsonl_text = txt
+            stdout_text = "\n".join(stdout_tail)
+            stderr_text = bytes(stderr_tail).decode(errors="replace")
 
             summary = ""
             if out_file.exists():

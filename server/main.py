@@ -18,6 +18,7 @@ from shared.models import (
     WorkerClaimRequest,
     WorkerFinalizeRequest,
     WorkerHeartbeatRequest,
+    WorkerProgressRequest,
 )
 
 from .auth import (
@@ -166,6 +167,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/workers/claim", dependencies=[Depends(require_worker_token)])
     def worker_claim(req: WorkerClaimRequest) -> dict[str, Any]:
         return {"task": engine.claim(req.worker_id, req.capabilities)}
+
+    @app.post(
+        "/api/workers/tasks/{task_id}/progress",
+        dependencies=[Depends(require_worker_token)],
+    )
+    def worker_progress(task_id: str, req: WorkerProgressRequest) -> dict[str, Any]:
+        return engine.report_progress_from_worker(task_id, req)
 
     @app.post(
         "/api/workers/tasks/{task_id}/finalize",

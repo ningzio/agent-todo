@@ -85,7 +85,7 @@ async def _run_e2e(tmp_path, settings, app, hub, async_client):
     class FakeCodex:
         name = "codex"
 
-        async def run(self, task, handle, prompt, *, is_resume, session_ref):
+        async def run(self, task, handle, prompt, *, is_resume, session_ref, on_progress=None):
             (handle.workdir / "feat.txt").write_text("v1\n")
             _git(handle.workdir, "config", "user.email", "t@e.com")
             _git(handle.workdir, "config", "user.name", "T")
@@ -109,7 +109,7 @@ async def _run_e2e(tmp_path, settings, app, hub, async_client):
     class FakeAgy:
         name = "antigravity"
 
-        async def run(self, task, handle, prompt, *, is_resume, session_ref):
+        async def run(self, task, handle, prompt, *, is_resume, session_ref, on_progress=None):
             assert (handle.workdir / "feat.txt").read_text() == "v1\n"
             await _mcp_call(
                 async_client,
@@ -180,7 +180,7 @@ async def _run_fallback(tmp_path, settings, app, hub):
     class FailingCodex:
         name = "codex"
 
-        async def run(self, task, handle, prompt, *, is_resume, session_ref):
+        async def run(self, task, handle, prompt, *, is_resume, session_ref, on_progress=None):
             return ExecutionResult(exit_code=1, summary="boom")
 
         async def close(self):
@@ -221,7 +221,7 @@ async def _run_abort_timeout(tmp_path, settings, app, hub):
     class SlowCodex:
         name = "codex"
 
-        async def run(self, task, handle, prompt, *, is_resume, session_ref):
+        async def run(self, task, handle, prompt, *, is_resume, session_ref, on_progress=None):
             started.set()
             try:
                 await asyncio.sleep(10)
@@ -274,7 +274,7 @@ async def test_daemon_research_task_persists_file_and_long_summary(tmp_path, set
         class FakeResearchAdapter:
             name = "antigravity"
 
-            async def run(self, task, handle, prompt, *, is_resume, session_ref):
+            async def run(self, task, handle, prompt, *, is_resume, session_ref, on_progress=None):
                 assert handle.output_dir is not None
                 out_file = handle.output_dir / "research_report.md"
                 out_file.write_text(long_report, encoding="utf-8")
@@ -346,5 +346,115 @@ async def test_daemon_research_task_persists_file_and_long_summary(tmp_path, set
         assert Path(expected_file).exists()
         assert any(
             e["event_type"] == "stage_completed" and e["actor"] == "executor"
+            for e in events
+        )
+
+
+async def test_progress_reporter_throttles_coalesces_dedups_and_stops():
+    from worker.progress import ProgressReporter
+
+    sent: list[tuple[str, str | None]] = []
+    now = [100.0]
+
+    class FakeHub:
+        async def report_progress(self, task_id, *, worker_id, message, stage=None, event_kind=None, metadata=None):
+            sent.append((message, event_kind))
+            return {"ok": True}
+
+    reporter = ProgressReporter(
+        FakeHub(),
+        task_id="T-1",
+        worker_id="mac",
+        stage="research",
+        interval_sec=0.05,
+        clock=lambda: now[0],
+    )
+    reporter.start()
+
+    # First event sends immediately
+    reporter.emit("step 1", "command")
+    await asyncio.sleep(0.02)
+    assert sent == [("step 1", "command")]
+
+    # Burst within interval coalesces to latest message
+    reporter.emit("step 2", "command")
+    reporter.emit("step 3", "reasoning")
+    assert sent == [("step 1", "command")]  # not sent immediately
+
+    now[0] += 0.1
+    await asyncio.sleep(0.08)
+    assert sent == [("step 1", "command"), ("step 3", "reasoning")]
+
+    # Duplicate consecutive message is skipped; idle period sends no synthetic ping
+    reporter.emit("step 3", "reasoning")
+    now[0] += 0.2
+    await asyncio.sleep(0.08)
+    assert sent == [("step 1", "command"), ("step 3", "reasoning")]
+
+    await reporter.stop()
+
+
+async def test_daemon_streams_adapter_progress_to_hub_while_running(tmp_path, settings):
+    async with open_hub(settings) as (app, hub, async_client):
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        class StreamingCodex:
+            name = "codex"
+
+            async def run(self, task, handle, prompt, *, is_resume, session_ref, on_progress=None):
+                started.set()
+                if on_progress:
+                    on_progress("running: find ~/Library", "command")
+                await finish.wait()
+                await _mcp_call(
+                    async_client,
+                    settings.agent_mcp_token,
+                    "submit_stage_result",
+                    {"task_id": task["id"], "summary": "done"},
+                )
+                return ExecutionResult(exit_code=0, summary="done")
+
+            async def close(self):
+                pass
+
+        cfg = WorkerConfig(
+            worker_id="mac-local",
+            hub_url="http://hub.test",
+            worker_token=settings.worker_token,
+            agent_mcp_token=settings.agent_mcp_token,
+            capabilities=["codex", "macos"],
+            progress_interval_sec=0.01,
+            worktree_root=str(tmp_path / "wt"),
+            scratch_root=str(tmp_path / "sc"),
+        )
+        wt = WorktreeManager({}, cfg.worktree_root, cfg.scratch_root)
+        daemon = WorkerDaemon(cfg, hub, wt, {"codex": StreamingCodex()})
+
+        task = app.state.engine.create_task(TaskCreate(title="stream live"))
+        assert await daemon.poll_once() is True
+        await started.wait()
+
+        # Wait briefly for ProgressReporter background task to post progress to hub
+        for _ in range(50):
+            cur = app.state.db.get_task(task["id"])
+            if cur["last_progress_message"]:
+                break
+            await asyncio.sleep(0.02)
+
+        cur = app.state.db.get_task(task["id"])
+        assert cur["status"] == "running"
+        assert cur["last_progress_message"] == "running: find ~/Library"
+        assert cur["last_progress_at"] is not None
+
+        finish.set()
+        await asyncio.gather(*list(daemon._running.values()))
+        done_task = app.state.db.get_task(task["id"])
+        assert done_task["status"] == "in_review"
+        events = app.state.db.list_events(task["id"], 20)
+        assert any(
+            e["event_type"] == "progress"
+            and e["actor"] == "worker:mac-local"
+            and e["content"] == "running: find ~/Library"
             for e in events
         )

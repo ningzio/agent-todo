@@ -12,6 +12,7 @@ from shared.models import (
     TaskCreate,
     TaskStatus,
     WorkerFinalizeRequest,
+    WorkerProgressRequest,
     WorkflowType,
 )
 from shared.workflows import (
@@ -32,8 +33,16 @@ class EngineError(ValueError):
     """Raised for invalid transitions / guardrail violations."""
 
 
+def _normalize_progress(text: str, max_len: int = 300) -> str:
+    clean = " ".join((text or "").split())
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max_len - 1].rstrip() + "…"
+
+
 def summarize(task: dict[str, Any]) -> dict[str, Any]:
     """Compact task view (keeps Muse's context small)."""
+    last_msg = _normalize_progress(task.get("last_progress_message") or "", 200)
     return {
         "id": task["id"],
         "title": task["title"],
@@ -47,6 +56,8 @@ def summarize(task: dict[str, Any]) -> dict[str, Any]:
         "source_task_id": task["source_task_id"],
         "needs_human": task["needs_human"],
         "result_summary": (task["result_summary"] or "")[:300],
+        "last_progress_at": task.get("last_progress_at"),
+        "last_progress_message": last_msg or None,
         "updated_at": task["updated_at"],
     }
 
@@ -293,7 +304,12 @@ class TaskEngine:
 
     def _retry_or_fail(self, task: dict[str, Any], retries: int, reason: str) -> None:
         if retries <= task["max_retries"]:
-            self._release(task, status=TaskStatus.QUEUED.value, retry_count=retries)
+            self._release(
+                task,
+                status=TaskStatus.QUEUED.value,
+                retry_count=retries,
+                result_summary=None,
+            )
         else:
             self._release(
                 task,
@@ -311,9 +327,48 @@ class TaskEngine:
     def report_progress(
         self, task_id: str, content: str, actor: str = "executor",
         payload: dict[str, Any] | None = None,
-    ) -> None:
-        self._get(task_id)
-        self.db.add_event(task_id, actor, EventType.PROGRESS, content, payload)
+    ) -> str | None:
+        with self.db.transaction():
+            self._get(task_id)
+            clean = _normalize_progress(content, 500)
+            if not clean:
+                return None
+            ts = now_iso()
+            self.db.add_event(
+                task_id, actor, EventType.PROGRESS, clean, payload, created_at=ts
+            )
+            self.db.update_task(
+                task_id,
+                last_progress_at=ts,
+                last_progress_message=_normalize_progress(clean, 240),
+            )
+            return ts
+
+    def report_progress_from_worker(
+        self, task_id: str, req: WorkerProgressRequest
+    ) -> dict[str, Any]:
+        with self.db.transaction():
+            task = self._get(task_id)
+            if task["status"] != TaskStatus.RUNNING.value:
+                return {"ok": False, "ignored": True, "status": task["status"]}
+            if task["locked_by_worker_id"] != req.worker_id:
+                raise EngineError(
+                    f"task {task_id} is locked by {task['locked_by_worker_id']}"
+                )
+            clean = _normalize_progress(req.message, 300)
+            if not clean:
+                return {"ok": False, "ignored": True, "status": task["status"]}
+            payload: dict[str, Any] = {
+                "stage": req.stage or task["current_stage"],
+            }
+            if req.event_kind:
+                payload["kind"] = req.event_kind
+            if req.metadata:
+                payload.update(req.metadata)
+            ts = self.report_progress(
+                task_id, clean, actor=f"worker:{req.worker_id}", payload=payload
+            )
+            return {"ok": True, "last_progress_at": ts}
 
     def request_clarification(
         self, task_id: str, question: str, actor: str = "executor"

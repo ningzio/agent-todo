@@ -126,3 +126,11 @@ class WorkerFinalizeRequest(BaseModel):
     session_ref: dict[str, Any] | None = None
     artifacts: dict[str, Any] | None = None
     summary: str | None = None
+
+
+class WorkerProgressRequest(BaseModel):
+    worker_id: str
+    message: str
+    stage: str | None = None
+    event_kind: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)

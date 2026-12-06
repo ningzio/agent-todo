@@ -184,6 +184,46 @@ def test_finalize_by_wrong_worker_is_400(client):
     assert r.status_code == 400
 
 
+def test_worker_progress_endpoint_auth_and_muse_visibility(client):
+    t = call(client, "/mcp/muse", "muse-tok", "create_task", {"title": "live"})
+    tid = t["id"]
+
+    # Requires worker bearer token
+    assert client.post(
+        f"/api/workers/tasks/{tid}/progress",
+        json={"worker_id": "mac", "message": "hi"},
+    ).status_code == 401
+
+    client.post("/api/workers/claim", headers=WORKER,
+                json={"worker_id": "mac", "capabilities": ["codex"]})
+
+    r = client.post(
+        f"/api/workers/tasks/{tid}/progress",
+        headers=WORKER,
+        json={"worker_id": "mac", "message": "reading database", "stage": "execute", "event_kind": "command"},
+    )
+    assert r.status_code == 200 and r.json()["ok"] is True
+
+    listed = call(client, "/mcp/muse", "muse-tok", "list_tasks", {"status": "running"})
+    assert listed[0]["last_progress_at"] == r.json()["last_progress_at"]
+    assert listed[0]["last_progress_message"] == "reading database"
+
+    detail = call(client, "/mcp/muse", "muse-tok", "get_task_detail", {"task_id": tid})
+    assert detail["task"]["last_progress_message"] == "reading database"
+    assert any(
+        e["event_type"] == "progress" and e["actor"] == "worker:mac" and e["content"] == "reading database"
+        for e in detail["events"]
+    )
+
+    call(client, "/mcp/agent", "agent-tok", "submit_stage_result", {"task_id": tid, "summary": "done"})
+    late = client.post(
+        f"/api/workers/tasks/{tid}/progress",
+        headers=WORKER,
+        json={"worker_id": "mac", "message": "too late"},
+    )
+    assert late.status_code == 200 and late.json()["ignored"] is True
+
+
 # -------------------------------------------------------------- dashboard
 
 

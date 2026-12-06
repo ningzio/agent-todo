@@ -39,6 +39,7 @@ class WorkerConfig(BaseModel):
     max_concurrency: int = 2
     poll_interval_sec: float = 5.0
     heartbeat_interval_sec: float = 20.0
+    progress_interval_sec: float = 15.0
     worktree_root: str = "~/.agent-todo/worktrees"
     scratch_root: str = "~/.agent-todo/scratch"
     auto_push_branch: bool = True

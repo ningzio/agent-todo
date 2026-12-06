@@ -93,8 +93,9 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
     @mcp.tool()
     def get_task_detail(task_id: str, events_limit: int = 20) -> dict[str, Any]:
-        """Full task: spec, artifacts (branch/PR), blocking question, recent events,
-        subtasks and follow-up draft proposals."""
+        """Full task: spec, artifacts (branch/PR), blocking question,
+        last_progress_at / last_progress_message, recent events (including
+        periodic progress events), subtasks and follow-up draft proposals."""
         return engine.task_detail(task_id, events_limit)
 
     @mcp.tool()

@@ -4,7 +4,7 @@ const $ = (selector, scope = document) => scope.querySelector(selector);
 const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const root = $("#app");
 const state = { workers: [], tasks: [], expanded: new Set(), loadedAt: null, authenticated: false, dialogOpen: false };
-let noticeTimer, returnFocus, detailRequest = 0;
+let noticeTimer, detailTimer, returnFocus, detailRequest = 0;
 
 const ICONS = {
   logo: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="m14 18 3 3 5-7"/>',
@@ -61,6 +61,11 @@ const formatTime = value => {
   const d = new Date(value);
   return Number.isNaN(d.getTime()) ? "时间未知" : d.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
 };
+function ageSeconds(value) {
+  if (!value) return null;
+  const ms = new Date(value).getTime();
+  return Number.isNaN(ms) ? null : Math.max(0, Math.floor((Date.now() - ms) / 1000));
+}
 function relativeTime(value) {
   if (!value) return "时间未知";
   const seconds = Math.max(0, Math.floor((Date.now() - new Date(value).getTime()) / 1000));
@@ -130,9 +135,15 @@ function workerBar() {
   }).join("");
 }
 function card(t) {
+  let progressLine = "";
+  if (t.status === "running") {
+    progressLine = t.last_progress_message
+      ? `<div class="card-progress" title="${esc(t.last_progress_message)}">${esc(t.last_progress_message)} · ${esc(relativeTime(t.last_progress_at))}</div>`
+      : '<div class="card-progress muted">等待进度更新…</div>';
+  }
   return `<article data-id="${esc(t.id)}" data-status="${esc(t.status)}" class="card" tabindex="0" role="button" aria-label="查看 ${esc(t.id)} ${esc(t.title)}">
     <div class="card-top"><span class="task-id">${esc(t.id)}</span><span class="priority ${t.priority === "P0" ? "urgent" : ""}" title="${esc(PRIORITY[t.priority])}">${esc(PRIORITY[t.priority] || t.priority)}</span></div>
-    <h3>${esc(t.title)}</h3>${t.needs_human ? `<div class="human-label">${icon("alert")}需要人工处理</div>` : ""}
+    <h3>${esc(t.title)}</h3>${progressLine}${t.needs_human ? `<div class="human-label">${icon("alert")}需要人工处理</div>` : ""}
     ${t.result_summary ? `<div class="markdown card-summary">${md(t.result_summary)}</div>` : ""}
     <div class="card-bottom">${statusBadge(t.status)}<span>${esc(STAGE[t.stage] || t.stage)}</span>
       ${t.repo ? `<span class="card-repo">${icon("folder")}${esc(t.repo)}</span>` : ""}</div></article>`;
@@ -169,7 +180,11 @@ function renderBoard() {
   else if (focusedTask) [...root.querySelectorAll(".card")].find(el => el.dataset.id === focusedTask)?.focus();
 }
 function setInert(value) { root.querySelectorAll("[data-background]").forEach(el => { el.inert = value; }); }
+function clearDetailTimer() {
+  if (detailTimer) { clearTimeout(detailTimer); detailTimer = null; }
+}
 function closeModal(restoreFocus = true) {
+  clearDetailTimer();
   detailRequest++;
   state.dialogOpen = false;
   const host = $("#modal"); if (host) host.innerHTML = "";
@@ -180,6 +195,7 @@ function closeModal(restoreFocus = true) {
   }
 }
 function modal(title, content, kicker = "") {
+  clearDetailTimer();
   detailRequest++;
   if (!$("#ov")) returnFocus = document.activeElement;
   state.dialogOpen = true;
@@ -215,11 +231,19 @@ async function showDetail(id) {
   if (t.status === "in_review") actions.push(action("done", "确认完成", "check", "btn-primary"), action("rework", "打回重做", "refresh"));
   if (t.status === "failed") actions.push(action("rework", "重新执行", "refresh", "btn-primary"));
   if (!["done", "failed", "cancelled"].includes(t.status)) actions.push(action("cancel", "取消", "close", "btn-danger"));
+  if (t.status === "running") actions.push(action("refresh", "刷新进度", "refresh"));
+  const pAge = ageSeconds(t.last_progress_at);
+  const sAge = ageSeconds(t.started_at);
+  const isStale = t.status === "running" && ((pAge !== null && pAge > 180) || (pAge === null && sAge !== null && sAge > 120));
+  const progressText = t.last_progress_at
+    ? `${formatTime(t.last_progress_at)}（${relativeTime(t.last_progress_at)}）${t.last_progress_message ? " · " + t.last_progress_message : ""}`
+    : "暂无进展";
   const prUrl = safeUrl(artifacts.pr_url);
   const related = (title, tasks) => tasks?.length ? `<section class="detail-section"><h3>${title}</h3>${tasks.map(p => `<div class="related"><a href="#" data-open="${esc(p.id)}">${esc(p.id)} ${esc(p.title)}</a>${p.status ? ` ${statusBadge(p.status)}` : ""}</div>`).join("")}</section>` : "";
   modal(t.title, `<dl class="detail-meta"><div><dt>任务状态</dt><dd>${statusBadge(t.status)}<span class="enum">${esc(t.status)}</span></dd></div>
     <div><dt>工作流 / 当前阶段</dt><dd>${esc(WORKFLOW[t.workflow_type] || t.workflow_type)} / ${esc(STAGE[t.current_stage] || t.current_stage)}</dd></div>
-    <div><dt>执行器</dt><dd>${esc(t.stage_executor || "尚未分配")}</dd></div><div><dt>优先级 / 审查轮次</dt><dd>${esc(PRIORITY[t.priority] || t.priority)} / ${esc(t.review_round)} / ${esc(t.max_review_rounds)} 轮</dd></div></dl>
+    <div><dt>执行器</dt><dd>${esc(t.stage_executor || "尚未分配")}</dd></div><div><dt>优先级 / 审查轮次</dt><dd>${esc(PRIORITY[t.priority] || t.priority)} / ${esc(t.review_round)} / ${esc(t.max_review_rounds)} 轮</dd></div>
+    <div class="detail-progress"><dt>最后进展</dt><dd class="${isStale ? "stale-progress" : ""}">${esc(progressText)}</dd></div></dl>
     ${actions.length ? `<div class="detail-actions" aria-label="任务操作">${actions.join("")}</div>` : ""}
     ${t.blocking_question ? `<aside class="question"><h3>待答复的问题</h3><div class="markdown">${md(t.blocking_question)}</div></aside>` : ""}
     ${section("描述", t.description)}${section("验收标准", t.acceptance_criteria)}
@@ -228,7 +252,7 @@ async function showDetail(id) {
     ${artifacts.branch_name ? `<div class="artifact"><span>分支</span><code>${esc(artifacts.branch_name)}</code></div>` : ""}
     ${prUrl ? `<div class="artifact"><span>交付</span><a href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer">查看合并请求</a></div>` : ""}</div></section>
     ${related("后续提议", d.proposals)}${related("子任务", d.children)}
-    <section class="detail-section"><h3>事件</h3>${d.events?.length ? `<ol class="timeline">${d.events.map(e => `<li><time datetime="${esc(e.created_at)}">${esc(formatTime(e.created_at))}</time>
+    <section class="detail-section"><h3>事件</h3>${d.events?.length ? `<ol class="timeline">${d.events.map(e => `<li class="${e.event_type === "progress" ? "is-progress" : ""}"><time datetime="${esc(e.created_at)}">${esc(formatTime(e.created_at))}</time>
       <div class="event-label"><strong>${esc(EVENT[e.event_type] || "任务更新")}</strong><span class="muted"> ${esc(e.actor === "admin" ? "管理员" : e.actor === "system" ? "系统" : e.actor)}</span></div><div class="markdown">${md(e.content)}</div></li>`).join("")}</ol>` : '<p class="muted">暂无事件</p>'}</section>`, t.id);
   $("#ov").querySelectorAll("[data-open]").forEach(el => el.onclick = guard(async event => { event.preventDefault(); await showDetail(el.dataset.open); }));
   const act = async (path, body) => {
@@ -247,6 +271,13 @@ async function showDetail(id) {
   on("done", () => act("complete", { note: "" }));
   on("rework", () => showFeedback("打回重做", "写明需要修改的内容与预期结果。", "提交反馈", "feedback", act, "rework", id));
   on("cancel", () => showFeedback("取消任务", "确认取消此任务？可填写原因，便于后续追溯。", "确认取消", "reason", act, "cancel", id));
+  on("refresh", () => showDetail(id));
+  if (t.status === "running") {
+    const activeReq = detailRequest;
+    detailTimer = setTimeout(() => {
+      if (state.dialogOpen && detailRequest === activeReq) guard(showDetail)(id);
+    }, 5000);
+  }
 }
 function showFeedback(title, hint, label, key, act, path, taskId) {
   modal(title, `<form id="feedback-form" class="form-stack"><p class="muted">${hint}</p><label class="field" for="feedback-text">${key === "reason" ? "取消原因（选填）" : "补充说明"}<textarea id="feedback-text" rows="6" ${key !== "reason" ? "required" : ""}></textarea></label>

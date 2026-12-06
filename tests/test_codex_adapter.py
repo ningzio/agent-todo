@@ -320,3 +320,97 @@ with open(out_path, "w", encoding="utf-8") as f:
     assert saved_path.read_text(encoding="utf-8") == huge_report
     assert str(saved_path) in res_huge.summary
     assert str(saved_path) in res_huge.artifacts["output_files"]
+
+
+async def test_codex_streams_progress_before_exit_and_skips_report_progress(tmp_path):
+    gate = tmp_path / "release.flag"
+    stub = _write_stub(
+        tmp_path,
+        f"""
+import json, sys, time
+from pathlib import Path
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+emit({{"type": "thread.started", "thread_id": "th_stream"}})
+emit({{"type": "item.started", "item": {{"type": "command_execution", "command": "ls -la"}}}})
+emit({{"type": "item.completed", "item": {{"type": "command_execution", "command": "ls -la", "exit_code": 0}}}})
+emit({{"type": "item.started", "item": {{"type": "mcp_tool_call", "server": "agent_todo", "tool": "report_progress"}}}})
+emit({{"type": "item.completed", "item": {{"type": "mcp_tool_call", "server": "agent_todo", "tool": "report_progress"}}}})
+emit({{"type": "item.completed", "item": {{"type": "reasoning", "text": "checking sqlite cache"}}}})
+emit({{"type": "item.completed", "item": {{"type": "file_change", "changes": [{{"path": "a.py"}}, {{"path": "b.py"}}]}}}})
+emit({{"type": "item.completed", "item": {{"type": "agent_message", "text": "found 42 feeds"}}}})
+
+while not Path({str(gate)!r}).exists():
+    time.sleep(0.02)
+""",
+    )
+    workdir = tmp_path / "wt_stream"
+    workdir.mkdir()
+    handle = WorktreeHandle(workdir=workdir, repo_path=None, branch_name=None, is_git=False)
+    adapter = CodexAdapter(codex_bin=str(stub), hub_url="http://127.0.0.1:8080", agent_mcp_token="tok")
+
+    seen: list[tuple[str, str | None]] = []
+    got_agent_msg = asyncio.Event()
+
+    def on_progress(msg: str, kind: str | None) -> None:
+        seen.append((msg, kind))
+        if kind == "message":
+            got_agent_msg.set()
+
+    task = asyncio.create_task(
+        adapter.run(
+            {"id": "T-5", "permission_mode": "readonly"},
+            handle,
+            "inspect",
+            is_resume=False,
+            session_ref={},
+            on_progress=on_progress,
+        )
+    )
+    # Events must arrive while subprocess is still blocked on gate
+    await asyncio.wait_for(got_agent_msg.wait(), timeout=5.0)
+    assert not task.done()
+    assert any(k == "lifecycle" and "th_stream" in m for m, k in seen)
+    assert any(m == "running: ls -la" and k == "command" for m, k in seen)
+    assert any(m == "ran: ls -la" and k == "command" for m, k in seen)
+    assert any(m == "thinking: checking sqlite cache" and k == "reasoning" for m, k in seen)
+    assert any(m == "edited files: a.py, b.py" and k == "file_change" for m, k in seen)
+    assert any(m == "found 42 feeds" and k == "message" for m, k in seen)
+    assert not any("report_progress" in m for m, _ in seen)
+
+    gate.write_text("go", encoding="utf-8")
+    res = await task
+    assert res.exit_code == 0
+    assert res.session_ref["thread_id"] == "th_stream"
+
+
+async def test_codex_handles_oversized_jsonl_line_without_limit_error(tmp_path):
+    big_output = "x" * 100_000
+    stub = _write_stub(
+        tmp_path,
+        f"""
+import json
+print(json.dumps({{"type": "thread.started", "thread_id": "th_big"}}), flush=True)
+print(json.dumps({{"type": "item.completed", "item": {{"type": "command_execution", "command": "cat big", "aggregated_output": {big_output!r}, "exit_code": 0}}}}), flush=True)
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "all good"}}}}), flush=True)
+""",
+    )
+    workdir = tmp_path / "wt_big"
+    workdir.mkdir()
+    handle = WorktreeHandle(workdir=workdir, repo_path=None, branch_name=None, is_git=False)
+    adapter = CodexAdapter(codex_bin=str(stub), hub_url="http://127.0.0.1:8080", agent_mcp_token="tok")
+
+    seen: list[tuple[str, str | None]] = []
+    res = await adapter.run(
+        {"id": "T-6", "permission_mode": "readonly"},
+        handle,
+        "big",
+        is_resume=False,
+        session_ref={},
+        on_progress=lambda m, k: seen.append((m, k)),
+    )
+    assert res.exit_code == 0
+    assert res.summary == "all good"
+    assert any(m == "ran: cat big" for m, _ in seen)

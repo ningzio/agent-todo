@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from server.engine import EngineError
-from shared.models import TaskCreate, WorkerFinalizeRequest, WorkflowType
+from shared.models import TaskCreate, WorkerFinalizeRequest, WorkerProgressRequest, WorkflowType
 
 CAPS_ALL = ["codex", "antigravity", "macos"]
 
@@ -164,14 +164,18 @@ def test_finalize_failure_retries_then_fails(stack):
     for attempt in (1, 2):
         claim(e)
         out = e.finalize_from_worker(
-            t["id"], WorkerFinalizeRequest(worker_id="mac", exit_code=1)
+            t["id"],
+            WorkerFinalizeRequest(worker_id="mac", exit_code=1, summary="transient err"),
         )
         assert out["status"] == "queued" and out["retry_count"] == attempt
+        assert out["result_summary"] is None
     claim(e)
     out = e.finalize_from_worker(
-        t["id"], WorkerFinalizeRequest(worker_id="mac", exit_code=1)
+        t["id"],
+        WorkerFinalizeRequest(worker_id="mac", exit_code=1, summary="final err"),
     )
     assert out["status"] == "failed"
+    assert out["result_summary"] == "final err"
     assert any("FAILED" in o["subject"] for o in stack.db.list_outbox())
 
 
@@ -255,3 +259,73 @@ def test_request_rework_from_in_review(stack):
     e.request_rework(t["id"], "also handle empty input")
     cur = stack.db.get_task(t["id"])
     assert cur["status"] == "queued" and cur["preferred_worker_id"] == "mac"
+
+
+def test_sqlite_migration_adds_missing_progress_columns(tmp_path):
+    import sqlite3
+    from server.db import Database
+
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE tasks ("
+        "id TEXT PRIMARY KEY, title TEXT NOT NULL, workflow_type TEXT NOT NULL, "
+        "current_stage TEXT NOT NULL, stage_executor TEXT NOT NULL, "
+        "status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+    )
+    conn.commit()
+    conn.close()
+
+    db = Database(str(db_path))
+    cols = {
+        row["name"]
+        for row in db._conn.execute("PRAGMA table_info(tasks)").fetchall()
+    }
+    assert "last_progress_at" in cols
+    assert "last_progress_message" in cols
+    db.close()
+
+
+def test_report_progress_and_worker_progress_guardrails(stack):
+    from server.engine import summarize
+
+    e = stack.engine
+    t = mk(e, title="stream")
+    claim(e, "mac")
+
+    ts = e.report_progress(t["id"], "  step 1\n  line 2  ")
+    assert ts is not None
+    cur = stack.db.get_task(t["id"])
+    assert cur["last_progress_at"] == ts
+    assert cur["last_progress_message"] == "step 1 line 2"
+    assert summarize(cur)["last_progress_at"] == ts
+    assert summarize(cur)["last_progress_message"] == "step 1 line 2"
+
+    res = e.report_progress_from_worker(
+        t["id"],
+        WorkerProgressRequest(
+            worker_id="mac",
+            message="running: ls -la",
+            stage="execute",
+            event_kind="command",
+        ),
+    )
+    assert res["ok"] is True
+    detail = e.task_detail(t["id"])
+    assert detail["task"]["last_progress_at"] == res["last_progress_at"]
+    assert detail["task"]["last_progress_message"] == "running: ls -la"
+    assert detail["events"][-1]["actor"] == "worker:mac"
+    assert detail["events"][-1]["payload"]["kind"] == "command"
+
+    with pytest.raises(EngineError, match="locked by mac"):
+        e.report_progress_from_worker(
+            t["id"],
+            WorkerProgressRequest(worker_id="other", message="intruder"),
+        )
+
+    e.submit_stage_result(t["id"], "finished")
+    late = e.report_progress_from_worker(
+        t["id"],
+        WorkerProgressRequest(worker_id="mac", message="late buffered output"),
+    )
+    assert late == {"ok": False, "ignored": True, "status": "in_review"}

@@ -265,7 +265,7 @@ print(json.dumps({{
     assert c1["mcp"]["mcpServers"]["agent_todo"]["serverUrl"] == "https://todo.ningzio.com/mcp/agent"
     assert c1["mcp"]["mcpServers"]["agent_todo"]["headers"]["Authorization"] == "Bearer secret-tok"
 
-    assert c2["argv"][c2["argv"].index("--mode") + 1] == "auto"
+    assert c2["argv"][c2["argv"].index("--mode") + 1] == "accept-edits"
     assert c2["argv"][c2["argv"].index("--conversation") + 1] == "conv-123"
 
 
@@ -351,7 +351,7 @@ print(json.dumps({{
     assert res.exit_code == 0
     assert res.summary == long_report
     argv = json.loads(rec_file.read_text())
-    assert argv[argv.index("--mode") + 1] == "auto"
+    assert argv[argv.index("--mode") + 1] == "accept-edits"
     assert "--dangerously-skip-permissions" in argv
 
     # Repo-attached research task adds distinct output_dir via --add-dir
@@ -371,5 +371,5 @@ print(json.dumps({{
         session_id=None,
         handle=repo_handle,
     )
-    assert cmd[cmd.index("--mode") + 1] == "auto"
+    assert cmd[cmd.index("--mode") + 1] == "accept-edits"
     assert "--add-dir" in cmd and cmd[cmd.index("--add-dir") + 1] == str(out_dir)

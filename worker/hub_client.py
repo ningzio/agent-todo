@@ -61,6 +61,30 @@ class HubClient:
         resp.raise_for_status()
         return resp.json().get("task")
 
+    async def report_progress(
+        self,
+        task_id: str,
+        *,
+        worker_id: str,
+        message: str,
+        stage: str | None = None,
+        event_kind: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        resp = await self._client.post(
+            f"/api/workers/tasks/{task_id}/progress",
+            headers=self.headers,
+            json={
+                "worker_id": worker_id,
+                "message": message,
+                "stage": stage,
+                "event_kind": event_kind,
+                "metadata": metadata or {},
+            },
+        )
+        resp.raise_for_status()
+        return resp.json()
+
     async def finalize(
         self,
         task_id: str,

@@ -11,8 +11,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from ..progress import iter_stream_lines
 from ..worktree import WorktreeHandle, is_strictly_readonly
-from .base import MAX_SUMMARY_CHARS, ExecutionResult, finalize_summary
+from .base import MAX_SUMMARY_CHARS, ExecutionResult, ProgressCallback, finalize_summary
 
 SDK_DEFAULT_MODEL = "gemini-4-hydrogen"
 
@@ -141,7 +142,7 @@ class AntigravityCliAdapter:
                 task.get("permission_mode") == "readonly"
                 and task.get("current_stage") != "research"
             )
-        mode = "plan" if readonly else "auto"
+        mode = "plan" if readonly else "accept-edits"
         cmd = [
             self.agy_bin,
             "-p",
@@ -216,6 +217,7 @@ class AntigravityCliAdapter:
         *,
         is_resume: bool,
         session_ref: dict[str, Any],
+        on_progress: ProgressCallback | None = None,
     ) -> ExecutionResult:
         existing_sid = session_ref.get("session_id")
         cmd = self.build_command(
@@ -225,6 +227,11 @@ class AntigravityCliAdapter:
             session_id=existing_sid,
             handle=handle,
         )
+        if on_progress is not None:
+            on_progress("antigravity cli started", "lifecycle")
+        stdout_lines: list[str] = []
+        stderr_tail = bytearray()
+        max_tail = 65536
         with self._scoped_mcp_config(handle):
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -232,9 +239,33 @@ class AntigravityCliAdapter:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
+
+            async def _read_stdout() -> None:
+                if proc.stdout is None:
+                    return
+                async for line in iter_stream_lines(proc.stdout):
+                    stdout_lines.append(line)
+
+            async def _read_stderr() -> None:
+                if proc.stderr is None:
+                    return
+                while True:
+                    chunk = await proc.stderr.read(65536)
+                    if not chunk:
+                        break
+                    stderr_tail.extend(chunk)
+                    if len(stderr_tail) > max_tail:
+                        del stderr_tail[:-max_tail]
+
+            stdout_task = asyncio.create_task(_read_stdout())
+            stderr_task = asyncio.create_task(_read_stderr())
             try:
-                out_b, err_b = await proc.communicate()
+                await asyncio.gather(stdout_task, stderr_task)
+                await proc.wait()
             except asyncio.CancelledError:
+                for rt in (stdout_task, stderr_task):
+                    rt.cancel()
+                await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
                 if proc.returncode is None:
                     proc.terminate()
                     try:
@@ -245,8 +276,8 @@ class AntigravityCliAdapter:
                 raise
 
         rc = proc.returncode if proc.returncode is not None else 1
-        stdout_text = out_b.decode(errors="replace")
-        stderr_text = err_b.decode(errors="replace")
+        stdout_text = "\n".join(stdout_lines)
+        stderr_text = bytes(stderr_tail).decode(errors="replace")
 
         envelope = _parse_agy_json(stdout_text)
         session_id = existing_sid
@@ -463,6 +494,7 @@ class AntigravityAdapter:
         *,
         is_resume: bool,
         session_ref: dict[str, Any],
+        on_progress: ProgressCallback | None = None,
     ) -> ExecutionResult:
         sdk = self._sdk_loader()
         tid = task["id"]
@@ -470,6 +502,9 @@ class AntigravityAdapter:
         session_id = session_ref.get("session_id") or f"agy-{tid}-{stage}"
         model = task.get("model") or self.default_model
         permission_mode = task.get("permission_mode") or "workspace-write"
+
+        if on_progress is not None:
+            on_progress("antigravity sdk turn started", "lifecycle")
 
         agent = await self.pool.get_or_create(
             key=(tid, stage),

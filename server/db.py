@@ -68,6 +68,8 @@ TASK_COLUMNS: dict[str, str] = {
     "updated_at": "TEXT NOT NULL",
     "started_at": "TEXT",
     "finished_at": "TEXT",
+    "last_progress_at": "TEXT",
+    "last_progress_message": "TEXT",
 }
 
 
@@ -164,6 +166,13 @@ class Database:
                 "last_heartbeat_at TEXT, metadata_json TEXT NOT NULL DEFAULT '{}')"
             )
             c.execute(f"CREATE TABLE IF NOT EXISTS tasks (\n    {cols}\n)")
+            existing_cols = {
+                row["name"]
+                for row in c.execute("PRAGMA table_info(tasks)").fetchall()
+            }
+            for col_name, col_type in TASK_COLUMNS.items():
+                if col_name not in existing_cols:
+                    c.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_type}")
             c.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id)")
             c.execute(
@@ -280,6 +289,7 @@ class Database:
         event_type: str,
         content: str = "",
         payload: dict[str, Any] | None = None,
+        created_at: str | None = None,
     ) -> None:
         with self.transaction() as c:
             c.execute(
@@ -291,7 +301,7 @@ class Database:
                     str(event_type),
                     content,
                     json.dumps(payload or {}, ensure_ascii=False),
-                    now_iso(),
+                    created_at or now_iso(),
                 ),
             )
 

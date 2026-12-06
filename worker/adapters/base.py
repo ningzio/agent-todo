@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -9,6 +10,7 @@ from typing import Any, Protocol
 from ..worktree import WorktreeHandle
 
 MAX_SUMMARY_CHARS = 50_000
+ProgressCallback = Callable[[str, str | None], None]
 
 
 def finalize_summary(
@@ -61,6 +63,7 @@ class ExecutorAdapter(Protocol):
         *,
         is_resume: bool,
         session_ref: dict[str, Any],
+        on_progress: ProgressCallback | None = None,
     ) -> ExecutionResult: ...
 
     async def close(self) -> None: ...

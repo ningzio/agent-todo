@@ -14,6 +14,7 @@ from .adapters.base import ExecutorAdapter
 from .adapters.codex import CodexAdapter
 from .config import WorkerConfig, load_worker_config
 from .hub_client import HubClient
+from .progress import ProgressReporter
 from .prompt import build_prompt
 from .worktree import WorktreeHandle, WorktreeManager
 
@@ -136,6 +137,7 @@ class WorkerDaemon:
         session_ref: dict[str, Any] = {}
         artifacts: dict[str, Any] = {}
         handle: WorktreeHandle | None = None
+        reporter: ProgressReporter | None = None
 
         try:
             adapter = self._pick_adapter(task.get("stage_executor") or "auto")
@@ -147,6 +149,15 @@ class WorkerDaemon:
             prompt = build_prompt(task, handle, is_resume=is_resume)
             timeout = float(task.get("timeout_sec") or 3600)
 
+            reporter = ProgressReporter(
+                self.hub,
+                task_id=tid,
+                worker_id=self.config.worker_id,
+                stage=stage,
+                interval_sec=self.config.progress_interval_sec,
+            )
+            reporter.start()
+
             res = await asyncio.wait_for(
                 adapter.run(
                     task,
@@ -154,6 +165,7 @@ class WorkerDaemon:
                     prompt,
                     is_resume=is_resume,
                     session_ref=existing_ref,
+                    on_progress=reporter.emit,
                 ),
                 timeout=timeout,
             )
@@ -178,6 +190,8 @@ class WorkerDaemon:
             summary = f"worker execution error: {exc}"
             log.exception("task %s failed", tid)
         finally:
+            if reporter is not None:
+                await reporter.stop()
             self._running.pop(tid, None)
             aborted = tid in self._remotely_aborted
             self._remotely_aborted.discard(tid)
