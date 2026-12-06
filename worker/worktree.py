@@ -28,11 +28,13 @@ class WorktreeManager:
         worktree_root: str | Path,
         scratch_root: str | Path,
         auto_push: bool = True,
+        auto_commit: bool = True,
     ) -> None:
         self.repos = {k: Path(v).expanduser().resolve() for k, v in repos.items()}
         self.worktree_root = Path(worktree_root).expanduser().resolve()
         self.scratch_root = Path(scratch_root).expanduser().resolve()
         self.auto_push = auto_push
+        self.auto_commit = auto_commit
 
     # ------------------------------------------------------------ git helpers
 
@@ -201,9 +203,34 @@ class WorktreeManager:
                 return {"branch_name": handle.branch_name}
             return {}
 
+        auto_committed = False
+        if self.auto_commit:
+            _, st_out, _ = await self._git(
+                handle.workdir, "status", "--porcelain", check=False
+            )
+            if st_out:
+                await self._git(handle.workdir, "add", "-A")
+                _, name_out, _ = await self._git(
+                    handle.workdir, "config", "--get", "user.name", check=False
+                )
+                _, email_out, _ = await self._git(
+                    handle.workdir, "config", "--get", "user.email", check=False
+                )
+                commit_args: list[str] = []
+                if not name_out:
+                    commit_args.extend(["-c", "user.name=AgentTodo"])
+                if not email_out:
+                    commit_args.extend(["-c", "user.email=agent-todo@local"])
+                stage = task.get("current_stage") or "execute"
+                commit_args.extend(
+                    ["commit", "-m", f"chore({task['id']}): auto-commit {stage} changes"]
+                )
+                await self._git(handle.workdir, *commit_args)
+                auto_committed = True
+
         rc, sha, _ = await self._git(handle.workdir, "rev-parse", "HEAD", check=False)
         if rc != 0 or not sha:
-            return {"branch_name": handle.branch_name}
+            return {"branch_name": handle.branch_name, "auto_committed": auto_committed}
 
         base_ref = await self._resolve_base_ref(
             handle.repo_path, task.get("base_branch")
@@ -244,6 +271,7 @@ class WorktreeManager:
             "branch_name": handle.branch_name,
             "commit_sha": sha,
             "changed_files": changed_files,
+            "auto_committed": auto_committed,
             "pushed": pushed,
         }
         return artifacts

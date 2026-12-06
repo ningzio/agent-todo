@@ -63,6 +63,7 @@ async def test_dev_worktree_creates_branch_publishes_and_reuses_on_resume(git_en
 
     artifacts = await git_env.mgr.publish(h1, task)
     assert artifacts["branch_name"] == "agent/T-1"
+    assert artifacts["auto_committed"] is False
     assert artifacts["pushed"] is True
     assert artifacts["changed_files"] == ["feature.py"]
     assert artifacts["commit_sha"]
@@ -134,3 +135,27 @@ async def test_non_git_task_uses_scratch_dir(git_env):
 async def test_unlisted_repo_raises(git_env):
     with pytest.raises(WorktreeError, match="allowlist"):
         await git_env.mgr.prepare({"id": "T-5", "repo": "secret", "permission_mode": "workspace-write"})
+
+
+async def test_publish_auto_commits_uncommitted_files_without_git_identity(git_env):
+    # Simulate a bare server with no local git user.name / user.email configured.
+    _git(git_env.repo, "config", "--unset", "user.name")
+    _git(git_env.repo, "config", "--unset", "user.email")
+
+    task = {
+        "id": "T-6",
+        "repo": "app",
+        "base_branch": "main",
+        "current_stage": "dev",
+        "permission_mode": "workspace-write",
+    }
+    h = await git_env.mgr.prepare(task)
+    # Agent creates HELLO.md but does not run git add / git commit
+    (h.workdir / "HELLO.md").write_text("hello agent\n", encoding="utf-8")
+
+    artifacts = await git_env.mgr.publish(h, task)
+    assert artifacts["auto_committed"] is True
+    assert artifacts["pushed"] is True
+    assert artifacts["changed_files"] == ["HELLO.md"]
+    assert _git(h.workdir, "status", "--porcelain") == ""
+    assert "HELLO.md" in _git(git_env.origin, "ls-tree", "--name-only", "-r", "agent/T-6")

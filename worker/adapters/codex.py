@@ -41,6 +41,9 @@ def _extract_text(event: dict[str, Any]) -> str | None:
     return None
 
 
+VALID_WRITE_SANDBOXES = {"danger-full-access", "workspace-write", "bypass"}
+
+
 class CodexAdapter:
     name = "codex"
 
@@ -50,10 +53,16 @@ class CodexAdapter:
         codex_bin: str = "codex",
         hub_url: str,
         agent_mcp_token: str,
+        write_sandbox: str = "danger-full-access",
     ) -> None:
+        if write_sandbox not in VALID_WRITE_SANDBOXES:
+            raise ValueError(
+                f"invalid write_sandbox {write_sandbox!r}; expected one of {sorted(VALID_WRITE_SANDBOXES)}"
+            )
         self.codex_bin = codex_bin
         self.hub_url = hub_url.rstrip("/")
         self.agent_mcp_token = agent_mcp_token
+        self.write_sandbox = write_sandbox
 
     def build_command(
         self,
@@ -66,11 +75,15 @@ class CodexAdapter:
         thread_id: str | None,
     ) -> list[str]:
         mcp_url = f"{self.hub_url}/mcp/agent"
+        readonly = task.get("permission_mode") == "readonly"
         shared_flags = [
             "--json",
             "-o",
             str(out_file),
             "--skip-git-repo-check",
+            "--trust",
+            "-c",
+            'approval_policy="never"',
             "-c",
             f"mcp_servers.agent_todo.url={json.dumps(mcp_url)}",
             "-c",
@@ -80,28 +93,39 @@ class CodexAdapter:
             shared_flags.extend(["-m", str(task["model"])])
 
         if is_resume and thread_id:
-            # Note: `codex exec resume` does NOT accept `-C` or `-s`; cwd is passed to Popen.
+            # Note: `codex exec resume` does NOT accept `-C`, `-s`, or `--add-dir`;
+            # cwd is passed via Popen and sandbox is configured via `-c` (or bypass).
+            resume_flags: list[str] = []
+            if readonly:
+                resume_flags.extend(["-c", 'sandbox_mode="read-only"'])
+            elif self.write_sandbox == "bypass":
+                resume_flags.append("--dangerously-bypass-approvals-and-sandbox")
+            else:
+                resume_flags.extend(["-c", f'sandbox_mode="{self.write_sandbox}"'])
             return [
                 self.codex_bin,
                 "exec",
                 "resume",
                 *shared_flags,
+                *resume_flags,
                 thread_id,
                 prompt,
             ]
 
-        sandbox = (
-            "read-only"
-            if task.get("permission_mode") == "readonly"
-            else "workspace-write"
-        )
+        exec_flags = ["-C", str(handle.workdir)]
+        if readonly:
+            exec_flags.extend(["-s", "read-only"])
+        elif self.write_sandbox == "bypass":
+            exec_flags.append("--dangerously-bypass-approvals-and-sandbox")
+        else:
+            exec_flags.extend(["-s", self.write_sandbox])
+            if self.write_sandbox == "workspace-write" and handle.repo_path:
+                exec_flags.extend(["--add-dir", str(handle.repo_path / ".git")])
+
         return [
             self.codex_bin,
             "exec",
-            "-C",
-            str(handle.workdir),
-            "-s",
-            sandbox,
+            *exec_flags,
             *shared_flags,
             prompt,
         ]

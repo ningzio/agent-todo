@@ -28,6 +28,7 @@ def build_adapters(config: WorkerConfig) -> dict[str, ExecutorAdapter]:
             codex_bin=config.codex_bin,
             hub_url=config.hub_url,
             agent_mcp_token=config.agent_mcp_token,
+            write_sandbox=config.codex_write_sandbox,
         )
     if "antigravity" in caps:
         adapters["antigravity"] = AntigravityAdapter(
@@ -227,6 +228,7 @@ async def _amain(config_path: str) -> None:
         worktree_root=config.worktree_root,
         scratch_root=config.scratch_root,
         auto_push=config.auto_push_branch,
+        auto_commit=config.auto_commit,
     )
     adapters = build_adapters(config)
     daemon = WorkerDaemon(config, hub, worktrees, adapters)

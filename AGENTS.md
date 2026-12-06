@@ -56,12 +56,12 @@ Guidance for coding agents working in `agent-todo`.
    - Preserve `dedup_key` idempotency, cooldown suppression (`notify_cooldown_seconds` / `notify_max_per_window` → `needs_human=True`), `parent_done` rollup, and RFC 5322 `Message-ID` / `In-Reply-To` threading.
 6. **Worktree & branch isolation**:
    - Enforce the `repos` allowlist (`WorkerConfig.repos`); reject unlisted repo names.
-   - Write stages (`dev`, `execute`) use `<worktree_root>/<repo>/<task_id>` on branch `agent/<task_id>`.
+   - Write stages (`dev`, `execute`) use `<worktree_root>/<repo>/<task_id>` on branch `agent/<task_id>`. `WorktreeManager.publish()` deterministically auto-commits any uncommitted changes (`auto_commit=True`) and pushes `agent/<task_id>`.
    - Readonly stages (`review`, `research`) use detached `<worktree_root>/<repo>/<task_id>-<stage>` so same-machine `dev` + `review` never collide. Never mutate `main`/`master` or force-push.
 7. **Adding new agent harnesses (`opencode`, `pi`, etc.)**:
    - Implement `ExecutorAdapter` (`worker/adapters/base.py`), register in `worker/main.py` (`build_adapters`), and keep heavy/platform SDKs as optional extras in `pyproject.toml`.
    - Pass `AGENT_MCP_TOKEN` to child processes via environment variables, never CLI arguments.
-   - Note for Codex CLI (`0.174.0+`): `codex exec resume` rejects `-C` and `-s`; set `cwd` on the subprocess instead.
+   - Note for Codex CLI (`0.174.0+`): `codex exec` / `resume` always pass `--trust` and `-c approval_policy="never"`, defaulting write stages to `codex_write_sandbox = "danger-full-access"` (so worktree `.git` metadata & MCP calls work unattended). `codex exec resume` rejects `-C`, `-s`, and `--add-dir` (set `cwd` on the subprocess and sandbox via `-c sandbox_mode=...`).
 
 ## Testing & Public-Repo Hygiene
 

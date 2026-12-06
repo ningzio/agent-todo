@@ -6,7 +6,7 @@ import os
 import re
 import tomllib
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -42,7 +42,11 @@ class WorkerConfig(BaseModel):
     worktree_root: str = "~/.agent-todo/worktrees"
     scratch_root: str = "~/.agent-todo/scratch"
     auto_push_branch: bool = True
+    auto_commit: bool = True
     codex_bin: str = "codex"
+    codex_write_sandbox: Literal["danger-full-access", "workspace-write", "bypass"] = (
+        "danger-full-access"
+    )
     antigravity_default_model: str = "gemini-4-hydrogen"
     antigravity_max_sessions: int = 4
     antigravity_session_ttl_sec: int = 1800

@@ -58,7 +58,9 @@ print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", 
     argv = rec["argv"]
     assert argv[0] == "exec"
     assert "-C" in argv and argv[argv.index("-C") + 1] == str(workdir)
-    assert "-s" in argv and argv[argv.index("-s") + 1] == "workspace-write"
+    assert "-s" in argv and argv[argv.index("-s") + 1] == "danger-full-access"
+    assert "--trust" in argv
+    assert 'approval_policy="never"' in argv
     assert "-m" in argv and argv[argv.index("-m") + 1] == "o3"
     assert "--json" in argv
     assert 'mcp_servers.agent_todo.url="https://todo.ningzio.com/mcp/agent"' in argv
@@ -100,8 +102,74 @@ print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", 
     argv = rec["argv"]
     assert argv[:2] == ["exec", "resume"]
     assert "-C" not in argv and "-s" not in argv
+    assert "--trust" in argv
+    assert 'approval_policy="never"' in argv
+    assert 'sandbox_mode="danger-full-access"' in argv
     assert argv[-2:] == ["th_prev", "fix review"]
     assert rec["cwd"] == str(workdir.resolve())
+
+
+def test_codex_sandbox_modes_and_readonly(tmp_path):
+    workdir = tmp_path / "wt"
+    repo_path = tmp_path / "repo"
+    handle = WorktreeHandle(
+        workdir=workdir, repo_path=repo_path, branch_name="agent/T-4", is_git=True
+    )
+    out = tmp_path / "out.txt"
+
+    ro = CodexAdapter(hub_url="http://127.0.0.1:8080", agent_mcp_token="tok")
+    ro_cmd = ro.build_command(
+        {"id": "T-4", "permission_mode": "readonly"},
+        handle,
+        "review",
+        out_file=out,
+        is_resume=False,
+        thread_id=None,
+    )
+    assert "-s" in ro_cmd and ro_cmd[ro_cmd.index("-s") + 1] == "read-only"
+    assert "--trust" in ro_cmd and 'approval_policy="never"' in ro_cmd
+
+    ws = CodexAdapter(
+        hub_url="http://127.0.0.1:8080",
+        agent_mcp_token="tok",
+        write_sandbox="workspace-write",
+    )
+    ws_cmd = ws.build_command(
+        {"id": "T-4", "permission_mode": "workspace-write"},
+        handle,
+        "dev",
+        out_file=out,
+        is_resume=False,
+        thread_id=None,
+    )
+    assert "-s" in ws_cmd and ws_cmd[ws_cmd.index("-s") + 1] == "workspace-write"
+    assert "--add-dir" in ws_cmd and ws_cmd[ws_cmd.index("--add-dir") + 1] == str(
+        repo_path / ".git"
+    )
+
+    bp = CodexAdapter(
+        hub_url="http://127.0.0.1:8080",
+        agent_mcp_token="tok",
+        write_sandbox="bypass",
+    )
+    bp_exec = bp.build_command(
+        {"id": "T-4", "permission_mode": "workspace-write"},
+        handle,
+        "dev",
+        out_file=out,
+        is_resume=False,
+        thread_id=None,
+    )
+    bp_resume = bp.build_command(
+        {"id": "T-4", "permission_mode": "workspace-write"},
+        handle,
+        "fix",
+        out_file=out,
+        is_resume=True,
+        thread_id="th-1",
+    )
+    assert "--dangerously-bypass-approvals-and-sandbox" in bp_exec and "-s" not in bp_exec
+    assert "--dangerously-bypass-approvals-and-sandbox" in bp_resume and "-s" not in bp_resume
 
 
 async def test_codex_cancellation_terminates_subprocess(tmp_path):
