@@ -1,0 +1,245 @@
+"""FastAPI app: REST for workers + dashboard, and two stateless MCP endpoints."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel
+
+from shared.models import (
+    TaskCreate,
+    WorkerClaimRequest,
+    WorkerFinalizeRequest,
+    WorkerHeartbeatRequest,
+)
+
+from .auth import (
+    COOKIE_NAME,
+    BearerTokenMiddleware,
+    get_settings,
+    require_admin_auth,
+    require_worker_token,
+    session_cookie_value,
+    tokens_equal,
+)
+from .config import Settings
+from .db import Database
+from .engine import EngineError, TaskEngine, summarize
+from .mcp_agent import create_agent_mcp
+from .mcp_muse import create_muse_mcp
+from .notifier.dispatcher import NotificationDispatcher
+from .notifier.factory import create_email_provider
+
+log = logging.getLogger("agent_todo")
+WEB_DIR = Path(__file__).parent / "web"
+
+
+class LoginBody(BaseModel):
+    token: str
+
+
+class AnswerBody(BaseModel):
+    answer: str
+
+
+class FeedbackBody(BaseModel):
+    feedback: str
+
+
+class NoteBody(BaseModel):
+    note: str = ""
+
+
+class ReasonBody(BaseModel):
+    reason: str = ""
+
+
+class ApproveBody(BaseModel):
+    workflow_type: str | None = None
+    required_capabilities: list[str] | None = None
+    priority: str | None = None
+
+
+async def _background_loop(app: FastAPI) -> None:
+    s: Settings = app.state.settings
+    while True:
+        try:
+            app.state.engine.reclaim_expired_leases()
+            await app.state.notifier.process_outbox_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            log.exception("background loop iteration failed")
+        await asyncio.sleep(s.background_interval_seconds)
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or Settings()
+    db = Database(settings.db_path)
+    provider = create_email_provider(settings)
+    notifier = NotificationDispatcher(db, settings, provider)
+    engine = TaskEngine(db, settings, notifier)
+
+    muse_mcp = create_muse_mcp(engine, db)
+    agent_mcp = create_agent_mcp(engine, db)
+    muse_asgi = muse_mcp.streamable_http_app()
+    agent_asgi = agent_mcp.streamable_http_app()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        async with AsyncExitStack() as stack:
+            await stack.enter_async_context(muse_mcp.session_manager.run())
+            await stack.enter_async_context(agent_mcp.session_manager.run())
+            task = None
+            if settings.run_background_loop:
+                task = asyncio.create_task(_background_loop(app))
+            try:
+                yield
+            finally:
+                if task:
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+
+    app = FastAPI(title="AgentTodo", lifespan=lifespan)
+    app.state.settings = settings
+    app.state.db = db
+    app.state.engine = engine
+    app.state.notifier = notifier
+
+    @app.exception_handler(EngineError)
+    async def _engine_error(_: Request, exc: EngineError):
+        return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    # ---------------------------------------------------------------- misc
+
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        return {"ok": True}
+
+    @app.get("/")
+    def index() -> FileResponse:
+        return FileResponse(WEB_DIR / "index.html")
+
+    # ---------------------------------------------------------------- auth
+
+    @app.post("/api/auth/login")
+    def login(
+        body: LoginBody, response: Response, s: Settings = Depends(get_settings)
+    ) -> dict[str, Any]:
+        if not tokens_equal(body.token, s.admin_token):
+            raise HTTPException(status_code=401, detail="invalid token")
+        response.set_cookie(
+            COOKIE_NAME,
+            session_cookie_value(s.admin_token),
+            httponly=True,
+            secure=s.cookie_secure,
+            samesite="lax",
+            max_age=60 * 60 * 24 * 30,
+        )
+        return {"ok": True}
+
+    @app.post("/api/auth/logout")
+    def logout(response: Response) -> dict[str, Any]:
+        response.delete_cookie(COOKIE_NAME)
+        return {"ok": True}
+
+    @app.get("/api/auth/me", dependencies=[Depends(require_admin_auth)])
+    def me() -> dict[str, Any]:
+        return {"ok": True}
+
+    # ------------------------------------------------------------- workers
+
+    @app.post("/api/workers/heartbeat", dependencies=[Depends(require_worker_token)])
+    def worker_heartbeat(req: WorkerHeartbeatRequest) -> dict[str, Any]:
+        return engine.heartbeat(req)
+
+    @app.post("/api/workers/claim", dependencies=[Depends(require_worker_token)])
+    def worker_claim(req: WorkerClaimRequest) -> dict[str, Any]:
+        return {"task": engine.claim(req.worker_id, req.capabilities)}
+
+    @app.post(
+        "/api/workers/tasks/{task_id}/finalize",
+        dependencies=[Depends(require_worker_token)],
+    )
+    def worker_finalize(task_id: str, req: WorkerFinalizeRequest) -> dict[str, Any]:
+        return {"task": engine.finalize_from_worker(task_id, req)}
+
+    # ----------------------------------------------------------- dashboard
+
+    admin = [Depends(require_admin_auth)]
+
+    @app.get("/api/ui/overview", dependencies=admin)
+    def ui_overview() -> dict[str, Any]:
+        return {
+            "workers": db.list_workers(),
+            "tasks": [summarize(t) for t in db.list_tasks(limit=300)],
+        }
+
+    @app.get("/api/ui/tasks/{task_id}", dependencies=admin)
+    def ui_task(task_id: str) -> dict[str, Any]:
+        return engine.task_detail(task_id, events_limit=100)
+
+    @app.post("/api/ui/tasks", dependencies=admin)
+    def ui_create(data: TaskCreate) -> dict[str, Any]:
+        return summarize(engine.create_task(data, actor="admin"))
+
+    @app.post("/api/ui/tasks/{task_id}/approve", dependencies=admin)
+    def ui_approve(task_id: str, body: ApproveBody) -> dict[str, Any]:
+        return summarize(
+            engine.approve_proposal(task_id, body.model_dump(), actor="admin")
+        )
+
+    @app.post("/api/ui/tasks/{task_id}/clarify", dependencies=admin)
+    def ui_clarify(task_id: str, body: AnswerBody) -> dict[str, Any]:
+        return summarize(engine.answer_clarification(task_id, body.answer, actor="admin"))
+
+    @app.post("/api/ui/tasks/{task_id}/complete", dependencies=admin)
+    def ui_complete(task_id: str, body: NoteBody) -> dict[str, Any]:
+        return summarize(engine.complete_task(task_id, body.note, actor="admin"))
+
+    @app.post("/api/ui/tasks/{task_id}/rework", dependencies=admin)
+    def ui_rework(task_id: str, body: FeedbackBody) -> dict[str, Any]:
+        return summarize(engine.request_rework(task_id, body.feedback, actor="admin"))
+
+    @app.post("/api/ui/tasks/{task_id}/cancel", dependencies=admin)
+    def ui_cancel(task_id: str, body: ReasonBody) -> dict[str, Any]:
+        return summarize(engine.cancel_task(task_id, body.reason, actor="admin"))
+
+    @app.get("/api/ui/outbox", dependencies=admin)
+    def ui_outbox() -> dict[str, Any]:
+        return {"outbox": db.list_outbox(100)}
+
+    # ----------------------------------------------------------------- MCP
+
+    app.mount("/mcp/muse", muse_asgi)
+    app.mount("/mcp/agent", agent_asgi)
+    app.add_middleware(BearerTokenMiddleware, settings=settings)
+    return app
+
+
+def app_factory() -> FastAPI:
+    """For ``uvicorn server.main:app_factory --factory``."""
+    return create_app()
+
+
+_app_singleton: FastAPI | None = None
+
+
+def __getattr__(name: str):
+    """Lazy module-level ``app`` so ``uvicorn server.main:app`` works without
+    creating a database as an import side effect (tests use ``create_app``)."""
+    global _app_singleton
+    if name == "app":
+        if _app_singleton is None:
+            _app_singleton = create_app()
+        return _app_singleton
+    raise AttributeError(name)

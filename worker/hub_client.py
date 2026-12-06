@@ -1,0 +1,88 @@
+"""Async REST client for Worker -> Todo Hub communication."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+
+
+class HubClient:
+    def __init__(
+        self,
+        hub_url: str,
+        worker_token: str,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.hub_url = hub_url.rstrip("/")
+        self.headers = {"Authorization": f"Bearer {worker_token}"}
+        self._owns_client = client is None
+        self._client = client or httpx.AsyncClient(
+            base_url=self.hub_url, timeout=30.0
+        )
+
+    async def close(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+    async def heartbeat(
+        self,
+        *,
+        worker_id: str,
+        name: str | None,
+        capabilities: list[str],
+        max_concurrency: int,
+        running_task_ids: list[str],
+        metadata: dict[str, Any] | None = None,
+    ) -> list[str]:
+        resp = await self._client.post(
+            "/api/workers/heartbeat",
+            headers=self.headers,
+            json={
+                "worker_id": worker_id,
+                "name": name,
+                "capabilities": capabilities,
+                "max_concurrency": max_concurrency,
+                "running_task_ids": running_task_ids,
+                "metadata": metadata or {},
+            },
+        )
+        resp.raise_for_status()
+        return list(resp.json().get("abort_task_ids", []))
+
+    async def claim(
+        self, worker_id: str, capabilities: list[str]
+    ) -> dict[str, Any] | None:
+        resp = await self._client.post(
+            "/api/workers/claim",
+            headers=self.headers,
+            json={"worker_id": worker_id, "capabilities": capabilities},
+        )
+        resp.raise_for_status()
+        return resp.json().get("task")
+
+    async def finalize(
+        self,
+        task_id: str,
+        *,
+        worker_id: str,
+        exit_code: int,
+        stage: str | None = None,
+        session_ref: dict[str, Any] | None = None,
+        artifacts: dict[str, Any] | None = None,
+        summary: str | None = None,
+    ) -> dict[str, Any]:
+        resp = await self._client.post(
+            f"/api/workers/tasks/{task_id}/finalize",
+            headers=self.headers,
+            json={
+                "worker_id": worker_id,
+                "exit_code": exit_code,
+                "stage": stage,
+                "session_ref": session_ref,
+                "artifacts": artifacts,
+                "summary": summary,
+            },
+        )
+        resp.raise_for_status()
+        return resp.json().get("task", {})

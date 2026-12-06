@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentTodo</title>
+<script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-50 text-slate-800">
+<div id="app" class="max-w-6xl mx-auto p-4"></div>
+
+<script>
+const $ = (s, r = document) => r.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const root = $("#app");
+let state = { workers: [], tasks: [], view: "board", detail: null, outbox: [] };
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    method: opts.method || "GET",
+    headers: { "Content-Type": "application/json" },
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+    credentials: "same-origin",
+  });
+  if (res.status === 401) { renderLogin(); throw new Error("unauthorized"); }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { alert(data.detail || res.statusText); throw new Error(data.detail); }
+  return data;
+}
+
+function renderLogin(msg = "") {
+  root.innerHTML = `
+  <div class="max-w-sm mx-auto mt-24 bg-white rounded-xl shadow p-6">
+    <h1 class="text-xl font-semibold mb-4">AgentTodo</h1>
+    <input id="tok" type="password" placeholder="Admin token" class="w-full border rounded px-3 py-2 mb-3">
+    <button id="go" class="w-full bg-slate-900 text-white rounded py-2">Sign in</button>
+    <p class="text-red-600 text-sm mt-2">${esc(msg)}</p>
+  </div>`;
+  const submit = async () => {
+    const r = await fetch("/api/auth/login", { method: "POST", headers: {"Content-Type":"application/json"},
+      body: JSON.stringify({ token: $("#tok").value }), credentials: "same-origin" });
+    if (r.ok) load(); else renderLogin("Invalid token");
+  };
+  $("#go").onclick = submit;
+  $("#tok").onkeydown = e => { if (e.key === "Enter") submit(); };
+}
+
+const BUCKETS = [
+  ["Proposals (draft)", ["draft"], "bg-violet-100 text-violet-800"],
+  ["Blocked", ["blocked"], "bg-amber-100 text-amber-800"],
+  ["In review", ["in_review"], "bg-emerald-100 text-emerald-800"],
+  ["Queued / running", ["queued", "running"], "bg-sky-100 text-sky-800"],
+  ["Finished", ["done", "failed", "cancelled"], "bg-slate-200 text-slate-700"],
+];
+
+function workerBar() {
+  if (!state.workers.length) return `<span class="text-slate-500 text-sm">no workers registered</span>`;
+  return state.workers.map(w => `
+    <span class="inline-flex items-center gap-2 bg-white border rounded-full px-3 py-1 text-sm mr-2 mb-2">
+      <span class="w-2 h-2 rounded-full ${w.online ? "bg-emerald-500" : "bg-slate-400"}"></span>
+      <b>${esc(w.id)}</b>
+      <span class="text-slate-500">${esc(w.capabilities.join(", "))}</span>
+      <span class="text-slate-500">${w.running_count}/${w.max_concurrency}</span>
+    </span>`).join("");
+}
+
+function card(t) {
+  return `<div data-id="${esc(t.id)}" class="card cursor-pointer bg-white border rounded-lg p-3 mb-2 hover:shadow">
+    <div class="flex justify-between text-xs text-slate-500"><b>${esc(t.id)}</b><span>${esc(t.priority)} · ${esc(t.workflow_type)}/${esc(t.stage)}</span></div>
+    <div class="font-medium mt-1">${esc(t.title)}</div>
+    ${t.needs_human ? '<div class="text-xs text-red-600 mt-1">needs human</div>' : ""}
+    ${t.result_summary ? `<div class="text-xs text-slate-600 mt-1">${esc(t.result_summary)}</div>` : ""}
+  </div>`;
+}
+
+function renderBoard() {
+  const cols = BUCKETS.map(([name, sts, cls]) => {
+    const items = state.tasks.filter(t => sts.includes(t.status));
+    return `<div class="min-w-0"><h2 class="text-sm font-semibold mb-2"><span class="px-2 py-0.5 rounded ${cls}">${name}</span> <span class="text-slate-500">${items.length}</span></h2>
+      ${items.map(card).join("") || '<div class="text-xs text-slate-400">empty</div>'}</div>`;
+  }).join("");
+  root.innerHTML = `
+    <div class="flex items-center justify-between mb-3">
+      <h1 class="text-xl font-semibold">AgentTodo</h1>
+      <div class="space-x-2">
+        <button id="new" class="bg-slate-900 text-white rounded px-3 py-1 text-sm">New task</button>
+        <button id="ob" class="border rounded px-3 py-1 text-sm">Outbox</button>
+        <button id="refresh" class="border rounded px-3 py-1 text-sm">Refresh</button>
+        <button id="out" class="border rounded px-3 py-1 text-sm">Sign out</button>
+      </div>
+    </div>
+    <div class="mb-4">${workerBar()}</div>
+    <div class="grid grid-cols-1 md:grid-cols-5 gap-3">${cols}</div>
+    <div id="modal"></div>`;
+  $("#new").onclick = showCreate;
+  $("#ob").onclick = showOutbox;
+  $("#refresh").onclick = load;
+  $("#out").onclick = async () => { await fetch("/api/auth/logout", { method: "POST" }); renderLogin(); };
+  document.querySelectorAll(".card").forEach(el => el.onclick = () => showDetail(el.dataset.id));
+}
+
+function modal(inner) {
+  $("#modal").innerHTML = `<div class="fixed inset-0 bg-black/40 flex justify-end z-10" id="ov">
+    <div class="bg-white w-full max-w-xl h-full overflow-y-auto p-5 shadow-xl">${inner}</div></div>`;
+  $("#ov").onclick = e => { if (e.target.id === "ov") $("#modal").innerHTML = ""; };
+}
+
+async function showDetail(id) {
+  const d = await api(`/api/ui/tasks/${id}`);
+  const t = d.task, a = t.artifacts || {};
+  const btn = (id2, label, cls = "border") => `<button id="${id2}" class="${cls} rounded px-3 py-1 text-sm mr-2 mb-2">${label}</button>`;
+  const acts = [];
+  if (t.status === "draft") acts.push(btn("a-approve", "Approve", "bg-violet-600 text-white"));
+  if (t.status === "blocked") acts.push(btn("a-clarify", "Answer question", "bg-amber-500 text-white"));
+  if (t.status === "in_review") acts.push(btn("a-done", "Mark done", "bg-emerald-600 text-white"), btn("a-rework", "Request rework"));
+  if (t.status === "failed") acts.push(btn("a-rework", "Retry with feedback"));
+  if (!["done", "failed", "cancelled"].includes(t.status)) acts.push(btn("a-cancel", "Cancel", "border text-red-600"));
+  modal(`
+    <div class="flex justify-between"><h2 class="text-lg font-semibold">${esc(t.id)} · ${esc(t.title)}</h2><button onclick="document.querySelector('#modal').innerHTML=''">✕</button></div>
+    <div class="text-sm text-slate-600 mb-3">${esc(t.status)} · ${esc(t.workflow_type)}/${esc(t.current_stage)} (${esc(t.stage_executor)}) · ${esc(t.priority)} · review round ${t.review_round}/${t.max_review_rounds}</div>
+    <div class="mb-3">${acts.join("")}</div>
+    ${t.blocking_question ? `<div class="bg-amber-50 border border-amber-200 rounded p-3 text-sm mb-3"><b>Question:</b> ${esc(t.blocking_question)}</div>` : ""}
+    <h3 class="font-semibold text-sm">Description</h3><p class="text-sm whitespace-pre-wrap mb-3">${esc(t.description) || "—"}</p>
+    <h3 class="font-semibold text-sm">Acceptance criteria</h3><p class="text-sm whitespace-pre-wrap mb-3">${esc(t.acceptance_criteria) || "—"}</p>
+    <h3 class="font-semibold text-sm">Result</h3><p class="text-sm whitespace-pre-wrap mb-2">${esc(t.result_summary) || "—"}</p>
+    <div class="text-sm mb-3">${t.repo ? `repo <code>${esc(t.repo)}</code> ` : ""}${a.branch_name ? `branch <code>${esc(a.branch_name)}</code> ` : ""}${a.pr_url ? `<a class="text-sky-700 underline" target="_blank" rel="noopener" href="${esc(a.pr_url)}">PR</a>` : ""}</div>
+    ${d.proposals.length ? `<h3 class="font-semibold text-sm">Follow-up proposals</h3>${d.proposals.map(p => `<div class="text-sm"><a href="#" class="text-sky-700 underline" data-open="${esc(p.id)}">${esc(p.id)}</a> ${esc(p.title)}</div>`).join("")}` : ""}
+    ${d.children.length ? `<h3 class="font-semibold text-sm mt-2">Subtasks</h3>${d.children.map(p => `<div class="text-sm"><a href="#" class="text-sky-700 underline" data-open="${esc(p.id)}">${esc(p.id)}</a> [${esc(p.status)}] ${esc(p.title)}</div>`).join("")}` : ""}
+    <h3 class="font-semibold text-sm mt-3 mb-1">Timeline</h3>
+    <div class="text-xs space-y-1">${d.events.map(e => `<div><span class="text-slate-400">${esc(e.created_at.slice(5, 19))}</span> <b>${esc(e.actor)}</b> · ${esc(e.event_type)} ${esc(e.content)}</div>`).join("")}</div>
+  `);
+  document.querySelectorAll("[data-open]").forEach(el => el.onclick = ev => { ev.preventDefault(); showDetail(el.dataset.open); });
+  const act = async (path, body) => { await api(`/api/ui/tasks/${id}/${path}`, { method: "POST", body }); await load(); showDetail(id); };
+  const on = (bid, fn) => { const el = $("#" + bid); if (el) el.onclick = fn; };
+  on("a-approve", () => act("approve", {}));
+  on("a-clarify", () => { const v = prompt("Your answer"); if (v) act("clarify", { answer: v }); });
+  on("a-done", () => act("complete", { note: "" }));
+  on("a-rework", () => { const v = prompt("Feedback for the agent"); if (v) act("rework", { feedback: v }); });
+  on("a-cancel", () => { if (confirm("Cancel this task?")) act("cancel", { reason: "cancelled from dashboard" }); });
+}
+
+function showCreate() {
+  modal(`
+    <h2 class="text-lg font-semibold mb-3">New task</h2>
+    <label class="text-sm">Title<input id="c-title" class="w-full border rounded px-2 py-1 mb-2"></label>
+    <label class="text-sm">Description<textarea id="c-desc" rows="4" class="w-full border rounded px-2 py-1 mb-2"></textarea></label>
+    <label class="text-sm">Acceptance criteria<textarea id="c-ac" rows="3" class="w-full border rounded px-2 py-1 mb-2"></textarea></label>
+    <div class="grid grid-cols-2 gap-2">
+      <label class="text-sm">Workflow<select id="c-wf" class="w-full border rounded px-2 py-1 mb-2"><option>simple</option><option>research</option><option>dev_review</option></select></label>
+      <label class="text-sm">Priority<select id="c-pr" class="w-full border rounded px-2 py-1 mb-2"><option>P1</option><option>P0</option><option>P2</option></select></label>
+      <label class="text-sm">Repo<input id="c-repo" class="w-full border rounded px-2 py-1 mb-2"></label>
+      <label class="text-sm">Capabilities (comma)<input id="c-caps" class="w-full border rounded px-2 py-1 mb-2"></label>
+    </div>
+    <button id="c-go" class="bg-slate-900 text-white rounded px-4 py-2 text-sm">Create</button>`);
+  $("#c-go").onclick = async () => {
+    const caps = $("#c-caps").value.split(",").map(s => s.trim()).filter(Boolean);
+    await api("/api/ui/tasks", { method: "POST", body: {
+      title: $("#c-title").value, description: $("#c-desc").value, acceptance_criteria: $("#c-ac").value,
+      workflow_type: $("#c-wf").value, priority: $("#c-pr").value, repo: $("#c-repo").value || null, required_capabilities: caps } });
+    $("#modal").innerHTML = ""; load();
+  };
+}
+
+async function showOutbox() {
+  const d = await api("/api/ui/outbox");
+  modal(`<h2 class="text-lg font-semibold mb-3">Outbox</h2>` + (d.outbox.map(o => `
+    <div class="border rounded p-2 mb-2 text-sm"><div class="flex justify-between"><b>${esc(o.subject)}</b><span class="text-xs">${esc(o.status)}</span></div>
+    <div class="text-xs text-slate-500">${esc(o.created_at)} → ${esc(o.recipient)} ${o.error ? "· " + esc(o.error) : ""}</div></div>`).join("") || "empty"));
+}
+
+async function load() {
+  try {
+    const d = await api("/api/ui/overview");
+    state.workers = d.workers; state.tasks = d.tasks; renderBoard();
+  } catch (e) { /* login screen shown by api() */ }
+}
+
+load();
+setInterval(() => { if (!$("#modal")?.innerHTML && !$("#tok")) load(); }, 15000);
+</script>
+</body>
+</html>

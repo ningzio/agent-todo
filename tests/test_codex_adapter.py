@@ -1,0 +1,140 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+from worker.adapters.codex import CodexAdapter
+from worker.worktree import WorktreeHandle
+
+
+def _write_stub(tmp_path: Path, body: str) -> Path:
+    stub = tmp_path / "fake_codex.py"
+    stub.write_text(f"#!{sys.executable}\n{body}\n", encoding="utf-8")
+    stub.chmod(0o755)
+    return stub
+
+
+async def test_codex_initial_exec_flags_env_and_output(tmp_path):
+    record_file = tmp_path / "call.json"
+    stub = _write_stub(
+        tmp_path,
+        f"""
+import json, os, sys
+argv = sys.argv[1:]
+out_path = argv[argv.index("-o") + 1]
+with open(out_path, "w") as f:
+    f.write("implemented login and ran pytest")
+with open({str(record_file)!r}, "w") as f:
+    json.dump({{"argv": argv, "cwd": os.getcwd(), "token": os.environ.get("AGENT_TODO_MCP_TOKEN")}}, f)
+print(json.dumps({{"type": "thread.started", "thread_id": "th_abc123"}}))
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "done"}}}}))
+""",
+    )
+    workdir = tmp_path / "wt"
+    workdir.mkdir()
+    handle = WorktreeHandle(workdir=workdir, repo_path=None, branch_name="agent/T-1", is_git=True)
+    adapter = CodexAdapter(
+        codex_bin=str(stub),
+        hub_url="https://todo.ningzio.com/",
+        agent_mcp_token="secret-agent-tok",
+    )
+    res = await adapter.run(
+        {"id": "T-1", "permission_mode": "workspace-write", "model": "o3"},
+        handle,
+        "do work",
+        is_resume=False,
+        session_ref={},
+    )
+    assert res.exit_code == 0
+    assert res.summary == "implemented login and ran pytest"
+    assert res.session_ref == {"executor": "codex", "thread_id": "th_abc123"}
+
+    rec = json.loads(record_file.read_text())
+    argv = rec["argv"]
+    assert argv[0] == "exec"
+    assert "-C" in argv and argv[argv.index("-C") + 1] == str(workdir)
+    assert "-s" in argv and argv[argv.index("-s") + 1] == "workspace-write"
+    assert "-m" in argv and argv[argv.index("-m") + 1] == "o3"
+    assert "--json" in argv
+    assert 'mcp_servers.agent_todo.url="https://todo.ningzio.com/mcp/agent"' in argv
+    assert 'mcp_servers.agent_todo.bearer_token_env_var="AGENT_TODO_MCP_TOKEN"' in argv
+    assert "secret-agent-tok" not in " ".join(argv)
+    assert rec["token"] == "secret-agent-tok"
+    assert rec["cwd"] == str(workdir.resolve())
+
+
+async def test_codex_resume_omits_cwd_and_sandbox_flags(tmp_path):
+    record_file = tmp_path / "resume_call.json"
+    stub = _write_stub(
+        tmp_path,
+        f"""
+import json, os, sys
+argv = sys.argv[1:]
+with open({str(record_file)!r}, "w") as f:
+    json.dump({{"argv": argv, "cwd": os.getcwd()}}, f)
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "fixed review notes"}}}}))
+""",
+    )
+    workdir = tmp_path / "wt2"
+    workdir.mkdir()
+    handle = WorktreeHandle(workdir=workdir, repo_path=None, branch_name="agent/T-2", is_git=True)
+    adapter = CodexAdapter(codex_bin=str(stub), hub_url="http://127.0.0.1:8080", agent_mcp_token="tok")
+
+    res = await adapter.run(
+        {"id": "T-2", "permission_mode": "workspace-write"},
+        handle,
+        "fix review",
+        is_resume=True,
+        session_ref={"thread_id": "th_prev"},
+    )
+    assert res.exit_code == 0
+    assert res.summary == "fixed review notes"
+    assert res.session_ref["thread_id"] == "th_prev"
+
+    rec = json.loads(record_file.read_text())
+    argv = rec["argv"]
+    assert argv[:2] == ["exec", "resume"]
+    assert "-C" not in argv and "-s" not in argv
+    assert argv[-2:] == ["th_prev", "fix review"]
+    assert rec["cwd"] == str(workdir.resolve())
+
+
+async def test_codex_cancellation_terminates_subprocess(tmp_path):
+    pid_file = tmp_path / "child.pid"
+    stub = _write_stub(
+        tmp_path,
+        f"""
+import os, time
+open({str(pid_file)!r}, "w").write(str(os.getpid()))
+time.sleep(30)
+""",
+    )
+    workdir = tmp_path / "wt3"
+    workdir.mkdir()
+    handle = WorktreeHandle(workdir=workdir, repo_path=None, branch_name=None, is_git=False)
+    adapter = CodexAdapter(codex_bin=str(stub), hub_url="http://127.0.0.1:8080", agent_mcp_token="tok")
+
+    t = asyncio.create_task(
+        adapter.run(
+            {"id": "T-3", "permission_mode": "readonly"},
+            handle,
+            "hang",
+            is_resume=False,
+            session_ref={},
+        )
+    )
+    while not pid_file.exists():
+        await asyncio.sleep(0.02)
+    pid = int(pid_file.read_text())
+    t.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t
+
+    # Process should no longer be alive
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)

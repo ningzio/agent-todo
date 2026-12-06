@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.ningzio.agent-todo-worker</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/ningzi/workspace/agent-todo/.venv/bin/agent-todo-worker</string>
+    <string>--config</string>
+    <string>/Users/ningzi/.config/agent-todo/worker.toml</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>WORKER_TOKEN</key>
+    <string>REPLACE_WITH_WORKER_TOKEN</string>
+    <key>AGENT_MCP_TOKEN</key>
+    <string>REPLACE_WITH_AGENT_MCP_TOKEN</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/ningzi/.agent-todo/worker.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/ningzi/.agent-todo/worker.stderr.log</string>
+</dict>
+</plist>

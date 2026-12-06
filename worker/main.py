@@ -1,0 +1,272 @@
+"""AgentTodo worker daemon: heartbeats, claims tasks, runs adapters, finalizes."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import platform
+import signal
+from typing import Any
+
+from .adapters.antigravity import AntigravityAdapter
+from .adapters.base import ExecutorAdapter
+from .adapters.codex import CodexAdapter
+from .config import WorkerConfig, load_worker_config
+from .hub_client import HubClient
+from .prompt import build_prompt
+from .worktree import WorktreeHandle, WorktreeManager
+
+log = logging.getLogger("agent_todo.worker")
+
+
+def build_adapters(config: WorkerConfig) -> dict[str, ExecutorAdapter]:
+    adapters: dict[str, ExecutorAdapter] = {}
+    caps = set(config.capabilities)
+    if "codex" in caps:
+        adapters["codex"] = CodexAdapter(
+            codex_bin=config.codex_bin,
+            hub_url=config.hub_url,
+            agent_mcp_token=config.agent_mcp_token,
+        )
+    if "antigravity" in caps:
+        adapters["antigravity"] = AntigravityAdapter(
+            hub_url=config.hub_url,
+            agent_mcp_token=config.agent_mcp_token,
+            default_model=config.antigravity_default_model,
+            max_sessions=config.antigravity_max_sessions,
+            idle_ttl_sec=float(config.antigravity_session_ttl_sec),
+        )
+    return adapters
+
+
+class WorkerDaemon:
+    def __init__(
+        self,
+        config: WorkerConfig,
+        hub: HubClient,
+        worktrees: WorktreeManager,
+        adapters: dict[str, ExecutorAdapter],
+    ) -> None:
+        self.config = config
+        self.hub = hub
+        self.worktrees = worktrees
+        self.adapters = adapters
+        self._running: dict[str, asyncio.Task[None]] = {}
+        self._remotely_aborted: set[str] = set()
+
+    def _pick_adapter(self, executor_name: str) -> ExecutorAdapter:
+        if executor_name == "auto" or not executor_name:
+            for candidate in ("codex", "antigravity"):
+                if candidate in self.adapters:
+                    return self.adapters[candidate]
+        if executor_name in self.adapters:
+            return self.adapters[executor_name]
+        raise RuntimeError(
+            f"no adapter configured for executor {executor_name!r} "
+            f"(available: {sorted(self.adapters)})"
+        )
+
+    async def heartbeat_once(self) -> None:
+        abort_ids = await self.hub.heartbeat(
+            worker_id=self.config.worker_id,
+            name=self.config.name,
+            capabilities=self.config.capabilities,
+            max_concurrency=self.config.max_concurrency,
+            running_task_ids=list(self._running),
+            metadata={"platform": platform.system().lower()},
+        )
+        for tid in abort_ids:
+            t = self._running.get(tid)
+            if t is not None and not t.done():
+                log.warning("aborting task %s per hub instruction", tid)
+                self._remotely_aborted.add(tid)
+                t.cancel()
+
+    async def poll_once(self) -> bool:
+        if len(self._running) >= self.config.max_concurrency:
+            return False
+        task = await self.hub.claim(
+            self.config.worker_id, self.config.capabilities
+        )
+        if task is None:
+            return False
+        tid = task["id"]
+        log.info(
+            "claimed %s (stage=%s, executor=%s)",
+            tid,
+            task.get("current_stage"),
+            task.get("stage_executor"),
+        )
+        self._running[tid] = asyncio.create_task(
+            self._execute_task(task), name=f"task-{tid}"
+        )
+        return True
+
+    async def _execute_task(self, task: dict[str, Any]) -> None:
+        tid = task["id"]
+        stage = task.get("current_stage") or "execute"
+        exit_code = 1
+        summary = ""
+        session_ref: dict[str, Any] = {}
+        artifacts: dict[str, Any] = {}
+        handle: WorktreeHandle | None = None
+
+        try:
+            adapter = self._pick_adapter(task.get("stage_executor") or "auto")
+            handle = await self.worktrees.prepare(task)
+            existing_ref = (task.get("session_refs") or {}).get(stage, {})
+            is_resume = bool(
+                existing_ref.get("thread_id") or existing_ref.get("session_id")
+            )
+            prompt = build_prompt(task, handle, is_resume=is_resume)
+            timeout = float(task.get("timeout_sec") or 3600)
+
+            res = await asyncio.wait_for(
+                adapter.run(
+                    task,
+                    handle,
+                    prompt,
+                    is_resume=is_resume,
+                    session_ref=existing_ref,
+                ),
+                timeout=timeout,
+            )
+            exit_code = res.exit_code
+            summary = res.summary
+            session_ref = dict(res.session_ref)
+            artifacts = dict(res.artifacts)
+
+            if exit_code == 0:
+                pub = await self.worktrees.publish(handle, task)
+                artifacts = {**pub, **artifacts}
+        except asyncio.TimeoutError:
+            exit_code = 124
+            summary = f"timed out after {task.get('timeout_sec')}s"
+            log.warning("task %s timed out", tid)
+        except asyncio.CancelledError:
+            if tid not in self._remotely_aborted:
+                summary = "worker shutting down"
+            raise
+        except Exception as exc:  # noqa: BLE001
+            exit_code = 1
+            summary = f"worker execution error: {exc}"
+            log.exception("task %s failed", tid)
+        finally:
+            self._running.pop(tid, None)
+            aborted = tid in self._remotely_aborted
+            self._remotely_aborted.discard(tid)
+            if not aborted:
+                try:
+                    await self.hub.finalize(
+                        tid,
+                        worker_id=self.config.worker_id,
+                        exit_code=exit_code,
+                        stage=stage,
+                        session_ref=session_ref or None,
+                        artifacts=artifacts or None,
+                        summary=summary or None,
+                    )
+                except Exception:  # noqa: BLE001
+                    log.exception("finalize failed for %s", tid)
+
+    async def _heartbeat_loop(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            try:
+                await self.heartbeat_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                log.exception("heartbeat error")
+            try:
+                await asyncio.wait_for(
+                    stop_event.wait(), timeout=self.config.heartbeat_interval_sec
+                )
+            except asyncio.TimeoutError:
+                pass
+
+    async def _poll_loop(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            claimed = False
+            try:
+                claimed = await self.poll_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                log.exception("poll error")
+            if claimed and len(self._running) < self.config.max_concurrency:
+                continue
+            try:
+                await asyncio.wait_for(
+                    stop_event.wait(), timeout=self.config.poll_interval_sec
+                )
+            except asyncio.TimeoutError:
+                pass
+
+    async def run_forever(self, stop_event: asyncio.Event) -> None:
+        hb = asyncio.create_task(self._heartbeat_loop(stop_event))
+        pl = asyncio.create_task(self._poll_loop(stop_event))
+        try:
+            await stop_event.wait()
+        finally:
+            hb.cancel()
+            pl.cancel()
+            for t in list(self._running.values()):
+                t.cancel()
+            await asyncio.gather(hb, pl, *self._running.values(), return_exceptions=True)
+            for adapter in self.adapters.values():
+                await adapter.close()
+            await self.hub.close()
+
+
+async def _amain(config_path: str) -> None:
+    config = load_worker_config(config_path)
+    hub = HubClient(config.hub_url, config.worker_token)
+    worktrees = WorktreeManager(
+        repos=config.repos,
+        worktree_root=config.worktree_root,
+        scratch_root=config.scratch_root,
+        auto_push=config.auto_push_branch,
+    )
+    adapters = build_adapters(config)
+    daemon = WorkerDaemon(config, hub, worktrees, adapters)
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:  # pragma: no cover
+            pass
+
+    log.info(
+        "starting worker %s (%s) -> %s",
+        config.worker_id,
+        ",".join(config.capabilities),
+        config.hub_url,
+    )
+    await daemon.run_forever(stop_event)
+
+
+def cli() -> None:
+    parser = argparse.ArgumentParser(description="AgentTodo Worker Daemon")
+    parser.add_argument(
+        "--config",
+        required=True,
+        help="Path to worker TOML configuration file",
+    )
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+    )
+    args = parser.parse_args()
+    logging.basicConfig(
+        level=getattr(logging, args.log_level),
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+    asyncio.run(_amain(args.config))
+
+
+if __name__ == "__main__":
+    cli()

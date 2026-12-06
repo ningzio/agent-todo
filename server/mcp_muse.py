@@ -1,0 +1,150 @@
+"""Orchestrator MCP (for Muse): create / inspect / accept / rework tasks."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+
+from shared.models import NotifyPolicy, Priority, TaskCreate, WorkflowType
+
+from .db import Database
+from .engine import TaskEngine, summarize
+
+INSTRUCTIONS = (
+    "AgentTodo orchestrator. Register tasks for local agents (Codex / Antigravity), "
+    "answer their clarification questions, and accept or rework finished tasks. "
+    "You are woken by email when a task is blocked, failed or ready for review. "
+    "Write clear acceptance_criteria: executors use it to know when they are done."
+)
+
+
+def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
+    mcp = FastMCP(
+        "AgentTodo-Muse",
+        instructions=INSTRUCTIONS,
+        stateless_http=True,
+        json_response=True,
+        streamable_http_path="/",
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=False
+        ),
+    )
+
+    @mcp.tool()
+    def create_task(
+        title: str,
+        description: str = "",
+        acceptance_criteria: str = "",
+        repo: str | None = None,
+        base_branch: str | None = None,
+        workflow_type: str = "simple",
+        required_capabilities: list[str] | None = None,
+        priority: str = "P1",
+        parent_id: str | None = None,
+        depends_on: list[str] | None = None,
+        notify_policy: str = "immediate",
+        model: str | None = None,
+        executor: str | None = None,
+        allow_subtasks: bool = False,
+        draft: bool = False,
+    ) -> dict[str, Any]:
+        """Register a task. workflow_type: simple | research | dev_review
+        (dev_review = Codex develops on branch agent/<id>, Antigravity reviews,
+        auto-rework up to 2 rounds). repo is a repo name known to the workers.
+        required_capabilities e.g. ["macos"] or ["server-ops"] to pick a machine.
+        executor optionally overrides the first stage's agent (codex|antigravity).
+        draft=true parks it until approve_proposal."""
+        task = engine.create_task(
+            TaskCreate(
+                title=title,
+                description=description,
+                acceptance_criteria=acceptance_criteria,
+                repo=repo,
+                base_branch=base_branch,
+                workflow_type=WorkflowType(workflow_type),
+                required_capabilities=required_capabilities or [],
+                stage_executor=executor,
+                priority=Priority(priority),
+                parent_id=parent_id,
+                depends_on=depends_on or [],
+                notify_policy=NotifyPolicy(notify_policy),
+                model=model,
+                allow_subtasks=allow_subtasks,
+                draft=draft,
+            ),
+            actor="muse",
+        )
+        return summarize(task)
+
+    @mcp.tool()
+    def list_tasks(
+        status: str | None = None,
+        parent_id: str | None = None,
+        repo: str | None = None,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        """List tasks (compact). status: draft|queued|running|blocked|in_review|done|failed|cancelled."""
+        return [
+            summarize(t)
+            for t in db.list_tasks(status, parent_id, repo, min(limit, 100))
+        ]
+
+    @mcp.tool()
+    def get_task_detail(task_id: str, events_limit: int = 20) -> dict[str, Any]:
+        """Full task: spec, artifacts (branch/PR), blocking question, recent events,
+        subtasks and follow-up draft proposals."""
+        return engine.task_detail(task_id, events_limit)
+
+    @mcp.tool()
+    def answer_clarification(task_id: str, answer: str) -> dict[str, Any]:
+        """Answer a blocked task's question; it returns to the queue and resumes."""
+        return summarize(engine.answer_clarification(task_id, answer, actor="muse"))
+
+    @mcp.tool()
+    def approve_proposal(
+        task_id: str,
+        workflow_type: str | None = None,
+        required_capabilities: list[str] | None = None,
+        priority: str | None = None,
+    ) -> dict[str, Any]:
+        """Approve a draft (e.g. an executor's follow-up proposal) so it gets queued."""
+        overrides = {
+            "workflow_type": workflow_type,
+            "required_capabilities": required_capabilities,
+            "priority": priority,
+        }
+        return summarize(engine.approve_proposal(task_id, overrides, actor="muse"))
+
+    @mcp.tool()
+    def complete_task(task_id: str, note: str = "") -> dict[str, Any]:
+        """Accept an in_review task as done."""
+        return summarize(engine.complete_task(task_id, note, actor="muse"))
+
+    @mcp.tool()
+    def request_rework(task_id: str, feedback: str) -> dict[str, Any]:
+        """Send an in_review (or failed) task back for another round with feedback."""
+        return summarize(engine.request_rework(task_id, feedback, actor="muse"))
+
+    @mcp.tool()
+    def cancel_task(task_id: str, reason: str = "") -> dict[str, Any]:
+        """Cancel a task (running work is told to abort on the next heartbeat)."""
+        return summarize(engine.cancel_task(task_id, reason, actor="muse"))
+
+    @mcp.tool()
+    def list_workers() -> list[dict[str, Any]]:
+        """Workers (machines) with capabilities, load and whether they are online."""
+        return [
+            {
+                "id": w["id"],
+                "capabilities": w["capabilities"],
+                "running": w["running_count"],
+                "max_concurrency": w["max_concurrency"],
+                "online": w["online"],
+                "last_heartbeat_at": w["last_heartbeat_at"],
+            }
+            for w in db.list_workers()
+        ]
+
+    return mcp

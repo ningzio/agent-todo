@@ -1,0 +1,239 @@
+"""Decides *when* to wake Muse by email and drains the outbox."""
+
+from __future__ import annotations
+
+import logging
+from datetime import timedelta
+from typing import Any
+
+from shared.models import SETTLED_STATUSES, EventType, NotifyPolicy, TaskStatus
+
+from ..config import Settings
+from ..db import Database, iso, now_dt, now_iso
+from .base import EmailMessage, EmailProvider
+
+log = logging.getLogger("agent_todo.notifier")
+
+ATTENTION = {TaskStatus.BLOCKED.value, TaskStatus.FAILED.value}
+
+
+class NotificationDispatcher:
+    def __init__(self, db: Database, settings: Settings, provider: EmailProvider):
+        self.db = db
+        self.settings = settings
+        self.provider = provider
+
+    # ------------------------------------------------------------ enqueue
+
+    def maybe_enqueue_for_task(
+        self, task: dict[str, Any], trigger_event: str = ""
+    ) -> int | None:
+        """Called by the engine after a status transition. Returns outbox id or None."""
+        policy = task["notify_policy"]
+        status = task["status"]
+        if policy == NotifyPolicy.NEVER.value:
+            return None
+
+        if status in ATTENTION:
+            return self._enqueue(task, trigger_event or status, delay_minutes=0)
+
+        if status != TaskStatus.IN_REVIEW.value:
+            return None  # draft/queued/running/done/cancelled stay silent
+
+        if policy == NotifyPolicy.ON_ATTENTION.value:
+            return None
+        if policy == NotifyPolicy.DIGEST.value:
+            return self._enqueue(
+                task, trigger_event or status, self.settings.digest_interval_minutes
+            )
+        if policy == NotifyPolicy.PARENT_DONE.value and task.get("parent_id"):
+            return self._maybe_enqueue_parent_rollup(task)
+        return self._enqueue(task, trigger_event or status, delay_minutes=0)
+
+    def _maybe_enqueue_parent_rollup(self, child: dict[str, Any]) -> int | None:
+        parent = self.db.get_task(child["parent_id"])
+        if parent is None:
+            return None
+        siblings = self.db.children_of(parent["id"])
+        if not all(TaskStatus(s["status"]) in SETTLED_STATUSES for s in siblings):
+            return None
+        latest = max(s["updated_at"] for s in siblings)
+        return self._enqueue(
+            parent,
+            "children_settled",
+            delay_minutes=0,
+            children=siblings,
+            dedup_suffix=latest,
+        )
+
+    def _enqueue(
+        self,
+        task: dict[str, Any],
+        trigger: str,
+        delay_minutes: int,
+        children: list[dict[str, Any]] | None = None,
+        dedup_suffix: str | None = None,
+    ) -> int | None:
+        tid = task["id"]
+        domain = self.settings.email_domain
+        root = task.get("email_thread_id") or f"<task-{tid}@{domain}>"
+        suffix = dedup_suffix or f"{task['updated_at']}:{self.db.last_event_id(tid)}"
+        dedup_key = f"{tid}:{trigger}:{task['status']}:{suffix}"
+        scheduled = iso(now_dt() + timedelta(minutes=delay_minutes))
+        subject, body = self._render(task, trigger, children)
+
+        # Cooldown guard (digest mails are exempt: they are already batched).
+        if delay_minutes == 0:
+            window_start = iso(
+                now_dt() - timedelta(seconds=self.settings.notify_cooldown_seconds)
+            )
+            recent = self.db.count_sent_since(tid, window_start)
+            if recent >= self.settings.notify_max_per_window:
+                oid = self.db.insert_outbox(
+                    {
+                        "task_id": tid,
+                        "trigger_event": trigger,
+                        "recipient": self.settings.muse_email,
+                        "subject": subject,
+                        "body": body,
+                        "status": "suppressed",
+                        "dedup_key": dedup_key,
+                        "scheduled_for": now_iso(),
+                    }
+                )
+                if oid is not None:
+                    self.db.update_task(tid, needs_human=True)
+                    self.db.add_event(
+                        tid,
+                        "system",
+                        EventType.NOTIFICATION_SUPPRESSED,
+                        "notification cooldown hit; flagged needs_human",
+                    )
+                return None
+
+        first = self.db.count_outbox_for_task(tid) == 0
+        seq = self.db.count_outbox_for_task(tid) + 1
+        message_id = root if first else f"<task-{tid}-{seq}@{domain}>"
+        oid = self.db.insert_outbox(
+            {
+                "task_id": tid,
+                "trigger_event": trigger,
+                "recipient": self.settings.muse_email,
+                "subject": subject,
+                "body": body,
+                "message_id": message_id,
+                "in_reply_to": None if first else root,
+                "status": "pending",
+                "dedup_key": dedup_key,
+                "scheduled_for": scheduled,
+            }
+        )
+        if oid is not None and not task.get("email_thread_id"):
+            self.db.update_task(tid, email_thread_id=root)
+        return oid
+
+    # ------------------------------------------------------------- render
+
+    def _render(
+        self,
+        task: dict[str, Any],
+        trigger: str,
+        children: list[dict[str, Any]] | None,
+    ) -> tuple[str, str]:
+        tid = task["id"]
+        status = task["status"].upper()
+        subject = f"[AgentTodo][{status}][{tid}] {task['title']}"
+        lines = [
+            f"Task: {tid}  |  {task['title']}",
+            f"Status: {task['status']}  (stage: {task['current_stage']}, "
+            f"workflow: {task['workflow_type']})",
+        ]
+        if task.get("repo"):
+            branch = (task["artifacts"] or {}).get("branch_name") or f"agent/{tid}"
+            lines.append(f"Repo: {task['repo']}  |  Branch: {branch}")
+        if task.get("result_summary"):
+            lines += ["", "Summary:", task["result_summary"][:1200]]
+        pr = (task["artifacts"] or {}).get("pr_url")
+        if pr:
+            lines.append(f"PR: {pr}")
+        if task["status"] == TaskStatus.BLOCKED.value and task.get("blocking_question"):
+            lines += ["", "Blocking question:", task["blocking_question"]]
+        if children:
+            lines += ["", "Subtasks:"]
+            for c in children:
+                lines.append(
+                    f"- {c['id']} [{c['status']}] {c['title']}: "
+                    f"{(c.get('result_summary') or '')[:200]}"
+                )
+        proposals = self.db.proposals_from(tid)
+        if proposals:
+            lines += ["", "Follow-up proposals (draft, awaiting approval):"]
+            for p in proposals:
+                lines.append(f"- {p['id']}: {p['title']}")
+        if task.get("needs_human"):
+            lines += ["", "NOTE: auto-retry limit reached; escalate to the user instead of retrying."]
+        lines += ["", "Suggested next step:", self._next_step(task)]
+        return subject, "\n".join(lines)
+
+    @staticmethod
+    def _next_step(task: dict[str, Any]) -> str:
+        tid, status = task["id"], task["status"]
+        if status == TaskStatus.BLOCKED.value:
+            return (
+                f"Answer via answer_clarification('{tid}', answer=...) if you can; "
+                "otherwise ask the user and then call it."
+            )
+        if status == TaskStatus.FAILED.value:
+            return (
+                f"Decide: request_rework('{tid}', feedback=...) to retry with a new "
+                "approach, cancel_task, or report the failure to the user."
+            )
+        if status == TaskStatus.IN_REVIEW.value:
+            return (
+                f"If acceptance criteria are met call complete_task('{tid}') and report "
+                f"to the user; else request_rework('{tid}', feedback=...)."
+            )
+        return f"Inspect with get_task_detail('{tid}')."
+
+    # -------------------------------------------------------------- drain
+
+    async def process_outbox_once(self) -> int:
+        sent = 0
+        for row in self.db.due_outbox():
+            msg = EmailMessage(
+                to=row["recipient"],
+                subject=row["subject"],
+                text_body=row["body"],
+                message_id=row["message_id"],
+                in_reply_to=row["in_reply_to"],
+                references=[row["in_reply_to"]] if row["in_reply_to"] else [],
+            )
+            try:
+                result = await self.provider.send(msg)
+            except Exception as e:  # noqa: BLE001
+                self.db.update_outbox(row["id"], status="failed", error=str(e))
+                log.exception("email send crashed")
+                continue
+            if result.ok:
+                self.db.update_outbox(
+                    row["id"],
+                    status="sent",
+                    provider=result.provider,
+                    provider_msg_id=result.provider_msg_id,
+                    sent_at=now_iso(),
+                )
+                self.db.add_event(
+                    row["task_id"],
+                    "system",
+                    EventType.NOTIFIED,
+                    f"emailed {row['recipient']}: {row['subject']}",
+                )
+                sent += 1
+            else:
+                self.db.update_outbox(
+                    row["id"],
+                    status="failed",
+                    provider=result.provider,
+                    error=result.error,
+                )
+        return sent

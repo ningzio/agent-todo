@@ -1,0 +1,136 @@
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from worker.worktree import WorktreeError, WorktreeManager
+
+
+def _git(cwd: Path, *args: str) -> str:
+    res = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return res.stdout.strip()
+
+
+@pytest.fixture
+def git_env(tmp_path):
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+
+    repo = tmp_path / "app"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "README.md").write_text("hello\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "init")
+    _git(repo, "remote", "add", "origin", str(origin))
+    _git(repo, "push", "-u", "origin", "main")
+
+    mgr = WorktreeManager(
+        repos={"app": str(repo)},
+        worktree_root=tmp_path / "worktrees",
+        scratch_root=tmp_path / "scratch",
+        auto_push=True,
+    )
+    return type("GitEnv", (), {"origin": origin, "repo": repo, "mgr": mgr, "tmp": tmp_path})
+
+
+async def test_dev_worktree_creates_branch_publishes_and_reuses_on_resume(git_env):
+    task = {
+        "id": "T-1",
+        "repo": "app",
+        "base_branch": "main",
+        "current_stage": "dev",
+        "permission_mode": "workspace-write",
+    }
+    h1 = await git_env.mgr.prepare(task)
+    assert h1.is_git and h1.branch_name == "agent/T-1"
+    assert _git(h1.workdir, "rev-parse", "--abbrev-ref", "HEAD") == "agent/T-1"
+    assert _git(git_env.repo, "rev-parse", "--abbrev-ref", "HEAD") == "main"
+
+    (h1.workdir / "feature.py").write_text("print('hi')\n", encoding="utf-8")
+    _git(h1.workdir, "add", "feature.py")
+    _git(h1.workdir, "commit", "-m", "add feature")
+
+    artifacts = await git_env.mgr.publish(h1, task)
+    assert artifacts["branch_name"] == "agent/T-1"
+    assert artifacts["pushed"] is True
+    assert artifacts["changed_files"] == ["feature.py"]
+    assert artifacts["commit_sha"]
+
+    # Remote origin now has agent/T-1
+    remote_refs = _git(git_env.origin, "branch")
+    assert "agent/T-1" in remote_refs
+
+    # Re-preparing for resume/rework reuses the existing worktree in place
+    (h1.workdir / "wip.txt").write_text("wip\n", encoding="utf-8")
+    h2 = await git_env.mgr.prepare(task)
+    assert h2.workdir == h1.workdir
+    assert (h2.workdir / "wip.txt").exists()
+
+
+async def test_review_worktree_is_detached_and_does_not_collide_with_dev(git_env):
+    dev_task = {
+        "id": "T-2",
+        "repo": "app",
+        "base_branch": "main",
+        "current_stage": "dev",
+        "permission_mode": "workspace-write",
+    }
+    h_dev = await git_env.mgr.prepare(dev_task)
+    (h_dev.workdir / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    _git(h_dev.workdir, "add", "mod.py")
+    _git(h_dev.workdir, "commit", "-m", "feat")
+    await git_env.mgr.publish(h_dev, dev_task)
+
+    # Review runs on the SAME machine while dev worktree still holds agent/T-2!
+    rev_task = {
+        "id": "T-2",
+        "repo": "app",
+        "base_branch": "main",
+        "current_stage": "review",
+        "permission_mode": "readonly",
+    }
+    h_rev = await git_env.mgr.prepare(rev_task)
+    assert h_rev.workdir != h_dev.workdir
+    assert h_rev.workdir.name == "T-2-review"
+    assert (h_rev.workdir / "mod.py").read_text() == "x = 1\n"
+    assert _git(h_rev.workdir, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"  # detached
+
+    rev_artifacts = await git_env.mgr.publish(h_rev, rev_task)
+    assert rev_artifacts == {"branch_name": "agent/T-2"}
+
+
+async def test_research_worktree_readonly_never_pushes(git_env):
+    task = {
+        "id": "T-3",
+        "repo": "app",
+        "base_branch": "main",
+        "current_stage": "research",
+        "permission_mode": "readonly",
+    }
+    h = await git_env.mgr.prepare(task)
+    assert h.workdir.name == "T-3-research"
+    assert (h.workdir / "README.md").exists()
+    assert await git_env.mgr.publish(h, task) == {}
+
+
+async def test_non_git_task_uses_scratch_dir(git_env):
+    task = {"id": "T-4", "repo": None, "current_stage": "execute", "permission_mode": "workspace-write"}
+    h = await git_env.mgr.prepare(task)
+    assert not h.is_git and h.workdir.exists() and h.workdir.name == "T-4"
+    assert await git_env.mgr.publish(h, task) == {}
+
+
+async def test_unlisted_repo_raises(git_env):
+    with pytest.raises(WorktreeError, match="allowlist"):
+        await git_env.mgr.prepare({"id": "T-5", "repo": "secret", "permission_mode": "workspace-write"})

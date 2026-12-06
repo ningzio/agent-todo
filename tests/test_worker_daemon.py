@@ -1,0 +1,266 @@
+from __future__ import annotations
+
+import asyncio
+import subprocess
+from pathlib import Path
+
+import httpx
+import pytest
+
+from server.main import create_app
+from shared.models import TaskCreate, WorkflowType
+from worker.adapters.base import ExecutionResult
+from worker.config import WorkerConfig
+from worker.hub_client import HubClient
+from worker.main import WorkerDaemon
+from worker.worktree import WorktreeManager
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True)
+
+
+from contextlib import asynccontextmanager
+
+
+@asynccontextmanager
+async def open_hub(settings):
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://hub.test"
+        ) as async_client:
+            hub = HubClient(
+                "http://hub.test", settings.worker_token, client=async_client
+            )
+            yield app, hub, async_client
+
+
+async def _mcp_call(client: httpx.AsyncClient, token: str, tool: str, args: dict):
+    r = await client.post(
+        "/mcp/agent",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        },
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": args},
+        },
+    )
+    assert r.status_code == 200, r.text
+    return r.json()["result"]
+
+
+def _make_repo(tmp_path: Path) -> Path:
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+    repo = tmp_path / "app"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "t@e.com")
+    _git(repo, "config", "user.name", "T")
+    (repo / "a.txt").write_text("base\n")
+    _git(repo, "add", "a.txt")
+    _git(repo, "commit", "-m", "init")
+    _git(repo, "remote", "add", "origin", str(origin))
+    _git(repo, "push", "-u", "origin", "main")
+    return repo
+
+
+async def test_daemon_end_to_end_dev_review_with_real_git_and_mcp(
+    tmp_path, settings
+):
+    async with open_hub(settings) as (app, hub, async_client):
+        await _run_e2e(tmp_path, settings, app, hub, async_client)
+
+
+async def _run_e2e(tmp_path, settings, app, hub, async_client):
+    repo = _make_repo(tmp_path)
+
+    class FakeCodex:
+        name = "codex"
+
+        async def run(self, task, handle, prompt, *, is_resume, session_ref):
+            (handle.workdir / "feat.txt").write_text("v1\n")
+            _git(handle.workdir, "config", "user.email", "t@e.com")
+            _git(handle.workdir, "config", "user.name", "T")
+            _git(handle.workdir, "add", "feat.txt")
+            _git(handle.workdir, "commit", "-m", "feat")
+            await _mcp_call(
+                async_client,
+                settings.agent_mcp_token,
+                "submit_stage_result",
+                {"task_id": task["id"], "summary": "implemented feature"},
+            )
+            return ExecutionResult(
+                exit_code=0,
+                summary="implemented feature",
+                session_ref={"executor": "codex", "thread_id": "th-99"},
+            )
+
+        async def close(self):
+            pass
+
+    class FakeAgy:
+        name = "antigravity"
+
+        async def run(self, task, handle, prompt, *, is_resume, session_ref):
+            assert (handle.workdir / "feat.txt").read_text() == "v1\n"
+            await _mcp_call(
+                async_client,
+                settings.agent_mcp_token,
+                "submit_stage_result",
+                {
+                    "task_id": task["id"],
+                    "summary": "reviewed and approved",
+                    "verdict": "approved",
+                },
+            )
+            return ExecutionResult(
+                exit_code=0,
+                summary="reviewed and approved",
+                session_ref={"executor": "antigravity", "session_id": "agy-1"},
+            )
+
+        async def close(self):
+            pass
+
+    cfg = WorkerConfig(
+        worker_id="mac-local",
+        hub_url="http://hub.test",
+        worker_token=settings.worker_token,
+        agent_mcp_token=settings.agent_mcp_token,
+        capabilities=["codex", "antigravity", "macos"],
+        repos={"app": str(repo)},
+        worktree_root=str(tmp_path / "wt"),
+        scratch_root=str(tmp_path / "sc"),
+    )
+    wt = WorktreeManager(cfg.repos, cfg.worktree_root, cfg.scratch_root, auto_push=True)
+    daemon = WorkerDaemon(
+        cfg, hub, wt, {"codex": FakeCodex(), "antigravity": FakeAgy()}
+    )
+
+    task = app.state.engine.create_task(
+        TaskCreate(
+            title="build feature",
+            repo="app",
+            base_branch="main",
+            workflow_type=WorkflowType.DEV_REVIEW,
+        )
+    )
+
+    # Run stage 1 (codex) then stage 2 (antigravity)
+    assert await daemon.poll_once() is True
+    await asyncio.gather(*list(daemon._running.values()))
+    mid = app.state.db.get_task(task["id"])
+    assert mid["status"] == "queued" and mid["current_stage"] == "review"
+    assert mid["session_refs"]["dev"]["thread_id"] == "th-99"
+    assert mid["artifacts"]["pushed"] is True
+
+    assert await daemon.poll_once() is True
+    await asyncio.gather(*list(daemon._running.values()))
+    final = app.state.db.get_task(task["id"])
+    assert final["status"] == "in_review"
+    assert final["session_refs"]["review"]["session_id"] == "agy-1"
+    assert len(app.state.db.list_outbox()) == 1
+
+
+async def test_daemon_fallback_and_retry_failure(tmp_path, settings):
+    async with open_hub(settings) as (app, hub, _async_client):
+        await _run_fallback(tmp_path, settings, app, hub)
+
+
+async def _run_fallback(tmp_path, settings, app, hub):
+
+    class FailingCodex:
+        name = "codex"
+
+        async def run(self, task, handle, prompt, *, is_resume, session_ref):
+            return ExecutionResult(exit_code=1, summary="boom")
+
+        async def close(self):
+            pass
+
+    cfg = WorkerConfig(
+        worker_id="w1",
+        hub_url="http://hub.test",
+        worker_token=settings.worker_token,
+        agent_mcp_token=settings.agent_mcp_token,
+        capabilities=["codex"],
+        worktree_root=str(tmp_path / "wt"),
+        scratch_root=str(tmp_path / "sc"),
+    )
+    wt = WorktreeManager({}, cfg.worktree_root, cfg.scratch_root)
+    daemon = WorkerDaemon(cfg, hub, wt, {"codex": FailingCodex()})
+
+    t = app.state.engine.create_task(TaskCreate(title="flaky", max_retries=1))
+    await daemon.poll_once()
+    await asyncio.gather(*list(daemon._running.values()))
+    assert app.state.db.get_task(t["id"])["status"] == "queued"
+
+    await daemon.poll_once()
+    await asyncio.gather(*list(daemon._running.values()))
+    final = app.state.db.get_task(t["id"])
+    assert final["status"] == "failed" and final["result_summary"] == "boom"
+
+
+async def test_daemon_remote_abort_and_timeout(tmp_path, settings):
+    async with open_hub(settings) as (app, hub, _async_client):
+        await _run_abort_timeout(tmp_path, settings, app, hub)
+
+
+async def _run_abort_timeout(tmp_path, settings, app, hub):
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class SlowCodex:
+        name = "codex"
+
+        async def run(self, task, handle, prompt, *, is_resume, session_ref):
+            started.set()
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return ExecutionResult(exit_code=0)
+
+        async def close(self):
+            pass
+
+    cfg = WorkerConfig(
+        worker_id="w1",
+        hub_url="http://hub.test",
+        worker_token=settings.worker_token,
+        agent_mcp_token=settings.agent_mcp_token,
+        capabilities=["codex"],
+        worktree_root=str(tmp_path / "wt"),
+        scratch_root=str(tmp_path / "sc"),
+    )
+    wt = WorktreeManager({}, cfg.worktree_root, cfg.scratch_root)
+    daemon = WorkerDaemon(cfg, hub, wt, {"codex": SlowCodex()})
+
+    # 1) Remote cancellation via heartbeat abort_task_ids
+    t1 = app.state.engine.create_task(TaskCreate(title="cancel-me"))
+    await daemon.poll_once()
+    await started.wait()
+    app.state.engine.cancel_task(t1["id"], "user stopped")
+    await daemon.heartbeat_once()
+    await asyncio.gather(*list(daemon._running.values()), return_exceptions=True)
+    assert cancelled.is_set()
+    assert app.state.db.get_task(t1["id"])["status"] == "cancelled"
+
+    # 2) Timeout kills hung adapter and triggers retry finalize
+    started.clear()
+    cancelled.clear()
+    t2 = app.state.engine.create_task(TaskCreate(title="timeout-me", timeout_sec=1, max_retries=0))
+    # Override timeout_sec directly in DB to 0.1s? DB stores INT; run a shorter wait via monkeypatch or wait 1s
+    await daemon.poll_once()
+    await asyncio.gather(*list(daemon._running.values()), return_exceptions=True)
+    final = app.state.db.get_task(t2["id"])
+    assert final["status"] == "failed" and "timed out" in final["result_summary"]

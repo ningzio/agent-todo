@@ -1,0 +1,154 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+import pytest
+
+from worker.adapters.antigravity import AntigravityAdapter
+from worker.worktree import WorktreeHandle
+
+
+@dataclass
+class FakeConfig:
+    workspaces: list[str]
+    mcp_servers: list[Any]
+    model: str
+    system_instructions: str
+    capabilities: Any = None
+
+
+@dataclass
+class FakeCapabilities:
+    write: bool = True
+
+
+@dataclass
+class FakeMcpHttp:
+    name: str
+    url: str
+    headers: dict[str, str] = field(default_factory=dict)
+
+
+def make_fake_sdk():
+    created: list[Any] = []
+    exited: list[Any] = []
+
+    class FakeResp:
+        def __init__(self, body: str) -> None:
+            self._body = body
+
+        async def text(self) -> str:
+            return self._body
+
+    class FakeAgent:
+        def __init__(self, config: FakeConfig) -> None:
+            self.config = config
+            self.prompts: list[str] = []
+            created.append(self)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            exited.append(self)
+
+        async def chat(self, prompt: str):
+            self.prompts.append(prompt)
+            return FakeResp(f"reply #{len(self.prompts)}")
+
+    def loader():
+        return {
+            "Agent": FakeAgent,
+            "LocalAgentConfig": FakeConfig,
+            "CapabilitiesConfig": FakeCapabilities,
+            "McpStreamableHttpServer": FakeMcpHttp,
+        }
+
+    return loader, created, exited
+
+
+async def test_antigravity_pool_reuses_warm_session_across_turns(tmp_path):
+    loader, created, exited = make_fake_sdk()
+    adapter = AntigravityAdapter(
+        hub_url="https://todo.ningzio.com",
+        agent_mcp_token="agent-tok",
+        sdk_loader=loader,
+    )
+    h = WorktreeHandle(workdir=tmp_path, repo_path=None, branch_name="agent/T-1", is_git=True)
+    task = {"id": "T-1", "current_stage": "dev", "permission_mode": "workspace-write"}
+
+    r1 = await adapter.run(task, h, "turn 1", is_resume=False, session_ref={})
+    r2 = await adapter.run(task, h, "turn 2", is_resume=True, session_ref=r1.session_ref)
+
+    assert len(created) == 1
+    assert created[0].prompts == ["turn 1", "turn 2"]
+    assert created[0].config.capabilities == FakeCapabilities(write=True)
+    assert created[0].config.mcp_servers[0].url == "https://todo.ningzio.com/mcp/agent"
+    assert r1.summary == "reply #1" and r2.summary == "reply #2"
+
+    # Different stage gets a separate session with readonly permissions
+    rev_task = {"id": "T-1", "current_stage": "review", "permission_mode": "readonly"}
+    await adapter.run(rev_task, h, "review", is_resume=False, session_ref={})
+    assert len(created) == 2
+    assert created[1].config.capabilities is None
+
+    await adapter.close()
+    assert len(exited) == 2
+
+
+async def test_antigravity_pool_evicts_lru_and_expired_sessions(tmp_path):
+    loader, created, exited = make_fake_sdk()
+    now = [100.0]
+    adapter = AntigravityAdapter(
+        hub_url="http://127.0.0.1:8080",
+        agent_mcp_token="tok",
+        max_sessions=2,
+        idle_ttl_sec=60.0,
+        sdk_loader=loader,
+        clock=lambda: now[0],
+    )
+    h = WorktreeHandle(workdir=tmp_path, repo_path=None, branch_name=None, is_git=False)
+
+    for tid in ("T-1", "T-2", "T-3"):
+        await adapter.run(
+            {"id": tid, "current_stage": "research", "permission_mode": "readonly"},
+            h,
+            "go",
+            is_resume=False,
+            session_ref={},
+        )
+    # T-1 evicted due to max_sessions=2
+    assert len(adapter.pool) == 2 and len(exited) == 1 and exited[0] is created[0]
+
+    # Advance past idle TTL -> both remaining sessions expire on next access
+    now[0] += 120.0
+    await adapter.run(
+        {"id": "T-4", "current_stage": "research", "permission_mode": "readonly"},
+        h,
+        "go",
+        is_resume=False,
+        session_ref={},
+    )
+    assert len(adapter.pool) == 1 and len(exited) == 3
+    await adapter.close()
+
+
+async def test_antigravity_missing_sdk_raises_clear_error(tmp_path):
+    def missing():
+        raise RuntimeError("google-antigravity is not installed")
+
+    adapter = AntigravityAdapter(
+        hub_url="http://127.0.0.1:8080",
+        agent_mcp_token="tok",
+        sdk_loader=missing,
+    )
+    h = WorktreeHandle(workdir=tmp_path, repo_path=None, branch_name=None, is_git=False)
+    with pytest.raises(RuntimeError, match="not installed"):
+        await adapter.run(
+            {"id": "T-1", "current_stage": "research", "permission_mode": "readonly"},
+            h,
+            "hi",
+            is_resume=False,
+            session_ref={},
+        )

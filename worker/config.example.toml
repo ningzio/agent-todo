@@ -1,0 +1,36 @@
+# Example AgentTodo Worker configuration.
+# Supports ${ENV_VAR} expansion for tokens and ~ expansion for paths.
+
+# --- Mac worker ("mac-local") ---
+worker_id = "mac-local"
+name = "MacBook Pro"
+hub_url = "https://todo.ningzio.com"
+worker_token = "${WORKER_TOKEN}"
+agent_mcp_token = "${AGENT_MCP_TOKEN}"
+capabilities = ["codex", "antigravity", "macos", "local-dev"]
+max_concurrency = 2
+poll_interval_sec = 5.0
+heartbeat_interval_sec = 20.0
+worktree_root = "~/.agent-todo/worktrees"
+scratch_root = "~/.agent-todo/scratch"
+auto_push_branch = true
+codex_bin = "codex"
+antigravity_default_model = "gemini-4-hydrogen"
+antigravity_max_sessions = 4
+antigravity_session_ttl_sec = 1800
+
+# Allowlist of repo_name -> local checkout path (only these repos can be touched)
+[repos]
+agent-todo = "/Users/ningzi/workspace/agent-todo"
+mini-agent-gateway = "/Users/ningzi/workspace/mini-agent-gateway"
+
+# --- Osaka server worker ("osaka-a1-01") example ---
+# worker_id = "osaka-a1-01"
+# name = "大板鲫"
+# hub_url = "http://127.0.0.1:8080"
+# worker_token = "${WORKER_TOKEN}"
+# agent_mcp_token = "${AGENT_MCP_TOKEN}"
+# capabilities = ["codex", "linux", "server-ops"]
+# max_concurrency = 2
+# [repos]
+# infra = "/opt/repos/infra"

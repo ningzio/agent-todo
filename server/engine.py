@@ -1,0 +1,570 @@
+"""Workflow engine: all task state transitions and guardrails live here."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from shared.models import (
+    TERMINAL_STATUSES,
+    EventType,
+    NotifyPolicy,
+    ReviewVerdict,
+    TaskCreate,
+    TaskStatus,
+    WorkerFinalizeRequest,
+    WorkflowType,
+)
+from shared.workflows import (
+    WORKFLOWS,
+    get_initial_stage,
+    get_next_stage,
+    get_stage_def,
+)
+
+from .config import Settings
+from .db import Database, now_iso
+from .notifier.dispatcher import NotificationDispatcher
+
+MAX_SUBTASKS = 3
+
+
+class EngineError(ValueError):
+    """Raised for invalid transitions / guardrail violations."""
+
+
+def summarize(task: dict[str, Any]) -> dict[str, Any]:
+    """Compact task view (keeps Muse's context small)."""
+    return {
+        "id": task["id"],
+        "title": task["title"],
+        "status": task["status"],
+        "workflow_type": task["workflow_type"],
+        "stage": task["current_stage"],
+        "executor": task["stage_executor"],
+        "priority": task["priority"],
+        "repo": task["repo"],
+        "parent_id": task["parent_id"],
+        "source_task_id": task["source_task_id"],
+        "needs_human": task["needs_human"],
+        "result_summary": (task["result_summary"] or "")[:300],
+        "updated_at": task["updated_at"],
+    }
+
+
+class TaskEngine:
+    def __init__(
+        self, db: Database, settings: Settings, notifier: NotificationDispatcher
+    ):
+        self.db = db
+        self.settings = settings
+        self.notifier = notifier
+
+    # ------------------------------------------------------------- helpers
+
+    def _get(self, task_id: str) -> dict[str, Any]:
+        task = self.db.get_task(task_id)
+        if task is None:
+            raise EngineError(f"task {task_id} not found")
+        return task
+
+    def _require_status(self, task: dict[str, Any], *allowed: TaskStatus) -> None:
+        if TaskStatus(task["status"]) not in allowed:
+            names = "/".join(s.value for s in allowed)
+            raise EngineError(
+                f"task {task['id']} is '{task['status']}', expected {names}"
+            )
+
+    def _release(self, task: dict[str, Any], **fields: Any) -> dict[str, Any]:
+        old_worker = task.get("locked_by_worker_id")
+        updated = self.db.update_task(
+            task["id"], locked_by_worker_id=None, lease_expires_at=None, **fields
+        )
+        if old_worker:
+            self.db._sync_running_count(old_worker)
+        return updated
+
+    def _notify(self, task_id: str, trigger: str) -> None:
+        self.notifier.maybe_enqueue_for_task(self._get(task_id), trigger)
+
+    def _merge_session_ref(
+        self, task: dict[str, Any], stage: str, ref: dict[str, Any]
+    ) -> dict[str, Any]:
+        refs = dict(task["session_refs"])
+        refs[stage] = {**refs.get(stage, {}), **ref}
+        return refs
+
+    # -------------------------------------------------------------- create
+
+    def create_task(
+        self,
+        data: TaskCreate,
+        actor: str = "muse",
+        *,
+        source_task_id: str | None = None,
+        force_draft: bool = False,
+    ) -> dict[str, Any]:
+        with self.db.transaction():
+            depth = 0
+            if data.parent_id:
+                parent = self._get(data.parent_id)
+                depth = parent["depth"] + 1
+            for dep in data.depends_on:
+                self._get(dep)
+            stage = get_initial_stage(data.workflow_type.value)
+            task_id = self.db.next_task_id()
+            now = now_iso()
+            draft = data.draft or force_draft
+            self.db.insert_task(
+                {
+                    "id": task_id,
+                    "parent_id": data.parent_id,
+                    "source_task_id": source_task_id,
+                    "depth": depth,
+                    "depends_on": data.depends_on,
+                    "title": data.title,
+                    "description": data.description,
+                    "acceptance_criteria": data.acceptance_criteria,
+                    "repo": data.repo,
+                    "base_branch": data.base_branch,
+                    "context_refs": data.context_refs,
+                    "workflow_type": data.workflow_type.value,
+                    "current_stage": stage.name,
+                    "stage_executor": data.stage_executor or stage.default_executor,
+                    "required_capabilities": data.required_capabilities,
+                    "preferred_worker_id": data.preferred_worker_id,
+                    "model": data.model,
+                    "effort": data.effort,
+                    "permission_mode": stage.default_permission,
+                    "priority": data.priority.value,
+                    "allow_subtasks": data.allow_subtasks,
+                    "status": (TaskStatus.DRAFT if draft else TaskStatus.QUEUED).value,
+                    "session_refs": {},
+                    "artifacts": {},
+                    "notify_policy": data.notify_policy.value,
+                    "email_thread_id": f"<task-{task_id}@{self.settings.email_domain}>",
+                    "max_retries": data.max_retries,
+                    "max_review_rounds": data.max_review_rounds,
+                    "timeout_sec": data.timeout_sec,
+                    "max_turns": data.max_turns,
+                    "created_by": actor,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+            )
+            self.db.add_event(
+                task_id,
+                actor,
+                EventType.PROPOSED if source_task_id else EventType.CREATED,
+                f"{'draft' if draft else 'queued'}: {data.title}",
+                {"source_task_id": source_task_id},
+            )
+        return self._get(task_id)
+
+    def propose_followup_task(
+        self, source_task_id: str, data: TaskCreate, actor: str = "executor"
+    ) -> dict[str, Any]:
+        """Executors can only ever create *draft* proposals."""
+        with self.db.transaction():
+            self._get(source_task_id)
+            data = data.model_copy(update={"parent_id": None, "depends_on": []})
+            task = self.create_task(
+                data, actor, source_task_id=source_task_id, force_draft=True
+            )
+            self.db.add_event(
+                source_task_id,
+                actor,
+                EventType.PROPOSED,
+                f"proposed follow-up {task['id']}: {task['title']}",
+            )
+        return task
+
+    def create_subtask(
+        self, parent_id: str, data: TaskCreate, actor: str = "executor"
+    ) -> dict[str, Any]:
+        with self.db.transaction():
+            parent = self._get(parent_id)
+            if not parent["allow_subtasks"]:
+                raise EngineError(f"task {parent_id} does not allow subtasks")
+            if parent["depth"] != 0:
+                raise EngineError("subtasks can only be created from top-level tasks")
+            if len(self.db.children_of(parent_id)) >= MAX_SUBTASKS:
+                raise EngineError(f"subtask limit ({MAX_SUBTASKS}) reached")
+            data = data.model_copy(
+                update={
+                    "parent_id": parent_id,
+                    "draft": False,
+                    "allow_subtasks": False,
+                    "notify_policy": NotifyPolicy.PARENT_DONE,
+                }
+            )
+            return self.create_task(data, actor)
+
+    def approve_proposal(
+        self, task_id: str, overrides: dict[str, Any] | None = None, actor: str = "muse"
+    ) -> dict[str, Any]:
+        with self.db.transaction():
+            task = self._get(task_id)
+            self._require_status(task, TaskStatus.DRAFT)
+            fields: dict[str, Any] = {"status": TaskStatus.QUEUED.value}
+            overrides = overrides or {}
+            allowed = {
+                "required_capabilities",
+                "priority",
+                "model",
+                "effort",
+                "repo",
+                "base_branch",
+                "preferred_worker_id",
+                "acceptance_criteria",
+                "description",
+                "notify_policy",
+                "stage_executor",
+            }
+            for k, v in overrides.items():
+                if k in allowed and v is not None:
+                    fields[k] = v
+            wf = overrides.get("workflow_type")
+            if wf and wf != task["workflow_type"]:
+                if wf not in WORKFLOWS:
+                    raise EngineError(f"unknown workflow {wf}")
+                stage = get_initial_stage(wf)
+                fields.update(
+                    workflow_type=wf,
+                    current_stage=stage.name,
+                    stage_executor=overrides.get("stage_executor")
+                    or stage.default_executor,
+                    permission_mode=stage.default_permission,
+                )
+            self.db.update_task(task_id, **fields)
+            self.db.add_event(task_id, actor, EventType.APPROVED, "approved")
+        return self._get(task_id)
+
+    # ------------------------------------------------------------- worker
+
+    def claim(self, worker_id: str, capabilities: list[str]) -> dict[str, Any] | None:
+        with self.db.transaction():
+            task = self.db.claim_next_task(
+                worker_id, capabilities, self.settings.lease_seconds
+            )
+            if task is None:
+                return None
+            # Remember which worker ran this stage -> affinity for resume/rework.
+            refs = self._merge_session_ref(
+                task, task["current_stage"], {"worker_id": worker_id}
+            )
+            return self.db.update_task(task["id"], session_refs=refs)
+
+    def heartbeat(self, req) -> dict[str, Any]:
+        self.db.heartbeat(
+            req.worker_id,
+            req.name,
+            req.capabilities,
+            req.max_concurrency,
+            req.running_task_ids,
+            req.metadata,
+            self.settings.lease_seconds,
+        )
+        cancel = []
+        for tid in req.running_task_ids:
+            t = self.db.get_task(tid)
+            if (
+                t is None
+                or t["status"] != TaskStatus.RUNNING.value
+                or t["locked_by_worker_id"] != req.worker_id
+            ):
+                cancel.append(tid)
+        return {"ok": True, "abort_task_ids": cancel}
+
+    def reclaim_expired_leases(self) -> int:
+        n = 0
+        for task in self.db.expired_running_tasks():
+            with self.db.transaction():
+                fresh = self._get(task["id"])
+                if fresh["status"] != TaskStatus.RUNNING.value:
+                    continue
+                n += 1
+                retries = fresh["retry_count"] + 1
+                self.db.add_event(
+                    fresh["id"], "system", EventType.LEASE_EXPIRED,
+                    f"lease expired (worker {fresh['locked_by_worker_id']}), retry {retries}",
+                )
+                self._retry_or_fail(fresh, retries, "lease expired")
+        return n
+
+    def _retry_or_fail(self, task: dict[str, Any], retries: int, reason: str) -> None:
+        if retries <= task["max_retries"]:
+            self._release(task, status=TaskStatus.QUEUED.value, retry_count=retries)
+        else:
+            self._release(
+                task,
+                status=TaskStatus.FAILED.value,
+                retry_count=retries,
+                finished_at=now_iso(),
+                needs_human=True,
+                result_summary=(task["result_summary"] or "") or f"failed: {reason}",
+            )
+            self.db.add_event(task["id"], "system", EventType.FAILED, reason)
+            self._notify(task["id"], "failed")
+
+    # --------------------------------------------------- agent-side updates
+
+    def report_progress(
+        self, task_id: str, content: str, actor: str = "executor",
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        self._get(task_id)
+        self.db.add_event(task_id, actor, EventType.PROGRESS, content, payload)
+
+    def request_clarification(
+        self, task_id: str, question: str, actor: str = "executor"
+    ) -> dict[str, Any]:
+        with self.db.transaction():
+            task = self._get(task_id)
+            self._require_status(task, TaskStatus.RUNNING)
+            self._release(
+                task, status=TaskStatus.BLOCKED.value, blocking_question=question
+            )
+            self.db.add_event(
+                task_id, actor, EventType.CLARIFICATION_REQUESTED, question
+            )
+            self._notify(task_id, "blocked")
+        return self._get(task_id)
+
+    def answer_clarification(
+        self, task_id: str, answer: str, actor: str = "muse"
+    ) -> dict[str, Any]:
+        with self.db.transaction():
+            task = self._get(task_id)
+            self._require_status(task, TaskStatus.BLOCKED)
+            home = task["session_refs"].get(task["current_stage"], {}).get("worker_id")
+            self.db.update_task(
+                task_id,
+                status=TaskStatus.QUEUED.value,
+                blocking_question=None,
+                needs_human=False,
+                preferred_worker_id=home or task["preferred_worker_id"],
+            )
+            self.db.add_event(task_id, actor, EventType.CLARIFICATION_ANSWERED, answer)
+        return self._get(task_id)
+
+    def submit_stage_result(
+        self,
+        task_id: str,
+        summary: str,
+        artifacts: dict[str, Any] | None = None,
+        verdict: str | None = None,
+        actor: str = "executor",
+    ) -> dict[str, Any]:
+        with self.db.transaction():
+            task = self._get(task_id)
+            self._require_status(task, TaskStatus.RUNNING)
+            if task["current_stage"] == "review" and not verdict:
+                raise EngineError("verdict is required when submitting the review stage")
+            if verdict and verdict not in {v.value for v in ReviewVerdict}:
+                raise EngineError(f"invalid verdict {verdict!r}")
+            merged = {**task["artifacts"], **(artifacts or {})}
+            self.db.update_task(task_id, result_summary=summary, artifacts=merged)
+            self.db.add_event(
+                task_id, actor, EventType.STAGE_COMPLETED,
+                f"[{task['current_stage']}] {summary}",
+                {"verdict": verdict, "artifacts": artifacts or {}},
+            )
+            self._advance(self._get(task_id), verdict, allow_missing_verdict=False)
+        return self._get(task_id)
+
+    def _advance(
+        self, task: dict[str, Any], verdict: str | None, allow_missing_verdict: bool
+    ) -> None:
+        wf, stage = task["workflow_type"], task["current_stage"]
+        if wf == WorkflowType.DEV_REVIEW.value and stage == "review":
+            if verdict == ReviewVerdict.CHANGES_REQUESTED.value:
+                return self._request_changes(task)
+            if verdict == ReviewVerdict.APPROVED.value or allow_missing_verdict:
+                note = None
+                if verdict is None:
+                    note = "review finished without an explicit verdict; needs a human look"
+                    self.db.add_event(task["id"], "system", EventType.FINALIZED, note)
+                self._release(
+                    task,
+                    status=TaskStatus.IN_REVIEW.value,
+                    needs_human=bool(note) or task["needs_human"],
+                )
+                return self._notify(task["id"], "in_review")
+        nxt = get_next_stage(wf, stage)
+        if nxt is None:
+            self._release(task, status=TaskStatus.IN_REVIEW.value)
+            return self._notify(task["id"], "in_review")
+        self._release(
+            task,
+            status=TaskStatus.QUEUED.value,
+            current_stage=nxt.name,
+            stage_executor=nxt.default_executor,
+            permission_mode=nxt.default_permission,
+            preferred_worker_id=None,
+        )
+        self.db.add_event(
+            task["id"], "system", EventType.STAGE_ADVANCED,
+            f"{stage} -> {nxt.name} ({nxt.default_executor})",
+        )
+
+    def _request_changes(self, task: dict[str, Any]) -> None:
+        if task["review_round"] >= task["max_review_rounds"]:
+            self._release(
+                task,
+                status=TaskStatus.BLOCKED.value,
+                needs_human=True,
+                blocking_question=(
+                    f"Review requested changes {task['review_round']} time(s), the "
+                    "automatic limit. A human decision is needed."
+                ),
+            )
+            return self._notify(task["id"], "blocked")
+        first = get_initial_stage(task["workflow_type"])
+        dev_ref = task["session_refs"].get(first.name, {})
+        self._release(
+            task,
+            status=TaskStatus.QUEUED.value,
+            review_round=task["review_round"] + 1,
+            current_stage=first.name,
+            stage_executor=dev_ref.get("executor") or first.default_executor,
+            permission_mode=first.default_permission,
+            preferred_worker_id=dev_ref.get("worker_id"),
+        )
+        self.db.add_event(
+            task["id"], "system", EventType.REWORK_REQUESTED,
+            f"review round {task['review_round'] + 1}: changes requested -> {first.name}",
+        )
+
+    def finalize_from_worker(
+        self, task_id: str, req: WorkerFinalizeRequest
+    ) -> dict[str, Any]:
+        """Deterministic fallback after the executor process exits."""
+        with self.db.transaction():
+            task = self._get(task_id)
+            stage = req.stage or task["current_stage"]
+            updates: dict[str, Any] = {}
+            if req.session_ref:
+                updates["session_refs"] = self._merge_session_ref(
+                    task, stage, {**req.session_ref, "worker_id": req.worker_id}
+                )
+            if req.artifacts:
+                updates["artifacts"] = {**task["artifacts"], **req.artifacts}
+            if updates:
+                task = self.db.update_task(task_id, **updates)
+
+            if task["status"] != TaskStatus.RUNNING.value:
+                # The agent already moved the task via MCP; never overwrite it.
+                self.db.add_event(
+                    task_id, f"worker:{req.worker_id}", EventType.FINALIZED,
+                    f"exit_code={req.exit_code}; state already '{task['status']}'",
+                )
+                self.db._sync_running_count(req.worker_id)
+                return self._get(task_id)
+            if task["locked_by_worker_id"] != req.worker_id:
+                raise EngineError(
+                    f"task {task_id} is locked by {task['locked_by_worker_id']}"
+                )
+
+            self.db.add_event(
+                task_id, f"worker:{req.worker_id}", EventType.FINALIZED,
+                f"exit_code={req.exit_code}; agent did not report a final state",
+                {"summary": req.summary},
+            )
+            if req.exit_code == 0:
+                if req.summary:
+                    self.db.update_task(task_id, result_summary=req.summary)
+                self._advance(self._get(task_id), None, allow_missing_verdict=True)
+            else:
+                retries = task["retry_count"] + 1
+                if req.summary:
+                    self.db.update_task(task_id, result_summary=req.summary)
+                self.db.add_event(
+                    task_id, "system", EventType.RETRY,
+                    f"non-zero exit ({req.exit_code}); attempt {retries}",
+                )
+                self._retry_or_fail(
+                    self._get(task_id), retries, f"exit code {req.exit_code}"
+                )
+        return self._get(task_id)
+
+    # ---------------------------------------------------- orchestrator ops
+
+    def complete_task(self, task_id: str, note: str = "", actor: str = "muse") -> dict[str, Any]:
+        with self.db.transaction():
+            task = self._get(task_id)
+            self._require_status(task, TaskStatus.IN_REVIEW)
+            self.db.update_task(
+                task_id, status=TaskStatus.DONE.value, finished_at=now_iso(),
+                needs_human=False,
+            )
+            self.db.add_event(task_id, actor, EventType.COMPLETED, note or "accepted")
+        return self._get(task_id)
+
+    def request_rework(
+        self, task_id: str, feedback: str, actor: str = "muse"
+    ) -> dict[str, Any]:
+        with self.db.transaction():
+            task = self._get(task_id)
+            self._require_status(task, TaskStatus.IN_REVIEW, TaskStatus.FAILED)
+            first = get_initial_stage(task["workflow_type"])
+            ref = task["session_refs"].get(first.name, {})
+            self.db.update_task(
+                task_id,
+                status=TaskStatus.QUEUED.value,
+                current_stage=first.name,
+                stage_executor=ref.get("executor") or first.default_executor,
+                permission_mode=first.default_permission,
+                preferred_worker_id=ref.get("worker_id"),
+                needs_human=False,
+                retry_count=0,
+                finished_at=None,
+            )
+            self.db.add_event(task_id, actor, EventType.REWORK_REQUESTED, feedback)
+        return self._get(task_id)
+
+    def cancel_task(self, task_id: str, reason: str = "", actor: str = "muse") -> dict[str, Any]:
+        with self.db.transaction():
+            task = self._get(task_id)
+            if TaskStatus(task["status"]) in TERMINAL_STATUSES:
+                raise EngineError(f"task {task_id} is already {task['status']}")
+            self._release(
+                task, status=TaskStatus.CANCELLED.value, finished_at=now_iso()
+            )
+            self.db.add_event(task_id, actor, EventType.CANCELLED, reason or "cancelled")
+        return self._get(task_id)
+
+    # --------------------------------------------------------------- reads
+
+    def task_detail(self, task_id: str, events_limit: int = 20) -> dict[str, Any]:
+        task = self._get(task_id)
+        return {
+            "task": task,
+            "events": self.db.list_events(task_id, events_limit),
+            "children": [summarize(c) for c in self.db.children_of(task_id)],
+            "proposals": [summarize(p) for p in self.db.proposals_from(task_id)],
+        }
+
+    def my_task_context(self, task_id: str, events_limit: int = 15) -> dict[str, Any]:
+        """What an executor needs: spec + recent clarifications/review notes."""
+        task = self._get(task_id)
+        relevant = {
+            "clarification_requested", "clarification_answered",
+            "rework_requested", "stage_completed",
+        }
+        events = [e for e in self.db.list_events(task_id, 100) if e["event_type"] in relevant]
+        return {
+            "id": task["id"],
+            "title": task["title"],
+            "description": task["description"],
+            "acceptance_criteria": task["acceptance_criteria"],
+            "repo": task["repo"],
+            "base_branch": task["base_branch"],
+            "branch": f"agent/{task['id']}",
+            "workflow_type": task["workflow_type"],
+            "stage": task["current_stage"],
+            "permission_mode": task["permission_mode"],
+            "review_round": task["review_round"],
+            "context_refs": task["context_refs"],
+            "artifacts": task["artifacts"],
+            "history": events[-events_limit:],
+        }

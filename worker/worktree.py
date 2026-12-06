@@ -1,0 +1,264 @@
+"""Git worktree & independent feature-branch manager for AgentTodo workers."""
+
+from __future__ import annotations
+
+import asyncio
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+class WorktreeError(RuntimeError):
+    """Raised on repo allowlist violations or git worktree failures."""
+
+
+@dataclass
+class WorktreeHandle:
+    workdir: Path
+    repo_path: Path | None
+    branch_name: str | None
+    is_git: bool
+
+
+class WorktreeManager:
+    def __init__(
+        self,
+        repos: dict[str, str],
+        worktree_root: str | Path,
+        scratch_root: str | Path,
+        auto_push: bool = True,
+    ) -> None:
+        self.repos = {k: Path(v).expanduser().resolve() for k, v in repos.items()}
+        self.worktree_root = Path(worktree_root).expanduser().resolve()
+        self.scratch_root = Path(scratch_root).expanduser().resolve()
+        self.auto_push = auto_push
+
+    # ------------------------------------------------------------ git helpers
+
+    async def _git(
+        self, cwd: Path, *args: str, check: bool = True
+    ) -> tuple[int, str, str]:
+        proc = await asyncio.create_subprocess_exec(
+            "git",
+            *args,
+            cwd=str(cwd),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await proc.communicate()
+        out = out_b.decode(errors="replace").strip()
+        err = err_b.decode(errors="replace").strip()
+        rc = proc.returncode if proc.returncode is not None else 1
+        if check and rc != 0:
+            raise WorktreeError(f"git {' '.join(args)} failed ({rc}): {err or out}")
+        return rc, out, err
+
+    async def _ref_exists(self, repo_path: Path, ref: str) -> bool:
+        rc, _, _ = await self._git(
+            repo_path, "rev-parse", "--verify", "--quiet", ref, check=False
+        )
+        return rc == 0
+
+    async def _has_origin(self, repo_path: Path) -> bool:
+        rc, _, _ = await self._git(
+            repo_path, "remote", "get-url", "origin", check=False
+        )
+        return rc == 0
+
+    async def _fetch_origin(self, repo_path: Path) -> bool:
+        if not await self._has_origin(repo_path):
+            return False
+        await self._git(repo_path, "fetch", "origin", "--prune", check=False)
+        return True
+
+    async def _resolve_base_ref(
+        self, repo_path: Path, base_branch: str | None
+    ) -> str:
+        candidates: list[str] = []
+        if base_branch:
+            candidates.extend([f"origin/{base_branch}", base_branch])
+        candidates.extend(["origin/main", "main", "origin/master", "master", "HEAD"])
+        for ref in candidates:
+            if await self._ref_exists(repo_path, ref):
+                return ref
+        raise WorktreeError(f"cannot resolve any base ref in {repo_path}")
+
+    # ------------------------------------------------------------ lifecycle
+
+    async def prepare(self, task: dict[str, Any]) -> WorktreeHandle:
+        tid = task["id"]
+        repo_name = task.get("repo")
+        if not repo_name:
+            workdir = self.scratch_root / tid
+            workdir.mkdir(parents=True, exist_ok=True)
+            return WorktreeHandle(
+                workdir=workdir, repo_path=None, branch_name=None, is_git=False
+            )
+
+        if repo_name not in self.repos:
+            raise WorktreeError(f"repo {repo_name!r} is not in worker allowlist")
+
+        repo_path = self.repos[repo_name]
+        if not repo_path.exists():
+            raise WorktreeError(f"repo path does not exist: {repo_path}")
+
+        branch_name = f"agent/{tid}"
+        stage = task.get("current_stage") or "execute"
+        readonly = task.get("permission_mode") == "readonly"
+        base_branch = task.get("base_branch")
+
+        has_origin = await self._fetch_origin(repo_path)
+
+        if readonly:
+            workdir = self.worktree_root / repo_name / f"{tid}-{stage}"
+            workdir.parent.mkdir(parents=True, exist_ok=True)
+            if workdir.exists():
+                await self._git(
+                    repo_path, "worktree", "remove", "--force", str(workdir), check=False
+                )
+                shutil.rmtree(workdir, ignore_errors=True)
+            await self._git(repo_path, "worktree", "prune", check=False)
+
+            if stage == "review":
+                target_ref = None
+                for cand in (f"origin/{branch_name}", branch_name):
+                    if await self._ref_exists(repo_path, cand):
+                        target_ref = cand
+                        break
+                if target_ref is None:
+                    target_ref = await self._resolve_base_ref(repo_path, base_branch)
+            else:
+                target_ref = await self._resolve_base_ref(repo_path, base_branch)
+
+            await self._git(
+                repo_path, "worktree", "add", "--detach", str(workdir), target_ref
+            )
+            return WorktreeHandle(
+                workdir=workdir,
+                repo_path=repo_path,
+                branch_name=branch_name if stage == "review" else None,
+                is_git=True,
+            )
+
+        # Write stage: dedicated feature branch agent/<task_id>
+        workdir = self.worktree_root / repo_name / tid
+        workdir.parent.mkdir(parents=True, exist_ok=True)
+
+        if workdir.exists() and (workdir / ".git").exists():
+            return WorktreeHandle(
+                workdir=workdir,
+                repo_path=repo_path,
+                branch_name=branch_name,
+                is_git=True,
+            )
+
+        if workdir.exists():
+            shutil.rmtree(workdir, ignore_errors=True)
+        await self._git(repo_path, "worktree", "prune", check=False)
+
+        remote_branch = f"origin/{branch_name}"
+        if has_origin and await self._ref_exists(repo_path, remote_branch):
+            await self._git(
+                repo_path,
+                "worktree",
+                "add",
+                "-B",
+                branch_name,
+                str(workdir),
+                remote_branch,
+            )
+        elif await self._ref_exists(repo_path, branch_name):
+            await self._git(
+                repo_path, "worktree", "add", str(workdir), branch_name
+            )
+        else:
+            base_ref = await self._resolve_base_ref(repo_path, base_branch)
+            await self._git(
+                repo_path,
+                "worktree",
+                "add",
+                "-b",
+                branch_name,
+                str(workdir),
+                base_ref,
+            )
+
+        return WorktreeHandle(
+            workdir=workdir,
+            repo_path=repo_path,
+            branch_name=branch_name,
+            is_git=True,
+        )
+
+    async def publish(
+        self, handle: WorktreeHandle, task: dict[str, Any]
+    ) -> dict[str, Any]:
+        if not handle.is_git or handle.repo_path is None:
+            return {}
+        if task.get("permission_mode") == "readonly":
+            if task.get("current_stage") == "review" and handle.branch_name:
+                return {"branch_name": handle.branch_name}
+            return {}
+
+        rc, sha, _ = await self._git(handle.workdir, "rev-parse", "HEAD", check=False)
+        if rc != 0 or not sha:
+            return {"branch_name": handle.branch_name}
+
+        base_ref = await self._resolve_base_ref(
+            handle.repo_path, task.get("base_branch")
+        )
+        changed_files: list[str] = []
+        rc_diff, diff_out, _ = await self._git(
+            handle.workdir,
+            "diff",
+            "--name-only",
+            f"{base_ref}...HEAD",
+            check=False,
+        )
+        if rc_diff == 0 and diff_out:
+            changed_files = [line for line in diff_out.splitlines() if line.strip()]
+        else:
+            rc_tree, tree_out, _ = await self._git(
+                handle.workdir,
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                "HEAD",
+                check=False,
+            )
+            if rc_tree == 0 and tree_out:
+                changed_files = [
+                    line for line in tree_out.splitlines() if line.strip()
+                ]
+
+        pushed = False
+        if self.auto_push and handle.branch_name and await self._has_origin(handle.workdir):
+            await self._git(
+                handle.workdir, "push", "-u", "origin", handle.branch_name
+            )
+            pushed = True
+
+        artifacts: dict[str, Any] = {
+            "branch_name": handle.branch_name,
+            "commit_sha": sha,
+            "changed_files": changed_files,
+            "pushed": pushed,
+        }
+        return artifacts
+
+    async def cleanup(self, handle: WorktreeHandle) -> None:
+        if not handle.is_git or handle.repo_path is None:
+            return
+        if handle.workdir.exists():
+            await self._git(
+                handle.repo_path,
+                "worktree",
+                "remove",
+                "--force",
+                str(handle.workdir),
+                check=False,
+            )
+            shutil.rmtree(handle.workdir, ignore_errors=True)
+        await self._git(handle.repo_path, "worktree", "prune", check=False)

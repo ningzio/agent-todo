@@ -1,0 +1,36 @@
+"""Shared fixtures."""
+
+from __future__ import annotations
+
+import pytest
+
+from server.config import Settings
+from server.db import Database
+from server.engine import TaskEngine
+from server.notifier.console import ConsoleEmailProvider
+from server.notifier.dispatcher import NotificationDispatcher
+
+
+@pytest.fixture
+def settings(tmp_path):
+    return Settings(
+        db_path=str(tmp_path / "t.db"),
+        admin_token="adm",
+        muse_mcp_token="muse-tok",
+        agent_mcp_token="agent-tok",
+        worker_token="work-tok",
+        muse_email="muse@test.dev",
+        email_domain="todo.test",
+        run_background_loop=False,
+        _env_file=None,
+    )
+
+
+@pytest.fixture
+def stack(settings):
+    db = Database(settings.db_path)
+    provider = ConsoleEmailProvider()
+    notifier = NotificationDispatcher(db, settings, provider)
+    engine = TaskEngine(db, settings, notifier)
+    yield type("Stack", (), {"db": db, "provider": provider, "notifier": notifier, "engine": engine, "settings": settings})
+    db.close()

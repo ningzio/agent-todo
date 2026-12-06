@@ -1,0 +1,16 @@
+[Unit]
+Description=AgentTodo Worker Daemon (osaka-a1-01)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/agent-todo
+EnvironmentFile=/opt/agent-todo/.env.worker
+ExecStart=/opt/agent-todo/.venv/bin/agent-todo-worker --config /opt/agent-todo/worker.toml
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

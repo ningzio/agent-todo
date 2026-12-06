@@ -1,0 +1,529 @@
+"""SQLite (WAL) persistence layer. Tasks are exposed as plain dicts with JSON
+columns decoded (``depends_on_json`` -> ``depends_on`` etc.)."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from shared.models import PRIORITY_RANK, TaskStatus
+from shared.workflows import effective_capabilities
+
+JSON_FIELDS = (
+    "depends_on",
+    "context_refs",
+    "required_capabilities",
+    "session_refs",
+    "artifacts",
+)
+
+TASK_COLUMNS: dict[str, str] = {
+    "id": "TEXT PRIMARY KEY",
+    "parent_id": "TEXT",
+    "source_task_id": "TEXT",
+    "depth": "INTEGER NOT NULL DEFAULT 0",
+    "depends_on_json": "TEXT NOT NULL DEFAULT '[]'",
+    "title": "TEXT NOT NULL",
+    "description": "TEXT NOT NULL DEFAULT ''",
+    "acceptance_criteria": "TEXT NOT NULL DEFAULT ''",
+    "repo": "TEXT",
+    "base_branch": "TEXT",
+    "context_refs_json": "TEXT NOT NULL DEFAULT '[]'",
+    "workflow_type": "TEXT NOT NULL",
+    "current_stage": "TEXT NOT NULL",
+    "stage_executor": "TEXT NOT NULL",
+    "required_capabilities_json": "TEXT NOT NULL DEFAULT '[]'",
+    "preferred_worker_id": "TEXT",
+    "model": "TEXT",
+    "effort": "TEXT",
+    "permission_mode": "TEXT NOT NULL DEFAULT 'workspace-write'",
+    "priority": "TEXT NOT NULL DEFAULT 'P1'",
+    "allow_subtasks": "INTEGER NOT NULL DEFAULT 0",
+    "status": "TEXT NOT NULL",
+    "locked_by_worker_id": "TEXT",
+    "lease_expires_at": "TEXT",
+    "session_refs_json": "TEXT NOT NULL DEFAULT '{}'",
+    "result_summary": "TEXT",
+    "artifacts_json": "TEXT NOT NULL DEFAULT '{}'",
+    "blocking_question": "TEXT",
+    "needs_human": "INTEGER NOT NULL DEFAULT 0",
+    "notify_policy": "TEXT NOT NULL DEFAULT 'immediate'",
+    "email_thread_id": "TEXT",
+    "last_notified_at": "TEXT",
+    "notify_count_window": "INTEGER NOT NULL DEFAULT 0",
+    "notify_window_start": "TEXT",
+    "retry_count": "INTEGER NOT NULL DEFAULT 0",
+    "max_retries": "INTEGER NOT NULL DEFAULT 2",
+    "review_round": "INTEGER NOT NULL DEFAULT 0",
+    "max_review_rounds": "INTEGER NOT NULL DEFAULT 2",
+    "timeout_sec": "INTEGER NOT NULL DEFAULT 3600",
+    "max_turns": "INTEGER NOT NULL DEFAULT 40",
+    "created_by": "TEXT",
+    "created_at": "TEXT NOT NULL",
+    "updated_at": "TEXT NOT NULL",
+    "started_at": "TEXT",
+    "finished_at": "TEXT",
+}
+
+
+def now_dt() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def now_iso() -> str:
+    return iso(now_dt())
+
+
+def _decode_task(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    d = dict(row)
+    for f in JSON_FIELDS:
+        d[f] = json.loads(d.pop(f + "_json") or ("{}" if f in ("session_refs", "artifacts") else "[]"))
+    d["allow_subtasks"] = bool(d["allow_subtasks"])
+    d["needs_human"] = bool(d["needs_human"])
+    return d
+
+
+def _encode_fields(fields: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in fields.items():
+        if k in JSON_FIELDS:
+            out[k + "_json"] = json.dumps(v, ensure_ascii=False)
+        elif isinstance(v, bool):
+            out[k] = int(v)
+        else:
+            out[k] = v
+    return out
+
+
+class Database:
+    def __init__(self, path: str):
+        if path != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        self._conn = sqlite3.connect(
+            path, check_same_thread=False, isolation_level=None
+        )
+        self._conn.row_factory = sqlite3.Row
+        self._lock = threading.RLock()
+        self._depth = 0
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._init_schema()
+
+    # ------------------------------------------------------------ plumbing
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Re-entrant ``BEGIN IMMEDIATE`` transaction."""
+        with self._lock:
+            outer = self._depth == 0
+            if outer:
+                self._conn.execute("BEGIN IMMEDIATE")
+            self._depth += 1
+            try:
+                yield self._conn
+            except BaseException:
+                self._depth -= 1
+                if outer:
+                    self._conn.execute("ROLLBACK")
+                raise
+            else:
+                self._depth -= 1
+                if outer:
+                    self._conn.execute("COMMIT")
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _init_schema(self) -> None:
+        cols = ",\n    ".join(f"{n} {t}" for n, t in TASK_COLUMNS.items())
+        with self.transaction() as c:
+            c.execute(
+                "CREATE TABLE IF NOT EXISTS sequences "
+                "(name TEXT PRIMARY KEY, value INTEGER NOT NULL)"
+            )
+            c.execute(
+                "CREATE TABLE IF NOT EXISTS workers ("
+                "id TEXT PRIMARY KEY, name TEXT, capabilities_json TEXT NOT NULL DEFAULT '[]',"
+                "max_concurrency INTEGER NOT NULL DEFAULT 1,"
+                "running_count INTEGER NOT NULL DEFAULT 0,"
+                "status TEXT NOT NULL DEFAULT 'online',"
+                "last_heartbeat_at TEXT, metadata_json TEXT NOT NULL DEFAULT '{}')"
+            )
+            c.execute(f"CREATE TABLE IF NOT EXISTS tasks (\n    {cols}\n)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id)")
+            c.execute(
+                "CREATE TABLE IF NOT EXISTS task_events ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,"
+                "actor TEXT, event_type TEXT NOT NULL, content TEXT,"
+                "payload_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL)"
+            )
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_events_task ON task_events(task_id)"
+            )
+            c.execute(
+                "CREATE TABLE IF NOT EXISTS notifications_outbox ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,"
+                "trigger_event TEXT NOT NULL, recipient TEXT NOT NULL,"
+                "subject TEXT NOT NULL, body TEXT NOT NULL,"
+                "message_id TEXT, in_reply_to TEXT,"
+                "status TEXT NOT NULL DEFAULT 'pending',"
+                "dedup_key TEXT UNIQUE, provider TEXT, provider_msg_id TEXT,"
+                "scheduled_for TEXT NOT NULL, sent_at TEXT, error TEXT,"
+                "created_at TEXT NOT NULL)"
+            )
+
+    # --------------------------------------------------------------- tasks
+
+    def next_task_id(self) -> str:
+        with self.transaction() as c:
+            row = c.execute(
+                "SELECT value FROM sequences WHERE name='task'"
+            ).fetchone()
+            value = (row["value"] if row else 0) + 1
+            c.execute(
+                "INSERT INTO sequences(name, value) VALUES('task', ?) "
+                "ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                (value,),
+            )
+        return f"T-{value}"
+
+    def insert_task(self, fields: dict[str, Any]) -> dict[str, Any]:
+        enc = _encode_fields(fields)
+        names = ", ".join(enc)
+        marks = ", ".join("?" for _ in enc)
+        with self.transaction() as c:
+            c.execute(
+                f"INSERT INTO tasks ({names}) VALUES ({marks})", tuple(enc.values())
+            )
+        return self.get_task(fields["id"])  # type: ignore[return-value]
+
+    def get_task(self, task_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM tasks WHERE id=?", (task_id,)
+            ).fetchone()
+        return _decode_task(row)
+
+    def update_task(self, task_id: str, **fields: Any) -> dict[str, Any]:
+        fields["updated_at"] = now_iso()
+        enc = _encode_fields(fields)
+        sets = ", ".join(f"{k}=?" for k in enc)
+        with self.transaction() as c:
+            c.execute(
+                f"UPDATE tasks SET {sets} WHERE id=?", (*enc.values(), task_id)
+            )
+        return self.get_task(task_id)  # type: ignore[return-value]
+
+    def list_tasks(
+        self,
+        status: str | None = None,
+        parent_id: str | None = None,
+        repo: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM tasks WHERE 1=1"
+        args: list[Any] = []
+        if status:
+            sql += " AND status=?"
+            args.append(status)
+        if parent_id:
+            sql += " AND parent_id=?"
+            args.append(parent_id)
+        if repo:
+            sql += " AND repo=?"
+            args.append(repo)
+        sql += " ORDER BY CAST(SUBSTR(id, 3) AS INTEGER) DESC LIMIT ?"
+        args.append(limit)
+        with self._lock:
+            rows = self._conn.execute(sql, args).fetchall()
+        return [_decode_task(r) for r in rows]  # type: ignore[misc]
+
+    def children_of(self, parent_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM tasks WHERE parent_id=? "
+                "ORDER BY CAST(SUBSTR(id, 3) AS INTEGER)",
+                (parent_id,),
+            ).fetchall()
+        return [_decode_task(r) for r in rows]  # type: ignore[misc]
+
+    def proposals_from(self, source_task_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM tasks WHERE source_task_id=? AND status='draft' "
+                "ORDER BY CAST(SUBSTR(id, 3) AS INTEGER)",
+                (source_task_id,),
+            ).fetchall()
+        return [_decode_task(r) for r in rows]  # type: ignore[misc]
+
+    # -------------------------------------------------------------- events
+
+    def add_event(
+        self,
+        task_id: str,
+        actor: str,
+        event_type: str,
+        content: str = "",
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        with self.transaction() as c:
+            c.execute(
+                "INSERT INTO task_events(task_id, actor, event_type, content, "
+                "payload_json, created_at) VALUES (?,?,?,?,?,?)",
+                (
+                    task_id,
+                    actor,
+                    str(event_type),
+                    content,
+                    json.dumps(payload or {}, ensure_ascii=False),
+                    now_iso(),
+                ),
+            )
+
+    def last_event_id(self, task_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(id), 0) AS mid FROM task_events WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+        return int(row["mid"])
+
+    def list_events(self, task_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM (SELECT * FROM task_events WHERE task_id=? "
+                "ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+                (task_id, limit),
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["payload"] = json.loads(d.pop("payload_json") or "{}")
+            out.append(d)
+        return out
+
+    # ------------------------------------------------------------- workers
+
+    def heartbeat(
+        self,
+        worker_id: str,
+        name: str | None,
+        capabilities: list[str],
+        max_concurrency: int,
+        running_task_ids: list[str],
+        metadata: dict[str, Any],
+        lease_seconds: int,
+    ) -> None:
+        now = now_dt()
+        lease = iso(now + timedelta(seconds=lease_seconds))
+        with self.transaction() as c:
+            c.execute(
+                "INSERT INTO workers(id, name, capabilities_json, max_concurrency, "
+                "running_count, status, last_heartbeat_at, metadata_json) "
+                "VALUES (?,?,?,?,?,'online',?,?) "
+                "ON CONFLICT(id) DO UPDATE SET name=excluded.name, "
+                "capabilities_json=excluded.capabilities_json, "
+                "max_concurrency=excluded.max_concurrency, "
+                "running_count=excluded.running_count, status='online', "
+                "last_heartbeat_at=excluded.last_heartbeat_at, "
+                "metadata_json=excluded.metadata_json",
+                (
+                    worker_id,
+                    name or worker_id,
+                    json.dumps(capabilities),
+                    max_concurrency,
+                    len(running_task_ids),
+                    iso(now),
+                    json.dumps(metadata),
+                ),
+            )
+            for tid in running_task_ids:
+                c.execute(
+                    "UPDATE tasks SET lease_expires_at=?, updated_at=? "
+                    "WHERE id=? AND status='running' AND locked_by_worker_id=?",
+                    (lease, iso(now), tid, worker_id),
+                )
+
+    def list_workers(self, online_within_seconds: int = 60) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM workers ORDER BY id"
+            ).fetchall()
+        cutoff = iso(now_dt() - timedelta(seconds=online_within_seconds))
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["capabilities"] = json.loads(d.pop("capabilities_json"))
+            d["metadata"] = json.loads(d.pop("metadata_json"))
+            d["online"] = bool(d["last_heartbeat_at"] and d["last_heartbeat_at"] >= cutoff)
+            out.append(d)
+        return out
+
+    def _sync_running_count(self, worker_id: str) -> None:
+        with self.transaction() as c:
+            c.execute(
+                "UPDATE workers SET running_count=("
+                "SELECT COUNT(*) FROM tasks WHERE status='running' AND "
+                "locked_by_worker_id=?) WHERE id=?",
+                (worker_id, worker_id),
+            )
+
+    def claim_next_task(
+        self, worker_id: str, capabilities: list[str], lease_seconds: int
+    ) -> dict[str, Any] | None:
+        caps = set(capabilities)
+        with self.transaction() as c:
+            rows = c.execute("SELECT * FROM tasks WHERE status='queued'").fetchall()
+            candidates = []
+            for row in rows:
+                t = _decode_task(row)
+                assert t is not None
+                if not effective_capabilities(
+                    t["required_capabilities"], t["stage_executor"]
+                ) <= caps:
+                    continue
+                if t["depends_on"]:
+                    marks = ",".join("?" for _ in t["depends_on"])
+                    done = c.execute(
+                        f"SELECT COUNT(*) AS n FROM tasks WHERE id IN ({marks}) "
+                        "AND status='done'",
+                        t["depends_on"],
+                    ).fetchone()["n"]
+                    if done != len(set(t["depends_on"])):
+                        continue
+                pref = t["preferred_worker_id"]
+                if pref and pref != worker_id:
+                    # Affinity: leave it for its home worker while that worker is
+                    # alive; any other worker may take it once the home is gone.
+                    w = c.execute(
+                        "SELECT last_heartbeat_at FROM workers WHERE id=?", (pref,)
+                    ).fetchone()
+                    cutoff = iso(now_dt() - timedelta(seconds=lease_seconds))
+                    if w and w["last_heartbeat_at"] and w["last_heartbeat_at"] >= cutoff:
+                        continue
+                candidates.append(t)
+            if not candidates:
+                return None
+            candidates.sort(
+                key=lambda t: (
+                    0 if t["preferred_worker_id"] == worker_id else 1,
+                    PRIORITY_RANK.get(t["priority"], 9),
+                    t["created_at"],
+                    int(t["id"][2:]),
+                )
+            )
+            pick = candidates[0]
+            now = now_dt()
+            c.execute(
+                "UPDATE tasks SET status=?, locked_by_worker_id=?, lease_expires_at=?, "
+                "started_at=COALESCE(started_at, ?), updated_at=? WHERE id=?",
+                (
+                    TaskStatus.RUNNING.value,
+                    worker_id,
+                    iso(now + timedelta(seconds=lease_seconds)),
+                    iso(now),
+                    iso(now),
+                    pick["id"],
+                ),
+            )
+            self.add_event(
+                pick["id"],
+                f"worker:{worker_id}",
+                "claimed",
+                f"claimed by {worker_id} (stage={pick['current_stage']})",
+            )
+            self._sync_running_count(worker_id)
+        return self.get_task(pick["id"])
+
+    def expired_running_tasks(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM tasks WHERE status='running' AND lease_expires_at < ?",
+                (now_iso(),),
+            ).fetchall()
+        return [_decode_task(r) for r in rows]  # type: ignore[misc]
+
+    # -------------------------------------------------------------- outbox
+
+    def insert_outbox(self, row: dict[str, Any]) -> int | None:
+        """Insert; returns id, or None when ``dedup_key`` already exists."""
+        with self.transaction() as c:
+            try:
+                cur = c.execute(
+                    "INSERT INTO notifications_outbox(task_id, trigger_event, recipient,"
+                    " subject, body, message_id, in_reply_to, status, dedup_key,"
+                    " scheduled_for, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        row["task_id"],
+                        row["trigger_event"],
+                        row["recipient"],
+                        row["subject"],
+                        row["body"],
+                        row.get("message_id"),
+                        row.get("in_reply_to"),
+                        row.get("status", "pending"),
+                        row.get("dedup_key"),
+                        row["scheduled_for"],
+                        now_iso(),
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                return None
+            return cur.lastrowid
+
+    def due_outbox(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM notifications_outbox WHERE status='pending' "
+                "AND scheduled_for <= ? ORDER BY id",
+                (now_iso(),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_outbox(self, outbox_id: int, **fields: Any) -> None:
+        sets = ", ".join(f"{k}=?" for k in fields)
+        with self.transaction() as c:
+            c.execute(
+                f"UPDATE notifications_outbox SET {sets} WHERE id=?",
+                (*fields.values(), outbox_id),
+            )
+
+    def list_outbox(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM notifications_outbox ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def count_outbox_for_task(self, task_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM notifications_outbox WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+        return row["n"]
+
+    def count_sent_since(self, task_id: str, since_iso: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM notifications_outbox WHERE task_id=? "
+                "AND status IN ('pending','sent') AND created_at >= ?",
+                (task_id, since_iso),
+            ).fetchone()
+        return row["n"]

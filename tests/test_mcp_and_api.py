@@ -1,0 +1,251 @@
+from __future__ import annotations
+
+import pytest
+from fastapi.testclient import TestClient
+
+from server.auth import COOKIE_NAME
+from server.main import create_app
+
+MCP_HEADERS = {
+    "Content-Type": "application/json",
+    "Accept": "application/json, text/event-stream",
+}
+MUSE_TOOLS = {
+    "create_task", "list_tasks", "get_task_detail", "answer_clarification",
+    "approve_proposal", "complete_task", "request_rework", "cancel_task",
+    "list_workers",
+}
+AGENT_TOOLS = {
+    "get_my_task", "report_progress", "request_clarification",
+    "submit_stage_result", "propose_followup_task", "create_subtask",
+}
+
+
+@pytest.fixture
+def client(settings):
+    app = create_app(settings)
+    with TestClient(app) as c:
+        yield c
+
+
+def rpc(client, path, token, method, params=None, rid=1, follow_redirects=False):
+    return client.post(
+        path,
+        json={"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}},
+        headers={**MCP_HEADERS, "Authorization": f"Bearer {token}"},
+        follow_redirects=follow_redirects,
+    )
+
+
+def call(client, path, token, tool, args):
+    r = rpc(client, path, token, "tools/call", {"name": tool, "arguments": args})
+    assert r.status_code == 200, r.text
+    result = r.json()["result"]
+    assert not result.get("isError"), result
+    sc = result.get("structuredContent")
+    return sc.get("result", sc) if isinstance(sc, dict) and set(sc) == {"result"} else sc
+
+
+WORKER = {"Authorization": "Bearer work-tok"}
+
+
+# ------------------------------------------------------------------- MCP
+
+
+def test_mcp_post_without_trailing_slash_is_not_redirected(client):
+    for path, tok in (("/mcp/muse", "muse-tok"), ("/mcp/agent", "agent-tok")):
+        r = rpc(client, path, tok, "tools/list")
+        assert r.status_code == 200, (path, r.status_code, r.text)
+        assert r.status_code != 307
+
+
+def test_mcp_requires_matching_bearer_token(client):
+    for path, good, bad in (
+        ("/mcp/muse", "muse-tok", "agent-tok"),
+        ("/mcp/agent", "agent-tok", "muse-tok"),
+    ):
+        assert rpc(client, path, bad, "tools/list").status_code == 401
+        assert rpc(client, path, "", "tools/list").status_code == 401
+        assert rpc(client, path, good, "tools/list").status_code == 200
+    r = client.post("/mcp/muse", json={}, headers=MCP_HEADERS)
+    assert r.status_code == 401 and r.json() == {"error": "unauthorized"}
+
+
+def test_tools_lists_are_role_separated(client):
+    muse = rpc(client, "/mcp/muse", "muse-tok", "tools/list").json()["result"]["tools"]
+    agent = rpc(client, "/mcp/agent", "agent-tok", "tools/list").json()["result"]["tools"]
+    assert {t["name"] for t in muse} == MUSE_TOOLS
+    assert {t["name"] for t in agent} == AGENT_TOOLS
+
+
+def test_stateless_initialize_then_independent_calls(client):
+    r = rpc(client, "/mcp/muse", "muse-tok", "initialize", {
+        "protocolVersion": "2025-03-26", "capabilities": {},
+        "clientInfo": {"name": "t", "version": "0"},
+    })
+    assert r.status_code == 200
+    assert r.json()["result"]["serverInfo"]["name"] == "AgentTodo-Muse"
+    assert "mcp-session-id" not in {k.lower() for k in r.headers}
+    # No session header is ever reused; every call stands alone.
+    assert rpc(client, "/mcp/muse", "muse-tok", "tools/list", rid=2).status_code == 200
+
+
+def test_end_to_end_dev_review_through_mcp_and_worker_api(client):
+    t = call(client, "/mcp/muse", "muse-tok", "create_task", {
+        "title": "add login", "workflow_type": "dev_review", "repo": "app",
+        "acceptance_criteria": "tests pass",
+    })
+    tid = t["id"]
+    assert t["status"] == "queued"
+
+    # Worker (mac) claims the dev stage.
+    r = client.post("/api/workers/claim", headers=WORKER,
+                    json={"worker_id": "mac", "capabilities": ["codex", "antigravity"]})
+    assert r.json()["task"]["id"] == tid
+
+    ctx = call(client, "/mcp/agent", "agent-tok", "get_my_task", {"task_id": tid})
+    assert ctx["stage"] == "dev" and ctx["branch"] == f"agent/{tid}"
+    call(client, "/mcp/agent", "agent-tok", "report_progress",
+         {"task_id": tid, "message": "halfway"})
+    stage = call(client, "/mcp/agent", "agent-tok", "submit_stage_result", {
+        "task_id": tid, "summary": "implemented", "branch_name": f"agent/{tid}",
+    })
+    assert stage["status"] == "queued" and stage["stage"] == "review"
+
+    # Review stage by antigravity; missing verdict is rejected.
+    client.post("/api/workers/claim", headers=WORKER,
+                json={"worker_id": "mac", "capabilities": ["codex", "antigravity"]})
+    bad = rpc(client, "/mcp/agent", "agent-tok", "tools/call", {
+        "name": "submit_stage_result", "arguments": {"task_id": tid, "summary": "x"}})
+    assert bad.json()["result"]["isError"] is True
+    done = call(client, "/mcp/agent", "agent-tok", "submit_stage_result", {
+        "task_id": tid, "summary": "looks good", "verdict": "approved"})
+    assert done["status"] == "in_review"
+
+    # Worker finalize is a no-op for the status but records the session ref.
+    fin = client.post(f"/api/workers/tasks/{tid}/finalize", headers=WORKER, json={
+        "worker_id": "mac", "exit_code": 0, "session_ref": {"session_id": "agy-1"}})
+    assert fin.json()["task"]["status"] == "in_review"
+
+    detail = call(client, "/mcp/muse", "muse-tok", "get_task_detail", {"task_id": tid})
+    assert detail["task"]["artifacts"]["branch_name"] == f"agent/{tid}"
+    accepted = call(client, "/mcp/muse", "muse-tok", "complete_task", {"task_id": tid})
+    assert accepted["status"] == "done"
+
+    # The in_review email was queued exactly once for Muse.
+    outbox = client.app.state.db.list_outbox()
+    assert len(outbox) == 1 and outbox[0]["recipient"] == "muse@test.dev"
+
+
+def test_executor_proposal_then_muse_approves(client):
+    src = call(client, "/mcp/muse", "muse-tok", "create_task", {"title": "src"})
+    prop = call(client, "/mcp/agent", "agent-tok", "propose_followup_task", {
+        "source_task_id": src["id"], "title": "tidy up"})
+    assert prop["status"] == "draft"
+    drafts = call(client, "/mcp/muse", "muse-tok", "list_tasks", {"status": "draft"})
+    assert [d["id"] for d in drafts] == [prop["id"]]
+    ok = call(client, "/mcp/muse", "muse-tok", "approve_proposal", {"task_id": prop["id"]})
+    assert ok["status"] == "queued"
+
+
+def test_subtask_guardrail_surfaces_as_tool_error(client):
+    t = call(client, "/mcp/muse", "muse-tok", "create_task", {"title": "p"})
+    r = rpc(client, "/mcp/agent", "agent-tok", "tools/call", {
+        "name": "create_subtask", "arguments": {"parent_task_id": t["id"], "title": "x"}})
+    res = r.json()["result"]
+    assert res["isError"] is True and "does not allow subtasks" in str(res["content"])
+
+
+# ------------------------------------------------------------ worker REST
+
+
+def test_worker_api_requires_worker_token(client):
+    for headers in ({}, {"Authorization": "Bearer nope"}, {"Authorization": "Bearer adm"}):
+        r = client.post("/api/workers/heartbeat", headers=headers,
+                        json={"worker_id": "w", "capabilities": []})
+        assert r.status_code == 401
+    ok = client.post("/api/workers/heartbeat", headers=WORKER,
+                     json={"worker_id": "w", "capabilities": ["codex"]})
+    assert ok.status_code == 200 and ok.json()["abort_task_ids"] == []
+
+
+def test_worker_claim_returns_null_when_empty(client):
+    r = client.post("/api/workers/claim", headers=WORKER,
+                    json={"worker_id": "w", "capabilities": ["codex"]})
+    assert r.status_code == 200 and r.json() == {"task": None}
+
+
+def test_finalize_by_wrong_worker_is_400(client):
+    t = call(client, "/mcp/muse", "muse-tok", "create_task", {"title": "x"})
+    client.post("/api/workers/claim", headers=WORKER,
+                json={"worker_id": "a", "capabilities": ["codex"]})
+    r = client.post(f"/api/workers/tasks/{t['id']}/finalize", headers=WORKER,
+                    json={"worker_id": "b", "exit_code": 0})
+    assert r.status_code == 400
+
+
+# -------------------------------------------------------------- dashboard
+
+
+def test_dashboard_requires_login_and_cookie_hides_raw_token(client):
+    assert client.get("/api/ui/overview").status_code == 401
+    assert client.post("/api/auth/login", json={"token": "wrong"}).status_code == 401
+
+    r = client.post("/api/auth/login", json={"token": "adm"})
+    assert r.status_code == 200
+    cookie = client.cookies.get(COOKIE_NAME)
+    assert cookie and cookie != "adm"
+    assert "httponly" in r.headers["set-cookie"].lower()
+    assert client.get("/api/ui/overview").status_code == 200
+    assert client.get("/api/auth/me").status_code == 200
+
+    client.post("/api/auth/logout")
+    client.cookies.clear()
+    assert client.get("/api/ui/overview").status_code == 401
+
+
+def test_dashboard_accepts_admin_bearer(client):
+    r = client.get("/api/ui/overview", headers={"Authorization": "Bearer adm"})
+    assert r.status_code == 200
+    assert client.get("/api/ui/overview", headers=WORKER).status_code == 401
+
+
+def test_dashboard_task_actions(client):
+    client.post("/api/auth/login", json={"token": "adm"})
+    created = client.post("/api/ui/tasks", json={"title": "ui task", "draft": True}).json()
+    tid = created["id"]
+    assert created["status"] == "draft"
+
+    assert client.post(f"/api/ui/tasks/{tid}/approve", json={}).json()["status"] == "queued"
+    client.post("/api/workers/claim", headers=WORKER,
+                json={"worker_id": "w", "capabilities": ["codex"]})
+    call(client, "/mcp/agent", "agent-tok", "request_clarification",
+         {"task_id": tid, "question": "which env?"})
+    d = client.get(f"/api/ui/tasks/{tid}").json()
+    assert d["task"]["status"] == "blocked"
+    assert d["task"]["blocking_question"] == "which env?"
+
+    assert client.post(f"/api/ui/tasks/{tid}/clarify", json={"answer": "prod"}).json()["status"] == "queued"
+    client.post("/api/workers/claim", headers=WORKER,
+                json={"worker_id": "w", "capabilities": ["codex"]})
+    call(client, "/mcp/agent", "agent-tok", "submit_stage_result",
+         {"task_id": tid, "summary": "ok"})
+    assert client.post(f"/api/ui/tasks/{tid}/rework", json={"feedback": "more"}).json()["status"] == "queued"
+    assert client.post(f"/api/ui/tasks/{tid}/cancel", json={"reason": "x"}).json()["status"] == "cancelled"
+
+    ov = client.get("/api/ui/overview").json()
+    assert ov["tasks"][0]["id"] == tid
+    assert client.get("/api/ui/outbox").json()["outbox"]
+
+
+def test_invalid_transition_via_dashboard_is_400(client):
+    client.post("/api/auth/login", json={"token": "adm"})
+    tid = client.post("/api/ui/tasks", json={"title": "x"}).json()["id"]
+    r = client.post(f"/api/ui/tasks/{tid}/complete", json={})
+    assert r.status_code == 400 and "in_review" in r.json()["detail"]
+
+
+def test_health_and_index(client):
+    assert client.get("/health").json() == {"ok": True}
+    r = client.get("/")
+    assert r.status_code == 200 and "AgentTodo" in r.text
