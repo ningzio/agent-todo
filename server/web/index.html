@@ -14,6 +14,7 @@ const $ = (s, r = document) => r.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const root = $("#app");
 let state = { workers: [], tasks: [], view: "board", detail: null, outbox: [] };
+let refreshPromise = null, refreshing = false, lastUpdated = null, refreshError = "";
 
 async function api(path, opts = {}) {
   const res = await fetch(path, {
@@ -21,10 +22,15 @@ async function api(path, opts = {}) {
     headers: { "Content-Type": "application/json" },
     body: opts.body ? JSON.stringify(opts.body) : undefined,
     credentials: "same-origin",
+    cache: opts.cache || "default",
   });
   if (res.status === 401) { renderLogin(); throw new Error("unauthorized"); }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) { alert(data.detail || res.statusText); throw new Error(data.detail); }
+  if (!res.ok) {
+    const message = data.detail || res.statusText || `HTTP ${res.status}`;
+    if (!opts.quiet) alert(message);
+    throw new Error(message);
+  }
   return data;
 }
 
@@ -73,30 +79,56 @@ function card(t) {
   </div>`;
 }
 
-function renderBoard() {
+function renderBoardData() {
   const cols = BUCKETS.map(([name, sts, cls]) => {
     const items = state.tasks.filter(t => sts.includes(t.status));
     return `<div class="min-w-0"><h2 class="text-sm font-semibold mb-2"><span class="px-2 py-0.5 rounded ${cls}">${name}</span> <span class="text-slate-500">${items.length}</span></h2>
       ${items.map(card).join("") || '<div class="text-xs text-slate-400">empty</div>'}</div>`;
   }).join("");
+  $("#workers").innerHTML = workerBar();
+  $("#board").innerHTML = cols;
+  $("#board").querySelectorAll(".card").forEach(el => el.onclick = () => showDetail(el.dataset.id));
+}
+
+function updateRefreshStatus() {
+  const button = $("#refresh");
+  if (!button) return;
+  button.disabled = refreshing;
+  button.setAttribute("aria-busy", String(refreshing));
+  $("svg", button).classList.toggle("motion-safe:animate-spin", refreshing);
+  $("span", button).textContent = refreshing ? "刷新中" : "刷新";
+  $("#last-updated").textContent = `最后更新 ${lastUpdated ? lastUpdated.toTimeString().slice(0, 8) : "—"}`;
+  $("#refresh-error").textContent = refreshError;
+  $("#refresh-error").hidden = !refreshError;
+}
+
+function renderBoard() {
   root.innerHTML = `
-    <div class="flex items-center justify-between mb-3">
+    <div class="flex flex-col gap-3 mb-3 sm:flex-row sm:items-center sm:justify-between">
       <h1 class="text-xl font-semibold">AgentTodo</h1>
-      <div class="space-x-2">
-        <button id="new" class="bg-slate-900 text-white rounded px-3 py-1 text-sm">New task</button>
-        <button id="ob" class="border rounded px-3 py-1 text-sm">Outbox</button>
-        <button id="refresh" class="border rounded px-3 py-1 text-sm">Refresh</button>
-        <button id="out" class="border rounded px-3 py-1 text-sm">Sign out</button>
+      <div class="flex flex-wrap items-center gap-2">
+        <button id="new" class="bg-slate-900 text-white rounded px-3 py-1 text-sm whitespace-nowrap">New task</button>
+        <button id="ob" class="border rounded px-3 py-1 text-sm whitespace-nowrap">Outbox</button>
+        <button id="out" class="border rounded px-3 py-1 text-sm whitespace-nowrap">Sign out</button>
+        <div class="flex items-center gap-2">
+          <button id="refresh" class="inline-flex shrink-0 items-center justify-center gap-1.5 min-w-[6rem] whitespace-nowrap border rounded px-3 py-1 text-sm hover:bg-slate-100 disabled:cursor-wait disabled:opacity-60" aria-busy="false">
+            <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 7a7 7 0 0 1 11.55-2.05L20 8M4 16l2.35 3.05A7 7 0 0 0 17.9 17"/></svg>
+            <span>刷新</span>
+          </button>
+          <span id="last-updated" class="text-xs text-slate-500 whitespace-nowrap" role="status" aria-live="polite">最后更新 —</span>
+        </div>
       </div>
     </div>
-    <div class="mb-4">${workerBar()}</div>
-    <div class="grid grid-cols-1 md:grid-cols-5 gap-3">${cols}</div>
+    <p id="refresh-error" class="mb-3 rounded border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700 break-words" role="alert" hidden></p>
+    <div id="workers" class="mb-4"></div>
+    <div id="board" class="grid grid-cols-1 md:grid-cols-5 gap-3"></div>
     <div id="modal"></div>`;
   $("#new").onclick = showCreate;
   $("#ob").onclick = showOutbox;
   $("#refresh").onclick = load;
   $("#out").onclick = async () => { await fetch("/api/auth/logout", { method: "POST" }); renderLogin(); };
-  document.querySelectorAll(".card").forEach(el => el.onclick = () => showDetail(el.dataset.id));
+  renderBoardData();
+  updateRefreshStatus();
 }
 
 function modal(inner) {
@@ -168,11 +200,28 @@ async function showOutbox() {
     <div class="text-xs text-slate-500">${esc(o.created_at)} → ${esc(o.recipient)} ${o.error ? "· " + esc(o.error) : ""}</div></div>`).join("") || "empty"));
 }
 
-async function load() {
-  try {
-    const d = await api("/api/ui/overview");
-    state.workers = d.workers; state.tasks = d.tasks; renderBoard();
-  } catch (e) { /* login screen shown by api() */ }
+function load() {
+  if (refreshPromise) return refreshPromise;
+  refreshing = true;
+  refreshError = "";
+  if (!$("#refresh")) renderBoard();
+  updateRefreshStatus();
+  refreshPromise = (async () => {
+    try {
+      const d = await api("/api/ui/overview", { quiet: true, cache: "no-store" });
+      if (!Array.isArray(d.workers) || !Array.isArray(d.tasks)) throw new Error("看板数据格式无效");
+      state.workers = d.workers; state.tasks = d.tasks;
+      renderBoardData();
+      lastUpdated = new Date();
+    } catch (e) {
+      if (e.message !== "unauthorized") refreshError = `刷新失败：${e.message || "网络连接异常"}。请重试。`;
+    } finally {
+      refreshing = false;
+      refreshPromise = null;
+      updateRefreshStatus();
+    }
+  })();
+  return refreshPromise;
 }
 
 load();
