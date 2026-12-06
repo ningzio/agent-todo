@@ -152,3 +152,31 @@ async def test_antigravity_missing_sdk_raises_clear_error(tmp_path):
             is_resume=False,
             session_ref={},
         )
+
+
+def test_real_sdk_local_agent_config_builds_when_installed(tmp_path):
+    pytest.importorskip("google.antigravity")
+    from google.antigravity import BuiltinTools
+    from worker.adapters.antigravity import _default_sdk_loader
+
+    adapter = AntigravityAdapter(
+        hub_url="https://todo.ningzio.com",
+        agent_mcp_token="tok",
+    )
+    sdk = _default_sdk_loader()
+    h = WorktreeHandle(workdir=tmp_path, repo_path=None, branch_name="agent/T-9", is_git=True)
+
+    ro_cfg = adapter._build_config(
+        sdk, {"id": "T-9", "permission_mode": "readonly"}, h, "gemini-4-hydrogen"
+    )
+    assert ro_cfg.capabilities.disabled_tools == [
+        BuiltinTools.CREATE_FILE,
+        BuiltinTools.EDIT_FILE,
+    ]
+    assert ro_cfg.policies and ro_cfg.policies[0].name == "allow_all"
+
+    rw_cfg = adapter._build_config(
+        sdk, {"id": "T-9", "permission_mode": "workspace-write"}, h, "gemini-4-hydrogen"
+    )
+    assert rw_cfg.capabilities.disabled_tools is None
+    assert rw_cfg.policies and rw_cfg.policies[0].name == "allow_all"

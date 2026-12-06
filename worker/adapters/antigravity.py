@@ -28,6 +28,22 @@ def _default_sdk_loader() -> dict[str, Any]:
     except ImportError:
         pass
 
+    builtin_tools = None
+    try:
+        from google.antigravity import BuiltinTools  # type: ignore[attr-defined]
+
+        builtin_tools = BuiltinTools
+    except ImportError:
+        pass
+
+    policy_mod = None
+    try:
+        from google.antigravity import policy  # type: ignore[attr-defined]
+
+        policy_mod = policy
+    except ImportError:
+        pass
+
     http_server_cls = None
     try:
         from google.antigravity.types import (  # type: ignore[attr-defined]
@@ -42,6 +58,8 @@ def _default_sdk_loader() -> dict[str, Any]:
         "Agent": Agent,
         "LocalAgentConfig": LocalAgentConfig,
         "CapabilitiesConfig": caps_cls,
+        "BuiltinTools": builtin_tools,
+        "policy": policy_mod,
         "McpStreamableHttpServer": http_server_cls,
     }
 
@@ -197,8 +215,21 @@ class AntigravityAdapter:
             ),
         }
         caps_cls = sdk.get("CapabilitiesConfig")
-        if task.get("permission_mode") != "readonly" and caps_cls is not None:
+        builtin_tools = sdk.get("BuiltinTools")
+        if task.get("permission_mode") == "readonly":
+            if caps_cls is not None and builtin_tools is not None:
+                kwargs["capabilities"] = caps_cls(
+                    disabled_tools=[
+                        builtin_tools.CREATE_FILE,
+                        builtin_tools.EDIT_FILE,
+                    ]
+                )
+        elif caps_cls is not None:
             kwargs["capabilities"] = caps_cls()
+
+        policy_mod = sdk.get("policy")
+        if policy_mod is not None and hasattr(policy_mod, "allow_all"):
+            kwargs["policies"] = [policy_mod.allow_all()]
 
         return sdk["LocalAgentConfig"](**kwargs)
 
