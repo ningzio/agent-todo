@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONFIG_DIR="${AGENT_TODO_CONFIG_DIR:-$HOME/.config/agent-todo}"
+ENV_FILE="${AGENT_TODO_ENV_FILE:-$CONFIG_DIR/worker.env}"
+CONFIG_FILE="${AGENT_TODO_CONFIG_FILE:-$CONFIG_DIR/worker.toml}"
+PROJECT_DIR="${AGENT_TODO_PROJECT_DIR:-$HOME/workspace/agent-todo}"
+WORKER_BIN="${AGENT_TODO_WORKER_BIN:-$PROJECT_DIR/.venv/bin/agent-todo-worker}"
+
+if [[ -f "$ENV_FILE" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+fi
+
+if [[ ! -f "$CONFIG_FILE" ]]; then
+  echo "agent-todo-worker: missing config file: $CONFIG_FILE" >&2
+  echo "Copy $PROJECT_DIR/worker/config.example.toml to $CONFIG_FILE first." >&2
+  exit 1
+fi
+
+if [[ ! -x "$WORKER_BIN" ]]; then
+  echo "agent-todo-worker: worker binary not found or not executable: $WORKER_BIN" >&2
+  echo "Run: uv sync --extra dev --project \"$PROJECT_DIR\"" >&2
+  exit 1
+fi
+
+exec "$WORKER_BIN" --config "$CONFIG_FILE" "$@"

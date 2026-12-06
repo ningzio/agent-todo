@@ -32,6 +32,17 @@ uv run agent-todo-worker --config ~/.config/agent-todo/worker.toml
 Service templates for `systemd` (`deploy/osaka-worker.service`) and `launchd`
 (`deploy/mac-worker.plist`) are in `deploy/`.
 
+On macOS, you can also manage the worker with `brew services` using the bundled Formula:
+
+```bash
+brew tap ningzio/agent-todo https://github.com/ningzio/agent-todo
+brew install ningzio/agent-todo/agent-todo-worker
+# Put WORKER_TOKEN / AGENT_MCP_TOKEN in ~/.config/agent-todo/worker.env
+# and your config in ~/.config/agent-todo/worker.toml, then:
+brew services start agent-todo-worker
+brew services list
+```
+
 ### 3. Deploy with Docker Compose (大板鲫 / Linux ARM64)
 
 ```bash
