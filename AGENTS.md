@@ -61,6 +61,7 @@ Guidance for coding agents working in `agent-todo`.
 7. **Adding new agent harnesses (`opencode`, `pi`, etc.)**:
    - Implement `ExecutorAdapter` (`worker/adapters/base.py`), register in `worker/main.py` (`build_adapters`), and keep heavy/platform SDKs as optional extras in `pyproject.toml`.
    - Pass `AGENT_MCP_TOKEN` to child processes via environment variables, never CLI arguments.
+   - Note for Antigravity: `antigravity_mode = "cli"` (default) runs `agy -p --output-format json` (and `--conversation <id>` on resume) with temporary `.agents/mcp_config.json` excluded via `.git/info/exclude`, using subscription quota. `antigravity_mode = "sdk"` uses `google-antigravity` (`GEMINI_API_KEY` / Vertex).
    - Note for Codex CLI (`0.174.0+`): `codex exec` / `resume` always pass `--trust` and `-c approval_policy="never"`, defaulting write stages to `codex_write_sandbox = "danger-full-access"` (so worktree `.git` metadata & MCP calls work unattended). `codex exec resume` rejects `-C`, `-s`, and `--add-dir` (set `cwd` on the subprocess and sandbox via `-c sandbox_mode=...`).
 
 ## Testing & Public-Repo Hygiene

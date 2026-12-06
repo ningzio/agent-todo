@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import asyncio
+import json
+import os
+import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from worker.adapters.antigravity import AntigravityAdapter
+from worker.adapters.antigravity import AntigravityAdapter, AntigravityCliAdapter
+from worker.config import WorkerConfig
+from worker.main import build_adapters
 from worker.worktree import WorktreeHandle
 
 
@@ -180,3 +187,131 @@ def test_real_sdk_local_agent_config_builds_when_installed(tmp_path):
     )
     assert rw_cfg.capabilities.disabled_tools is None
     assert rw_cfg.policies and rw_cfg.policies[0].name == "allow_all"
+
+
+def _write_agy_stub(tmp_path: Path, body: str) -> Path:
+    stub = tmp_path / "fake_agy.py"
+    stub.write_text(f"#!{sys.executable}\n{body}\n", encoding="utf-8")
+    stub.chmod(0o755)
+    return stub
+
+
+async def test_agy_cli_initial_resume_and_scoped_mcp_cleanup(tmp_path):
+    rec_file = tmp_path / "agy_calls.json"
+    stub = _write_agy_stub(
+        tmp_path,
+        f"""
+import json, os, sys
+from pathlib import Path
+argv = sys.argv[1:]
+mcp = json.loads(Path(".agents/mcp_config.json").read_text())
+calls = json.loads(Path({str(rec_file)!r}).read_text()) if Path({str(rec_file)!r}).exists() else []
+calls.append({{"argv": argv, "cwd": os.getcwd(), "mcp": mcp}})
+Path({str(rec_file)!r}).write_text(json.dumps(calls))
+print(json.dumps({{
+    "conversation_id": "conv-123",
+    "status": "SUCCESS",
+    "response": "reviewed PR and approved",
+}}))
+""",
+    )
+    repo = tmp_path / "repo"
+    (repo / ".git" / "info").mkdir(parents=True)
+    workdir = tmp_path / "wt"
+    workdir.mkdir()
+    handle = WorktreeHandle(
+        workdir=workdir, repo_path=repo, branch_name="agent/T-10", is_git=True
+    )
+    adapter = AntigravityCliAdapter(
+        agy_bin=str(stub),
+        hub_url="https://todo.ningzio.com",
+        agent_mcp_token="secret-tok",
+    )
+
+    # 1) Initial readonly run
+    r1 = await adapter.run(
+        {"id": "T-10", "permission_mode": "readonly", "model": "gemini-4-neon-high"},
+        handle,
+        "review PR",
+        is_resume=False,
+        session_ref={},
+    )
+    assert r1.exit_code == 0
+    assert r1.summary == "reviewed PR and approved"
+    assert r1.session_ref == {"executor": "antigravity", "session_id": "conv-123"}
+    # Temporary MCP config is cleaned up after run and excluded from git
+    assert not (workdir / ".agents" / "mcp_config.json").exists()
+    assert not (workdir / ".agents").exists()
+    assert ".agents/mcp_config.json" in (repo / ".git" / "info" / "exclude").read_text()
+
+    # 2) Resume write run
+    r2 = await adapter.run(
+        {"id": "T-10", "permission_mode": "workspace-write"},
+        handle,
+        "fix it",
+        is_resume=True,
+        session_ref=r1.session_ref,
+    )
+    assert r2.session_ref["session_id"] == "conv-123"
+
+    calls = json.loads(rec_file.read_text())
+    c1, c2 = calls[0], calls[1]
+    assert c1["argv"][:2] == ["-p", "review PR"]
+    assert "--output-format" in c1["argv"] and "json" in c1["argv"]
+    assert c1["argv"][c1["argv"].index("--mode") + 1] == "plan"
+    assert c1["argv"][c1["argv"].index("--model") + 1] == "gemini-4-neon-high"
+    assert "--dangerously-skip-permissions" in c1["argv"]
+    assert "--conversation" not in c1["argv"]
+    assert c1["mcp"]["mcpServers"]["agent_todo"]["serverUrl"] == "https://todo.ningzio.com/mcp/agent"
+    assert c1["mcp"]["mcpServers"]["agent_todo"]["headers"]["Authorization"] == "Bearer secret-tok"
+
+    assert c2["argv"][c2["argv"].index("--mode") + 1] == "auto"
+    assert c2["argv"][c2["argv"].index("--conversation") + 1] == "conv-123"
+
+
+async def test_agy_cli_cancellation_terminates_subprocess(tmp_path):
+    pid_file = tmp_path / "agy.pid"
+    stub = _write_agy_stub(
+        tmp_path,
+        f"import os, time\nopen({str(pid_file)!r}, 'w').write(str(os.getpid()))\ntime.sleep(30)\n",
+    )
+    workdir = tmp_path / "wt_cancel"
+    workdir.mkdir()
+    handle = WorktreeHandle(workdir=workdir, repo_path=None, branch_name=None, is_git=False)
+    adapter = AntigravityCliAdapter(
+        agy_bin=str(stub), hub_url="http://127.0.0.1:8080", agent_mcp_token="tok"
+    )
+
+    t = asyncio.create_task(
+        adapter.run(
+            {"id": "T-11", "permission_mode": "readonly"},
+            handle,
+            "hang",
+            is_resume=False,
+            session_ref={},
+        )
+    )
+    while not pid_file.exists():
+        await asyncio.sleep(0.02)
+    pid = int(pid_file.read_text())
+    t.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    assert not (workdir / ".agents").exists()
+
+
+def test_build_adapters_selects_cli_or_sdk():
+    base = dict(
+        worker_id="w",
+        hub_url="https://todo.ningzio.com",
+        worker_token="wt",
+        agent_mcp_token="at",
+        capabilities=["antigravity"],
+    )
+    cli_adapters = build_adapters(WorkerConfig(**base, antigravity_mode="cli"))
+    assert isinstance(cli_adapters["antigravity"], AntigravityCliAdapter)
+
+    sdk_adapters = build_adapters(WorkerConfig(**base, antigravity_mode="sdk"))
+    assert isinstance(sdk_adapters["antigravity"], AntigravityAdapter)

@@ -1,15 +1,20 @@
-"""Google Antigravity Python SDK adapter with an in-process warm session pool."""
+"""Google Antigravity adapters: subscription-backed `agy` CLI & optional Python SDK."""
 
 from __future__ import annotations
 
+import asyncio
+import json
 import time
 from collections import OrderedDict
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable
+from pathlib import Path
+from typing import Any, Callable, Iterator
 
 from ..worktree import WorktreeHandle
 from .base import ExecutionResult
+
+SDK_DEFAULT_MODEL = "gemini-4-hydrogen"
 
 
 def _default_sdk_loader() -> dict[str, Any]:
@@ -62,6 +67,200 @@ def _default_sdk_loader() -> dict[str, Any]:
         "policy": policy_mod,
         "McpStreamableHttpServer": http_server_cls,
     }
+
+
+def _ensure_git_exclude(handle: WorktreeHandle, pattern: str) -> None:
+    if not handle.is_git or handle.repo_path is None:
+        return
+    exclude_file = handle.repo_path / ".git" / "info" / "exclude"
+    if not exclude_file.parent.exists():
+        return
+    existing = exclude_file.read_text(encoding="utf-8") if exclude_file.exists() else ""
+    lines = existing.splitlines()
+    if pattern not in lines:
+        prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+        exclude_file.write_text(
+            existing + prefix + pattern + "\n", encoding="utf-8"
+        )
+
+
+def _parse_agy_json(stdout_text: str) -> dict[str, Any] | None:
+    stripped = stdout_text.strip()
+    if not stripped:
+        return None
+    try:
+        data = json.loads(stripped)
+        if isinstance(data, dict):
+            return data
+    except json.JSONDecodeError:
+        pass
+    for line in reversed(stripped.splitlines()):
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            data = json.loads(s)
+            if isinstance(data, dict):
+                return data
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+class AntigravityCliAdapter:
+    """Runs `agy -p` headlessly using the user's Google AI subscription login."""
+
+    name = "antigravity"
+
+    def __init__(
+        self,
+        *,
+        agy_bin: str = "agy",
+        hub_url: str,
+        agent_mcp_token: str,
+        default_model: str | None = None,
+    ) -> None:
+        self.agy_bin = agy_bin
+        self.hub_url = hub_url.rstrip("/")
+        self.agent_mcp_token = agent_mcp_token
+        self.default_model = default_model
+
+    def build_command(
+        self,
+        task: dict[str, Any],
+        prompt: str,
+        *,
+        is_resume: bool,
+        session_id: str | None,
+    ) -> list[str]:
+        mode = "plan" if task.get("permission_mode") == "readonly" else "auto"
+        cmd = [
+            self.agy_bin,
+            "-p",
+            prompt,
+            "--output-format",
+            "json",
+            "--mode",
+            mode,
+            "--dangerously-skip-permissions",
+        ]
+        model = task.get("model") or self.default_model
+        if model:
+            cmd.extend(["--model", str(model)])
+        if is_resume and session_id:
+            cmd.extend(["--conversation", session_id])
+        return cmd
+
+    @contextmanager
+    def _scoped_mcp_config(self, handle: WorktreeHandle) -> Iterator[None]:
+        """Temporarily injects `.agents/mcp_config.json` in workdir without leaking to git."""
+        _ensure_git_exclude(handle, ".agents/mcp_config.json")
+        agents_dir = handle.workdir / ".agents"
+        cfg_path = agents_dir / "mcp_config.json"
+
+        had_dir = agents_dir.exists()
+        had_file = cfg_path.exists()
+        prev_bytes = cfg_path.read_bytes() if had_file else None
+
+        data: dict[str, Any] = {}
+        if prev_bytes:
+            try:
+                loaded = json.loads(prev_bytes.decode("utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                data = {}
+
+        servers = dict(data.get("mcpServers") or {})
+        servers["agent_todo"] = {
+            "disabled": False,
+            "headers": {"Authorization": f"Bearer {self.agent_mcp_token}"},
+            "serverUrl": f"{self.hub_url}/mcp/agent",
+        }
+        data["mcpServers"] = servers
+
+        agents_dir.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        try:
+            yield
+        finally:
+            if had_file and prev_bytes is not None:
+                cfg_path.write_bytes(prev_bytes)
+            else:
+                cfg_path.unlink(missing_ok=True)
+                if not had_dir and agents_dir.exists():
+                    try:
+                        agents_dir.rmdir()
+                    except OSError:
+                        pass
+
+    async def run(
+        self,
+        task: dict[str, Any],
+        handle: WorktreeHandle,
+        prompt: str,
+        *,
+        is_resume: bool,
+        session_ref: dict[str, Any],
+    ) -> ExecutionResult:
+        existing_sid = session_ref.get("session_id")
+        cmd = self.build_command(
+            task,
+            prompt,
+            is_resume=is_resume,
+            session_id=existing_sid,
+        )
+        with self._scoped_mcp_config(handle):
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(handle.workdir),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                out_b, err_b = await proc.communicate()
+            except asyncio.CancelledError:
+                if proc.returncode is None:
+                    proc.terminate()
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=5.0)
+                    except asyncio.TimeoutError:
+                        proc.kill()
+                        await proc.wait()
+                raise
+
+        rc = proc.returncode if proc.returncode is not None else 1
+        stdout_text = out_b.decode(errors="replace")
+        stderr_text = err_b.decode(errors="replace")
+
+        envelope = _parse_agy_json(stdout_text)
+        session_id = existing_sid
+        summary = ""
+        if envelope is not None:
+            cid = envelope.get("conversation_id")
+            if isinstance(cid, str) and cid:
+                session_id = cid
+            resp = envelope.get("response")
+            if isinstance(resp, str) and resp.strip():
+                summary = resp.strip()
+
+        if not summary:
+            tail = (stderr_text or stdout_text).strip()
+            summary = tail[-1200:] if tail else ""
+        summary = summary[:1200]
+
+        ref: dict[str, Any] = {"executor": "antigravity"}
+        if session_id:
+            ref["session_id"] = session_id
+
+        return ExecutionResult(
+            exit_code=rc,
+            summary=summary,
+            session_ref=ref,
+        )
+
+    async def close(self) -> None:
+        return None
 
 
 @dataclass
@@ -161,6 +360,8 @@ class WarmSessionPool:
 
 
 class AntigravityAdapter:
+    """API-backed `google-antigravity` Python SDK adapter with warm session pool."""
+
     name = "antigravity"
 
     def __init__(
@@ -168,7 +369,7 @@ class AntigravityAdapter:
         *,
         hub_url: str,
         agent_mcp_token: str,
-        default_model: str = "gemini-4-hydrogen",
+        default_model: str | None = None,
         max_sessions: int = 4,
         idle_ttl_sec: float = 1800.0,
         sdk_loader: Callable[[], dict[str, Any]] | None = None,
@@ -176,7 +377,7 @@ class AntigravityAdapter:
     ) -> None:
         self.hub_url = hub_url.rstrip("/")
         self.agent_mcp_token = agent_mcp_token
-        self.default_model = default_model
+        self.default_model = default_model or SDK_DEFAULT_MODEL
         self._sdk_loader = sdk_loader or _default_sdk_loader
         self.pool = WarmSessionPool(
             max_sessions=max_sessions,

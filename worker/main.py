@@ -9,7 +9,7 @@ import platform
 import signal
 from typing import Any
 
-from .adapters.antigravity import AntigravityAdapter
+from .adapters.antigravity import AntigravityAdapter, AntigravityCliAdapter
 from .adapters.base import ExecutorAdapter
 from .adapters.codex import CodexAdapter
 from .config import WorkerConfig, load_worker_config
@@ -31,13 +31,21 @@ def build_adapters(config: WorkerConfig) -> dict[str, ExecutorAdapter]:
             write_sandbox=config.codex_write_sandbox,
         )
     if "antigravity" in caps:
-        adapters["antigravity"] = AntigravityAdapter(
-            hub_url=config.hub_url,
-            agent_mcp_token=config.agent_mcp_token,
-            default_model=config.antigravity_default_model,
-            max_sessions=config.antigravity_max_sessions,
-            idle_ttl_sec=float(config.antigravity_session_ttl_sec),
-        )
+        if config.antigravity_mode == "cli":
+            adapters["antigravity"] = AntigravityCliAdapter(
+                agy_bin=config.antigravity_bin,
+                hub_url=config.hub_url,
+                agent_mcp_token=config.agent_mcp_token,
+                default_model=config.antigravity_default_model,
+            )
+        else:
+            adapters["antigravity"] = AntigravityAdapter(
+                hub_url=config.hub_url,
+                agent_mcp_token=config.agent_mcp_token,
+                default_model=config.antigravity_default_model,
+                max_sessions=config.antigravity_max_sessions,
+                idle_ttl_sec=float(config.antigravity_session_ttl_sec),
+            )
     return adapters
 
 

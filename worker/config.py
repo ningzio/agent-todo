@@ -47,7 +47,9 @@ class WorkerConfig(BaseModel):
     codex_write_sandbox: Literal["danger-full-access", "workspace-write", "bypass"] = (
         "danger-full-access"
     )
-    antigravity_default_model: str = "gemini-4-hydrogen"
+    antigravity_mode: Literal["cli", "sdk"] = "cli"
+    antigravity_bin: str = "agy"
+    antigravity_default_model: str | None = None
     antigravity_max_sessions: int = 4
     antigravity_session_ttl_sec: int = 1800
     repos: dict[str, str] = Field(default_factory=dict)

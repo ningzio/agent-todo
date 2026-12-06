@@ -21,7 +21,8 @@ uv run pytest -v
 
 ```bash
 cp worker/config.example.toml ~/.config/agent-todo/worker.toml
-# Optional on Mac if you use the Antigravity Python SDK adapter:
+# Antigravity defaults to `antigravity_mode = "cli"` (uses `agy` CLI + your Google subscription).
+# Optional: only needed if you switch to `antigravity_mode = "sdk"` (API key / Vertex):
 # uv sync --extra antigravity
 
 export WORKER_TOKEN="change-me-worker"
