@@ -1,10 +1,11 @@
-"""Hub-local, quota-limited attachments. Transport is bytes, never worker paths."""
+"""Quota-limited local/R2 attachments. Transport is bytes, never worker paths."""
 
 from __future__ import annotations
 
 import base64
 import binascii
 import hashlib
+import logging
 import mimetypes
 import os
 import re
@@ -19,6 +20,9 @@ from shared.storage import controlled_path, task_directory_name
 
 from .config import Settings
 from .db import Database, now_iso
+from .r2 import R2Storage, configured_r2
+
+log = logging.getLogger("agent_todo.attachments")
 
 
 def safe_filename(filename: str) -> str:
@@ -33,6 +37,7 @@ class AttachmentStore:
         self.settings = settings
         root = Path(settings.attachment_root).expanduser().absolute()
         self.root = controlled_path(root, root, outside_git=True)
+        self.r2 = configured_r2(settings)
 
     def task_dir(self, task_id: str) -> Path:
         return controlled_path(
@@ -43,6 +48,36 @@ class AttachmentStore:
         if not re.fullmatch(r"[0-9a-f]{32}", record["id"]):
             raise ValueError("invalid attachment id")
         return controlled_path(self.root, self.task_dir(record["task_id"]) / record["id"])
+
+    @staticmethod
+    def object_key(record: dict[str, Any]) -> str:
+        if not re.fullmatch(r"[0-9a-f]{32}", record["id"]):
+            raise ValueError("invalid attachment id")
+        return f"attachments/{task_directory_name(record['task_id'])}/{record['id']}"
+
+    def r2_location(self, record: dict[str, Any]) -> tuple[R2Storage, str]:
+        if self.r2 is None:
+            raise ValueError("R2 configuration required for this attachment")
+        if record["storage_bucket"] != self.r2.bucket:
+            raise ValueError("R2 attachment bucket does not match configuration")
+        key = self.object_key(record)
+        if record["storage_key"] != key:
+            raise ValueError("invalid R2 attachment key")
+        return self.r2, key
+
+    def get_record(self, task_id: str, attachment_id: str) -> dict[str, Any]:
+        record = self.db.get_attachment(task_id, attachment_id)
+        if record is None:
+            raise ValueError("attachment not found (or already cleaned)")
+        if record["storage_backend"] not in {"local", "r2"}:
+            raise ValueError("unsupported attachment storage backend")
+        return record
+
+    def download_url(self, record: dict[str, Any], preview: bool) -> str | None:
+        if record["storage_backend"] == "local":
+            return None
+        backend, key = self.r2_location(record)
+        return backend.presign(key, record, preview)
 
     @contextmanager
     def add_many(
@@ -76,10 +111,10 @@ class AttachmentStore:
                 raise ValueError("invalid attachment media type")
             decoded.append((name, mime, data))
 
-        written: list[Path] = []
+        written: list[dict[str, Any]] = []
         records = []
         try:
-            if decoded:
+            if decoded and self.r2 is None:
                 self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
                 self.task_dir(task_id).mkdir(parents=True, exist_ok=True, mode=0o700)
             for name, mime, data in decoded:
@@ -87,24 +122,41 @@ class AttachmentStore:
                     "id": uuid4().hex, "task_id": task_id, "name": name,
                     "media_type": mime, "size_bytes": len(data),
                     "sha256": hashlib.sha256(data).hexdigest(), "created_at": now_iso(),
+                    "storage_backend": "r2" if self.r2 else "local",
+                    "storage_bucket": self.r2.bucket if self.r2 else None,
+                    "storage_key": None,
                 }
-                path = self.file_path(record)
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                written.append(path)
-                with os.fdopen(fd, "wb") as stream:
-                    stream.write(data)
+                if self.r2:
+                    record["storage_key"] = self.object_key(record)
+                    # Include uncertain PUT results in rollback cleanup too.
+                    written.append(record)
+                    self.r2.put(record["storage_key"], record, data)
+                else:
+                    path = self.file_path(record)
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    written.append(record)
+                    with os.fdopen(fd, "wb") as stream:
+                        stream.write(data)
                 self.db.insert_attachment(record)
                 records.append(record)
             yield records
         except BaseException:
-            for path in written:
-                path.unlink(missing_ok=True)
+            for record in written:
+                try:
+                    if record["storage_backend"] == "r2":
+                        backend, key = self.r2_location(record)
+                        backend.delete(key)
+                    else:
+                        self.file_path(record).unlink(missing_ok=True)
+                except (ValueError, OSError):
+                    log.error("Attachment rollback cleanup failed for %s", record["id"])
             raise
 
     def read(self, task_id: str, attachment_id: str, offset: int, length: int | None) -> tuple[dict[str, Any], bytes]:
-        record = self.db.get_attachment(task_id, attachment_id)
-        if record is None:
-            raise ValueError("attachment not found (or already cleaned)")
+        record = self.get_record(task_id, attachment_id)
+        if record["storage_backend"] == "r2":
+            backend, key = self.r2_location(record)
+            return record, backend.read(key, record["size_bytes"], offset, length)
         path = self.file_path(record)
         # O_NOFOLLOW also protects the final component between validation/open.
         try:

@@ -7,10 +7,9 @@ import logging
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -42,6 +41,7 @@ from .mcp_agent import create_agent_mcp
 from .mcp_muse import create_muse_mcp
 from .notifier.dispatcher import NotificationDispatcher
 from .notifier.factory import create_email_provider
+from .r2 import content_disposition
 
 log = logging.getLogger("agent_todo")
 WEB_DIR = Path(__file__).parent / "web"
@@ -247,14 +247,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def ui_attachment(task_id: str, attachment_id: str, preview: bool = False) -> Response:
         with db.transaction():
             engine._get(task_id)
-            record, data = engine.attachments.read(
-                task_id, attachment_id, 0, None
-            )
-        media_type = record["media_type"].lower()
-        if preview and not media_type.startswith("image/"):
-            raise HTTPException(status_code=415, detail="only image attachments can be previewed")
+            record = engine.attachments.get_record(task_id, attachment_id)
+            media_type = record["media_type"].lower()
+            if preview and not media_type.startswith("image/"):
+                raise HTTPException(status_code=415, detail="only image attachments can be previewed")
+            url = engine.attachments.download_url(record, preview)
+            if url:
+                return RedirectResponse(url, status_code=302, headers={
+                    "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+                })
+            _, data = engine.attachments.read(task_id, attachment_id, 0, None)
         return Response(data, media_type=media_type if preview else "application/octet-stream", headers={
-            "Content-Disposition": f"{'inline' if preview else 'attachment'}; filename*=UTF-8''{quote(record['name'])}",
+            "Content-Disposition": content_disposition(record["name"], preview),
             "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
             # Images (including SVG) can display, but active content and external
             # resources remain blocked if the preview URL is opened directly.

@@ -55,13 +55,26 @@ class ArtifactCleanup:
             try:
                 path = self.engine.attachments.task_dir(task["id"])
                 records = self.db.list_attachments(task["id"])
+                r2_objects = []
+                for record in records:
+                    if record["storage_backend"] == "r2":
+                        backend, key = self.engine.attachments.r2_location(record)
+                        r2_objects.append({
+                            "attachment_id": record["id"], "bucket": backend.bucket,
+                            "key": key, "size_bytes": record["size_bytes"],
+                        })
+                    elif record["storage_backend"] != "local":
+                        raise ValueError("unsupported attachment storage backend")
                 if path.exists() or records:
                     if path.exists() and not path.is_dir():
                         raise ValueError("attachment task path is not a directory")
                     items.append({
                         "task_id": task["id"], "status": task["status"],
                         "finished_at": task["finished_at"], "path": str(path),
-                        "estimated_bytes": tree_bytes(path), "attachment_count": len(records),
+                        "local_bytes": tree_bytes(path), "r2_objects": r2_objects,
+                        "r2_bytes": sum(r["size_bytes"] for r in r2_objects),
+                        "estimated_bytes": tree_bytes(path) + sum(r["size_bytes"] for r in r2_objects),
+                        "attachment_count": len(records),
                     })
             except (ValueError, OSError) as exc:
                 errors.append({"task_id": task["id"], "error": str(exc)})
@@ -74,7 +87,7 @@ class ArtifactCleanup:
         }
 
     def run(self, dry_run: bool = True, confirmation: str | None = None) -> dict[str, Any]:
-        # Local deletion and the status recheck share one transaction. A failed
+        # Object/local deletion and the status recheck share one transaction. A failed
         # task cannot be requeued while its attachments are being removed.
         with self.db.transaction():
             plan = self._plan()
@@ -92,15 +105,22 @@ class ArtifactCleanup:
                 path = self.engine.attachments.task_dir(tid)
                 before = tree_bytes(path)
                 error = None
+                r2_released = 0
                 try:
+                    for record in self.db.list_attachments(tid):
+                        if record["storage_backend"] == "r2":
+                            backend, key = self.engine.attachments.r2_location(record)
+                            backend.delete(key)
+                            r2_released += record["size_bytes"]
                     if path.exists():
                         shutil.rmtree(path)
-                except OSError as exc:
+                except (OSError, ValueError) as exc:
                     error = str(exc)
-                released = max(0, before - tree_bytes(path))
-                if not path.exists():
+                released = max(0, before - tree_bytes(path)) + r2_released
+                if error is None and not path.exists():
                     self.db.delete_attachments(tid)
-                result = {**item, "released_bytes": released, "error": error}
+                result = {**item, "released_bytes": released,
+                          "r2_released_bytes": r2_released, "error": error}
                 results.append(result)
                 self.db.add_event(tid, "admin", EventType.ARTIFACT_CLEANUP,
                                   f"Hub attachments cleanup: {released} bytes", result)

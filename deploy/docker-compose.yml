@@ -7,6 +7,8 @@ services:
     restart: unless-stopped
     env_file:
       - ../.env
+      - path: ../R2.env
+        required: false
     environment:
       DB_PATH: /app/data/agent_todo.db
       ATTACHMENT_ROOT: /app/attachments

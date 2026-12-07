@@ -82,9 +82,10 @@ Muse uses `list_attachments(task_id)` and
 base64; continue from `next_offset` until null and verify the returned SHA-256.
 Reads are capped at 1 MiB per call. Task detail includes attachment names, sizes
 and media types. Dashboard downloads use the admin-protected
-`GET /api/ui/tasks/<id>/attachments/<attachment_id>`; files always download as
-attachments with `nosniff`, even if their supplied type is HTML. Worker/MCP tokens
-do not grant dashboard download access.
+`GET /api/ui/tasks/<id>/attachments/<attachment_id>`; the default is a forced
+download with `application/octet-stream`. Add `?preview=1` for an image-only
+inline preview using its stored media type (other types return 415). Worker/MCP
+tokens do not grant dashboard download access.
 
 `ATTACHMENT_ROOT` defaults to `~/.agent-todo/attachments`, with random file IDs
 under each task ID. Filename traversal and same-name overwrites are prevented;
@@ -94,6 +95,45 @@ are `ATTACHMENT_MAX_FILE_BYTES=10485760` (10 MiB) and
 emails only add an attachment count; they never read or embed attachment bytes.
 Docker Compose persists attachments in a dedicated local volume at
 `/app/attachments`, outside the source checkout.
+
+### Optional Cloudflare R2 storage
+
+Create a private R2 bucket and an object read/write API token in Cloudflare, then
+put `R2_ENDPOINT`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` and `R2_BUCKET` in
+`R2.env` next to `.env`, with permissions `600`. Settings load both files;
+environment variables take precedence. Compose loads `R2.env` when present
+(requires Docker Compose 2.24+). No configuration keeps local storage; partial
+configuration is rejected to prevent accidentally writing new files to disk.
+The credentials are never passed to workers, URLs or task reports.
+
+With R2 configured, uploads still use the same MCP tools and quotas, but new
+bytes go directly from the Hub to R2. Each record stores its backend, bucket and
+object key; pre-migration local records remain readable. Admin-authenticated
+dashboard requests return an empty **302** redirect to a SigV4 GET URL, valid
+for `ATTACHMENT_URL_TTL_SECONDS` (default 300, maximum 3600). The signed response
+overrides disposition (`attachment`/`inline`), media type and `private, no-store`.
+The browser retrieves bytes from the R2 S3 endpoint; the Hub does not GET or proxy
+the object. The URL grants temporary access to that object: keep it private.
+Image previews run on R2's separate origin; unlike local responses, R2's S3 API
+cannot add the Hub's CSP/`nosniff` headers. Dashboard image elements do not execute
+SVG scripts. Muse's bounded MCP chunk reads continue through the Hub.
+
+To migrate existing attachments, back up SQLite using its backup API, then run
+these in the configured server environment:
+
+```bash
+uv run python -m server.migrate_attachments           # validate local files; dry-run
+uv run python -m server.migrate_attachments --execute # PUT, GET, verify SHA-256, switch record
+```
+
+With Compose, use `docker compose exec -T agent-todo-server .venv/bin/python -m
+server.migrate_attachments`, adding `--execute` when ready. The command reports per-file results without credentials
+or signed URLs and exits nonzero on errors. Each file commits independently;
+repeating it skips migrated records and retries remaining local ones. Source
+size/hash and copied bytes must match before switching. Originals remain on disk
+for acceptance and are later removed by the confirmed retention cleanup. Do not
+remove R2 configuration after migrating: R2 records fail closed without it, even
+while local originals remain. Keep database backups private, outside git.
 
 ## Retrying review without rerunning dev
 
@@ -136,12 +176,16 @@ git object storage.
 Hub attachments and remote worker files live on different hosts. Clean both:
 
 1. With an admin bearer header (or dashboard cookie), `POST /api/admin/cleanup`
-   with `{}` to preview Hub attachment directories, estimated bytes and a
+   with `{}` to preview Hub attachment directories, R2 bucket/object keys,
+   estimated local/R2 bytes and a
    `confirmation` fingerprint. To delete exactly that reviewed plan, post
    `{"dry_run":false,"confirmation":"<fingerprint>"}`. A missing or changed
    fingerprint rejects deletion. Hub previews and executions have system events;
    each affected task gets a cleanup event. Inspect the last 100 system events
    with `GET /api/admin/cleanup/events`.
+   R2 objects are deleted before retained local copies; metadata stays on any
+   storage failure so the same idempotent deletion can be retried. Missing R2
+   configuration excludes affected tasks and reports an error in the preview.
 2. Run on **each worker host**, using its existing TOML config and worker token:
 
    ```bash

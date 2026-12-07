@@ -191,6 +191,14 @@ class Database:
                 "sha256 TEXT NOT NULL, created_at TEXT NOT NULL)"
             )
             c.execute("CREATE INDEX IF NOT EXISTS idx_attachments_task ON task_attachments(task_id)")
+            attachment_cols = {row["name"] for row in c.execute("PRAGMA table_info(task_attachments)")}
+            for name, definition in {
+                "storage_backend": "TEXT NOT NULL DEFAULT 'local'",
+                "storage_bucket": "TEXT",
+                "storage_key": "TEXT",
+            }.items():
+                if name not in attachment_cols:
+                    c.execute(f"ALTER TABLE task_attachments ADD COLUMN {name} {definition}")
             c.execute(
                 "CREATE TABLE IF NOT EXISTS artifact_cleanup_reservations ("
                 "task_id TEXT PRIMARY KEY REFERENCES tasks(id), reservation_id TEXT UNIQUE NOT NULL,"
@@ -297,8 +305,25 @@ class Database:
     def insert_attachment(self, fields: dict[str, Any]) -> None:
         with self.transaction() as c:
             c.execute(
-                "INSERT INTO task_attachments(id, task_id, name, media_type, size_bytes, sha256, created_at) "
-                "VALUES (:id, :task_id, :name, :media_type, :size_bytes, :sha256, :created_at)", fields,
+                "INSERT INTO task_attachments(id, task_id, name, media_type, size_bytes, sha256, created_at, "
+                "storage_backend, storage_bucket, storage_key) VALUES "
+                "(:id, :task_id, :name, :media_type, :size_bytes, :sha256, :created_at, "
+                ":storage_backend, :storage_bucket, :storage_key)",
+                {"storage_backend": "local", "storage_bucket": None, "storage_key": None, **fields},
+            )
+
+    def local_attachments(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(
+                "SELECT * FROM task_attachments WHERE storage_backend='local' ORDER BY task_id, id"
+            ).fetchall()]
+
+    def move_attachment_to_r2(self, task_id: str, attachment_id: str, bucket: str, key: str) -> None:
+        with self.transaction() as c:
+            c.execute(
+                "UPDATE task_attachments SET storage_backend='r2', storage_bucket=?, storage_key=? "
+                "WHERE task_id=? AND id=? AND storage_backend='local'",
+                (bucket, key, task_id, attachment_id),
             )
 
     def list_attachments(self, task_id: str) -> list[dict[str, Any]]:
