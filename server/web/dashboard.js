@@ -4,9 +4,10 @@ const $ = (selector, scope = document) => scope.querySelector(selector);
 const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const root = $("#app");
 const state = { workers: [], tasks: [], loadedAt: null, authenticated: false, dialogOpen: false,
-  filter: "all", status: "all", search: "", column: "in_review", endedOpen: false, menuOpen: false };
+  filter: "all", status: "all", search: "", column: "in_review", endedOpen: false, menuOpen: false,
+  workerPanel: null, workerTrigger: null };
 let noticeTimer, detailTimer, returnFocus, detailRequest = 0;
-let previewReturnId;
+let previewReturnId, workerResizeObserver;
 
 const ICONS = {
   logo: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="m14 18 3 3 5-7"/>',
@@ -110,6 +111,8 @@ const brand = context => `<div class="brand"><span class="brand-mark">${icon("lo
 
 function renderLogin(message = "") {
   state.authenticated = false;
+  state.workerPanel = state.workerTrigger = null;
+  workerResizeObserver?.disconnect();
   closeModal(false);
   root.innerHTML = `<main class="login-page">${brand(false)}<section class="login-panel" aria-labelledby="login-title">
     <h1 id="login-title">登录任务空间</h1><p>查看任务进度，处理需要你决策的事项。</p>
@@ -134,16 +137,74 @@ function renderLogin(message = "") {
   });
 }
 const workerOnline = worker => worker.online && Date.now() - new Date(worker.last_heartbeat_at).getTime() < 60000;
+const workerDot = w => `<span class="dot ${workerOnline(w) ? "online" : "offline"}" aria-hidden="true"></span>`;
 function workerBar() {
-  if (!state.workers.length) return '<p class="muted">暂无执行节点，等待节点连接。</p>';
-  return state.workers.map(w => {
-    const fresh = workerOnline(w);
-    return `<div class="worker" aria-label="${esc(w.id)}，${fresh ? "在线" : "离线"}">
-      <b title="${esc(w.id)}">${esc(w.id)}</b><span class="${fresh ? "online" : "offline"}"><span class="dot"></span> ${fresh ? "在线" : "离线"}</span>
-      <time data-heartbeat="${esc(w.last_heartbeat_at)}" datetime="${esc(w.last_heartbeat_at)}" title="${esc(formatTime(w.last_heartbeat_at))}">心跳 ${relativeTime(w.last_heartbeat_at)}</time>
-      ${(w.capabilities || []).map(c => `<span class="worker-cap" title="${esc(c)}">${esc(c)}</span>`).join("")}<span class="muted">并发 ${esc(w.running_count)}/${esc(w.max_concurrency)}</span></div>`;
-  }).join("");
+  const labels = state.workers.map(w => `${w.id}，${workerOnline(w) ? "在线" : "离线"}`).join("；");
+  return `<div class="worker-status" role="group" aria-label="执行节点">
+    <div class="worker-indicators">${state.workers.map(w => `<button id="worker-${esc(encodeURIComponent(w.id))}" class="btn btn-quiet worker-indicator" data-worker="${esc(w.id)}" aria-label="${esc(w.id)}，${workerOnline(w) ? "在线" : "离线"}，查看节点详情" aria-expanded="false" aria-controls="worker-popover"><span class="worker-name">${esc(w.id)}</span>${workerDot(w)}</button>`).join("")}</div>
+    <button id="worker-group" class="btn btn-quiet worker-group" aria-label="${esc(labels || "暂无执行节点")}，查看节点详情" aria-expanded="false" aria-controls="worker-popover"><span class="worker-dots">${state.workers.slice(0, 3).map(workerDot).join("") || '<span class="dot offline" aria-hidden="true"></span>'}</span>${state.workers.length > 3 ? `<span>+${state.workers.length - 3}</span>` : ""}</button>
+    <section id="worker-popover" class="worker-panel worker-popover" aria-label="执行节点详情" hidden></section></div>`;
 }
+function renderWorkerPanel() {
+  const panel = $("#worker-popover");
+  if (!panel) return;
+  const selected = state.workers.filter(w => w.id === state.workerPanel);
+  if (state.workerPanel !== true && !selected.length) state.workerPanel = null;
+  const open = state.workerPanel !== null;
+  panel.hidden = !open;
+  root.querySelectorAll("[data-worker], #worker-group").forEach(el => {
+    el.setAttribute("aria-expanded", String(open && (el.id === "worker-group" || el.dataset.worker === state.workerPanel)));
+  });
+  const workers = state.workerPanel === true || !open ? state.workers : selected;
+  panel.innerHTML = `<header class="worker-popover-heading"><h2>执行节点</h2><button id="worker-close" class="btn btn-quiet icon-btn" aria-label="关闭节点详情">${icon("close")}</button></header>
+    ${workers.length ? workers.map(w => `<article class="worker-detail"><h3>${esc(w.id)}<span class="worker-detail-status">${workerDot(w)}${workerOnline(w) ? "在线" : "离线"}</span></h3><dl>
+      <div data-heartbeat="${esc(w.last_heartbeat_at)}"><dt>心跳</dt><dd><time datetime="${esc(w.last_heartbeat_at)}" title="${esc(formatTime(w.last_heartbeat_at))}">${esc(relativeTime(w.last_heartbeat_at))}</time></dd></div>
+      <div><dt>能力</dt><dd>${esc((w.capabilities || []).join(" · ") || "暂无能力信息")}</dd></div>
+      <div><dt>并发</dt><dd>${esc(w.running_count)}/${esc(w.max_concurrency)}</dd></div></dl></article>`).join("") : '<p class="muted">暂无执行节点，等待节点连接。</p>'}`;
+  $("#worker-close").onclick = () => closeWorkerPanel(true);
+}
+function closeWorkerPanel(restoreFocus = false) {
+  if (state.workerPanel === null) return;
+  const trigger = document.getElementById(state.workerTrigger);
+  state.workerPanel = null;
+  renderWorkerPanel();
+  if (restoreFocus) {
+    const group = $("#worker-group");
+    const visible = el => el?.getClientRects().length && getComputedStyle(el).visibility !== "hidden";
+    (visible(trigger) ? trigger : visible(group) ? group : $("[data-worker]"))?.focus({ preventScroll: true });
+  }
+}
+function bindWorkerBar() {
+  const host = $(".worker-status");
+  const indicators = $(".worker-indicators", host);
+  // Collapse as soon as all names no longer fit, including many or long node names.
+  const fit = () => {
+    host.classList.toggle("compact", !state.workers.length || indicators.scrollWidth > indicators.clientWidth + 1);
+    const active = document.activeElement;
+    if (host.contains(active) && (!active.getClientRects().length || getComputedStyle(active).visibility === "hidden")) {
+      (host.classList.contains("compact") || matchMedia("(max-width: 700px)").matches ? $("#worker-group") : $("[data-worker]"))?.focus({ preventScroll: true });
+    }
+  };
+  workerResizeObserver?.disconnect();
+  workerResizeObserver = new ResizeObserver(fit);
+  workerResizeObserver.observe(host);
+  root.querySelectorAll("[data-worker], #worker-group").forEach(el => el.onclick = () => {
+    const target = el.dataset.worker ?? true;
+    state.workerPanel = state.workerPanel === target ? null : target;
+    state.workerTrigger = el.id;
+    state.menuOpen = false;
+    $("#menu").setAttribute("aria-expanded", "false");
+    $(".actions").classList.remove("menu-open");
+    renderWorkerPanel();
+  });
+  fit();
+  renderWorkerPanel();
+}
+document.addEventListener("click", event => { if (!event.target.closest(".worker-status")) closeWorkerPanel(); });
+document.addEventListener("focusin", event => { if (!event.target.closest(".worker-status")) closeWorkerPanel(); });
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && state.workerPanel !== null) { event.preventDefault(); closeWorkerPanel(true); }
+});
 function taskWorker(t) {
   return t.worker_id || t.locked_by_worker_id || t.session_refs?.[t.current_stage || t.stage]?.worker_id || "待分配";
 }
@@ -224,14 +285,15 @@ function renderBoard() {
   const selection = focusedId === "board-search" ? [focused.selectionStart, focused.selectionEnd] : null;
   const attention = state.tasks.filter(t => ["blocked", "in_review"].includes(t.status)).length;
   const filters = [["all", "全部任务", state.tasks.length], ["attention", "待我处理", attention], ["running", "运行中", state.tasks.filter(t => t.status === "running").length]];
-  root.innerHTML = `<header class="topbar" data-background>${brand(false)}<button id="menu" class="btn icon-btn" aria-label="看板菜单" aria-expanded="${state.menuOpen}">${icon("menu")}</button><nav class="actions ${state.menuOpen ? "menu-open" : ""}" aria-label="看板操作">
+  root.innerHTML = `<header class="topbar" data-background>${brand(false)}${workerBar()}<button id="menu" class="btn icon-btn" aria-label="看板菜单" aria-expanded="${state.menuOpen}">${icon("menu")}</button><nav class="actions ${state.menuOpen ? "menu-open" : ""}" aria-label="看板操作">
     <button id="ob" class="btn btn-quiet">${icon("inbox")}发件箱</button><button id="refresh" class="btn btn-quiet">${icon("refresh")}刷新</button><button id="out" class="btn btn-quiet">${icon("logout")}退出</button></nav></header>
-    <aside class="board-rail" aria-label="任务空间" data-background><nav class="rail-module rail-navigation" aria-label="导航"><a href="#board-title" class="rail-item active" aria-current="page">任务看板</a><button id="rail-ob" class="rail-item">通知发件箱</button></nav><div class="rail-modules"><section class="rail-module worker-panel" aria-label="执行节点"><h2 class="section-label">执行节点 <span class="muted">${state.workers.filter(workerOnline).length} 个在线</span></h2><div class="worker-list">${workerBar()}</div></section></div></aside>
+    <aside class="board-rail" aria-label="任务空间" data-background><nav class="rail-module rail-navigation" aria-label="导航"><a href="#board-title" class="rail-item active" aria-current="page">任务看板</a><button id="rail-ob" class="rail-item">通知发件箱</button></nav></aside>
     <main class="workspace" data-background><div class="board-intro"><h1 id="board-title" tabindex="-1">任务流</h1><div class="intro-actions"><button id="new" class="btn btn-primary" aria-label="新建任务">${icon("plus")}<span>新建任务</span></button></div></div>
     <div class="board-toolbar"><div class="board-view"><span id="board-count" class="muted" role="status"></span></div><div class="filter-tabs" aria-label="任务范围">${filters.map(([id, label, count]) => `<button data-filter="${id}" aria-pressed="${state.filter === id}">${label}<span>${count}</span></button>`).join("")}</div>
       <div class="board-filters"><label class="search-field">${icon("search")}<input type="search" id="board-search" placeholder="搜索任务" aria-label="搜索任务" value="${esc(state.search)}"></label><select id="status-filter" aria-label="筛选任务状态"><option value="all">全部状态</option>${Object.entries(STATUS).map(([value, label]) => `<option value="${value}"${state.status === value ? " selected" : ""}>${label}</option>`).join("")}</select></div></div>
     <div id="board-content"></div><footer class="board-footer"><span>${state.workers.filter(workerOnline).length} 个执行节点在线</span><span class="sync-note">最近同步 ${esc(formatTime(state.loadedAt))}</span></footer></main><div id="modal"></div>`;
   renderBoardTasks();
+  bindWorkerBar();
   $("#new").onclick = showCreate;
   $("#ob").onclick = $("#rail-ob").onclick = guard(showOutbox);
   $("#menu").onclick = () => { state.menuOpen = !state.menuOpen; $("#menu").setAttribute("aria-expanded", String(state.menuOpen)); $(".actions").classList.toggle("menu-open", state.menuOpen); };
