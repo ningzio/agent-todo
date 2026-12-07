@@ -10,7 +10,7 @@ from typing import Any
 from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -45,6 +45,15 @@ from .notifier.factory import create_email_provider
 
 log = logging.getLogger("agent_todo")
 WEB_DIR = Path(__file__).parent / "web"
+
+
+class DashboardStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope) -> Response:
+        response = await super().get_response(path, scope)
+        # Revalidate HTML and assets on every visit, including through a CDN.
+        # StaticFiles retains its ETag/Last-Modified and conditional 304 handling.
+        response.headers["Cache-Control"] = "no-cache"
+        return response
 
 
 class LoginBody(BaseModel):
@@ -121,6 +130,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.db = db
     app.state.engine = engine
     app.state.notifier = notifier
+    dashboard_static = DashboardStaticFiles(directory=WEB_DIR)
 
     @app.exception_handler(ValueError)
     @app.exception_handler(EngineError)
@@ -134,8 +144,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"ok": True}
 
     @app.get("/")
-    def index() -> FileResponse:
-        return FileResponse(WEB_DIR / "index.html")
+    async def index(request: Request) -> Response:
+        return await dashboard_static.get_response("index.html", request.scope)
 
     # ---------------------------------------------------------------- auth
 
@@ -230,16 +240,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return engine.task_detail(task_id, events_limit=100)
 
     @app.get("/api/ui/tasks/{task_id}/attachments/{attachment_id}", dependencies=admin)
-    def ui_attachment(task_id: str, attachment_id: str) -> Response:
+    def ui_attachment(task_id: str, attachment_id: str, preview: bool = False) -> Response:
         with db.transaction():
             engine._get(task_id)
             record, data = engine.attachments.read(
                 task_id, attachment_id, 0, None
             )
-        return Response(data, media_type="application/octet-stream", headers={
-            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(record['name'])}",
+        media_type = record["media_type"].lower()
+        if preview and not media_type.startswith("image/"):
+            raise HTTPException(status_code=415, detail="only image attachments can be previewed")
+        return Response(data, media_type=media_type if preview else "application/octet-stream", headers={
+            "Content-Disposition": f"{'inline' if preview else 'attachment'}; filename*=UTF-8''{quote(record['name'])}",
             "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
-            "Content-Security-Policy": "sandbox",
+            # Images (including SVG) can display, but active content and external
+            # resources remain blocked if the preview URL is opened directly.
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'" if preview else "sandbox",
         })
 
     @app.post("/api/ui/tasks", dependencies=admin)
@@ -276,7 +291,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.mount("/mcp/muse", muse_asgi)
     app.mount("/mcp/agent", agent_asgi)
-    app.mount("/static", StaticFiles(directory=WEB_DIR), name="dashboard-static")
+    app.mount("/static", dashboard_static, name="dashboard-static")
     app.add_middleware(BearerTokenMiddleware, settings=settings)
     return app
 

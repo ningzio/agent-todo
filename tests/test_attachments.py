@@ -58,6 +58,7 @@ def test_attachment_mcp_roundtrip_and_protected_dashboard_download(settings):
         url = f"/api/ui/tasks/{tid}/attachments/{first['id']}"
         for token in (None, "agent-tok", "muse-tok", "work-tok"):
             assert client.get(url, headers={"Authorization": f"Bearer {token}"} if token else {}).status_code == 401
+            assert client.get(url + "?preview=1", headers={"Authorization": f"Bearer {token}"} if token else {}).status_code == 401
         client.post("/api/auth/login", json={"token": "adm"})
         assert len(client.get(f"/api/ui/tasks/{tid}").json()["attachments"]) == 2
         downloaded = client.get(url)
@@ -65,6 +66,14 @@ def test_attachment_mcp_roundtrip_and_protected_dashboard_download(settings):
         assert downloaded.headers["content-type"] == "application/octet-stream"
         assert downloaded.headers["content-disposition"].startswith("attachment;")
         assert downloaded.headers["x-content-type-options"] == "nosniff"
+        assert downloaded.headers["content-security-policy"] == "sandbox"
+        preview = client.get(url + "?preview=1")
+        assert preview.content == data
+        assert preview.headers["content-type"] == "image/png"
+        assert preview.headers["content-disposition"].startswith("inline;")
+        assert preview.headers["x-content-type-options"] == "nosniff"
+        assert preview.headers["cache-control"] == "no-store"
+        assert "sandbox" not in preview.headers["content-security-policy"]
         # Lowering upload quotas must not truncate existing downloads.
         original_limit = settings.attachment_max_file_bytes
         settings.attachment_max_file_bytes = 1
@@ -85,6 +94,41 @@ def test_attachment_mcp_roundtrip_and_protected_dashboard_download(settings):
             "task_id": other, "attachment_id": first["id"],
         }}).json()["result"]
         assert bad["isError"] and "not found" in str(bad["content"])
+    app.state.db.close()
+
+
+@pytest.mark.parametrize("media_type,data", [
+    ("image/jpeg", b"\xff\xd8\xffjpeg"),
+    ("image/webp", b"RIFFimageWEBP"),
+    ("image/svg+xml", b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'),
+    ("text/html", b"<script>alert(1)</script>"),
+    ("application/octet-stream", b"opaque"),
+])
+def test_preview_is_image_only_and_keeps_active_content_restricted(settings, media_type, data):
+    app = create_app(settings)
+    with TestClient(app) as client:
+        tid = app.state.engine.create_task(TaskCreate(title="preview"))["id"]
+        other = app.state.engine.create_task(TaskCreate(title="other"))["id"]
+        app.state.engine.claim("mac", ["codex"])
+        attachment = app.state.engine.upload_attachment(tid, upload(data, '测试 image', media_type))
+        url = f"/api/ui/tasks/{tid}/attachments/{attachment['id']}"
+        auth = {"Authorization": "Bearer adm"}
+        response = client.get(url + "?preview=1", headers=auth)
+        if media_type.startswith("image/"):
+            assert response.status_code == 200
+            assert response.content == data
+            assert response.headers["content-type"] == media_type
+            assert "filename*=UTF-8''%E6%B5%8B%E8%AF%95%20image" in response.headers["content-disposition"]
+            assert response.headers["content-security-policy"].startswith("default-src 'none';")
+            assert "sandbox" not in response.headers["content-security-policy"]
+        else:
+            assert response.status_code == 415
+        download = client.get(url + "?preview=0", headers=auth)
+        assert download.status_code == 200 and download.content == data
+        assert download.headers["content-type"] == "application/octet-stream"
+        assert download.headers["content-disposition"].startswith("attachment;")
+        assert download.headers["content-security-policy"] == "sandbox"
+        assert client.get(f"/api/ui/tasks/{other}/attachments/{attachment['id']}?preview=1", headers=auth).status_code == 400
     app.state.db.close()
 
 

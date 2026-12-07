@@ -5,6 +5,7 @@ const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;
 const root = $("#app");
 const state = { workers: [], tasks: [], expanded: new Set(), loadedAt: null, authenticated: false, dialogOpen: false };
 let noticeTimer, detailTimer, returnFocus, detailRequest = 0;
+let previewReturnId;
 
 const ICONS = {
   logo: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="m14 18 3 3 5-7"/>',
@@ -188,6 +189,7 @@ function clearDetailTimer() {
 }
 function closeModal(restoreFocus = true) {
   clearDetailTimer();
+  closeImagePreview(false);
   detailRequest++;
   state.dialogOpen = false;
   const host = $("#modal"); if (host) host.innerHTML = "";
@@ -199,6 +201,7 @@ function closeModal(restoreFocus = true) {
 }
 function modal(title, content, kicker = "") {
   clearDetailTimer();
+  closeImagePreview(false);
   detailRequest++;
   if (!$("#ov")) returnFocus = document.activeElement;
   state.dialogOpen = true;
@@ -211,11 +214,12 @@ function modal(title, content, kicker = "") {
   $("#ov").onclick = e => { if (e.target.id === "ov") closeModal(); };
   $("#dialog-close").focus();
 }
-function renderTaskDetail(title, content, taskId) {
+function renderTaskDetail(title, content, taskId, hydrate) {
   const drawer = $(".drawer");
   if (drawer?.dataset.taskId !== taskId) {
     modal(title, content, taskId);
     $(".drawer").dataset.taskId = taskId;
+    hydrate?.();
     return;
   }
   clearDetailTimer();
@@ -225,10 +229,13 @@ function renderTaskDetail(title, content, taskId) {
   const focused = document.activeElement;
   const restoreFocus = body.contains(focused);
   const focusKey = el => el.id ? `id:${el.id}` : JSON.stringify([el.getAttribute("href"), el.dataset.open]);
-  const matchingTargets = () => [...body.querySelectorAll("button[id], a[href]")].filter(el => focusKey(el) === focusKey(focused));
+  const matchingTargets = () => [...body.querySelectorAll("button[id], summary[id], a[href]")].filter(el => focusKey(el) === focusKey(focused));
   const focusIndex = restoreFocus ? matchingTargets().indexOf(focused) : -1;
   $("#dialog-title", drawer).textContent = title;
   body.innerHTML = content;
+  body.removeAttribute("aria-busy");
+  // Rehydrate expanded sections before restoring position or a link within them.
+  hydrate?.();
   if (restoreFocus) {
     const target = matchingTargets()[focusIndex];
     (target && !target.disabled && target.getClientRects().length ? target : $("#dialog-close", drawer)).focus({ preventScroll: true });
@@ -238,20 +245,160 @@ function renderTaskDetail(title, content, taskId) {
 }
 document.addEventListener("keydown", event => {
   if (!$("#ov")) return;
-  if (event.key === "Escape") { event.preventDefault(); closeModal(); }
+  if (event.key === "Escape") {
+    event.preventDefault();
+    if ($("#lightbox")) closeImagePreview(); else closeModal();
+    return;
+  }
   if (event.key === "Tab") {
-    const elements = [...$("#ov").querySelectorAll('button:not(:disabled), a[href], input, textarea, select, [tabindex="0"]')].filter(el => el.getClientRects().length);
+    const scope = $("#lightbox") || $("#ov");
+    const elements = [...scope.querySelectorAll('button:not(:disabled), summary, a[href], input, textarea, select, [tabindex="0"]')].filter(el => el.getClientRects().length && !el.closest("[inert]"));
     const first = elements[0], last = elements[elements.length - 1];
     if (event.shiftKey && (document.activeElement === first || !elements.includes(document.activeElement))) { event.preventDefault(); last?.focus(); }
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
   }
 });
-const section = (title, text) => `<section class="detail-section"><h3>${title}</h3><div class="markdown">${md(text)}</div></section>`;
+
+function closeImagePreview(restoreFocus = true) {
+  const lightbox = $("#lightbox");
+  if (!lightbox) return;
+  lightbox.remove();
+  const drawer = $(".drawer");
+  if (drawer) { drawer.inert = false; drawer.setAttribute("aria-modal", "true"); }
+  if (restoreFocus) (document.getElementById(previewReturnId) || $("#dialog-close"))?.focus({ preventScroll: true });
+  previewReturnId = null;
+}
+function showImagePreview(attachment, url, trigger) {
+  closeImagePreview(false);
+  previewReturnId = trigger.id;
+  const drawer = $(".drawer");
+  const host = document.createElement("div");
+  host.id = "lightbox";
+  host.className = "lightbox";
+  host.setAttribute("role", "dialog");
+  host.setAttribute("aria-modal", "true");
+  host.setAttribute("aria-labelledby", "lightbox-title");
+  host.innerHTML = `<header class="lightbox-header"><h2 id="lightbox-title">${esc(attachment.name)}</h2><a class="btn" download href="${esc(url)}">${icon("download")}下载</a><button id="preview-close" class="btn icon-btn" aria-label="关闭图片预览">${icon("close")}</button></header>
+    <div class="lightbox-stage"><p id="preview-status" role="status">正在加载图片…</p><img id="preview-image" alt="${esc(attachment.name)}"></div>`;
+  $("#modal").append(host);
+  drawer.inert = true;
+  drawer.setAttribute("aria-modal", "false");
+  $("#preview-close").onclick = () => closeImagePreview();
+  host.onclick = event => { if (event.target === host || event.target.classList.contains("lightbox-stage")) closeImagePreview(); };
+  const image = $("#preview-image");
+  image.onload = () => { $("#preview-status", host).hidden = true; };
+  image.onerror = () => { image.hidden = true; $("#preview-status", host).textContent = "图片暂时无法预览，请下载查看。"; };
+  image.src = `${url}?preview=1`;
+  $("#preview-close").focus({ preventScroll: true });
+}
+
+function detailView(taskId) {
+  if ($(".drawer")?.dataset.taskId !== taskId) return { sections: {}, attachments: 6, events: 20 };
+  return {
+    sections: Object.fromEntries([...$("#ov").querySelectorAll("details[id]")].map(el => [el.id, el.open])),
+    attachments: Number($(".attachment-list")?.dataset.visible) || 6,
+    events: Number($("#detail-events")?.dataset.visible) || 20,
+  };
+}
+function detailSections(parts, view) {
+  // Closed content never enters the DOM or the Markdown parser until requested.
+  return parts.map(part => {
+    const open = view.sections[part.id] ?? part.open;
+    return `<details class="detail-section" id="${part.id}"${part.id === "detail-events" ? ` data-visible="${view.events}"` : ""}${open ? " open" : ""}><summary id="summary-${part.id}"><h3>${part.title}</h3>${icon("chevron")}</summary><div class="detail-content"></div></details>`;
+  }).join("");
+}
+function hydrateDetail(parts, view, task, attachments, events) {
+  const attachmentUrl = a => `/api/ui/tasks/${encodeURIComponent(task.id)}/attachments/${encodeURIComponent(a.id)}`;
+  function renderAttachments() {
+    const list = $(".attachment-list");
+    if (!list) return;
+    list.dataset.visible = view.attachments;
+    list.innerHTML = attachments.slice(0, view.attachments).map(a => {
+      const url = attachmentUrl(a);
+      const info = `<span class="attachment-info"><span class="attachment-name">${esc(a.name)}</span><span class="muted attachment-meta">${esc(a.size_bytes)} 字节 · ${esc(a.media_type)}</span></span>`;
+      return /^image\//i.test(a.media_type)
+        ? `<li class="attachment-image"><button type="button" id="preview-${esc(a.id)}" class="attachment-preview" aria-label="预览 ${esc(a.name)}"><img src="${esc(url)}?preview=1" loading="lazy" decoding="async" width="64" height="48" alt="">${info}<span class="attachment-download">预览</span></button><a class="attachment-save" download href="${esc(url)}" aria-label="下载 ${esc(a.name)}">${icon("download")}</a></li>`
+        : `<li><a class="attachment-link" download href="${esc(url)}">${icon("file")}${info}<span class="attachment-download">${icon("download")}下载</span></a></li>`;
+    }).join("");
+    attachments.slice(0, view.attachments).forEach(a => {
+      const button = document.getElementById(`preview-${a.id}`);
+      if (button) {
+        button.onclick = () => showImagePreview(a, attachmentUrl(a), button);
+        $("img", button).onerror = event => {
+          const fallback = document.createElement("span");
+          fallback.className = "thumbnail-error";
+          fallback.textContent = "无法加载";
+          event.target.replaceWith(fallback);
+        };
+      }
+    });
+    const more = $("#attachments-more");
+    more.hidden = view.attachments >= attachments.length;
+    more.textContent = `显示更多附件（剩余 ${Math.max(0, attachments.length - view.attachments)}）`;
+    more.onclick = () => {
+      const previous = view.attachments, body = $(".drawer-body"), top = body.scrollTop;
+      view.attachments += 6;
+      renderAttachments();
+      list.children[previous]?.querySelector("button, a")?.focus({ preventScroll: true });
+      body.scrollTop = top;
+    };
+  }
+  const eventRows = () => events.slice(0, view.events).map(e => `<li class="${e.event_type === "progress" ? "is-progress" : ""}"><time datetime="${esc(e.created_at)}">${esc(formatTime(e.created_at))}</time><div class="event-label"><strong>${esc(EVENT[e.event_type] || "任务更新")}</strong><span class="muted"> ${esc(e.actor === "admin" ? "管理员" : e.actor === "system" ? "系统" : e.actor)}</span></div><div class="markdown">${md(e.content)}</div></li>`).join("");
+  function renderEvents(container) {
+    $("#detail-events").dataset.visible = view.events;
+    container.innerHTML = events.length ? `<ol class="timeline" data-visible="${view.events}">${eventRows()}</ol><button id="events-more" class="btn"${view.events >= events.length ? " hidden" : ""}>显示更多事件（剩余 ${Math.max(0, events.length - view.events)}）</button>` : '<p class="muted">暂无事件</p>';
+    $("#events-more", container)?.addEventListener("click", () => {
+      const top = $(".drawer-body").scrollTop;
+      view.events += 20;
+      renderEvents(container);
+      const more = $("#events-more", container);
+      (more.hidden ? $("#summary-detail-events") : more).focus({ preventScroll: true });
+      $(".drawer-body").scrollTop = top;
+    });
+  }
+  renderAttachments();
+  parts.forEach(part => {
+    const panel = document.getElementById(part.id), content = $(".detail-content", panel);
+    let rendered = false;
+    const fill = () => {
+      if (!panel.open || rendered) return;
+      rendered = true;
+      if (part.id === "detail-events") renderEvents(content);
+      else content.innerHTML = `<div class="markdown">${md(part.text)}</div>${part.extra || ""}`;
+    };
+    panel.ontoggle = fill;
+    fill();
+  });
+}
 async function showDetail(id) {
+  if ($(".drawer")?.dataset.taskId !== id) {
+    const task = state.tasks.find(t => t.id === id);
+    modal(task?.title || "任务详情", '<div class="detail-loading" role="status"><p>正在加载任务详情…</p><div class="skeleton-line"></div><div class="skeleton-line"></div><div class="skeleton-block"></div></div>', id);
+    $(".drawer").dataset.taskId = id;
+    $(".drawer-body").setAttribute("aria-busy", "true");
+  }
   const request = ++detailRequest;
-  const d = await api(`/api/ui/tasks/${encodeURIComponent(id)}`);
+  let d;
+  try { d = await api(`/api/ui/tasks/${encodeURIComponent(id)}`); }
+  catch (error) {
+    if (request === detailRequest && $(".detail-loading")) {
+      $(".drawer-body").removeAttribute("aria-busy");
+      $(".detail-loading").innerHTML = `<p role="alert">${esc(error.message)}</p><button id="detail-retry" class="btn">重试加载</button>`;
+      $("#detail-retry").onclick = guard(() => showDetail(id));
+    }
+    throw error;
+  }
   if (request !== detailRequest || !state.authenticated) return;
   const t = d.task, artifacts = t.artifacts || {};
+  const view = detailView(id), attachments = d.attachments || [], events = d.events || [];
+  const prUrl = safeUrl(artifacts.pr_url);
+  const parts = [
+    { id: "detail-description", title: "描述", text: t.description, open: (t.description || "").length < 1200 },
+    { id: "detail-criteria", title: "验收标准", text: t.acceptance_criteria, open: (t.acceptance_criteria || "").length < 1200 },
+    { id: "detail-result", title: "结果", text: t.result_summary, open: (t.result_summary || "").length < 1200,
+      extra: `<div class="artifacts">${t.repo ? `<div class="artifact"><span>仓库</span><code>${esc(t.repo)}</code></div>` : ""}${artifacts.branch_name ? `<div class="artifact"><span>分支</span><code>${esc(artifacts.branch_name)}</code></div>` : ""}${prUrl ? `<div class="artifact"><span>交付</span><a href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer">查看合并请求</a></div>` : ""}</div>` },
+    { id: "detail-events", title: `事件（${events.length}）`, open: false },
+  ];
   const action = (id, label, symbol, style = "") => `<button id="a-${id}" class="btn ${style}"${id === "cancel" ? ' title="取消当前任务" aria-description="进入取消任务确认表单"' : ""}>${icon(symbol)}${label}</button>`;
   const actions = [];
   if (t.status === "draft") actions.push(action("approve", "批准执行", "check", "btn-primary"));
@@ -266,24 +413,17 @@ async function showDetail(id) {
   const progressText = t.last_progress_at
     ? `${formatTime(t.last_progress_at)}（${relativeTime(t.last_progress_at)}）${t.last_progress_message ? " · " + t.last_progress_message : ""}`
     : "暂无进度记录";
-  const prUrl = safeUrl(artifacts.pr_url);
   const related = (title, tasks) => tasks?.length ? `<section class="detail-section"><h3>${title}</h3>${tasks.map(p => `<div class="related"><a href="#" data-open="${esc(p.id)}">${esc(p.id)} ${esc(p.title)}</a>${p.status ? ` ${statusBadge(p.status)}` : ""}</div>`).join("")}</section>` : "";
   renderTaskDetail(t.title, `<dl class="detail-meta"><div><dt>任务状态</dt><dd>${statusBadge(t.status)}<span class="enum">${esc(t.status)}</span></dd></div>
     <div><dt>工作流 / 当前阶段</dt><dd>${esc(WORKFLOW[t.workflow_type] || t.workflow_type)} / ${esc(STAGE[t.current_stage] || t.current_stage)}</dd></div>
     <div><dt>执行器</dt><dd>${esc(t.stage_executor || "尚未分配")}</dd></div><div><dt>优先级 / 审查轮次</dt><dd>${esc(PRIORITY[t.priority] || t.priority)} · 审查 ${esc(t.review_round)}/${esc(t.max_review_rounds)} 轮</dd></div>
     <div class="detail-progress"><dt>最后进展</dt><dd class="${isStale ? "stale-progress" : ""}">${esc(progressText)}</dd></div></dl>
     ${actions.length ? `<div class="detail-actions" aria-label="任务操作">${actions.join("")}</div>` : ""}
+    <section class="detail-section" id="detail-attachments"><h3>附件（${attachments.length}）</h3>${attachments.length ? '<ul class="attachment-list"></ul><button id="attachments-more" class="btn" type="button"></button>' : '<p class="muted">暂无附件</p>'}</section>
     ${t.blocking_question ? `<aside class="question"><h3>待答复的问题</h3><div class="markdown">${md(t.blocking_question)}</div></aside>` : ""}
-    ${section("描述", t.description)}${section("验收标准", t.acceptance_criteria)}
-    <section class="detail-section"><h3>结果</h3><div class="markdown">${md(t.result_summary)}</div>
-    <div class="artifacts">${t.repo ? `<div class="artifact"><span>仓库</span><code>${esc(t.repo)}</code></div>` : ""}
-    ${artifacts.branch_name ? `<div class="artifact"><span>分支</span><code>${esc(artifacts.branch_name)}</code></div>` : ""}
-    ${prUrl ? `<div class="artifact"><span>交付</span><a href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer">查看合并请求</a></div>` : ""}</div></section>
-    <section class="detail-section"><h3>附件${d.attachments?.length ? `（${d.attachments.length}）` : ""}</h3>
-    ${d.attachments?.length ? `<ul class="attachment-list">${d.attachments.map(a => `<li><a download href="/api/ui/tasks/${encodeURIComponent(t.id)}/attachments/${encodeURIComponent(a.id)}">${icon("file")}<span class="attachment-info"><span class="attachment-name">${esc(a.name)}</span><span class="muted attachment-meta">${esc(a.size_bytes)} 字节 · ${esc(a.media_type)}</span></span><span class="attachment-download">${icon("download")}下载</span></a></li>`).join("")}</ul>` : '<p class="muted">暂无附件</p>'}</section>
+    ${detailSections(parts.slice(0, 3), view)}
     ${related("后续提议", d.proposals)}${related("子任务", d.children)}
-    <section class="detail-section"><h3>事件</h3>${d.events?.length ? `<ol class="timeline">${d.events.map(e => `<li class="${e.event_type === "progress" ? "is-progress" : ""}"><time datetime="${esc(e.created_at)}">${esc(formatTime(e.created_at))}</time>
-      <div class="event-label"><strong>${esc(EVENT[e.event_type] || "任务更新")}</strong><span class="muted"> ${esc(e.actor === "admin" ? "管理员" : e.actor === "system" ? "系统" : e.actor)}</span></div><div class="markdown">${md(e.content)}</div></li>`).join("")}</ol>` : '<p class="muted">暂无事件</p>'}</section>`, t.id);
+    ${detailSections(parts.slice(3), view)}`, t.id, () => hydrateDetail(parts, view, t, attachments, events));
   $("#ov").querySelectorAll("[data-open]").forEach(el => el.onclick = guard(async event => { event.preventDefault(); await showDetail(el.dataset.open); }));
   const act = async (path, body) => {
     $(".detail-actions")?.querySelectorAll("button").forEach(el => { el.disabled = true; });

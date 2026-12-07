@@ -8,6 +8,7 @@ Screenshots deliberately contain no live task, worker, token, or server data.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import subprocess
 import time
@@ -19,6 +20,7 @@ from playwright.sync_api import expect, sync_playwright
 ROOT = Path(__file__).resolve().parents[1]
 LONG = "a9f3e1c7" * 15
 MARKDOWN = f"### 交付记录\n\n**已完成修复**，提交 `{LONG}`。\n\n- 检查移动端布局\n- 验证安全渲染\n\n[查看构建](https://example.com/build/{LONG})\n\n```python\nprint('{LONG}')\n```"
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9AAAAABJRU5ErkJggg==")
 
 
 def fixtures():
@@ -101,6 +103,8 @@ def run(baseline=False, baseline_css=None, output_dir=None):
                             recipient="muse@example.com", created_at="2026-12-06T10:30:00+00:00", error=None)]})
                     if path == "/api/ui/tasks":
                         return route.fulfill(json={"id": "T-9"})
+                    if "/attachments/" in path:
+                        return route.fulfill(body=PNG, content_type="image/png")
                     task = next(t for t in tasks if t["id"] == path.split("/")[4])
                     if route.request.method == "POST":
                         action = path.rsplit("/", 1)[1]
@@ -141,6 +145,7 @@ def run(baseline=False, baseline_css=None, output_dir=None):
                 page.locator(".drawer-body").evaluate("e => e.scrollTop = 0")
                 metrics = check_dashboard(page, width, requests, tasks)
                 metrics["detail_refresh"] = check_detail_refresh(page, width, requests, tasks, output)
+                metrics["large_detail"] = check_large_detail(page, tasks, width, output)
             else:
                 before_metrics["close"] = page.locator("#ov button").first.bounding_box()
                 results.append({"width": width, "metrics": before_metrics})
@@ -173,8 +178,34 @@ def check_dashboard(page, width, requests, tasks):
     expect(drawer.locator(".attachment-list li")).to_have_count(2)
     expect(drawer.locator(".attachment-list")).to_contain_text("2048 字节 · image/png")
     expect(drawer.locator(".attachment-list a").first).to_have_attribute("href", "/api/ui/tasks/T-8/attachments/fixture-shot")
-    assert drawer.locator(".attachment-list img, .attachment-list [onerror]").count() == 0
+    expect(drawer.locator(".attachment-list img")).to_have_count(1)
+    expect(drawer.locator(".attachment-list img")).to_have_attribute("loading", "lazy")
+    expect(drawer.locator(".attachment-list img")).to_have_attribute("src", "/api/ui/tasks/T-8/attachments/fixture-shot?preview=1")
+    assert drawer.locator(".attachment-list [onerror]").count() == 0
     assert page.evaluate("window.__attachmentXss === undefined")
+    preview = page.locator("#preview-fixture-shot")
+    preview.click()
+    lightbox = page.locator("#lightbox")
+    expect(lightbox).to_be_visible()
+    expect(page.locator("#preview-close")).to_be_focused()
+    page.wait_for_function("document.querySelector('#preview-image').naturalWidth > 0")
+    assert page.locator(".drawer").evaluate("e => e.inert")
+    page.keyboard.press("Tab")
+    expect(lightbox.locator("a[download]")).to_be_focused()
+    page.keyboard.press("Shift+Tab")
+    expect(page.locator("#preview-close")).to_be_focused()
+    # Refreshing the background task never replaces the preview or steals focus.
+    page.evaluate("showDetail('T-8')")
+    expect(lightbox).to_be_visible()
+    expect(page.locator("#preview-close")).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(lightbox).to_have_count(0)
+    expect(preview).to_be_focused()
+    expect(drawer).to_be_visible()
+    preview.click()
+    page.locator(".lightbox-stage").click(position={"x": 2, "y": 2})
+    expect(lightbox).to_have_count(0)
+    expect(preview).to_be_focused()
     close = page.get_by_role("button", name="关闭面板")
     close_box = close.bounding_box()
     assert close_box["width"] >= 32 and close_box["height"] >= 32
@@ -486,6 +517,104 @@ def check_detail_refresh(page, width, requests, tasks, output):
     page.locator("#go").click()
     expect(card).to_be_visible()
     return {"automatic_refreshes": 3, "scroll_top": 180, "checks": "passed"}
+
+
+def check_large_detail(page, tasks, width, output):
+    """26 files / 100 events: lazy sections, expansion and nested-dialog focus."""
+    task = next(t for t in tasks if t["id"] == "T-7")
+    task["status"] = "running"
+    data = detail_fixture(dict(task, description=MARKDOWN * 12, result_summary=MARKDOWN * 12))
+    image_name = '<svg onload="window.__attachmentXss=2">截图.png'
+    data["attachments"] = [dict(id=f"large-{i}", name=image_name if i == 0 else f"截图 {i}.png" if i < 22 else f"日志 {i}.txt",
+        media_type="image/png" if i < 22 else "text/plain", size_bytes=100) for i in range(26)]
+    data["events"] = [dict(actor="codex", event_type="progress", content=f"事件 {i}：" + MARKDOWN,
+        created_at="2026-12-06T10:30:00+00:00") for i in range(100)]
+    pattern = "**/api/ui/tasks/T-7"
+    page.route(pattern, lambda route: route.fulfill(json=data))
+    page.locator('.card[data-id="T-7"]').click()
+    expect(page.locator("#detail-attachments h3")).to_have_text("附件（26）")
+    expect(page.locator(".attachment-list > li")).to_have_count(6)
+    assert page.locator("#detail-description").get_attribute("open") is None
+    assert page.locator("#detail-result .markdown").count() == 0
+    assert page.locator(".timeline > li").count() == 0
+    offset = page.locator("#detail-attachments h3").evaluate("e => e.getBoundingClientRect().top")
+    assert offset < page.viewport_size["height"]
+    page.locator("#attachments-more").click()
+    expect(page.locator(".attachment-list > li")).to_have_count(12)
+    page.locator("#summary-detail-result").click()
+    expect(page.locator("#detail-result .markdown strong").first).to_be_visible()
+    page.locator("#summary-detail-events").click()
+    expect(page.locator(".timeline > li")).to_have_count(20)
+    page.locator("#events-more").click()
+    expect(page.locator(".timeline > li")).to_have_count(40)
+    page.locator("#summary-detail-events").focus()
+    page.locator(".drawer-body").evaluate("e => e.scrollTop = 340")
+    page.evaluate("showDetail('T-7')")
+    expect(page.locator("#summary-detail-events")).to_be_focused()
+    assert page.locator(".drawer-body").evaluate("e => e.scrollTop") == 340
+    expect(page.locator(".timeline > li")).to_have_count(40)
+    expect(page.locator(".attachment-list > li")).to_have_count(12)
+    assert page.locator("#detail-result").get_attribute("open") is not None
+    preview = page.locator("#preview-large-0")
+    preview.click()
+    page.wait_for_function("document.querySelector('#preview-image').naturalWidth > 0")
+    expect(page.locator("#lightbox-title")).to_have_text(image_name)
+    assert page.locator("#lightbox [onload], #lightbox [onerror]").count() == 0
+    assert page.evaluate("window.__attachmentXss === undefined")
+    data["task"]["last_progress_message"] = "预览打开期间更新"
+    with page.expect_response(pattern):
+        page.clock.run_for(5000)
+    expect(page.locator(".detail-progress")).to_contain_text("预览打开期间更新")
+    expect(page.locator("#preview-close")).to_be_focused()
+    page.screenshot(path=str(output / f"after-lightbox-{width}.png"))
+    page.locator("#preview-close").click()
+    expect(preview).to_be_focused()
+    # Collapsed sections retain their state during subsequent polling.
+    page.locator("#summary-detail-events").click()
+    page.evaluate("showDetail('T-7')")
+    assert page.locator("#detail-events").get_attribute("open") is None
+    assert page.locator(".timeline > li").count() == 0
+    page.locator("#summary-detail-events").click()
+    expect(page.locator(".timeline > li")).to_have_count(40)
+    while page.locator("#attachments-more").is_visible():
+        page.locator("#attachments-more").click()
+    expect(page.locator(".attachment-list > li")).to_have_count(26)
+    expect(page.locator(".attachment-list img")).to_have_count(22)
+    expect(page.locator(".attachment-link[download]")).to_have_count(4)
+    data["attachments"][0]["id"] = "large-error"
+    image_pattern = "**/api/ui/tasks/T-7/attachments/large-error?preview=1"
+    page.route(image_pattern, lambda route: route.fulfill(status=500))
+    page.evaluate("showDetail('T-7')")
+    page.locator("#preview-large-error").scroll_into_view_if_needed()
+    expect(page.locator("#preview-large-error .thumbnail-error")).to_be_visible()
+    page.locator("#preview-large-error").click()
+    expect(page.locator("#preview-status")).to_have_text("图片暂时无法预览，请下载查看。")
+    page.screenshot(path=str(output / f"after-preview-error-{width}.png"))
+    page.keyboard.press("Escape")
+    expect(page.locator("#preview-large-error")).to_be_focused()
+    page.unroute(image_pattern)
+    page.keyboard.press("Escape")
+    page.unroute(pattern)
+
+    # Slow initial requests show a closeable shell, and late responses stay closed.
+    pending = []
+    page.route(pattern, lambda route: pending.append(route))
+    page.locator('.card[data-id="T-7"]').click()
+    expect(page.locator(".detail-loading")).to_be_visible()
+    expect(page.locator("#dialog-close")).to_be_focused()
+    page.keyboard.press("Escape")
+    for route in pending:
+        route.fulfill(json=data)
+    expect(page.locator("#ov")).to_have_count(0)
+    page.unroute(pattern)
+    page.route(pattern, lambda route: route.fulfill(status=500))
+    page.locator('.card[data-id="T-7"]').click()
+    expect(page.locator("#detail-retry")).to_be_visible()
+    page.unroute(pattern)
+    page.locator("#detail-retry").click()
+    expect(page.locator(".detail-meta")).to_be_visible()
+    page.keyboard.press("Escape")
+    return {"attachments": 26, "images": 22, "events_lazy_batch": 20, "attachment_viewport_y": offset, "checks": "passed"}
 
 
 def check_forms(page, requests):

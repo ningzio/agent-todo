@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -283,21 +285,53 @@ def test_dashboard_accepts_admin_bearer(client):
 
 
 def test_dashboard_assets_are_local_and_available_without_login(client):
+    from server.main import WEB_DIR
+
     index = client.get("/")
     assert 'lang="zh-CN"' in index.text
     assert "cdn.tailwindcss.com" not in index.text
+    assert index.headers["cache-control"] == "no-cache"
+    assert client.get("/", headers={"If-None-Match": index.headers["etag"]}).status_code == 304
     for asset, content_type in (
         ("dashboard.css", "text/css"),
         ("dashboard.js", "javascript"),
         ("vendor/marked.umd.js", "javascript"),
     ):
         path = f"/static/{asset}"
-        assert path in index.text
-        response = client.get(path)
+        # Keep content fingerprints in sync when an asset changes, so existing
+        # CDN/browser entries from older deployments cannot hide the update.
+        fingerprint = hashlib.sha256((WEB_DIR / asset).read_bytes()).hexdigest()[:12]
+        versioned_path = f"{path}?v={fingerprint}"
+        assert f'"{versioned_path}"' in index.text
+        response = client.get(versioned_path)
         assert response.status_code == 200
         assert content_type in response.headers["content-type"]
+        assert response.headers["cache-control"] == "no-cache"
+        cached = client.get(versioned_path, headers={"If-None-Match": response.headers["etag"]})
+        assert cached.status_code == 304
+        assert cached.headers["cache-control"] == "no-cache"
     # Static serving must not make the protected task API public.
     assert client.get("/api/ui/overview").status_code == 401
+
+
+def test_dashboard_cache_revalidates_updated_html_and_script(settings, tmp_path, monkeypatch):
+    from server import main
+
+    web = tmp_path / "web"
+    web.mkdir()
+    monkeypatch.setattr(main, "WEB_DIR", web)
+    for name in ("index.html", "dashboard.js"):
+        (web / name).write_text("before")
+    app = main.create_app(settings)
+    with TestClient(app) as client:
+        for url, name in (("/", "index.html"), ("/static/dashboard.js", "dashboard.js")):
+            before = client.get(url)
+            (web / name).write_text("after deployment")
+            after = client.get(url, headers={"If-None-Match": before.headers["etag"]})
+            assert after.status_code == 200 and after.text == "after deployment"
+            assert after.headers["etag"] != before.headers["etag"]
+            assert after.headers["cache-control"] == "no-cache"
+    app.state.db.close()
 
 
 def test_dashboard_task_actions(client):
