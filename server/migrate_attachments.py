@@ -25,8 +25,8 @@ def migrate(store: AttachmentStore, *, execute: bool = False) -> dict[str, Any]:
                 "storage_backend": "r2", "bucket": store.r2.bucket,
                 "key": store.object_key(record)}
         try:
-            # Recheck inside the same write transaction used by uploads/cleanup.
-            # Each file commits independently; interruption can be safely retried.
+            # Read a consistent source, but never hold SQLite's write lock during
+            # network I/O: large migrations must not starve worker heartbeats.
             with store.db.transaction():
                 current = store.db.get_attachment(record["task_id"], record["id"])
                 if current is None or current["storage_backend"] != "local":
@@ -34,14 +34,21 @@ def migrate(store: AttachmentStore, *, execute: bool = False) -> dict[str, Any]:
                 _, data = store.read(record["task_id"], record["id"], 0, None)
                 if len(data) != record["size_bytes"] or hashlib.sha256(data).hexdigest() != record["sha256"]:
                     raise ValueError("local attachment size/SHA-256 mismatch")
-                if execute:
-                    store.r2.put(item["key"], record, data)
-                    copied = store.r2.read(item["key"], record["size_bytes"], 0, None)
-                    if len(copied) != len(data) or hashlib.sha256(copied).hexdigest() != record["sha256"]:
-                        raise ValueError("R2 attachment size/SHA-256 mismatch; local record retained")
-                    store.db.move_attachment_to_r2(record["task_id"], record["id"],
-                                                 store.r2.bucket, item["key"])
-                report["items"].append({**item, "verified": True})
+            if execute:
+                store.r2.put(item["key"], record, data)
+                copied = store.r2.read(item["key"], record["size_bytes"], 0, None)
+                if len(copied) != len(data) or hashlib.sha256(copied).hexdigest() != record["sha256"]:
+                    raise ValueError("R2 attachment size/SHA-256 mismatch; local record retained")
+                with store.db.transaction():
+                    # Cleanup or another migrator may have acted during the copy.
+                    current = store.db.get_attachment(record["task_id"], record["id"])
+                    if current is not None and current["storage_backend"] == "local":
+                        store.db.move_attachment_to_r2(record["task_id"], record["id"],
+                                                     store.r2.bucket, item["key"])
+                if current is None:
+                    store.r2.delete(item["key"])
+                    continue
+            report["items"].append({**item, "verified": True})
         except (ValueError, OSError) as exc:
             report["errors"].append({**item, "error": str(exc)})
     report["attachment_count"] = len(report["items"])

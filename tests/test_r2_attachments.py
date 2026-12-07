@@ -192,6 +192,34 @@ def test_migration_rejects_changed_local_file(stack, s3):
     assert not s3.puts and stack.db.get_attachment(tid, record["id"])["storage_backend"] == "local"
 
 
+@pytest.mark.parametrize("cleanup_during_copy", [False, True])
+def test_migration_releases_write_lock_for_network_and_rechecks_cleanup(stack, s3, monkeypatch, cleanup_during_copy):
+    tid = stack.engine.create_task(TaskCreate(title="concurrent migration"))["id"]
+    stack.engine.claim("mac", ["codex"])
+    record = stack.engine.upload_attachment(tid, upload(b"source"))
+    store = AttachmentStore(stack.db, stack.settings)
+    other = Database(stack.settings.db_path)
+    other._conn.execute("PRAGMA busy_timeout=10")
+    put = s3.put_object
+    def concurrent_write(**kwargs):
+        put(**kwargs)
+        # A different connection must be able to write while R2 I/O is in flight.
+        other.add_event(tid, "test", "progress_reported", "concurrent heartbeat")
+        if cleanup_during_copy:
+            other.delete_attachments(tid)
+    monkeypatch.setattr(s3, "put_object", concurrent_write)
+    try:
+        result = migrate(store, execute=True)
+        assert not result["errors"]
+        assert store.file_path(record).exists()
+        if cleanup_during_copy:
+            assert not s3.objects and not stack.db.list_attachments(tid)
+        else:
+            assert stack.db.get_attachment(tid, record["id"])["storage_backend"] == "r2"
+    finally:
+        other.close()
+
+
 def test_r2_cleanup_dry_run_failure_retry_and_retained_local_copy(settings, s3):
     app = create_app(settings)
     engine, db = app.state.engine, app.state.db
