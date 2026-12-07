@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -45,6 +46,16 @@ def fixtures():
                    ("review-node", ["antigravity"], False, 0, 960),
                ]]
     return tasks, workers
+
+
+def detail_fixture(task):
+    return {"task": task, "children": [], "proposals": [], "attachments": [
+        dict(id="fixture-shot", name="验收截图.png", size_bytes=2048, media_type="image/png"),
+        dict(id="fixture-log", name='<img src=x onerror="window.__attachmentXss=1">' + LONG + ".log",
+             size_bytes=123, media_type="text/plain"),
+    ], "events": [
+        dict(actor="codex", event_type="stage_completed", content="**执行完成**，等待验收。",
+             created_at="2026-12-06T10:30:00+00:00")]}
 
 
 def run(baseline=False, baseline_css=None, output_dir=None):
@@ -96,13 +107,7 @@ def run(baseline=False, baseline_css=None, output_dir=None):
                         task["status"] = {"complete": "done", "cancel": "cancelled", "rework": "queued",
                                           "approve": "queued", "clarify": "queued"}[action]
                         return route.fulfill(json=task)
-                    return route.fulfill(json={"task": task, "children": [], "proposals": [], "attachments": [
-                        dict(id="fixture-shot", name="验收截图.png", size_bytes=2048, media_type="image/png"),
-                        dict(id="fixture-log", name='<img src=x onerror="window.__attachmentXss=1">' + LONG + ".log",
-                             size_bytes=123, media_type="text/plain"),
-                    ], "events": [
-                        dict(actor="codex", event_type="stage_completed", content="**执行完成**，等待验收。",
-                             created_at="2026-12-06T10:30:00+00:00")]})
+                    return route.fulfill(json=detail_fixture(task))
                 if path == "/":
                     if baseline:
                         return route.fulfill(body=baseline_html, content_type="text/html")
@@ -135,6 +140,7 @@ def run(baseline=False, baseline_css=None, output_dir=None):
                 page.screenshot(path=str(output / f"{prefix}-attachments-{width}.png"))
                 page.locator(".drawer-body").evaluate("e => e.scrollTop = 0")
                 metrics = check_dashboard(page, width, requests, tasks)
+                metrics["detail_refresh"] = check_detail_refresh(page, width, requests, tasks, output)
             else:
                 before_metrics["close"] = page.locator("#ov button").first.bounding_box()
                 results.append({"width": width, "metrics": before_metrics})
@@ -297,6 +303,189 @@ def check_dashboard(page, width, requests, tasks):
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     page.evaluate("load()")
     return {**metrics, **board_metrics}
+
+
+def check_detail_refresh(page, width, requests, tasks, output):
+    """Exercise real fetch/render/focus behavior with synthetic data and a browser clock."""
+    task = next(t for t in tasks if t["id"] == "T-7")
+    pattern = "**/api/ui/tasks/T-7"
+    drawer = page.get_by_role("dialog")
+    body = page.locator(".drawer-body")
+    refresh = page.locator("#a-refresh")
+    close = page.locator("#dialog-close")
+    card = page.locator('.card[data-id="T-7"]')
+    count = lambda: sum(path == "/api/ui/tasks/T-7" for path, _ in requests)
+    page.clock.install()
+    page.clock.pause_at(datetime.now(timezone.utc) + timedelta(seconds=1))
+    card.click()
+    expect(refresh).to_be_visible()
+    expect(close).to_be_focused()
+    refresh.focus()
+    body.evaluate("e => e.scrollTop = 180")
+
+    def expect_position(focus, scroll=180):
+        expect(focus).to_be_focused()
+        assert body.evaluate("e => e.scrollTop") == scroll
+
+    def tick(message, milliseconds=5000):
+        task["last_progress_message"] = message
+        task["last_progress_at"] = datetime.now(timezone.utc).isoformat()
+        with page.expect_response(pattern):
+            page.clock.run_for(milliseconds)
+        expect(page.locator(".detail-progress")).to_contain_text(message)
+
+    # The five-second schedule really fetches and renders new data on each tick.
+    initial = count()
+    page.clock.run_for(4999)
+    assert count() == initial
+    for index in range(3):
+        tick(f"自动刷新 {index + 1}", 1 if index == 0 else 5000)
+        expect_position(refresh)
+    assert count() == initial + 3
+    page.screenshot(path=str(output / f"after-detail-refresh-{width}.png"))
+
+    # Keyboard activation of manual refresh keeps context and restarts the timer.
+    task["last_progress_message"] = "手动刷新"
+    with page.expect_response(pattern):
+        page.keyboard.press("Enter")
+    expect(page.locator(".detail-progress")).to_contain_text("手动刷新")
+    expect_position(refresh)
+    tick("手动刷新后的自动刷新")
+    expect_position(refresh)
+
+    # Links without IDs are also valid focus targets, including downloads.
+    for selector in ('.markdown a[href^="https://example.com/build/"]',
+                     '.artifacts a', '.attachment-list a'):
+        link = drawer.locator(selector).first
+        link.focus()
+        body.evaluate("e => e.scrollTop = 340")
+        tick(f"保留链接焦点 {selector}")
+        expect_position(link, 340)
+    close.focus()
+    body.evaluate("e => e.scrollTop = 180")
+    tick("保留关闭按钮焦点")
+    expect_position(close)
+
+    pending = []
+
+    def hold(route):
+        # Snapshot the response now so an older request can carry older data.
+        pending.append((route, json.dumps(detail_fixture(task))))
+
+    def begin_request(name):
+        before = len(pending)
+        with page.expect_request(pattern):
+            page.evaluate(f"void (window.{name} = showDetail('T-7'))")
+        deadline = time.monotonic() + 5
+        while len(pending) == before and time.monotonic() < deadline:
+            page.wait_for_timeout(10)
+        assert len(pending) == before + 1
+
+    def finish_request(name, index=0):
+        route, response = pending.pop(index)
+        route.fulfill(body=response, content_type="application/json")
+        # Await the actual showDetail promise, including its render/expiry guard.
+        page.evaluate(f"window.{name}")
+
+    page.route(pattern, hold)
+    refresh.focus()
+    body.evaluate("e => e.scrollTop = 180")
+    begin_request("slowDetail")
+    link = drawer.locator('.attachment-list a').first
+    link.focus()
+    body.evaluate("e => e.scrollTop = 420")
+    finish_request("slowDetail")
+    expect_position(link, 420)
+
+    # A newer request wins even if an older response arrives last.
+    task["last_progress_message"] = "过期进度"
+    begin_request("olderDetail")
+    task["last_progress_message"] = "最新进度"
+    begin_request("newerDetail")
+    finish_request("newerDetail", 1)
+    finish_request("olderDetail")
+    expect(page.locator(".detail-progress")).to_contain_text("最新进度")
+    expect_position(link, 420)
+
+    # A late response cannot replace a feedback form or its current input.
+    begin_request("formDetail")
+    page.locator("#a-cancel").click()
+    page.locator("#feedback-text").fill("保留尚未提交的原因")
+    finish_request("formDetail")
+    expect(page.locator("#feedback-text")).to_have_value("保留尚未提交的原因")
+    expect(page.locator("#feedback-text")).to_be_focused()
+    page.clock.run_for(15000)
+    expect(page.locator("#feedback-text")).to_have_value("保留尚未提交的原因")
+    page.unroute(pattern, hold)
+    page.locator("#feedback-back").click()
+    expect(refresh).to_be_visible()
+    expect_position(close, 0)
+
+    # Closing or navigating to another task invalidates a pending response.
+    page.route(pattern, hold)
+    begin_request("closedDetail")
+    page.keyboard.press("Escape")
+    finish_request("closedDetail")
+    expect(drawer).not_to_be_visible()
+    expect(card).to_be_focused()
+    page.unroute(pattern, hold)
+    card.click()
+    expect(refresh).to_be_visible()
+    page.route(pattern, hold)
+    begin_request("previousTaskDetail")
+    page.evaluate("showDetail('T-8')")
+    finish_request("previousTaskDetail")
+    expect(page.locator(".drawer-kicker")).to_have_text("T-8")
+    expect_position(close, 0)
+    page.keyboard.press("Escape")
+    expect(card).to_be_focused()
+    page.unroute(pattern, hold)
+
+    # Actions follow the latest status; a removed focused action has a safe fallback.
+    card.click()
+    expect(refresh).to_be_visible()
+    refresh.focus()
+    body.evaluate("e => e.scrollTop = 180")
+    task["status"] = "in_review"
+    tick("等待验收")
+    expect(page.locator(".detail-meta .status")).to_have_text("待验收")
+    expect(refresh).to_have_count(0)
+    expect_position(close)
+    expect(page.locator("#a-done")).to_be_visible()
+    expect(page.locator("#a-rework")).to_be_visible()
+    stopped = count()
+    page.clock.run_for(15000)
+    assert count() == stopped
+    page.keyboard.press("Shift+Tab")
+    assert drawer.evaluate("e => e.contains(document.activeElement)")
+    page.keyboard.press("Tab")
+    expect(close).to_be_focused()
+    page.locator("#a-done").click()
+    expect(page.locator(".detail-meta .status")).to_have_text("已完成")
+    assert ("/api/ui/tasks/T-7/complete", {"note": ""}) in requests
+    page.keyboard.press("Escape")
+    expect(card).to_be_focused()
+
+    # A 401 from an automatic refresh closes the drawer and stops further polling.
+    task["status"] = "running"
+    page.evaluate("load()")
+    card.click()
+    expect(refresh).to_be_visible()
+    page.route(pattern, lambda route: route.fulfill(status=401, json={"detail": "unauthorized"}))
+    with page.expect_response(pattern):
+        page.clock.run_for(5000)
+    expect(page.locator("#tok")).to_be_visible()
+    expect(page.locator("#login-error")).to_have_text("登录已过期，请重新输入管理令牌。")
+    expect(drawer).not_to_be_visible()
+    assert not page.evaluate("state.authenticated")
+    assert page.evaluate("detailTimer === null")
+    page.clock.run_for(15000)
+    expect(page.locator("#tok")).to_be_visible()
+    page.unroute(pattern)
+    page.locator("#tok").fill("fixture-token")
+    page.locator("#go").click()
+    expect(card).to_be_visible()
+    return {"automatic_refreshes": 3, "scroll_top": 180, "checks": "passed"}
 
 
 def check_forms(page, requests):

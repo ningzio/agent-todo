@@ -211,6 +211,31 @@ function modal(title, content, kicker = "") {
   $("#ov").onclick = e => { if (e.target.id === "ov") closeModal(); };
   $("#dialog-close").focus();
 }
+function renderTaskDetail(title, content, taskId) {
+  const drawer = $(".drawer");
+  if (drawer?.dataset.taskId !== taskId) {
+    modal(title, content, taskId);
+    $(".drawer").dataset.taskId = taskId;
+    return;
+  }
+  clearDetailTimer();
+  const body = $(".drawer-body", drawer);
+  // Capture at render time: the user may have scrolled or moved focus during fetch.
+  const { scrollTop, scrollLeft } = body;
+  const focused = document.activeElement;
+  const restoreFocus = body.contains(focused);
+  const focusKey = el => el.id ? `id:${el.id}` : JSON.stringify([el.getAttribute("href"), el.dataset.open]);
+  const matchingTargets = () => [...body.querySelectorAll("button[id], a[href]")].filter(el => focusKey(el) === focusKey(focused));
+  const focusIndex = restoreFocus ? matchingTargets().indexOf(focused) : -1;
+  $("#dialog-title", drawer).textContent = title;
+  body.innerHTML = content;
+  if (restoreFocus) {
+    const target = matchingTargets()[focusIndex];
+    (target && !target.disabled && target.getClientRects().length ? target : $("#dialog-close", drawer)).focus({ preventScroll: true });
+  }
+  body.scrollTop = scrollTop;
+  body.scrollLeft = scrollLeft;
+}
 document.addEventListener("keydown", event => {
   if (!$("#ov")) return;
   if (event.key === "Escape") { event.preventDefault(); closeModal(); }
@@ -243,7 +268,7 @@ async function showDetail(id) {
     : "暂无进度记录";
   const prUrl = safeUrl(artifacts.pr_url);
   const related = (title, tasks) => tasks?.length ? `<section class="detail-section"><h3>${title}</h3>${tasks.map(p => `<div class="related"><a href="#" data-open="${esc(p.id)}">${esc(p.id)} ${esc(p.title)}</a>${p.status ? ` ${statusBadge(p.status)}` : ""}</div>`).join("")}</section>` : "";
-  modal(t.title, `<dl class="detail-meta"><div><dt>任务状态</dt><dd>${statusBadge(t.status)}<span class="enum">${esc(t.status)}</span></dd></div>
+  renderTaskDetail(t.title, `<dl class="detail-meta"><div><dt>任务状态</dt><dd>${statusBadge(t.status)}<span class="enum">${esc(t.status)}</span></dd></div>
     <div><dt>工作流 / 当前阶段</dt><dd>${esc(WORKFLOW[t.workflow_type] || t.workflow_type)} / ${esc(STAGE[t.current_stage] || t.current_stage)}</dd></div>
     <div><dt>执行器</dt><dd>${esc(t.stage_executor || "尚未分配")}</dd></div><div><dt>优先级 / 审查轮次</dt><dd>${esc(PRIORITY[t.priority] || t.priority)} · 审查 ${esc(t.review_round)}/${esc(t.max_review_rounds)} 轮</dd></div>
     <div class="detail-progress"><dt>最后进展</dt><dd class="${isStale ? "stale-progress" : ""}">${esc(progressText)}</dd></div></dl>
