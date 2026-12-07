@@ -196,7 +196,7 @@ Hub attachments and remote worker files live on different hosts. Clean both:
    ```
 
    This cleans exact task scratch directories and allowlisted, registered
-   `agent/<id>` or detached worktrees (`<id>`, `<id>-review`, `<id>-research`).
+   `agent/<id>` or detached worktrees (`<id>`, `<id>-review`, `<id>-research`, `<id>-design`).
    It skips symlinks, locked/unexpected branches, unknown repos and primary
    checkouts. It never trusts paths from task artifact metadata. Git worktrees
    are removed through `git worktree remove`, without deleting branches or

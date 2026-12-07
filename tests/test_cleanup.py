@@ -19,8 +19,8 @@ from test_attachments import upload
 from test_worker_daemon import _git, _make_repo, open_hub
 
 
-def old_task(engine, db, *, status="done", age=15, repo=None):
-    task = engine.create_task(TaskCreate(title=f"{status} {age}", repo=repo))
+def old_task(engine, db, *, status="done", age=15, repo=None, workflow_type="simple"):
+    task = engine.create_task(TaskCreate(title=f"{status} {age}", repo=repo, workflow_type=workflow_type))
     # Populate historical states without waiting fourteen days or changing the clock.
     db.update_task(task["id"], status="running")
     engine.upload_attachment(task["id"], upload(b"123456"))
@@ -153,14 +153,20 @@ def config_for(tmp_path, repo=None):
                         repos={"app": str(repo)} if repo else {}, auto_push_branch=False)
 
 
-async def test_worker_cleanup_real_git_scratch_and_remote_audit(tmp_path, settings, monkeypatch):
+@pytest.mark.parametrize("workflow_type", ["simple", "design_first"])
+async def test_worker_cleanup_real_git_scratch_and_remote_audit(tmp_path, settings, monkeypatch, workflow_type):
     repo = _make_repo(tmp_path)
     config = config_for(tmp_path, repo)
     async with open_hub(settings) as (app, hub, _):
-        task = old_task(app.state.engine, app.state.db, status="failed", repo="app")
+        task = old_task(app.state.engine, app.state.db, status="failed", repo="app", workflow_type=workflow_type)
         tid = task["id"]
         cleaner = WorkerArtifactCleaner(config, hub)
-        for stage, permission in [("execute", "workspace-write"), ("review", "readonly"), ("research", "readonly")]:
+        stages = (
+            [("design", "readonly"), ("develop", "workspace-write"), ("review", "readonly")]
+            if workflow_type == "design_first"
+            else [("execute", "workspace-write"), ("review", "readonly"), ("research", "readonly")]
+        )
+        for stage, permission in stages:
             await cleaner.manager.prepare({**task, "current_stage": stage, "permission_mode": permission})
         scratch = Path(config.scratch_root) / tid
         (scratch / "report.log").write_text("report outside git")

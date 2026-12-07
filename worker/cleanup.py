@@ -76,7 +76,7 @@ class WorkerArtifactCleaner:
                 if repo in self.manager.repos:
                     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", repo):
                         raise ValueError("unsafe repository name in worker allowlist")
-                    for suffix in ("", "-review", "-research"):
+                    for suffix in ("", "-review", "-research", "-design"):
                         path = self.manager.worktree_root / repo / f"{tid}{suffix}"
                         if path.exists() or path.is_symlink():
                             products.append({"kind": "worktree", "path": str(path), "repo": repo})
