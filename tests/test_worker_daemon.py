@@ -247,6 +247,77 @@ async def _run_fallback(tmp_path, settings, app, hub):
     assert final["status"] == "failed" and final["result_summary"] == "boom"
 
 
+async def test_daemon_review_retry_uses_published_dev_and_fresh_review_session(tmp_path, settings):
+    repo = _make_repo(tmp_path)
+    async with open_hub(settings) as (app, hub, async_client):
+        attempts = {"dev": 0, "review": 0}
+
+        class Dev:
+            name = "codex"
+
+            async def run(self, task, handle, prompt, *, is_resume, session_ref, on_progress=None):
+                attempts["dev"] += 1
+                (handle.workdir / "feature.txt").write_text("published dev output\n")
+                # The worker publishes and advances through its normal fallback.
+                return ExecutionResult(exit_code=0, summary="dev complete", session_ref={
+                    "executor": "codex", "thread_id": "keep-dev-session",
+                })
+
+        class Review:
+            name = "antigravity"
+
+            async def run(self, task, handle, prompt, *, is_resume, session_ref, on_progress=None):
+                attempts["review"] += 1
+                assert handle.workdir.name == f"{task['id']}-review"
+                assert (handle.workdir / "feature.txt").read_text() == "published dev output\n"
+                if attempts["review"] == 1:
+                    return ExecutionResult(exit_code=1, summary="User location is not supported", session_ref={
+                        "executor": "antigravity", "session_id": "broken-review-session",
+                    })
+                assert is_resume is False
+                assert "session_id" not in session_ref
+                await _mcp_call(async_client, settings.agent_mcp_token, "submit_stage_result", {
+                    "task_id": task["id"], "summary": "approved after retry", "verdict": "approved",
+                })
+                return ExecutionResult(exit_code=0, session_ref={
+                    "executor": "antigravity", "session_id": "new-review-session",
+                })
+
+        cfg = WorkerConfig(
+            worker_id="mac-local", hub_url="http://hub.test",
+            worker_token=settings.worker_token, agent_mcp_token=settings.agent_mcp_token,
+            capabilities=["codex", "antigravity"], repos={"app": str(repo)},
+            worktree_root=str(tmp_path / "wt"), scratch_root=str(tmp_path / "sc"),
+        )
+        daemon = WorkerDaemon(cfg, hub, WorktreeManager(
+            cfg.repos, cfg.worktree_root, cfg.scratch_root,
+        ), {"codex": Dev(), "antigravity": Review()})
+        task = app.state.engine.create_task(TaskCreate(
+            title="retry only review", repo="app", base_branch="main",
+            workflow_type=WorkflowType.DEV_REVIEW, max_retries=0,
+        ))
+
+        assert await daemon.poll_once()
+        await asyncio.gather(*list(daemon._running.values()))
+        dev_done = app.state.db.get_task(task["id"])
+        dev_ref = dev_done["session_refs"]["dev"].copy()
+        assert dev_ref["branch_name"] == f"agent/{task['id']}" and dev_ref["commit_sha"]
+        assert await daemon.poll_once()
+        await asyncio.gather(*list(daemon._running.values()))
+        assert app.state.db.get_task(task["id"])["status"] == "failed"
+
+        app.state.engine.retry_review(task["id"])
+        assert await daemon.poll_once()
+        await asyncio.gather(*list(daemon._running.values()))
+        result = app.state.db.get_task(task["id"])
+        assert result["status"] == "in_review" and result["current_stage"] == "review"
+        assert result["session_refs"]["dev"] == dev_ref
+        assert result["session_refs"]["review"]["session_id"] == "new-review-session"
+        assert result["artifacts"]["commit_sha"] == dev_ref["commit_sha"]
+        assert attempts == {"dev": 1, "review": 2}
+        assert result["review_round"] == 0 and result["retry_count"] == 0
+
+
 async def test_daemon_remote_abort_and_timeout(tmp_path, settings):
     async with open_hub(settings) as (app, hub, _async_client):
         await _run_abort_timeout(tmp_path, settings, app, hub)

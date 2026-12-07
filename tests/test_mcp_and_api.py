@@ -5,13 +5,14 @@ from fastapi.testclient import TestClient
 
 from server.auth import COOKIE_NAME
 from server.main import create_app
+from shared.models import TaskCreate, WorkerFinalizeRequest, WorkflowType
 
 MCP_HEADERS = {
     "Content-Type": "application/json",
     "Accept": "application/json, text/event-stream",
 }
 MUSE_TOOLS = {
-    "create_task", "list_tasks", "get_task_detail", "answer_clarification",
+    "create_task", "list_tasks", "get_task_detail", "answer_clarification", "retry_review",
     "approve_proposal", "complete_task", "request_rework", "cancel_task",
     "list_workers", "list_attachments", "get_attachment",
 }
@@ -76,6 +77,71 @@ def test_tools_lists_are_role_separated(client):
     agent = rpc(client, "/mcp/agent", "agent-tok", "tools/list").json()["result"]["tools"]
     assert {t["name"] for t in muse} == MUSE_TOOLS
     assert {t["name"] for t in agent} == AGENT_TOOLS
+
+
+def test_muse_retry_review_rejects_non_dev_review_and_incomplete_dev(client):
+    simple = call(client, "/mcp/muse", "muse-tok", "create_task", {
+        "title": "simple task", "draft": True,
+    })
+    simple_result = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "retry_review", "arguments": {"task_id": simple["id"]},
+    }).json()["result"]
+    assert simple_result["isError"] is True
+    assert "only supported for dev_review" in str(simple_result["content"])
+
+    engine = client.app.state.engine
+    incomplete = engine.create_task(TaskCreate(
+        title="dev failed", workflow_type=WorkflowType.DEV_REVIEW, max_retries=0,
+    ))
+    engine.claim("codex", ["codex"])
+    engine.finalize_from_worker(incomplete["id"], WorkerFinalizeRequest(
+        worker_id="codex", stage="dev", exit_code=1, summary="dev failed",
+    ))
+    incomplete_result = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "retry_review", "arguments": {"task_id": incomplete["id"]},
+    }).json()["result"]
+    assert incomplete_result["isError"] is True
+    assert "dev stage to be complete" in str(incomplete_result["content"])
+
+
+@pytest.mark.parametrize("actor", ["muse", "admin"])
+def test_retry_review_action_records_event_and_returns_review_to_queue(client, actor):
+    engine = client.app.state.engine
+    task = engine.create_task(TaskCreate(
+        title="review retry", workflow_type=WorkflowType.DEV_REVIEW, max_retries=0,
+    ))
+    engine.claim("codex", ["codex"])
+    engine.finalize_from_worker(task["id"], WorkerFinalizeRequest(
+        worker_id="codex", stage="dev", exit_code=0, summary="dev done",
+        session_ref={"executor": "codex", "thread_id": "dev-session"},
+        artifacts={"branch_name": f"agent/{task['id']}", "commit_sha": "abc123"},
+    ))
+    engine.claim("mac", ["antigravity"])
+    engine.finalize_from_worker(task["id"], WorkerFinalizeRequest(
+        worker_id="mac", stage="review", exit_code=1, summary="region unavailable",
+    ))
+
+    if actor == "muse":
+        result = call(client, "/mcp/muse", "muse-tok", "retry_review", {"task_id": task["id"]})
+    else:
+        path = f"/api/ui/tasks/{task['id']}/retry-review"
+        assert client.post(path).status_code == 401
+        assert client.post(path, headers=WORKER).status_code == 401
+        response = client.post(path, headers={"Authorization": "Bearer adm"})
+        assert response.status_code == 200, response.text
+        result = response.json()
+    assert result["status"] == "queued" and result["stage"] == "review"
+    detail = client.get(
+        f"/api/ui/tasks/{task['id']}", headers={"Authorization": "Bearer adm"}
+    ).json()
+    assert detail["events"][-1]["event_type"] == "stage_retried"
+    assert detail["events"][-1]["actor"] == actor
+    assert detail["events"][-1]["payload"]["review_round"] == 0
+    # A normal Mac worker claim sees review and needs only the review executor.
+    claimed = client.post("/api/workers/claim", headers=WORKER, json={
+        "worker_id": "mac", "capabilities": ["antigravity"],
+    }).json()["task"]
+    assert claimed["id"] == task["id"] and claimed["current_stage"] == "review"
 
 
 def test_stateless_initialize_then_independent_calls(client):

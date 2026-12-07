@@ -523,9 +523,16 @@ class TaskEngine:
             task = self._get(task_id)
             stage = req.stage or task["current_stage"]
             updates: dict[str, Any] = {}
-            if req.session_ref:
+            session_ref = dict(req.session_ref or {})
+            if stage == "dev" and req.artifacts:
+                # Keep the dev checkout identity with its session reference so
+                # a failed review can be retried without rerunning dev.
+                for key in ("branch_name", "commit_sha"):
+                    if req.artifacts.get(key):
+                        session_ref[key] = req.artifacts[key]
+            if session_ref:
                 updates["session_refs"] = self._merge_session_ref(
-                    task, stage, {**req.session_ref, "worker_id": req.worker_id}
+                    task, stage, {**session_ref, "worker_id": req.worker_id}
                 )
             if req.artifacts:
                 updates["artifacts"] = self._merge_artifacts(
@@ -606,6 +613,82 @@ class TaskEngine:
             self.db.add_event(task_id, actor, EventType.REWORK_REQUESTED, feedback)
         return self._get(task_id)
 
+    def retry_review(
+        self, task_id: str, actor: str = "muse"
+    ) -> dict[str, Any]:
+        """Queue only the review stage again after a failed/blocked dev_review.
+
+        The dev stage's session and branch/commit metadata, artifacts, and review
+        round are retained. The failed review session is dropped so the next
+        worker starts a fresh review session; its retry budget starts at zero.
+        """
+        with self.db.transaction():
+            task = self._get(task_id)
+            if task["workflow_type"] != WorkflowType.DEV_REVIEW.value:
+                raise EngineError(
+                    "review stage retry is only supported for dev_review tasks"
+                )
+            self._require_status(task, TaskStatus.FAILED, TaskStatus.BLOCKED)
+            if task["current_stage"] != "review":
+                raise EngineError(
+                    "review stage retry requires the dev stage to be complete "
+                    "(current_stage must be 'review')"
+                )
+            if self.db.cleanup_reservation(task_id):
+                raise EngineError(
+                    "artifact cleanup in progress; finish/release the cleanup reservation first"
+                )
+
+            refs = dict(task["session_refs"])
+            dev_ref = dict(refs.get("dev") or {})
+            # Older tasks stored worktree metadata only in artifacts. Promote it
+            # so both existing and new tasks have the same stage reference shape.
+            for key in ("branch_name", "commit_sha"):
+                if not dev_ref.get(key) and task["artifacts"].get(key):
+                    dev_ref[key] = task["artifacts"][key]
+            if not dev_ref.get("branch_name") and not dev_ref.get("commit_sha"):
+                raise EngineError(
+                    "review stage retry requires completed dev branch_name or "
+                    "commit_sha in session_refs['dev'] or artifacts"
+                )
+            refs["dev"] = dev_ref
+            # A manual stage retry starts a new review session without changing
+            # the completed dev session or its checked-out branch.
+            refs.pop("review", None)
+            review = get_stage_def(task["workflow_type"], "review")
+            previous_retries = task["retry_count"]
+            self._release(
+                task,
+                status=TaskStatus.QUEUED.value,
+                current_stage=review.name,
+                stage_executor=review.default_executor,
+                permission_mode=review.default_permission,
+                preferred_worker_id=None,
+                session_refs=refs,
+                retry_count=0,
+                needs_human=False,
+                blocking_question=None,
+                finished_at=None,
+            )
+            self.db.add_event(
+                task_id,
+                actor,
+                EventType.STAGE_RETRIED,
+                f"review stage requeued; dev result and review_round={task['review_round']} "
+                f"preserved; retry_count reset from {previous_retries} to 0; "
+                "a fresh review session will be used",
+                {
+                    "stage": "review",
+                    "review_round": task["review_round"],
+                    "retry_count_before": previous_retries,
+                    "retry_count_after": 0,
+                    "dev_branch_name": dev_ref.get("branch_name"),
+                    "dev_commit_sha": dev_ref.get("commit_sha"),
+                    "review_session_reset": True,
+                },
+            )
+        return self._get(task_id)
+
     def cancel_task(self, task_id: str, reason: str = "", actor: str = "muse") -> dict[str, Any]:
         with self.db.transaction():
             task = self._get(task_id)
@@ -663,7 +746,7 @@ class TaskEngine:
         task = self._get(task_id)
         relevant = {
             "clarification_requested", "clarification_answered",
-            "rework_requested", "stage_completed",
+            "rework_requested", "stage_completed", "stage_retried",
         }
         events = [e for e in self.db.list_events(task_id, 100) if e["event_type"] in relevant]
         return {

@@ -55,7 +55,7 @@ def detail_fixture(task):
              size_bytes=123, media_type="text/plain"),
     ], "events": [
         dict(actor="codex", event_type="stage_completed", content="**执行完成**，等待验收。",
-             created_at="2026-12-06T10:30:00+00:00")]}
+             created_at="2026-12-06T10:30:00+00:00")] + task.get("retry_events", [])}
 
 
 def run(baseline=False, baseline_css=None, output_dir=None):
@@ -105,7 +105,11 @@ def run(baseline=False, baseline_css=None, output_dir=None):
                     if route.request.method == "POST":
                         action = path.rsplit("/", 1)[1]
                         task["status"] = {"complete": "done", "cancel": "cancelled", "rework": "queued",
-                                          "approve": "queued", "clarify": "queued"}[action]
+                                          "approve": "queued", "clarify": "queued", "retry-review": "queued"}[action]
+                        if action == "retry-review":
+                            task["retry_events"] = [dict(actor="admin", event_type="stage_retried",
+                                content="review stage requeued; dev result and review_round=0 preserved",
+                                created_at="2026-12-06T10:35:00+00:00")]
                         return route.fulfill(json=task)
                     return route.fulfill(json=detail_fixture(task))
                 if path == "/":
@@ -139,7 +143,7 @@ def run(baseline=False, baseline_css=None, output_dir=None):
                 page.locator(".attachment-list").scroll_into_view_if_needed()
                 page.screenshot(path=str(output / f"{prefix}-attachments-{width}.png"))
                 page.locator(".drawer-body").evaluate("e => e.scrollTop = 0")
-                metrics = check_dashboard(page, width, requests, tasks)
+                metrics = check_dashboard(page, width, requests, tasks, output)
                 metrics["detail_refresh"] = check_detail_refresh(page, width, requests, tasks, output)
             else:
                 before_metrics["close"] = page.locator("#ov button").first.bounding_box()
@@ -161,7 +165,7 @@ def run(baseline=False, baseline_css=None, output_dir=None):
     print(json.dumps({"screenshots": str(output), "checks": results}, ensure_ascii=False, indent=2))
 
 
-def check_dashboard(page, width, requests, tasks):
+def check_dashboard(page, width, requests, tasks, output):
     drawer = page.get_by_role("dialog")
     expect(drawer.get_by_role("heading", name="描述", exact=True)).to_be_visible()
     for selector in ("h3", "strong", "code", "pre", "ul li", 'a[href^="https://example.com/build/"]'):
@@ -170,6 +174,7 @@ def check_dashboard(page, width, requests, tasks):
     assert "###" not in text and "**" not in text and "`" not in text
     expect(drawer.get_by_role("button", name="确认完成")).to_be_visible()
     expect(drawer.get_by_role("button", name="打回重做")).to_be_visible()
+    expect(drawer.get_by_role("button", name="仅重试审查")).to_have_count(0)
     expect(drawer.locator(".attachment-list li")).to_have_count(2)
     expect(drawer.locator(".attachment-list")).to_contain_text("2048 字节 · image/png")
     expect(drawer.locator(".attachment-list a").first).to_have_attribute("href", "/api/ui/tasks/T-8/attachments/fixture-shot")
@@ -295,6 +300,26 @@ def check_dashboard(page, width, requests, tasks):
     page.get_by_role("button", name="确认取消").click()
     expect(page.locator(".detail-meta .status")).to_have_text("已取消")
     assert ("/api/ui/tasks/T-5/cancel", {"reason": "范围调整"}) in requests
+    page.keyboard.press("Escape")
+    # Only an eligible failed review offers a separate retry. It is the primary
+    # action, sends no rework feedback and displays its audit event afterwards.
+    tasks[0].update(status="failed", workflow_type="dev_review", current_stage="review", stage="review",
+                    stage_executor="antigravity", session_refs={"dev": {"branch_name": "agent/T-8"}})
+    page.evaluate("load()")
+    page.locator('.card[data-id="T-8"]').click()
+    retry = page.get_by_role("button", name="仅重试审查", exact=True)
+    expect(retry).to_be_visible()
+    expect(retry).to_have_class("btn btn-primary")
+    expect(page.get_by_role("button", name="重新执行", exact=True)).to_have_class("btn ")
+    assert page.evaluate("document.querySelector('.drawer').scrollWidth <= document.querySelector('.drawer').clientWidth")
+    page.screenshot(path=str(output / f"after-retry-review-{width}.png"))
+    retry.focus()
+    page.keyboard.press("Enter")
+    expect(page.locator(".detail-meta .status")).to_have_text("排队中")
+    expect(page.locator(".timeline")).to_contain_text("单独重试阶段")
+    assert tasks[0]["current_stage"] == "review"
+    assert ("/api/ui/tasks/T-8/retry-review", {}) in requests
+    expect(page.get_by_role("button", name="仅重试审查", exact=True)).to_have_count(0)
     page.keyboard.press("Escape")
     # The completely empty board still provides a usable starting point.
     page.evaluate("state.tasks = []; state.workers = []; renderBoard()")

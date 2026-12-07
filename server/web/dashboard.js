@@ -28,7 +28,7 @@ const STATUS = { draft: "待提议", blocked: "阻塞", in_review: "待验收", 
 const WORKFLOW = { simple: "直接执行", research: "调研", dev_review: "开发与审查" };
 const STAGE = { execute: "执行", research: "调研", dev: "开发", review: "审查" };
 const PRIORITY = { P0: "紧急", P1: "常规", P2: "低优先级" };
-const EVENT = { created: "创建任务", proposed: "提出建议", approved: "批准执行", claimed: "领取任务", progress: "进度更新", clarification_requested: "请求澄清", clarification_answered: "已答复", stage_completed: "阶段完成", stage_advanced: "进入下一阶段", rework_requested: "打回重做", lease_expired: "执行租约到期", retry: "重新执行", finalized: "执行结束", completed: "确认完成", failed: "执行失败", cancelled: "取消任务", notified: "已发送通知", notification_suppressed: "通知已合并" };
+const EVENT = { created: "创建任务", proposed: "提出建议", approved: "批准执行", claimed: "领取任务", progress: "进度更新", clarification_requested: "请求澄清", clarification_answered: "已答复", stage_completed: "阶段完成", stage_advanced: "进入下一阶段", stage_retried: "单独重试阶段", rework_requested: "打回重做", lease_expired: "执行租约到期", retry: "重新执行", finalized: "执行结束", completed: "确认完成", failed: "执行失败", cancelled: "取消任务", notified: "已发送通知", notification_suppressed: "通知已合并" };
 const BUCKETS = [
   { id: "draft", name: "待提议", statuses: ["draft"], icon: "inbox" },
   { id: "blocked", name: "阻塞", statuses: ["blocked"], icon: "alert" },
@@ -254,10 +254,15 @@ async function showDetail(id) {
   const t = d.task, artifacts = t.artifacts || {};
   const action = (id, label, symbol, style = "") => `<button id="a-${id}" class="btn ${style}"${id === "cancel" ? ' title="取消当前任务" aria-description="进入取消任务确认表单"' : ""}>${icon(symbol)}${label}</button>`;
   const actions = [];
+  const devRef = (t.session_refs || {}).dev || {};
+  const canRetryReview = t.workflow_type === "dev_review" && t.current_stage === "review"
+    && ["failed", "blocked"].includes(t.status)
+    && (devRef.branch_name || devRef.commit_sha || artifacts.branch_name || artifacts.commit_sha);
+  if (canRetryReview) actions.push(action("retry-review", "仅重试审查", "refresh", "btn-primary"));
   if (t.status === "draft") actions.push(action("approve", "批准执行", "check", "btn-primary"));
-  if (t.status === "blocked") actions.push(action("clarify", "答复问题", "plus", "btn-primary"));
+  if (t.status === "blocked") actions.push(action("clarify", "答复问题", "plus", canRetryReview ? "" : "btn-primary"));
   if (t.status === "in_review") actions.push(action("done", "确认完成", "check", "btn-primary"), action("rework", "打回重做", "refresh"));
-  if (t.status === "failed") actions.push(action("rework", "重新执行", "refresh", "btn-primary"));
+  if (t.status === "failed") actions.push(action("rework", "重新执行", "refresh", canRetryReview ? "" : "btn-primary"));
   if (!["done", "failed", "cancelled"].includes(t.status)) actions.push(action("cancel", "取消", "close", "btn-danger"));
   if (t.status === "running") actions.push(action("refresh", "刷新进度", "refresh"));
   const pAge = ageSeconds(t.last_progress_at);
@@ -300,6 +305,7 @@ async function showDetail(id) {
   on("clarify", () => showFeedback("答复问题", "说明你的决定，执行器将据此继续任务。", "提交答复", "answer", act, "clarify", id, t.title, t.blocking_question));
   on("done", () => act("complete", { note: "" }));
   on("rework", () => showFeedback("打回重做", "写明需要修改的内容与预期结果。", "提交反馈", "feedback", act, "rework", id, t.title));
+  on("retry-review", () => act("retry-review", {}));
   on("cancel", () => showFeedback("取消任务", "确认取消此任务？可填写原因，便于后续追溯。", "确认取消", "reason", act, "cancel", id, t.title));
   on("refresh", () => showDetail(id));
   if (t.status === "running") {

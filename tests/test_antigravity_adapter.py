@@ -141,6 +141,23 @@ async def test_antigravity_pool_evicts_lru_and_expired_sessions(tmp_path):
     await adapter.close()
 
 
+async def test_antigravity_fresh_review_replaces_pooled_session(tmp_path):
+    loader, created, exited = make_fake_sdk()
+    adapter = AntigravityAdapter(
+        hub_url="http://hub.test", agent_mcp_token="agent-tok", sdk_loader=loader,
+    )
+    handle = WorktreeHandle(workdir=tmp_path, repo_path=None, branch_name=None, is_git=False)
+    task = {"id": "T-1", "current_stage": "review", "permission_mode": "readonly"}
+    await adapter.run(task, handle, "failed review", is_resume=False, session_ref={})
+    # retry_review clears the Hub reference while this worker may still have a
+    # warm SDK session. The next non-resume run must discard that local session.
+    fresh = await adapter.run(task, handle, "retry review", is_resume=False, session_ref={})
+    assert len(created) == 2 and exited == [created[0]]
+    assert created[1].prompts == ["retry review"]
+    assert fresh.summary == "reply #1"
+    await adapter.close()
+
+
 async def test_antigravity_missing_sdk_raises_clear_error(tmp_path):
     def missing():
         raise RuntimeError("google-antigravity is not installed")
