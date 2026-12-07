@@ -7,7 +7,7 @@ from server.notifier.base import EmailMessage
 from server.notifier.factory import create_email_provider
 from server.notifier.resend import ResendEmailProvider
 from server.notifier.smtp import SMTPEmailProvider
-from shared.models import TaskCreate
+from shared.models import TaskCreate, WorkerFinalizeRequest
 
 CAPS = ["codex", "antigravity"]
 
@@ -160,6 +160,20 @@ def test_never_policy_silences_even_failures(stack):
     )
     assert stack.db.get_task(t["id"])["status"] == "failed"
     assert stack.db.list_outbox() == []
+
+
+async def test_failed_email_recovery_matches_terminal_state_rules(stack):
+    e = stack.engine
+    t = mk(e, max_retries=0)
+    e.claim("w", CAPS)
+    e.finalize_from_worker(t["id"], WorkerFinalizeRequest(worker_id="w", exit_code=1))
+    assert await stack.notifier.process_outbox_once() == 1
+    body = stack.provider.sent[0].text_body
+    # The advice is for the failed state at send time, which cannot be cancelled.
+    assert "Status: failed" in body
+    assert "cancel_task" not in body
+    assert f"request_rework('{t['id']}', feedback=...)" in body
+    assert e.request_rework(t["id"], "Retry using the suggested recovery")["status"] == "queued"
 
 
 async def test_digest_is_delayed(stack):

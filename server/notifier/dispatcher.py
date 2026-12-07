@@ -206,7 +206,7 @@ class NotificationDispatcher:
         if status == TaskStatus.FAILED.value:
             return (
                 f"Decide: request_rework('{tid}', feedback=...) to retry with a new "
-                "approach, cancel_task, or report the failure to the user."
+                "approach, or report the failure to the user."
             )
         if status == TaskStatus.IN_REVIEW.value:
             return (

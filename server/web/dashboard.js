@@ -139,6 +139,17 @@ function renderLogin(message = "") {
     finally { button.disabled = false; }
   });
 }
+function renderLoadError(message) {
+  closeModal(false);
+  root.innerHTML = `<main class="login-page">${brand(false)}<section class="login-panel" aria-labelledby="load-error-title">
+    <h1 id="load-error-title">任务空间加载失败</h1><p class="form-error" role="alert">${esc(message)}</p>
+    <button id="startup-retry" class="btn btn-primary">重新加载</button></section></main>`;
+  $("#startup-retry").onclick = guard(async () => {
+    const button = $("#startup-retry"); button.disabled = true;
+    try { await load(); } finally { if (button.isConnected) button.disabled = false; }
+  });
+  $("#startup-retry").focus();
+}
 const workerOnline = worker => worker.online && Date.now() - new Date(worker.last_heartbeat_at).getTime() < 60000;
 const workerDot = w => `<span class="dot ${workerOnline(w) ? "online" : "offline"}" aria-hidden="true"></span>`;
 function workerBar() {
@@ -669,13 +680,31 @@ function showCreate() {
   $("#c-title").focus();
 }
 async function showOutbox() {
-  const data = await api("/api/ui/outbox");
+  modal("发件箱", '<div id="outbox-loading" class="detail-loading" role="status">正在加载通知…</div>', "任务通知");
+  $(".drawer-body").setAttribute("aria-busy", "true");
+  const request = detailRequest;
+  let data;
+  try { data = await api("/api/ui/outbox"); }
+  catch (error) {
+    if (request !== detailRequest || !state.authenticated) return;
+    $(".drawer-body").removeAttribute("aria-busy");
+    $(".drawer-body").innerHTML = `<p class="form-error" role="alert">${esc(error.message)}</p><button id="outbox-retry" class="btn">重试加载</button>`;
+    $("#outbox-retry").onclick = guard(showOutbox);
+    throw error;
+  }
+  if (request !== detailRequest || !state.authenticated) return;
   const label = { pending: "待发送", sending: "发送中", sent: "已发送", failed: "发送失败", suppressed: "已合并" };
-  modal("发件箱", data.outbox?.length ? data.outbox.map(o => `<article class="outbox-item"><header><h3>${esc(o.subject)}</h3><span class="status ${o.status === "failed" ? "tone-failed" : "tone-queued"}">${esc(label[o.status] || "等待处理")}</span></header>
-    <time datetime="${esc(o.created_at)}">${esc(formatTime(o.created_at))}</time><p>收件人 ${esc(o.recipient)}</p>${o.error ? `<p class="form-error">${esc(o.error)}</p>` : ""}</article>`).join("") : `<div class="empty-state">${icon("inbox")}暂无通知</div>`, "任务通知");
+  $(".drawer-body").removeAttribute("aria-busy");
+  $(".drawer-body").innerHTML = data.outbox?.length ? data.outbox.map(o => `<article class="outbox-item"><header><h3>${esc(o.subject)}</h3><span class="status ${o.status === "failed" ? "tone-failed" : "tone-queued"}">${esc(label[o.status] || "等待处理")}</span></header>
+    <time datetime="${esc(o.created_at)}">${esc(formatTime(o.created_at))}</time><p>收件人 ${esc(o.recipient)}</p>${o.error ? `<p class="form-error">${esc(o.error)}</p>` : ""}</article>`).join("") : `<div class="empty-state">${icon("inbox")}暂无通知</div>`;
 }
 async function load() {
-  const data = await api("/api/ui/overview");
+  let data;
+  try { data = await api("/api/ui/overview"); }
+  catch (error) {
+    if (!state.authenticated && error.message !== "登录已过期") renderLoadError(error.message);
+    throw error;
+  }
   state.workers = data.workers; state.tasks = data.tasks; state.loadedAt = new Date(); state.authenticated = true;
   if (!state.dialogOpen) renderBoard();
 }

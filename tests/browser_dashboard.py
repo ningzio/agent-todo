@@ -212,6 +212,7 @@ def run(baseline=False, baseline_css=None, output_dir=None):
             page.locator("#go").click()
             page.locator('.card[data-id="T-8"]').wait_for()
             page.evaluate("document.fonts.ready")
+            read_recovery = check_read_recovery(page, width, output) if not baseline else None
             check_board_flow(page, width, tasks)
             page.screenshot(path=str(output / f"{prefix}-board-{width}.png"), full_page=True)
             before_metrics = page.evaluate("""() => ({viewport: innerWidth, document: document.documentElement.scrollWidth,
@@ -227,6 +228,7 @@ def run(baseline=False, baseline_css=None, output_dir=None):
                 page.screenshot(path=str(output / f"{prefix}-attachments-{width}.png"))
                 page.locator(".drawer-body").evaluate("e => e.scrollTop = 0")
                 metrics = check_dashboard(page, width, requests, tasks, output)
+                metrics["read_recovery"] = read_recovery
                 metrics["detail_refresh"] = check_detail_refresh(page, width, requests, tasks, output)
                 metrics["large_detail"] = check_large_detail(page, tasks, width, output)
             else:
@@ -247,6 +249,95 @@ def run(baseline=False, baseline_css=None, output_dir=None):
         browser.close()
     (output / f"{prefix}-checks.json").write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n")
     print(json.dumps({"screenshots": str(output), "checks": results}, ensure_ascii=False, indent=2))
+
+
+def check_read_recovery(page, width, output):
+    """Transient read failures and abandoned requests must not strand or replace UI."""
+    overview = "**/api/ui/overview"
+    page.route(overview, lambda route: route.fulfill(status=503))
+    page.reload()
+    expect(page.locator("#load-error-title")).to_have_text("任务空间加载失败")
+    expect(page.locator("#startup-retry")).to_be_focused()
+    page.screenshot(path=str(output / f"after-initial-load-error-{width}.png"))
+    page.locator("#startup-retry").click()
+    expect(page.locator("#startup-retry")).to_be_enabled()
+    expect(page.locator("#startup-retry")).to_be_focused()
+    page.unroute(overview)
+    page.locator("#startup-retry").click()
+    expect(page.locator("#board-search")).to_be_visible()
+    # A failed background refresh preserves the board and the user's search.
+    page.locator("#board-search").fill("T-7")
+    page.route(overview, lambda route: route.fulfill(status=503))
+    page.evaluate("guard(load)()")
+    expect(page.locator("#board-search")).to_have_value("T-7")
+    expect(page.locator("#startup-retry")).to_have_count(0)
+    page.unroute(overview)
+    page.locator("#board-search").fill("")
+
+    outbox = "**/api/ui/outbox"
+    messages = {"outbox": [dict(subject="[AgentTodo][IN_REVIEW][T-8] " + LONG,
+        status=status, recipient="muse@example.com", created_at="2026-12-06T10:30:00+00:00")
+        for status in ("sent", "failed", "pending", "suppressed")]}
+    pending = []
+    page.route(outbox, lambda route: pending.append(route))
+    open_menu(page)
+    page.locator("#ob").click()
+    expect(page.locator("#outbox-loading")).to_be_visible()
+    expect(page.locator(".drawer-body")).to_have_attribute("aria-busy", "true")
+    page.keyboard.press("Escape")
+    page.locator("#new").click()
+    page.locator("#c-title").fill("保留尚未提交的任务标题")
+    pending.pop().fulfill(json=messages)
+    page.wait_for_timeout(150)
+    expect(page.locator("#c-title")).to_have_value("保留尚未提交的任务标题")
+    expect(page.locator("#c-title")).to_be_focused()
+    page.screenshot(path=str(output / f"after-abandoned-outbox-{width}.png"))
+    page.keyboard.press("Escape")
+    # A previous outbox response must not overwrite a newer outbox either.
+    open_menu(page)
+    page.locator("#ob").click()
+    expect(page.locator("#outbox-loading")).to_be_visible()
+    page.keyboard.press("Escape")
+    open_menu(page)
+    page.locator("#ob").click()
+    expect(page.locator("#outbox-loading")).to_be_visible()
+    pending.pop().fulfill(json=messages)
+    expect(page.locator(".outbox-item")).to_have_count(4)
+    pending.pop().fulfill(json={"outbox": []})
+    page.wait_for_timeout(150)
+    expect(page.locator(".outbox-item")).to_have_count(4)
+    expect(page.locator("#dialog-close")).to_be_focused()
+    assert page.locator(".outbox-item .status").evaluate_all("""els => els.every(e =>
+        e.getBoundingClientRect().height <= parseFloat(getComputedStyle(e).lineHeight) + 1)""")
+    assert page.locator(".drawer-body").evaluate("e => e.scrollWidth <= e.clientWidth + 1")
+    page.screenshot(path=str(output / f"after-outbox-status-{width}.png"))
+    page.keyboard.press("Escape")
+    page.unroute(outbox)
+    page.route(outbox, lambda route: route.fulfill(status=503))
+    open_menu(page)
+    page.locator("#ob").click()
+    expect(page.locator("#outbox-retry")).to_be_visible()
+    expect(page.locator(".drawer-body")).not_to_have_attribute("aria-busy", "true")
+    page.unroute(outbox)
+    page.locator("#outbox-retry").click()
+    expect(page.locator(".outbox-item")).to_have_count(1)
+    page.keyboard.press("Escape")
+    # Session expiry during startup recovery must still lead to the login form.
+    page.route(overview, lambda route: route.fulfill(status=503))
+    page.reload()
+    expect(page.locator("#startup-retry")).to_be_visible()
+    page.unroute(overview)
+    page.route(overview, lambda route: route.fulfill(status=401))
+    page.locator("#startup-retry").click()
+    expect(page.locator("#tok")).to_be_visible()
+    expect(page.locator("#startup-retry")).to_have_count(0)
+    page.unroute(overview)
+    page.locator("#tok").fill("fixture-token")
+    page.locator("#go").click()
+    expect(page.locator('.card[data-id="T-8"]')).to_be_attached()
+    return {"initial_retry": "passed", "background_error_preserves_board": "passed",
+            "abandoned_outbox_preserves_form": "passed", "latest_outbox_wins": "passed",
+            "outbox_retry": "passed", "status_labels_single_line": "passed", "expired_session_login": "passed"}
 
 
 def check_dashboard(page, width, requests, tasks, output):

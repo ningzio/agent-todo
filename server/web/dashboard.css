@@ -333,7 +333,8 @@ body:has(.workspace) { background: #f7f6f3; }
 .outbox-item { padding: var(--space-4) 0; border-bottom: 1px solid var(--border); }
 .outbox-item:first-child { padding-top: 0; }
 .outbox-item header { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-2); }
-.outbox-item h3 { font-size: var(--text-base); font-weight: 600; }
+.outbox-item h3 { min-width: 0; overflow-wrap: anywhere; font-size: var(--text-base); font-weight: 600; }
+.outbox-item .status { flex: 0 0 auto; white-space: nowrap; }
 .outbox-item p, .outbox-item time { font-size: var(--text-xs); color: var(--muted); }
 #notice { position: fixed; left: 50%; bottom: max(var(--space-6), env(safe-area-inset-bottom)); transform: translateX(-50%); width: max-content; max-width: calc(100% - 32px); background: var(--primary); color: var(--surface); padding: var(--space-3) var(--space-4); border-radius: var(--radius); font-size: var(--text-sm); overflow-wrap: anywhere; z-index: 30; }
 body:has(.overlay) #notice { left: auto; right: var(--space-6); transform: none; max-width: min(640px, calc(100% - 48px)); }
