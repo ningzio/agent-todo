@@ -41,4 +41,4 @@ uv run --with playwright python tests/browser_dashboard.py
 
 脚本通过合成 API fixture 重现长提交、URL、代码块与 Markdown；不读取生产数据。1440px 和 390px 各保存登录、看板、详情、新建表单截图，并断言溢出、安全渲染、摘要高度、交互及表单请求。覆盖批准、答复、完成、重做、取消、新建、退出、错误令牌、全空看板，以及刷新和任务操作后的焦点保持。API 和登录 cookie 的真实集成测试仍由 Pytest 覆盖。
 
-本次改版的截图、测量结果和复现说明见 [T-8 验收报告](T-8-report.md)。
+本次改版的截图、测量结果和复现说明见 [T-8 验收报告](https://github.com/ningzio/agent-todo/blob/99f1dae8327895ce75d1dced124b5f474ea1fb21/docs/T-8-report.md)（Git 历史提交 `99f1dae`，报告内含截图与测量记录链接）。
