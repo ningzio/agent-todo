@@ -4,7 +4,7 @@ const $ = (selector, scope = document) => scope.querySelector(selector);
 const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const root = $("#app");
 const state = { workers: [], tasks: [], loadedAt: null, authenticated: false, dialogOpen: false,
-  filter: "all", status: "all", search: "", column: "in_review", endedOpen: false, menuOpen: false,
+  status: "all", search: "", column: "in_review", endedOpen: false, menuOpen: false,
   workerPanel: null, workerTrigger: null };
 let noticeTimer, detailTimer, returnFocus, detailRequest = 0;
 let previewReturnId, workerResizeObserver;
@@ -236,9 +236,8 @@ function card(t) {
 }
 function filteredTasks() {
   const query = state.search.trim().toLocaleLowerCase();
-  return state.tasks.filter(t => (state.filter === "all" || t.status === state.filter
-      || (state.filter === "attention" && ["blocked", "in_review"].includes(t.status)))
-    && (state.status === "all" || t.status === state.status)
+  return state.tasks.filter(t => (state.status === "all" || t.status === state.status
+      || (state.status === "attention" && ["blocked", "in_review"].includes(t.status)))
     && (!query || [t.id, t.title, t.executor, t.repo, t.priority, taskWorker(t), STATUS[t.status], t.status,
       t.last_progress_message, t.result_summary].join(" ").toLocaleLowerCase().includes(query)));
 }
@@ -252,7 +251,7 @@ function renderBoardTasks() {
     const ended = group.items.filter(t => ["failed", "cancelled"].includes(t.status));
     const active = group.items.filter(t => !["draft", "failed", "cancelled"].includes(t.status));
     return `<section class="column ${state.column === group.id ? "mobile-active" : ""}" data-column-section="${group.id}" aria-label="${group.name}">
-      <div class="column-heading"><h2>${group.name}<span class="column-count">${group.id === "done" ? active.length : group.items.length}</span></h2></div>
+      <div class="column-heading"><h2><span class="column-dot" aria-hidden="true"></span>${group.name}<span class="column-count">${group.id === "done" ? active.length : group.items.length}</span></h2></div>
       ${drafts.length ? `<section class="draft-group" aria-label="待提议"><h3>待提议 <span>${drafts.length}</span></h3><div class="column-list">${drafts.map(card).join("")}</div></section>` : ""}
       <div class="column-list">${active.map(card).join("") || (group.items.length ? "" : '<p class="column-empty">暂无任务</p>')}</div>
       ${ended.length ? `<details class="ended-group" id="ended-tasks"${state.endedOpen || ["failed", "cancelled"].includes(state.status) ? " open" : ""}><summary>已结束 <span>${ended.length}</span>${icon("chevron")}</summary><p>失败与取消的任务</p><div class="column-list">${ended.map(card).join("")}</div></details>` : ""}
@@ -270,7 +269,7 @@ function renderBoardTasks() {
   });
   $("#ended-tasks")?.addEventListener("toggle", event => { state.endedOpen = event.target.open; });
   $("#add-task").onclick = showCreate;
-  $("#clear-filters")?.addEventListener("click", () => { state.filter = "all"; state.status = "all"; state.search = ""; renderBoard(); $("#board-search").focus(); });
+  $("#clear-filters")?.addEventListener("click", () => { state.status = "all"; state.search = ""; renderBoard(); $("#board-search").focus(); });
   $("#board-content").querySelectorAll("[data-column]").forEach(el => el.onclick = () => {
     state.column = el.dataset.column;
     $("#board-content").querySelectorAll("[data-column]").forEach(tab => tab.setAttribute("aria-pressed", String(tab.dataset.column === state.column)));
@@ -278,20 +277,28 @@ function renderBoardTasks() {
   });
   if (focusedTask) [...$("#board-content").querySelectorAll(".card")].find(el => el.dataset.id === focusedTask)?.focus({ preventScroll: true });
 }
+// Shortcuts and the select share one status value; only search is additive.
+function selectTaskStatus(status) {
+  state.status = status;
+  const bucket = BUCKETS.find(g => g.statuses.includes(status));
+  if (bucket) state.column = bucket.id;
+  if (status === "attention") state.column = "in_review";
+  renderBoard();
+}
 function renderBoard() {
   const focused = document.activeElement;
   const focusedId = focused?.id;
   const focusedTask = focused?.closest(".card")?.dataset.id;
   const selection = focusedId === "board-search" ? [focused.selectionStart, focused.selectionEnd] : null;
   const attention = state.tasks.filter(t => ["blocked", "in_review"].includes(t.status)).length;
-  const filters = [["all", "全部任务", state.tasks.length], ["attention", "待我处理", attention], ["running", "运行中", state.tasks.filter(t => t.status === "running").length]];
+  const filters = [["all", "全部", state.tasks.length], ["attention", "待我处理", attention], ["running", "运行中", state.tasks.filter(t => t.status === "running").length]];
   root.innerHTML = `<header class="topbar" data-background>${brand(false)}${workerBar()}<button id="menu" class="btn icon-btn" aria-label="看板菜单" aria-expanded="${state.menuOpen}">${icon("menu")}</button><nav class="actions ${state.menuOpen ? "menu-open" : ""}" aria-label="看板操作">
     <button id="ob" class="btn btn-quiet">${icon("inbox")}发件箱</button><button id="refresh" class="btn btn-quiet">${icon("refresh")}刷新</button><button id="out" class="btn btn-quiet">${icon("logout")}退出</button></nav></header>
     <aside class="board-rail" aria-label="任务空间" data-background><nav class="rail-module rail-navigation" aria-label="导航"><a href="#board-title" class="rail-item active" aria-current="page">任务看板</a><button id="rail-ob" class="rail-item">通知发件箱</button></nav></aside>
     <main class="workspace" data-background><div class="board-intro"><h1 id="board-title" tabindex="-1">任务流</h1><div class="intro-actions"><button id="new" class="btn btn-primary" aria-label="新建任务">${icon("plus")}<span>新建任务</span></button></div></div>
-    <div class="board-toolbar"><div class="board-view"><span id="board-count" class="muted" role="status"></span></div><div class="filter-tabs" aria-label="任务范围">${filters.map(([id, label, count]) => `<button data-filter="${id}" aria-pressed="${state.filter === id}">${label}<span>${count}</span></button>`).join("")}</div>
-      <div class="board-filters"><label class="search-field">${icon("search")}<input type="search" id="board-search" placeholder="搜索任务" aria-label="搜索任务" value="${esc(state.search)}"></label><select id="status-filter" aria-label="筛选任务状态"><option value="all">全部状态</option>${Object.entries(STATUS).map(([value, label]) => `<option value="${value}"${state.status === value ? " selected" : ""}>${label}</option>`).join("")}</select></div></div>
-    <div id="board-content"></div><footer class="board-footer"><span>${state.workers.filter(workerOnline).length} 个执行节点在线</span><span class="sync-note">最近同步 ${esc(formatTime(state.loadedAt))}</span></footer></main><div id="modal"></div>`;
+    <section class="board-toolbar" aria-label="任务筛选"><div class="filter-tabs" role="group" aria-label="快捷筛选">${filters.map(([id, label, count]) => `<button id="filter-${id}" data-filter="${id}" aria-pressed="${state.status === id}"${id === "attention" ? ' title="阻塞和待验收的任务"' : ""}>${label}<span class="filter-count">${count}</span></button>`).join("")}</div>
+      <div class="board-filters"><label class="search-field">${icon("search")}<input type="search" id="board-search" placeholder="搜索任务" aria-label="搜索任务" value="${esc(state.search)}"></label><select id="status-filter" aria-label="筛选任务状态">${[["all", "全部状态"], ["attention", "待我处理"], ...Object.entries(STATUS)].map(([value, label]) => `<option value="${value}"${state.status === value ? " selected" : ""}>${label}</option>`).join("")}</select></div></section>
+    <div id="board-content"></div><footer class="board-footer"><span id="board-count" role="status"></span><span>${state.workers.filter(workerOnline).length} 个执行节点在线</span><span class="sync-note">最近同步 ${esc(formatTime(state.loadedAt))}</span></footer></main><div id="modal"></div>`;
   renderBoardTasks();
   bindWorkerBar();
   $("#new").onclick = showCreate;
@@ -310,18 +317,8 @@ function renderBoard() {
     if (state.search.trim() && matches.some(t => ["failed", "cancelled"].includes(t.status))) state.endedOpen = true;
     renderBoardTasks();
   };
-  $("#status-filter").onchange = event => {
-    state.status = event.target.value; state.filter = "all";
-    const bucket = BUCKETS.find(g => g.statuses.includes(state.status));
-    if (bucket) state.column = bucket.id;
-    renderBoard();
-  };
-  root.querySelectorAll("[data-filter]").forEach(el => el.onclick = () => {
-    state.filter = el.dataset.filter; state.status = "all";
-    if (state.filter === "running") state.column = "running";
-    if (state.filter === "attention") state.column = "in_review";
-    renderBoard();
-  });
+  $("#status-filter").onchange = event => selectTaskStatus(event.target.value);
+  root.querySelectorAll("[data-filter]").forEach(el => el.onclick = () => selectTaskStatus(el.dataset.filter));
   if (focusedId && document.getElementById(focusedId)) {
     const target = document.getElementById(focusedId);
     target.focus({ preventScroll: true });
