@@ -31,9 +31,12 @@ def fixtures():
         ("T-5", "补充工作流集成测试", "queued", "", "P2"),
         ("T-4", "完善任务通知与结果归档", "done", MARKDOWN, "P1"),
         ("T-3", "统一任务状态转换", "done", "已完成 **状态机** 回归测试，所有检查通过。", "P1"),
+        ("T-9", "提案：补充图片格式支持", "draft", "等待确认执行范围", "P2"),
+        ("T-2", "审查执行中断", "failed", "可单独重试审查", "P1"),
+        ("T-1", "旧版看板探索", "cancelled", "范围调整，已结束", "P2"),
     ]
     tasks = [dict(id=i, title=t, status=s, result_summary=m, priority=p, workflow_type="simple",
-                  stage="execute", current_stage="execute", executor="codex", stage_executor="codex",
+                  stage="execute", current_stage="execute", executor="codex", stage_executor="codex", worker_id="大板鲫",
                   repo="agent-todo", needs_human=s == "blocked", review_round=0, max_review_rounds=2,
                   description=MARKDOWN, acceptance_criteria="- **桌面与移动端** 无溢出\n- 支持 `markdown` 与列表",
                   artifacts={"branch_name": "agent/T-8", "pr_url": "https://example.com/pull/8"},
@@ -51,13 +54,86 @@ def fixtures():
 
 
 def detail_fixture(task):
-    return {"task": task, "children": [], "proposals": [], "attachments": [
+    return {"task": task, "children": [{"id": "T-5", "title": "补充工作流集成测试", "status": "queued"}] if task["id"] == "T-8" else [],
+        "proposals": [{"id": "T-9", "title": "提案：补充图片格式支持", "status": "draft"}] if task["id"] == "T-8" else [], "attachments": [
         dict(id="fixture-shot", name="验收截图.png", size_bytes=2048, media_type="image/png"),
         dict(id="fixture-log", name='<img src=x onerror="window.__attachmentXss=1">' + LONG + ".log",
              size_bytes=123, media_type="text/plain"),
     ], "events": [
         dict(actor="codex", event_type="stage_completed", content="**执行完成**，等待验收。",
              created_at="2026-12-06T10:30:00+00:00")] + task.get("retry_events", [])}
+
+
+def task_card(page, task_id):
+    """Reach a card using the shipped mobile status switch and terminal disclosure."""
+    card = page.locator(f'.card[data-id="{task_id}"]')
+    column = card.evaluate("e => e.closest('[data-column-section]')?.dataset.columnSection")
+    if page.viewport_size["width"] <= 700 and column:
+        page.locator(f'[data-column="{column}"]').click()
+    if card.evaluate("e => e.closest('details') && !e.closest('details').open"):
+        page.locator("#ended-tasks > summary").click()
+    return card
+
+
+def open_menu(page):
+    menu = page.locator("#menu")
+    if menu.is_visible() and menu.get_attribute("aria-expanded") == "false":
+        menu.click()
+
+
+def check_board_flow(page, width, tasks):
+    """All eight statuses, filtered discovery, input focus, and responsive flow."""
+    expect(page.locator(".column")).to_have_count(4)
+    expect(page.locator(".blocked-zone .card")).to_have_count(1)
+    assert page.locator('.column .card[data-status="blocked"]').count() == 0
+    expect(page.locator('.draft-group .card[data-status="draft"]')).to_have_count(1)
+    assert page.locator("#ended-tasks").get_attribute("open") is None
+    expect(page.locator('#ended-tasks .card[data-status="failed"]')).to_have_count(1)
+    expect(page.locator('#ended-tasks .card[data-status="cancelled"]')).to_have_count(1)
+    if width <= 700:
+        expect(page.locator('[data-column="in_review"]')).to_have_attribute("aria-pressed", "true")
+        expect(page.locator(".column:visible")).to_have_count(1)
+    for status in ("draft", "queued", "running", "blocked", "in_review", "done", "failed", "cancelled"):
+        page.locator("#status-filter").select_option(status)
+        cards = page.locator(".card:visible")
+        expect(cards.first).to_be_visible()
+        assert set(cards.evaluate_all("els => els.map(e => e.dataset.status)")) == {status}
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.locator("#status-filter").select_option("all")
+    # The terminal disclosure, selected column, and input value survive overview polls.
+    page.locator("#board-search").fill("大板鲫")
+    page.locator("#board-search").evaluate("e => e.setSelectionRange(1, 2)")
+    page.evaluate("load()")
+    expect(page.locator("#board-search")).to_be_focused()
+    assert page.locator("#board-search").evaluate("e => [e.selectionStart, e.selectionEnd]") == [1, 2]
+    expect(page.locator("#board-search")).to_have_value("大板鲫")
+    assert page.locator("#ended-tasks").get_attribute("open") is not None
+    page.locator("#board-search").fill("T-8")
+    expect(page.locator(".card")).to_have_count(1)
+    expect(page.locator(".card")).to_be_visible()
+    expect(page.locator(".card")).to_contain_text("看板 UI")
+    page.locator("#board-search").fill("T-2")
+    expect(page.locator('.card[data-status="failed"]')).to_be_visible()
+    page.locator("#board-search").fill("missing-task")
+    expect(page.locator(".empty-state")).to_contain_text("没有匹配的任务")
+    page.locator("#clear-filters").click()
+    page.locator('[data-filter="attention"]').click()
+    assert set(page.locator(".card").evaluate_all("els => els.map(e => e.dataset.status)")) == {"blocked", "in_review"}
+    page.locator('[data-filter="running"]').click()
+    expect(page.locator(".card:visible")).to_have_count(1)
+    page.locator('[data-filter="all"]').click()
+    if width <= 700:
+        for column in ("queued", "running", "in_review", "done"):
+            page.locator(f'[data-column="{column}"]').click()
+            expect(page.locator(".blocked-zone")).to_be_visible()
+            expect(page.locator(".column:visible")).to_have_count(1)
+    page.locator("#ended-tasks > summary").click()
+    if width <= 700:
+        page.locator('[data-column="in_review"]').click()
+    expect(page.locator('.card[data-id="T-8"] .engine')).to_contain_text("codex")
+    expect(page.locator('.card[data-id="T-8"] .card-worker')).to_contain_text("大板鲫")
+    expect(page.locator('.card[data-id="T-8"] .priority')).to_contain_text("P0")
+    assert page.locator('.card[data-id="T-8"] .card-progress').inner_text()
 
 
 def run(baseline=False, baseline_css=None, output_dir=None):
@@ -104,7 +180,8 @@ def run(baseline=False, baseline_css=None, output_dir=None):
                     if path == "/api/ui/tasks":
                         return route.fulfill(json={"id": "T-9"})
                     if "/attachments/" in path:
-                        return route.fulfill(body=PNG, content_type="image/png")
+                        return route.fulfill(body=PNG, content_type="image/png",
+                            headers={"Content-Disposition": "inline" if route.request.url.endswith("preview=1") else 'attachment; filename="fixture.png"'})
                     task = next(t for t in tasks if t["id"] == path.split("/")[4])
                     if route.request.method == "POST":
                         action = path.rsplit("/", 1)[1]
@@ -122,7 +199,7 @@ def run(baseline=False, baseline_css=None, output_dir=None):
                     return route.fulfill(path=str(ROOT / "server/web/index.html"), content_type="text/html")
                 if path.startswith("/static/"):
                     target = ROOT / "server/web" / path.removeprefix("/static/")
-                    content_type = "text/javascript" if target.suffix == ".js" else "text/css"
+                    content_type = {".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2"}.get(target.suffix, "text/plain")
                     return route.fulfill(path=str(target), content_type=content_type)
                 return route.abort()
 
@@ -134,11 +211,13 @@ def run(baseline=False, baseline_css=None, output_dir=None):
             page.locator("#tok").fill("fixture-token")
             page.locator("#go").click()
             page.locator('.card[data-id="T-8"]').wait_for()
+            page.evaluate("document.fonts.ready")
+            check_board_flow(page, width, tasks)
             page.screenshot(path=str(output / f"{prefix}-board-{width}.png"), full_page=True)
             before_metrics = page.evaluate("""() => ({viewport: innerWidth, document: document.documentElement.scrollWidth,
                 maxCardHeight: Math.max(...[...document.querySelectorAll('.card')].map(e => e.offsetHeight)),
                 cardsOverflow: [...document.querySelectorAll('.card')].some(e => e.scrollWidth > e.clientWidth + 1)})""")
-            page.locator('.card[data-id="T-8"]').click()
+            task_card(page, "T-8").click()
             page.locator("#ov").wait_for()
             page.screenshot(path=str(output / f"{prefix}-detail-{width}.png"))
             if not baseline:
@@ -188,6 +267,7 @@ def check_dashboard(page, width, requests, tasks, output):
     expect(drawer.locator(".attachment-list img")).to_have_attribute("src", "/api/ui/tasks/T-8/attachments/fixture-shot?preview=1")
     assert drawer.locator(".attachment-list [onerror]").count() == 0
     assert page.evaluate("window.__attachmentXss === undefined")
+    expect(drawer.locator(".attachment-save")).to_have_attribute("download", "")
     preview = page.locator("#preview-fixture-shot")
     preview.click()
     lightbox = page.locator("#lightbox")
@@ -279,18 +359,25 @@ def check_dashboard(page, width, requests, tasks, output):
     assert board_metrics["document"] <= width
     assert not board_metrics["cardsOverflow"]
     assert max(board_metrics["summaryHeights"]) <= 110
-    assert set(board_metrics["summaryClamps"]) == {"5"}
+    assert set(board_metrics["summaryClamps"]) == {"2"}
     assert len(set(board_metrics["actionRows"])) == 1
     assert not board_metrics["workersWrapWords"]
     expect(page.locator('[data-heartbeat]').first).to_contain_text("心跳")
     assert page.evaluate("relativeTime(null)") == "时间未知"
-    expect(page.locator('.column[aria-label="待提议"]')).to_have_count(0)
-    page.locator('[data-toggle="draft"]').click()
-    expect(page.locator('.column[aria-label="待提议"]')).to_contain_text("暂无任务")
-    page.locator('[data-toggle="draft"]').click()
-    expect(page.locator('.column[aria-label="待提议"]')).to_have_count(0)
+    expect(page.locator(".column")).to_have_count(4)
+    expect(page.locator('.draft-group .card[data-status="draft"]')).to_have_count(1)
+    task_card(page, "T-8").click()
+    page.locator('[data-open="T-5"]').click()
+    expect(page.locator(".drawer-kicker")).to_have_text("T-5")
+    page.keyboard.press("Escape")
+    task_card(page, "T-8").click()
+    page.locator('[data-open="T-9"]').click()
+    page.get_by_role("button", name="批准执行").click()
+    expect(page.locator(".detail-meta .status")).to_have_text("排队中")
+    assert ("/api/ui/tasks/T-9/approve", {}) in requests
+    page.keyboard.press("Escape")
     # Keyboard activation and feedback use the same existing API paths/payloads.
-    page.locator('.card[data-id="T-8"]').focus()
+    task_card(page, "T-8").focus()
     page.keyboard.press("Enter")
     page.get_by_role("button", name="打回重做").click()
     page.locator("#feedback-text").fill("补充回归测试")
@@ -300,7 +387,7 @@ def check_dashboard(page, width, requests, tasks, output):
     assert ("/api/ui/tasks/T-8/rework", {"feedback": "补充回归测试"}) in requests
     page.keyboard.press("Escape")
     expect(page.locator('.card[data-id="T-8"]')).to_be_focused()
-    page.locator('.card[data-id="T-6"]').click()
+    task_card(page, "T-6").click()
     expect(page.locator(".question strong")).to_have_text("预发布环境")
     page.get_by_role("button", name="答复问题").click()
     page.locator("#feedback-text").fill("使用预发布环境")
@@ -309,6 +396,7 @@ def check_dashboard(page, width, requests, tasks, output):
     expect(page.locator("#notice")).to_have_text("任务已更新。")
     assert ("/api/ui/tasks/T-6/clarify", {"answer": "使用预发布环境"}) in requests
     page.keyboard.press("Escape")
+    open_menu(page)
     page.locator("#ob").click()
     expect(page.get_by_role("heading", name="发件箱", exact=True)).to_be_visible()
     expect(page.locator(".outbox-item")).to_contain_text("已发送")
@@ -317,12 +405,12 @@ def check_dashboard(page, width, requests, tasks, output):
     tasks[0]["status"] = "in_review"
     tasks[3]["status"] = "draft"
     page.evaluate("load()")
-    page.locator('.card[data-id="T-8"]').click()
+    task_card(page, "T-8").click()
     page.get_by_role("button", name="确认完成").click()
     expect(page.locator(".detail-meta .status")).to_have_text("已完成")
     assert ("/api/ui/tasks/T-8/complete", {"note": ""}) in requests
     page.keyboard.press("Escape")
-    page.locator('.card[data-id="T-5"]').click()
+    task_card(page, "T-5").click()
     page.get_by_role("button", name="批准执行").click()
     expect(page.locator(".detail-meta .status")).to_have_text("排队中")
     assert ("/api/ui/tasks/T-5/approve", {}) in requests
@@ -337,7 +425,7 @@ def check_dashboard(page, width, requests, tasks, output):
     tasks[0].update(status="failed", workflow_type="dev_review", current_stage="review", stage="review",
                     stage_executor="antigravity", session_refs={"dev": {"branch_name": "agent/T-8"}})
     page.evaluate("load()")
-    page.locator('.card[data-id="T-8"]').click()
+    task_card(page, "T-8").click()
     retry = page.get_by_role("button", name="仅重试审查", exact=True)
     expect(retry).to_be_visible()
     expect(retry).to_have_class("btn btn-primary")
@@ -347,6 +435,7 @@ def check_dashboard(page, width, requests, tasks, output):
     retry.focus()
     page.keyboard.press("Enter")
     expect(page.locator(".detail-meta .status")).to_have_text("排队中")
+    page.locator("#summary-detail-events").click()
     expect(page.locator(".timeline")).to_contain_text("单独重试阶段")
     assert tasks[0]["current_stage"] == "review"
     assert ("/api/ui/tasks/T-8/retry-review", {}) in requests
@@ -355,7 +444,7 @@ def check_dashboard(page, width, requests, tasks, output):
     # The completely empty board still provides a usable starting point.
     page.evaluate("state.tasks = []; state.workers = []; renderBoard()")
     expect(page.locator(".worker-panel")).to_contain_text("暂无执行节点")
-    expect(page.locator(".workspace > .empty-state")).to_contain_text("暂无任务")
+    expect(page.locator("#board-content > .empty-state")).to_contain_text("暂无任务")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     page.evaluate("load()")
     return {**metrics, **board_metrics}
@@ -373,7 +462,7 @@ def check_detail_refresh(page, width, requests, tasks, output):
     count = lambda: sum(path == "/api/ui/tasks/T-7" for path, _ in requests)
     page.clock.install()
     page.clock.pause_at(datetime.now(timezone.utc) + timedelta(seconds=1))
-    card.click()
+    task_card(page, "T-7").click()
     expect(refresh).to_be_visible()
     expect(close).to_be_focused()
     refresh.focus()
@@ -485,7 +574,7 @@ def check_detail_refresh(page, width, requests, tasks, output):
     expect(drawer).not_to_be_visible()
     expect(card).to_be_focused()
     page.unroute(pattern, hold)
-    card.click()
+    task_card(page, "T-7").click()
     expect(refresh).to_be_visible()
     page.route(pattern, hold)
     begin_request("previousTaskDetail")
@@ -498,7 +587,7 @@ def check_detail_refresh(page, width, requests, tasks, output):
     page.unroute(pattern, hold)
 
     # Actions follow the latest status; a removed focused action has a safe fallback.
-    card.click()
+    task_card(page, "T-7").click()
     expect(refresh).to_be_visible()
     refresh.focus()
     body.evaluate("e => e.scrollTop = 180")
@@ -525,7 +614,7 @@ def check_detail_refresh(page, width, requests, tasks, output):
     # A 401 from an automatic refresh closes the drawer and stops further polling.
     task["status"] = "running"
     page.evaluate("load()")
-    card.click()
+    task_card(page, "T-7").click()
     expect(refresh).to_be_visible()
     page.route(pattern, lambda route: route.fulfill(status=401, json={"detail": "unauthorized"}))
     with page.expect_response(pattern):
@@ -556,7 +645,7 @@ def check_large_detail(page, tasks, width, output):
         created_at="2026-12-06T10:30:00+00:00") for i in range(100)]
     pattern = "**/api/ui/tasks/T-7"
     page.route(pattern, lambda route: route.fulfill(json=data))
-    page.locator('.card[data-id="T-7"]').click()
+    task_card(page, "T-7").click()
     expect(page.locator("#detail-attachments h3")).to_have_text("附件（26）")
     expect(page.locator(".attachment-list > li")).to_have_count(6)
     assert page.locator("#detail-description").get_attribute("open") is None
@@ -624,7 +713,7 @@ def check_large_detail(page, tasks, width, output):
     # Slow initial requests show a closeable shell, and late responses stay closed.
     pending = []
     page.route(pattern, lambda route: pending.append(route))
-    page.locator('.card[data-id="T-7"]').click()
+    task_card(page, "T-7").click()
     expect(page.locator(".detail-loading")).to_be_visible()
     expect(page.locator("#dialog-close")).to_be_focused()
     page.keyboard.press("Escape")
@@ -633,7 +722,7 @@ def check_large_detail(page, tasks, width, output):
     expect(page.locator("#ov")).to_have_count(0)
     page.unroute(pattern)
     page.route(pattern, lambda route: route.fulfill(status=500))
-    page.locator('.card[data-id="T-7"]').click()
+    task_card(page, "T-7").click()
     expect(page.locator("#detail-retry")).to_be_visible()
     page.unroute(pattern)
     page.locator("#detail-retry").click()
@@ -656,6 +745,7 @@ def check_forms(page, requests):
     expect(page.get_by_role("dialog")).not_to_be_visible()
     assert ("/api/ui/tasks", {"title": "验证中文任务表单", "description": "**描述**", "acceptance_criteria": "- 通过测试",
             "workflow_type": "dev_review", "priority": "P0", "repo": "agent-todo", "required_capabilities": ["codex", "local-dev"]}) in requests
+    open_menu(page)
     page.locator("#out").click()
     expect(page.locator("#tok")).to_be_visible()
     page.locator("#tok").fill("invalid")

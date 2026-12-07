@@ -232,7 +232,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def ui_overview() -> dict[str, Any]:
         return {
             "workers": db.list_workers(),
-            "tasks": [summarize(t) for t in db.list_tasks(limit=300)],
+            "tasks": [
+                {**summarize(t), "worker_id": t["locked_by_worker_id"]
+                 or t["session_refs"].get(t["current_stage"], {}).get("worker_id")}
+                for t in db.list_tasks(limit=300)
+            ],
         }
 
     @app.get("/api/ui/tasks/{task_id}", dependencies=admin)

@@ -405,10 +405,12 @@ def test_dashboard_task_actions(client):
     created = client.post("/api/ui/tasks", json={"title": "ui task", "draft": True}).json()
     tid = created["id"]
     assert created["status"] == "draft"
+    assert client.get("/api/ui/overview").json()["tasks"][0]["worker_id"] is None
 
     assert client.post(f"/api/ui/tasks/{tid}/approve", json={}).json()["status"] == "queued"
     client.post("/api/workers/claim", headers=WORKER,
                 json={"worker_id": "w", "capabilities": ["codex"]})
+    assert client.get("/api/ui/overview").json()["tasks"][0]["worker_id"] == "w"
     call(client, "/mcp/agent", "agent-tok", "request_clarification",
          {"task_id": tid, "question": "which env?"})
     d = client.get(f"/api/ui/tasks/{tid}").json()
@@ -420,6 +422,8 @@ def test_dashboard_task_actions(client):
                 json={"worker_id": "w", "capabilities": ["codex"]})
     call(client, "/mcp/agent", "agent-tok", "submit_stage_result",
          {"task_id": tid, "summary": "ok"})
+    # Finished stages retain their worker after the active lease is released.
+    assert client.get("/api/ui/overview").json()["tasks"][0]["worker_id"] == "w"
     assert client.post(f"/api/ui/tasks/{tid}/rework", json={"feedback": "more"}).json()["status"] == "queued"
     assert client.post(f"/api/ui/tasks/{tid}/cancel", json={"reason": "x"}).json()["status"] == "cancelled"
 

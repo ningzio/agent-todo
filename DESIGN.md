@@ -1,91 +1,93 @@
 ---
-name: AgentTodo
-description: 简洁中文任务管理台
+name: "AgentTodo"
+description: "浅蓝底、白卡片的中文任务看板"
 colors:
-  canvas: "#ffffff"
+  canvas: "#f1f4fa"
   surface: "#ffffff"
-  surface-subtle: "#f7f8fa"
-  surface-hover: "#f0f2f5"
-  text: "#20242c"
-  muted: "#626b78"
-  border: "#e4e7ec"
-  control-border: "#858e9b"
-  primary: "#24282f"
-  primary-hover: "#3c424c"
-  blue: "#244bb5"
-  blue-bg: "#eef3ff"
-  amber: "#8a4b0f"
-  amber-bg: "#fff7e8"
-  green: "#237149"
-  green-bg: "#edf8f1"
+  surface-subtle: "#f5f7fc"
+  surface-hover: "#e9efff"
+  text: "#24334d"
+  muted: "#5f6c82"
+  border: "#dde3ee"
+  control-border: "#8c97ab"
+  primary: "#375cce"
+  primary-hover: "#3155c2"
+  blue: "#246aaf"
+  blue-bg: "#e9f2fe"
+  amber: "#96501e"
+  amber-bg: "#fff0e2"
+  green: "#35785a"
+  green-bg: "#e9f4ed"
   red: "#b42318"
   red-bg: "#fff1f0"
   danger-border: "#d5a19b"
-  scrim: "#20242c47"
+  scrim: "#24334d47"
+  purple: "#7750a6"
+  purple-bg: "#f2eafa"
 typography:
   page-title:
-    fontFamily: "-apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
-    fontSize: "1.5rem"
+    fontFamily: "\"Jakarta\", \"Noto SC\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
+    fontSize: "28px"
     fontWeight: 650
     lineHeight: 1.4
     letterSpacing: "-.025em"
+  detail-title:
+    fontFamily: "\"Jakarta\", \"Noto SC\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
+    fontSize: "28px"
+    fontWeight: 650
+    lineHeight: 1.5
   headline:
-    fontFamily: "-apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
+    fontFamily: "\"Jakarta\", \"Noto SC\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
     fontSize: "1.25rem"
     fontWeight: 650
     lineHeight: 1.5
-  detail-mobile:
-    fontFamily: "-apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
-    fontSize: "1.125rem"
-    fontWeight: 650
-    lineHeight: 1.5
   title:
-    fontFamily: "-apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
+    fontFamily: "\"Jakarta\", \"Noto SC\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
     fontSize: "1rem"
     fontWeight: 650
     lineHeight: 1.6
   input:
-    fontFamily: "-apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
+    fontFamily: "\"Jakarta\", \"Noto SC\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
     fontSize: "1rem"
     fontWeight: 400
     lineHeight: 1.6
   reading:
-    fontFamily: "-apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
+    fontFamily: "\"Jakarta\", \"Noto SC\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
     fontSize: ".9375rem"
     fontWeight: 400
     lineHeight: 1.8
+  task-title:
+    fontFamily: "\"Jakarta\", \"Noto SC\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
+    fontSize: ".9375rem"
+    fontWeight: 600
+    lineHeight: 1.8
   body:
-    fontFamily: "-apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
+    fontFamily: "\"Jakarta\", \"Noto SC\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
     fontSize: ".875rem"
     fontWeight: 400
     lineHeight: 1.6
-  task-title:
-    fontFamily: "-apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
-    fontSize: ".875rem"
-    fontWeight: 600
-    lineHeight: 1.6
   section-title:
-    fontFamily: "-apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
+    fontFamily: "\"Jakarta\", \"Noto SC\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
     fontSize: ".875rem"
     fontWeight: 650
     lineHeight: 1.6
   label:
-    fontFamily: "-apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
+    fontFamily: "\"Jakarta\", \"Noto SC\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
     fontSize: ".8125rem"
     fontWeight: 550
     lineHeight: 1.6
   metadata:
-    fontFamily: "-apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
+    fontFamily: "\"Jakarta\", \"Noto SC\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
     fontSize: ".8125rem"
     fontWeight: 400
     lineHeight: 1.6
   label-small:
-    fontFamily: "-apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
+    fontFamily: "\"Jakarta\", \"Noto SC\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
     fontSize: ".75rem"
     fontWeight: 550
     lineHeight: 1.6
   metadata-small:
-    fontFamily: "-apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
+    fontFamily: "\"Jakarta\", \"Noto SC\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"WenQuanYi Zen Hei\", sans-serif"
     fontSize: ".75rem"
     fontWeight: 400
     lineHeight: 1.6
@@ -97,6 +99,9 @@ rounded:
   xs: "4px"
   sm: "6px"
   default: "8px"
+  panel: "9px"
+  card: "12px"
+  drawer: "14px"
 spacing:
   space-1: "4px"
   space-2: "8px"
@@ -113,14 +118,18 @@ components:
     typography: "{typography.label}"
     rounded: "{rounded.sm}"
     padding: "6px 12px"
+  button-primary-hover:
+    backgroundColor: "{colors.primary-hover}"
   button-secondary:
     backgroundColor: "{colors.surface}"
     textColor: "{colors.text}"
     typography: "{typography.label}"
     rounded: "{rounded.sm}"
     padding: "6px 12px"
+  button-secondary-hover:
+    backgroundColor: "{colors.surface-hover}"
   button-quiet:
-    backgroundColor: "{colors.surface}"
+    backgroundColor: "transparent"
     textColor: "{colors.muted}"
     typography: "{typography.label}"
     rounded: "{rounded.sm}"
@@ -131,24 +140,25 @@ components:
     typography: "{typography.label}"
     rounded: "{rounded.sm}"
     padding: "6px 12px"
-  button-primary-hover:
-    backgroundColor: "{colors.primary-hover}"
-  button-secondary-hover:
-    backgroundColor: "{colors.surface-hover}"
   button-danger-hover:
     backgroundColor: "{colors.red-bg}"
-  task-row-hover:
-    backgroundColor: "{colors.surface-subtle}"
   input:
     backgroundColor: "{colors.surface}"
     textColor: "{colors.text}"
     typography: "{typography.input}"
     rounded: "{rounded.sm}"
     padding: "8px 10px"
-  task-row:
+  task-card:
     backgroundColor: "{colors.surface}"
     textColor: "{colors.text}"
-    padding: "16px 8px"
+    typography: "{typography.task-title}"
+    rounded: "{rounded.card}"
+    padding: "15px 16px 0"
+  blocked-zone:
+    backgroundColor: "{colors.amber-bg}"
+    textColor: "{colors.amber}"
+    rounded: "{rounded.panel}"
+    padding: "12px 17px 0"
   status-blocked:
     backgroundColor: "{colors.amber-bg}"
     textColor: "{colors.amber}"
@@ -156,6 +166,12 @@ components:
     rounded: "{rounded.xs}"
     padding: "2px 6px"
   status-review:
+    backgroundColor: "{colors.purple-bg}"
+    textColor: "{colors.purple}"
+    typography: "{typography.label-small}"
+    rounded: "{rounded.xs}"
+    padding: "2px 6px"
+  status-running:
     backgroundColor: "{colors.blue-bg}"
     textColor: "{colors.blue}"
     typography: "{typography.label-small}"
@@ -181,19 +197,18 @@ components:
     padding: "2px 6px"
   task-navigation:
     textColor: "{colors.text}"
-    typography: "{typography.label}"
-  worker:
-    textColor: "{colors.text}"
     typography: "{typography.metadata-small}"
-    padding: "2px 0"
   file-row:
+    backgroundColor: "{colors.surface-subtle}"
     textColor: "{colors.text}"
     typography: "{typography.metadata}"
+    rounded: "{rounded.sm}"
     padding: "12px 8px"
   drawer:
     backgroundColor: "{colors.surface}"
     textColor: "{colors.text}"
-    width: "min(720px, 100%)"
+    rounded: "{rounded.drawer}"
+    width: "min(970px, 100%)"
     height: "100%"
   notice:
     backgroundColor: "{colors.primary}"
@@ -207,40 +222,43 @@ components:
 
 ## Overview
 
-**Creative North Star: "Linear/Vercel 式简洁中文管理台"**
+**Creative North Star: "看板流"**
 
-AgentTodo 以白色工作区、深灰操作和紧凑中文排版呈现个人任务总控。任务、节点与文件通过对齐、留白和分隔线建立层级；状态色承担信息作用，界面不依赖装饰性图像。
+AgentTodo 以浅蓝工作底、白色任务卡和清晰的中文层级呈现异步工作的流向。蓝色主操作保持克制，琥珀阻塞区与紫色待验收提示突出需要决策的工作；执行节点与同步时间为任务提供上下文。
 
-桌面提供并列状态组与右侧阅读面板，手机沿相同内容顺序收为单列。阅读区保留足够行距，元数据保持紧凑，按钮和输入框边界清楚。用户明确排除渐变、玻璃拟态与卡片套卡片。
+界面用轻投影区分可打开的任务卡，用分隔线和空间组织详情内容。自托管 Plus Jakarta Sans 与 Noto Sans SC 保持中英文排版一致；图像来自任务附件，界面不添加装饰性图像、渐变或玻璃效果。
 
 **Key Characteristics:**
-- 白色画布与平面任务行。
-- 深灰主操作，文字与图形共同表达状态。
-- 系统中文无衬线；阅读、表单和元数据分别设定字号。
-- 紧凑节点带、线性 SVG 与整行文件入口。
+
+- 浅蓝工作底、白色任务卡与蓝色主操作。
+- 状态流向清楚，阻塞独立置顶，验收入口明确。
+- 自托管中英文字体，紧凑元数据与舒展阅读正文并存。
+- 轻投影任务卡、浮动详情面板与前置附件预览。
 
 ## Colors
 
-深灰主操作配合白色与浅中性辅助底；彩色用于状态、链接、焦点与信息反馈。前置令牌是颜色的数值来源，名称与样式表中的自定义属性对应。
+低饱和浅蓝与白色构成工作区，深蓝灰保证阅读层级；语义颜色只用于状态、操作和反馈。前置令牌与样式表中的同名自定义属性保持一致，是数值来源。
 
 ### Primary
 
-- **深灰操作**（`primary`、`primary-hover`）：主按钮、品牌标记与提示条；悬停略提亮。
-- **验收蓝**（`blue`、`blue-bg`）：待验收、链接、执行进度和键盘焦点。
+- **操作蓝**（`primary`、`primary-hover`）：主按钮、当前导航和提示条；悬停略加深。
+- **执行蓝**（`blue`、`blue-bg`）：运行、链接、执行进度、文本选择与键盘焦点。
 
 ### Secondary
 
-- **阻塞琥珀**（`amber`、`amber-bg`）：阻塞任务、待答复问题和过期进展提示。
-- **完成绿**（`green`、`green-bg`）：运行、完成与节点在线。
-- **错误红**（`red`、`red-bg`、`danger-border`）：失败、紧急优先级、人工处理提醒与危险操作。
+- **验收紫**（`purple`、`purple-bg`）：待验收状态、卡片操作带和手机当前列提示。
+- **阻塞琥珀**（`amber`、`amber-bg`）：置顶阻塞区、待答复问题和过期进度提示。
+- **完成绿**（`green`、`green-bg`）：完成状态与节点在线反馈。
+- **错误红**（`red`、`red-bg`、`danger-border`）：失败、紧急优先级、人工处理提示与危险操作。
 
 ### Neutral
 
-- **白色工作区**（`canvas`、`surface`）：页面、任务行与抽屉共用白色。
-- **辅助灰底**（`surface-subtle`、`surface-hover`）：阅读块、悬停、计数与中性状态。
-- **主文与次文**（`text`、`muted`）：主要内容及紧凑元数据。
-- **分隔与控件边界**（`border`、`control-border`）：内容使用浅边线，表单轮廓与按钮悬停使用较深边线。
-- **半透明遮罩**（`scrim`）：右侧面板打开时压低背景工作区。
+- **浅蓝画布**（`canvas`）：承托看板卡片与工具行。
+- **白色内容**（`surface`）：任务卡、顶部栏、侧栏与详情面板。
+- **浅层辅助底**（`surface-subtle`、`surface-hover`）：附件、阅读块、计数、悬停与中性状态。
+- **蓝灰主文与次文**（`text`、`muted`）：标题、正文和辅助元数据。
+- **内容与控件边界**（`border`、`control-border`）：浅分隔线及较清楚的输入边界。
+- **蓝灰遮罩**（`scrim`）：打开详情时保留看板位置与任务上下文。
 
 ### Named Rules
 
@@ -248,88 +266,107 @@ AgentTodo 以白色工作区、深灰操作和紧凑中文排版呈现个人任�
 
 ## Typography
 
-**界面字体：** 系统无衬线，按平台使用 Apple / Segoe UI，中文回退至 PingFang SC、Microsoft YaHei 与 WenQuanYi Zen Hei。标题与正文共享此字体，不设独立展示字体。**代码字体：** 系统等宽，回退至 SFMono-Regular、Consolas 与 Liberation Mono。
+**界面字体：** Plus Jakarta Sans（CSS 字体名 `Jakarta`）与 Noto Sans SC（`Noto SC`），均从 `server/web/fonts/` 自托管，使用可变字重和 `font-display: swap`。拉丁与中文按字体自身覆盖范围应用；其余字符依次回退至平台系统无衬线。**代码字体：** 系统等宽，回退至 SFMono-Regular、Consolas 与 Liberation Mono。
 
-字重以常规正文（400）、控件与标签（550）、任务标题（600）和页面/阅读标题（650）区分。时间、计数和任务编号采用等宽数字。前置令牌保留源文件的 rem / em 单位。
+标题、正文和元数据共享字族，以字号、字重与行距建立层级。时间、计数和任务编号使用等宽数字；任务标题与长文件名允许换行。
 
 ### Hierarchy
 
-- **页面标题**：`page-title`（1.5rem，650，行高 1.4）；任务看板与登录标题。登录标题继承全局行高 1.6。
-- **面板与阅读大标题**：`headline`（1.25rem，650，行高 1.5）；抽屉标题和 Markdown 一级、二级标题。
-- **手机面板标题**：`detail-mobile`（1.125rem，650，行高 1.5）；600px 以下的抽屉标题。
-- **阅读小标题**：`title`（1rem，650，行高 1.6）；Markdown 三级至六级标题。品牌同字号与字重，采用紧字距；手机任务标题同字号、字重 600。
-- **输入文字**：`input`（1rem，400，行高 1.6）；所有输入、选择和多行文本字段。
-- **长文阅读**：`reading`（.9375rem，400，行高 1.8）；详情中的描述、验收、结果与问题正文。
-- **界面正文与标题**：`body`（.875rem，400，行高 1.6）、`task-title`（同字号，600）与 `section-title`（同字号，650）。
-- **控件与次要内容**：`label` / `metadata`（.8125rem，550 / 400，行高 1.6）；按钮、字段标签、摘要、事件和文件行。分组及导航标题同字号、字重 600。
-- **紧凑标签与元数据**：`label-small` / `metadata-small`（.75rem，550 / 400，行高 1.6）；状态、编号、节点、时间与提示。节点名称与小分节标签使用字重 600。
-- **代码**：`code`（.9em，系统等宽）；相对于所在阅读区域缩小，不另设固定字号。
+- **页面与详情标题**：`page-title` 与 `detail-title`；手机分别收为（26px）和（22px），登录标题使用（1.5rem）。
+- **阅读标题**：`headline` 与 `title`；Markdown 一级、二级标题较大，其余标题保持正文附近的尺度。
+- **任务标题**：`task-title`；编号和执行端在其上，最近进度在其下。完成卡片标题降为界面正文字号。
+- **长文与表单**：`reading` 的行距支持结果阅读，`input` 保持输入清楚；手机搜索与状态选择也使用输入字号。
+- **界面正文与小标题**：`body` 与 `section-title`；不通过展示型大字放大辅助元数据。
+- **控件与元数据**：`label`、`metadata`、`label-small`、`metadata-small`；小型时间和状态代码可使用（11px）。
+- **代码**：`code`；相对于所在阅读区域缩小，长内容可换行。
 
 ## Layout
 
-工作区居中，最大宽度（1680px），桌面内边距（32px）。顶部工具栏最小高度（64px），品牌与既有操作两端对齐。标题、节点带、任务工具行与状态组按纵向顺序排列。间距使用前置 `space-*` 尺度；4px / 8px 用于局部，16px / 24px 用于控件与内容组，32px / 40px 用于大区间。
+桌面顶部栏高（69px），白色左侧快捷栏宽（67px）；工作区从快捷栏右侧开始，内边距（30px 29px）。任务标题、工具行、阻塞区与看板依次排列。间距复用前置 `space-*` 尺度，内容宽度由可用视口决定。
 
-可见状态组在桌面等宽排列，列间距（24px）；1100px 以下改为两列，节点带垂直排列；600px 以下改为单列，工作区水平内边距（16px），任务行取消水平内边距。360px 以下顶部操作排列为两列。节点的状态、心跳与并发词组完整换行；长节点名称与能力名允许省略。
+看板固定四列：排队、运行、待验收、完成；列宽使用 `minmax(0, 1fr)`，列间距（19px）。阻塞任务在列上方独占一整行区域。草稿在排队列顶部单独分组，失败与取消在完成列的「已结束」折叠区；列为空时仍保留列标题和空状态。
 
-右侧抽屉宽度为 `min(720px, 100%)`；头部与正文分离，正文独立滚动。桌面正文内边距（24px），手机（16px），手机抽屉全宽。任务操作条在正文中保持粘性，两个层级之间以分隔线界定。表单默认两列字段，600px 以下一列。登录内容宽度上限（360px），垂直居中且没有外层卡片。
+（701px–1150px）保持四列，列间距收为（12px），缩小卡片与工作区内边距，收起辅助状态代码与节点概览。宽度不超过（700px）时隐藏左侧栏，工作区水平内边距（18px），以状态切换显示单列，默认待验收；阻塞区仍在切换栏上方。搜索与八种状态筛选始终可达，手机不以横向滚动承载看板。
 
-手机顶部操作、空组开关和抽屉按钮最小高度（44px），抽屉关闭按钮为（44px × 44px）；输入与选择字段在各尺寸均至少（44px）高。底部内边距与通知位置照顾安全区域。
+详情为右侧浮动面板，宽度复用 `drawer` 令牌，顶部在页面栏下方留出空间。头部独立，正文滚动；桌面正文内边距（24px 34px），主阅读区与（240px）元数据/事件栏之间留（37px）。中等宽度的辅助栏收为（200px），间距（24px）。手机详情全屏、无圆角、正文内边距（18px），信息栏移至正文后，元数据采用两列。
+
+任务操作条在正文中保持粘性，附件先于描述、验收标准和结果呈现。图片附件两列排布，文件附件占满一行。表单桌面两列、手机一列。手机主要操作与详情关闭按钮至少（44px）；登录内容最大宽度（360px），输入、选择及底部留白照顾触控与安全区域。
 
 ## Elevation & Depth
 
-界面不使用投影。白色区域由浅边线、辅助底色和间距组织；悬停只改变底色或边线。抽屉通过半透明遮罩、右侧位置和左边线建立层级，固定通知位于其上。任务操作条使用白底保持文字清楚。按钮和任务行只使用（140ms ease-out）颜色过渡；减少动态设置关闭过渡。
+任务卡使用轻投影与白底从浅蓝画布中抬起，悬停略加深。详情使用更明确的投影和背景遮罩，手机菜单使用中等投影；面板内部主要通过间距、浅底与细线分组。失败和取消卡片降低层级，使用细边线替代投影。
+
+### Shadow Vocabulary
+
+- **任务卡**（`--card-shadow`）：`0 2px 6px #2437530b, 0 5px 18px #24375304`。
+- **任务卡悬停**：`0 5px 16px #24375318`。
+- **浮动详情**：`0 18px 60px #1c2c4b2c`；手机全屏详情去掉投影。
+- **手机菜单**：`0 10px 25px #24334d18`。
 
 ### Named Rules
 
-**The 平面分组 Rule.** 任务与节点使用分隔线和空间分组；不为它们增加外框卡片或嵌套卡片。
+**The 工作反馈 Rule.** 动态只反馈控件状态；按钮使用 140ms ease-out 颜色与边线过渡，任务卡使用 150ms ease-out 投影与底色过渡，不添加装饰性入场、位移或循环动效。减少动态设置关闭过渡。
 
 ## Shapes
 
-小圆角按用途分工：`xs` 用于状态、计数、进度与行内代码，`sm` 用于按钮、字段、品牌标记和代码块，`default` 用于固定通知。任务行、节点带、问题区、文件行与抽屉保持平直轮廓。内容分隔线与控件边线均为（1px）。状态圆点为（6px）圆形；常规图标使用（16px）线性 SVG，描边（1.7），小型元数据图标随密度缩小。
+小圆角按用途分工：`xs` 用于状态、计数与行内代码，`sm` 用于按钮、字段、附件和代码块，`default` 用于节点面板与通知，`panel` 用于阻塞区和快捷栏入口，`card` 用于任务卡，`drawer` 用于桌面浮动详情。手机详情保持直角。内容分隔线与控件边线为（1px），状态圆点为（6px），常规线性 SVG 为（16px）、描边（1.7）。
 
 ## Components
 
 ### Buttons
 
-按钮使用 `sm` 圆角，水平图标与文字间距（8px），默认最小高度（36px），内边距（6px 12px）。深灰主按钮、白底次按钮、透明边线的弱按钮和红色危险按钮使用同一结构。悬停改变底色和边线，按下进一步改变底色；禁用时透明度（.55）。键盘焦点为蓝色（2px）轮廓，偏移（3px）。手机顶部、抽屉与登录提交按钮采用较高触控尺寸。
+按钮以清楚边界和小圆角表达操作，图标与文字间距（8px），默认最小高度（36px）。蓝色主按钮、白底次按钮、透明弱按钮和红色危险按钮保持同一结构。悬停改变底色与边线，按下进一步改变底色；禁用时透明度（.55）。键盘焦点为执行蓝（2px）轮廓，偏移（3px）。手机顶部、详情及登录提交按钮采用较高触控尺寸。
 
 ### Status & Counts
 
-状态标签采用 `xs` 圆角、紧凑字号与（2px 6px）内边距，显示圆点和中文状态。阻塞用琥珀色，待验收用蓝色，运行/完成用绿色，失败用红色，排队/提议/取消用中性灰。状态组标题使用彩色文字与图标，不加色底。计数使用浅灰底，最小尺寸（22px）。
+状态标签显示圆点和中文文字，颜色与状态角色一致；待提议、排队和取消使用中性灰。看板列标题同时显示图标、中文名称、计数与桌面状态代码。计数使用等宽数字，筛选标签计数带浅底；完成、失败和取消都保留明确状态文字。
 
-### Task Rows
+### Task Cards
 
-任务以平面行排列，只在底部设分隔线；桌面内边距（16px 8px）。编号与优先级在上，标题、进度或摘要居中，状态与阶段在下。摘要保持紧凑正文排版，最多五行，摘要内列表项不额外增加行间距。完整 Markdown 在详情阅读区呈现。悬停与键盘焦点使用辅助灰底，按下使用更深辅助灰；不增加投影或圆角外框。
+卡片顶部显示任务编号与执行端，其下是标题和最近进度一句话；阶段与优先级、worker 与时间分层排列。进度摘要先经安全 Markdown 转为纯文本，最多显示两行，完整内容进入详情。待验收卡片使用紫色细轮廓和「查看结果与附件」操作带，完成卡片弱化标题，紧急优先级使用错误红。整卡支持指针、Enter 和空格打开详情。
+
+### Blocked Zone
+
+阻塞任务置于看板上方的琥珀区域，显示问题、执行端、worker、优先级与查看入口，多个阻塞任务用细线分隔。手机保持相同位置，并将右侧入口收为图标；区域自身不再嵌套有投影的任务卡。
 
 ### Inputs / Fields
 
-字段以中文标签置于上方，标签与字段间距（8px）。白底、较深控件边线、`sm` 圆角，内边距（8px 10px）；输入文字使用 `input` 角色。占位文字使用次文色且保持不透明。多行字段可垂直调整，最小高度（90px）；焦点复用蓝色轮廓。错误文字使用红色，提示使用紧凑元数据。
+表单标签置于白底字段上方，标签与字段间距（8px），边线比内容分隔线清楚。输入和选择字段最小高度（44px）；多行字段可垂直调整，最小高度（90px）。搜索框为图标与输入共用边界，获得焦点时整组显示轮廓；桌面紧凑搜索与状态选择高（36px），手机升为（44px）并采用（16px）文字。错误文字使用红色，提示保持元数据层级。
 
-### Navigation
+### Navigation & Filters
 
-顶部导航承载既有按钮操作。任务工具行中的“全部任务”使用（2px）深灰下划线与计数，不引入其他页面导航模式。空组开关默认无边框，悬停有辅助底；展开后有浅边线、辅助底与旋转的箭头。手机允许操作换行。
+顶部栏承载品牌、当前任务流和发件箱、刷新、退出；左侧快捷栏提供看板、新建与发件箱入口。工作区保留「全部任务」「待我处理」「运行中」范围标签、搜索和完整八状态选择，选中范围使用下划线与文字加重。手机以菜单展开顶部操作，状态切换只改变可见列，不隐藏置顶阻塞区。搜索后当前列没有结果时，自动切换至首个有结果的列；搜索命中失败/取消或直接筛选这些状态时打开「已结束」。
 
 ### Workers
 
-节点信息是无外框的文本带，整体仅用上下分隔线。每个节点由线性图标、名称、在线文字/圆点、心跳、能力和并发组成，使用紧凑字号；名称、能力可省略，其他词组保持完整。手机缩小组内间距并自然换行。
+节点概览紧凑显示在线圆点、名称与并发，展开后列出节点、在线文字、心跳、能力与并发信息。名称与能力可省略，其余词组自然换行。中等宽度使用执行节点文字入口，手机隐藏概览；页脚继续显示在线节点总数与最近同步时间。
 
-### Drawer & Feedback
+### Detail & Feedback
 
-任务详情头部持续显示任务编号与标题；正文包含元数据、粘性操作条和按分隔线组织的阅读区域。答复、重做与取消表单保留任务编号、标题与返回任务入口；答复附带只读原问题，问题区采用琥珀浅底。面板保留关闭按钮、Esc 关闭、焦点约束与关闭后的焦点恢复。
+详情头部持续显示任务编号与标题，正文上部提供状态对应的任务操作和流程条。保留批准、澄清答复、验收、重做、仅重试审查、取消、子任务与提案入口。答复和确认表单保留任务编号、标题与原问题上下文。面板支持关闭、Esc、焦点约束与关闭后恢复焦点。
+
+描述、验收标准、结果与事件采用可展开分节，关闭的内容延迟渲染，长文默认折叠；事件按批次展开。运行中详情自动刷新保留滚动位置、焦点、分节展开状态与已显示附件/事件数量，后台同步也保留搜索输入状态。
 
 ### Files & Reading
 
-附件是上下分隔的整行链接，最小高度（68px），由文件图标、文件名、大小/类型和下载入口组成。文件名使用链接蓝，元数据与下载提示为次文色；悬停与焦点使用辅助灰底。长文件名换行，不生成图片缩略图。Markdown 的引用、代码块和表格用浅底或细线界定；事件以细竖线、圆点和时间组织。
+附件区前置，图片使用缩略图、文件名、大小/类型和独立下载入口；缩略图打开全屏灯箱，保留下载、关闭、Esc 和焦点恢复。图片加载失败显示文字反馈，文件附件保留整行下载。附件分批显示，长文件名换行。
+
+用户内容继续通过转义与安全 Markdown 渲染；Markdown 图片显示为文本，链接限制为允许的协议，附件图片使用既有预览路径。引用、代码块和表格用浅底或细线界定，事件以细竖线、圆点和时间组织。
 
 ## Do's and Don'ts
 
 ### Do:
-- **Do** 使用现有中性底色、语义状态色和可见键盘焦点。
-- **Do** 让任务标题与长文件名换行，保留摘要的五行上限。
-- **Do** 在手机布局保持主要操作至少 44px 高，表单文字使用输入字号。
-- **Do** 在答复表单保留任务编号、标题和只读原问题。
+
+- **Do** 使用浅蓝画布、白色卡片和既定语义状态色，保留可见键盘焦点。
+- **Do** 保持四列流向、阻塞置顶和八种状态可达；手机使用单列状态切换。
+- **Do** 让任务标题与长文件名换行，卡片进度保持紧凑，完整内容进入详情。
+- **Do** 前置附件并保留图片预览、独立下载与安全 Markdown。
+- **Do** 在自动刷新后保留用户滚动、焦点、筛选和展开状态。
+- **Do** 在手机保持主要操作至少 44px 高，输入文字使用 16px。
 
 ### Don't:
-- **Don't** 使用渐变、玻璃拟态或卡片套卡片。
-- **Don't** 用投影替代现有任务、节点和文件的平面分隔。
-- **Don't** 仅通过颜色传达状态，或把辅助元数据放大为展示标题。
+
+- **Don't** 使用渐变、玻璃拟态、装饰性动效或无任务用途的图像。
+- **Don't** 把阻塞任务藏进普通状态列，或省略草稿、失败与取消入口。
+- **Don't** 把手机看板变成横向溢出的四列，或仅通过颜色表达状态。
+- **Don't** 为详情分节再套有投影的卡片，或用视觉改版改变任务流转规则。
