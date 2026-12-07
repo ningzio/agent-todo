@@ -73,6 +73,110 @@ def _make_repo(tmp_path: Path) -> Path:
     return repo
 
 
+@pytest.mark.parametrize("include_review", [False, True])
+async def test_design_first_daemon_gate_rework_and_isolated_development(tmp_path, settings, include_review):
+    repo = _make_repo(tmp_path)
+    async with open_hub(settings) as (app, hub, client):
+        runs = []
+
+        class DesignAndDevelop:
+            name = "codex"
+
+            async def run(self, task, handle, prompt, *, is_resume, session_ref, on_progress=None):
+                stage, tid = task["current_stage"], task["id"]
+                runs.append(stage)
+                assert handle.output_dir.name == stage
+                if stage == "design":
+                    assert is_resume is False
+                    assert handle.branch_name is None and handle.workdir.name.endswith("-design")
+                    assert "human approval is required before development" in prompt
+                    preview = handle.output_dir / f"design-{len(runs)}.html"
+                    preview.write_text(f"<h1>Design revision {len(runs)}</h1>")
+                    response = await _mcp_call(client, settings.agent_mcp_token, "submit_stage_result", {
+                        "task_id": tid, "summary": preview.read_text(), "output_files": [str(preview)],
+                        "attachments": [{"filename": preview.name, "media_type": "text/html",
+                                         "content_base64": base64.b64encode(preview.read_bytes()).decode()}],
+                    })
+                else:
+                    assert stage == "develop"
+                    assert "Implement the approved design" in prompt
+                    context = await _mcp_call(client, settings.agent_mcp_token, "get_my_task", {"task_id": tid})
+                    approved = context["structuredContent"]["design"]["design"]
+                    assert "Design revision 2" in approved["summary"]
+                    assert len(approved["attachment_ids"]) == 1
+                    attachment = await _mcp_call(client, settings.agent_mcp_token, "get_attachment", {
+                        "task_id": tid, "attachment_id": approved["attachment_ids"][0],
+                    })
+                    assert base64.b64decode(attachment["structuredContent"]["content_base64"]) == b"<h1>Design revision 2</h1>"
+                    assert not list(handle.workdir.glob("design*"))
+                    (handle.workdir / "feature.txt").write_text("approved design implemented\n")
+                    (handle.output_dir / "tests.log").write_text("development tests passed\n")
+                    response = await _mcp_call(client, settings.agent_mcp_token, "submit_stage_result", {
+                        "task_id": tid, "summary": "Implemented approved design",
+                    })
+                assert not response.get("isError"), response
+                return ExecutionResult(exit_code=0, summary=f"Finished {stage}",
+                                       session_ref={"executor": "codex", "thread_id": f"{stage}-{len(runs)}"})
+
+        class Review:
+            name = "antigravity"
+
+            async def run(self, task, handle, prompt, *, is_resume, session_ref, on_progress=None):
+                runs.append("review")
+                assert handle.output_dir is None
+                assert (handle.workdir / "feature.txt").read_text() == "approved design implemented\n"
+                response = await _mcp_call(client, settings.agent_mcp_token, "submit_stage_result", {
+                    "task_id": task["id"], "summary": "Reviewed implementation", "verdict": "approved",
+                })
+                assert not response.get("isError"), response
+                return ExecutionResult(exit_code=0, summary="Reviewed", session_ref={"session_id": "review-session"})
+
+        cfg = WorkerConfig(
+            worker_id="design-worker", hub_url="http://hub.test", worker_token=settings.worker_token,
+            agent_mcp_token=settings.agent_mcp_token, capabilities=["codex", "antigravity"],
+            repos={"app": str(repo)}, worktree_root=str(tmp_path / "wt"), scratch_root=str(tmp_path / "sc"),
+        )
+        daemon = WorkerDaemon(cfg, hub, WorktreeManager(cfg.repos, cfg.worktree_root, cfg.scratch_root),
+                              {"codex": DesignAndDevelop(), "antigravity": Review()})
+        task = app.state.engine.create_task(TaskCreate(
+            title="Design-first daemon", workflow_type="design_first", include_review=include_review,
+            repo="app", base_branch="main",
+        ))
+        tid = task["id"]
+
+        async def run_one():
+            assert await daemon.poll_once() is True
+            await asyncio.gather(*list(daemon._running.values()))
+
+        await run_one()
+        assert app.state.db.get_task(tid)["current_stage"] == "design_review"
+        assert app.state.db.get_task(tid)["artifacts"] == {}
+        assert await daemon.poll_once() is False
+        app.state.engine.request_design_rework(tid, "Make the action clearer")
+        await run_one()
+        assert await daemon.poll_once() is False
+        gate = app.state.db.get_task(tid)
+        assert gate["session_refs"]["design"]["thread_id"] == "design-2"
+        assert len(app.state.engine.list_attachments(tid)) == 2
+        app.state.engine.approve_design(tid)
+        await run_one()
+        developed = app.state.db.get_task(tid)
+        assert developed["artifacts"]["changed_files"] == ["feature.txt"]
+        assert developed["session_refs"]["develop"]["commit_sha"] == developed["artifacts"]["commit_sha"]
+        assert developed["artifacts"]["output_files"] == [str(tmp_path / "sc" / tid / "develop" / "tests.log")]
+        assert developed["current_stage"] == ("review" if include_review else "develop")
+        if include_review:
+            await run_one()
+        final = app.state.db.get_task(tid)
+        assert final["status"] == "in_review"
+        assert runs == ["design", "design", "develop"] + (["review"] if include_review else [])
+        assert await daemon.poll_once() is False
+        remote_files = subprocess.check_output(
+            ["git", "ls-tree", "-r", "--name-only", f"agent/{tid}"], cwd=tmp_path / "origin.git", text=True,
+        ).splitlines()
+        assert remote_files == ["a.txt", "feature.txt"]
+
+
 async def test_daemon_end_to_end_dev_review_with_real_git_and_mcp(
     tmp_path, settings
 ):

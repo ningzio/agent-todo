@@ -32,8 +32,10 @@ const ICONS = {
 };
 const icon = name => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ICONS.clock}</svg>`;
 const STATUS = { draft: "待提议", blocked: "阻塞", in_review: "待验收", queued: "排队中", running: "运行中", done: "已完成", failed: "失败", cancelled: "已取消" };
-const WORKFLOW = { simple: "直接执行", research: "调研", dev_review: "开发与审查" };
-const STAGE = { execute: "执行", research: "调研", dev: "开发", review: "审查" };
+const WORKFLOW = { simple: "直接执行", research: "调研", dev_review: "开发与审查", design_first: "设计先行" };
+const STAGE = { execute: "执行", research: "调研", dev: "开发", review: "审查", design: "UI 设计", design_review: "待设计审批", develop: "开发" };
+const isDesignGate = t => t.workflow_type === "design_first" && (t.current_stage || t.stage) === "design_review" && t.status === "in_review";
+const taskStatusLabel = t => isDesignGate(t) ? "待设计审批" : STATUS[t.status];
 const PRIORITY = { P0: "紧急", P1: "常规", P2: "低优先级" };
 const EVENT = { created: "创建任务", proposed: "提出建议", approved: "批准执行", claimed: "领取任务", progress: "进度更新", clarification_requested: "请求澄清", clarification_answered: "已答复", stage_completed: "阶段完成", stage_advanced: "进入下一阶段", stage_retried: "单独重试阶段", rework_requested: "打回重做", lease_expired: "执行租约到期", retry: "重新执行", finalized: "执行结束", completed: "确认完成", failed: "执行失败", cancelled: "取消任务", notified: "已发送通知", notification_suppressed: "通知已合并" };
 const BUCKETS = [
@@ -43,6 +45,7 @@ const BUCKETS = [
   { id: "done", name: "已完成", statuses: ["done", "failed", "cancelled"] },
 ];
 Object.assign(EVENT, { attachment_added: "添加附件", artifact_cleanup: "产物清理" });
+Object.assign(EVENT, { design_approved: "设计已批准", design_rework_requested: "设计打回重做" });
 
 // Marked's HTML passthrough is disabled. URL parsing also rejects encoded unsafe schemes.
 function safeUrl(raw) {
@@ -64,7 +67,7 @@ const markdown = new marked.Marked({ gfm: true, breaks: true, renderer: {
   image({ text }) { return esc(text); },
 } });
 const md = text => text ? markdown.parse(String(text)) : '<p class="muted">暂无内容</p>';
-const statusBadge = status => `<span class="status tone-${STATUS[status] ? status : "queued"}"><span class="dot"></span>${esc(STATUS[status] || "未知状态")}</span>`;
+const statusBadge = (status, label = STATUS[status]) => `<span class="status tone-${STATUS[status] ? status : "queued"}"><span class="dot"></span>${esc(label || "未知状态")}</span>`;
 const formatTime = value => {
   if (!value) return "时间未知";
   const d = new Date(value);
@@ -145,9 +148,11 @@ function workerBar() {
   }).join("");
 }
 function taskWorker(t) {
+  if (isDesignGate(t)) return "等待设计决策";
   return t.worker_id || t.locked_by_worker_id || t.session_refs?.[t.current_stage || t.stage]?.worker_id || "待分配";
 }
 function executorLabel(t) {
+  if (isDesignGate(t)) return '<span class="engine">人工审批</span>';
   const executor = t.executor || t.stage_executor;
   if (!executor) return '<span class="engine">待分配执行端</span>';
   return `<span class="engine">${esc(executor)}</span>`;
@@ -168,17 +173,18 @@ function card(t) {
     <div class="card-top"><span class="task-id">${esc(t.id)}</span>${executorLabel(t)}</div>
     <h3>${esc(t.title)}</h3><p class="card-progress card-summary" title="${esc(progress)}">${t.status === "running" ? '<span class="dot"></span>' : ""}${esc(progress)}</p>
     ${t.needs_human ? `<div class="human-label">${icon("alert")}需要人工处理</div>` : ""}
-    <div class="card-stage"><span>${esc(STAGE[t.stage] || t.stage)}</span><span class="priority ${t.priority === "P0" ? "urgent" : ""}">${esc(t.priority)} ${esc(PRIORITY[t.priority] || "")}</span></div>
+    <div class="card-stage"><span>${t.workflow_type === "design_first" ? "设计先行 · " : ""}${esc(STAGE[t.stage] || t.stage)}</span><span class="priority ${t.priority === "P0" ? "urgent" : ""}">${esc(t.priority)} ${esc(PRIORITY[t.priority] || "")}</span></div>
     <div class="card-bottom"><span class="card-worker" title="执行节点：${esc(taskWorker(t))}">${esc(taskWorker(t))}</span><time title="${esc(formatTime(t.last_progress_at || t.updated_at))}">${esc(relativeTime(t.last_progress_at || t.updated_at))}</time></div>
     ${["draft", "failed", "cancelled"].includes(t.status) ? `<div class="card-state">${statusBadge(t.status)}</div>` : ""}
-    ${t.status === "in_review" ? `<div class="card-review-action">查看结果与附件${icon("arrow")}</div>` : ""}</article>`;
+    ${t.status === "in_review" ? `<div class="card-review-action">${isDesignGate(t) ? "查看设计并审批" : "查看结果与附件"}${icon("arrow")}</div>` : ""}</article>`;
 }
 function filteredTasks() {
   const query = state.search.trim().toLocaleLowerCase();
   return state.tasks.filter(t => (state.filter === "all" || t.status === state.filter
       || (state.filter === "attention" && ["blocked", "in_review"].includes(t.status)))
     && (state.status === "all" || t.status === state.status)
-    && (!query || [t.id, t.title, t.executor, t.repo, t.priority, taskWorker(t), STATUS[t.status], t.status,
+    && (!query || [t.id, t.title, t.executor, t.repo, t.priority, taskWorker(t), taskStatusLabel(t), t.status,
+      WORKFLOW[t.workflow_type], STAGE[t.stage], t.stage,
       t.last_progress_message, t.result_summary].join(" ").toLocaleLowerCase().includes(query)));
 }
 function renderBoardTasks() {
@@ -495,14 +501,16 @@ async function showDetail(id) {
   ];
   const action = (id, label, symbol, style = "") => `<button id="a-${id}" class="btn ${style}"${id === "cancel" ? ' title="取消当前任务" aria-description="进入取消任务确认表单"' : ""}>${icon(symbol)}${label}</button>`;
   const actions = [];
-  const devRef = (t.session_refs || {}).dev || {};
-  const canRetryReview = t.workflow_type === "dev_review" && t.current_stage === "review"
+  const designGate = isDesignGate(t);
+  const devRef = (t.session_refs || {})[t.workflow_type === "design_first" ? "develop" : "dev"] || {};
+  const canRetryReview = ["dev_review", "design_first"].includes(t.workflow_type) && t.current_stage === "review"
     && ["failed", "blocked"].includes(t.status)
     && (devRef.branch_name || devRef.commit_sha || artifacts.branch_name || artifacts.commit_sha);
   if (canRetryReview) actions.push(action("retry-review", "仅重试审查", "refresh", "btn-primary"));
   if (t.status === "draft") actions.push(action("approve", "批准执行", "check", "btn-primary"));
   if (t.status === "blocked") actions.push(action("clarify", "答复问题", "plus", canRetryReview ? "" : "btn-primary"));
-  if (t.status === "in_review") actions.push(action("done", "确认完成", "check", "btn-primary"), action("rework", "打回重做", "refresh"));
+  if (designGate) actions.push(action("approve-design", "批准设计并开发", "check", "btn-primary"), action("design-rework", "打回设计", "refresh"));
+  else if (t.status === "in_review") actions.push(action("done", "确认完成", "check", "btn-primary"), action("rework", "打回重做", "refresh"));
   if (t.status === "failed") actions.push(action("rework", "重新执行", "refresh", canRetryReview ? "" : "btn-primary"));
   if (!["done", "failed", "cancelled"].includes(t.status)) actions.push(action("cancel", "取消", "close", "btn-danger"));
   if (t.status === "running") actions.push(action("refresh", "刷新进度", "refresh"));
@@ -513,12 +521,14 @@ async function showDetail(id) {
     ? `${formatTime(t.last_progress_at)}（${relativeTime(t.last_progress_at)}）${t.last_progress_message ? " · " + t.last_progress_message : ""}`
     : "暂无进度记录";
   const related = (title, tasks) => tasks?.length ? `<section class="detail-section"><h3>${title}</h3>${tasks.map(p => `<div class="related"><a href="#" data-open="${esc(p.id)}">${esc(p.id)} ${esc(p.title)}</a>${p.status ? ` ${statusBadge(p.status)}` : ""}</div>`).join("")}</section>` : "";
-  const meta = `<dl class="detail-meta"><div><dt>任务状态</dt><dd>${statusBadge(t.status)}<span class="enum">${esc(t.status)}</span></dd></div>
+  const meta = `<dl class="detail-meta"><div><dt>任务状态</dt><dd>${statusBadge(t.status, taskStatusLabel(t))}<span class="enum">${esc(designGate ? "design_review" : t.status)}</span></dd></div>
     <div><dt>工作流 / 当前阶段</dt><dd>${esc(WORKFLOW[t.workflow_type] || t.workflow_type)} / ${esc(STAGE[t.current_stage] || t.current_stage)}</dd></div>
-    <div><dt>执行端 / worker</dt><dd>${esc(t.stage_executor || "尚未分配")} / ${esc(taskWorker(t))}</dd></div><div><dt>优先级 / 审查轮次</dt><dd>${esc(PRIORITY[t.priority] || t.priority)} · 审查 ${esc(t.review_round)}/${esc(t.max_review_rounds)} 轮</dd></div>
+    ${t.workflow_type === "design_first" ? `<div><dt>开发后独立审查</dt><dd>${t.include_review ? "已开启" : "未开启"}</dd></div>` : ""}
+    <div><dt>执行端 / worker</dt><dd>${esc(designGate ? "人工审批" : t.stage_executor || "尚未分配")} / ${esc(taskWorker(t))}</dd></div><div><dt>优先级 / 审查轮次</dt><dd>${esc(PRIORITY[t.priority] || t.priority)} · 审查 ${esc(t.review_round)}/${esc(t.max_review_rounds)} 轮</dd></div>
     <div class="detail-progress"><dt>最后进展</dt><dd class="${isStale ? "stale-progress" : ""}">${esc(progressText)}</dd></div></dl>`;
   renderTaskDetail(t.title, `${actions.length ? `<div class="detail-actions" aria-label="任务操作">${actions.join("")}</div>` : ""}
-    <div class="detail-status" aria-label="当前任务状态">${statusBadge(t.status)}<span>${esc(WORKFLOW[t.workflow_type] || t.workflow_type)} / ${esc(STAGE[t.current_stage] || t.current_stage)}</span></div>
+    <div class="detail-status" aria-label="当前任务状态">${statusBadge(t.status, taskStatusLabel(t))}<span>${esc(WORKFLOW[t.workflow_type] || t.workflow_type)} / ${esc(STAGE[t.current_stage] || t.current_stage)}</span></div>
+    ${designGate ? '<p class="muted">请查看设计稿与附件。批准后才开始开发；需要修改时请打回设计并填写反馈。</p>' : ""}
     <div class="detail-layout"><div class="detail-primary"><section class="detail-section" id="detail-attachments"><h3>附件（${attachments.length}）</h3>${attachments.length ? '<ul class="attachment-list"></ul><button id="attachments-more" class="btn" type="button"></button>' : '<p class="muted">暂无附件</p>'}</section>
     ${t.blocking_question ? `<aside class="question"><h3>待答复的问题</h3><div class="markdown">${md(t.blocking_question)}</div></aside>` : ""}
     ${detailSections(parts.slice(0, 3), view)}
@@ -537,6 +547,8 @@ async function showDetail(id) {
   };
   const on = (key, fn) => { const el = $(`#a-${key}`); if (el) el.onclick = guard(fn); };
   on("approve", () => act("approve", {}));
+  on("approve-design", () => act("approve-design", {}));
+  on("design-rework", () => showFeedback("打回设计", "写明设计稿需要修改的内容。修改后将再次等待设计审批。", "提交设计反馈", "feedback", act, "design-rework", id, t.title));
   on("clarify", () => showFeedback("答复问题", "说明你的决定，执行器将据此继续任务。", "提交答复", "answer", act, "clarify", id, t.title, t.blocking_question));
   on("done", () => act("complete", { note: "" }));
   on("rework", () => showFeedback("打回重做", "写明需要修改的内容与预期结果。", "提交反馈", "feedback", act, "rework", id, t.title));
@@ -569,12 +581,19 @@ function showCreate() {
     <label class="field" for="c-title">任务标题<input id="c-title" placeholder="这项任务需要完成什么？" required maxlength="500"></label>
     <label class="field" for="c-desc">描述<textarea id="c-desc" rows="5" placeholder="补充背景、范围与实现要求"></textarea><span class="field-hint">支持标题、列表、链接与代码等 Markdown 格式。</span></label>
     <label class="field" for="c-ac">验收标准<textarea id="c-ac" rows="3" placeholder="列出可验证的完成条件"></textarea></label>
-    <div class="form-grid"><label class="field" for="c-wf">工作流<select id="c-wf" aria-describedby="workflow-hint"><option value="simple">直接执行</option><option value="research">调研</option><option value="dev_review">开发与审查</option></select><span id="workflow-hint" class="field-hint">直接执行适合明确任务；调研用于收集信息；开发与审查包含独立审查阶段。</span></label>
+    <div class="form-grid"><label class="field" for="c-wf">工作流<select id="c-wf" aria-describedby="workflow-hint"><option value="simple">直接执行</option><option value="research">调研</option><option value="dev_review">开发与审查</option><option value="design_first">设计先行</option></select><span id="workflow-hint" class="field-hint">直接执行适合明确任务；调研用于收集信息；开发与审查包含独立审查阶段。</span></label>
     <label class="field" for="c-pr">优先级<select id="c-pr"><option value="P1">常规</option><option value="P0">紧急</option><option value="P2">低优先级</option></select></label>
     <label class="field" for="c-repo">仓库<input id="c-repo" placeholder="例如 agent-todo"></label>
     <label class="field" for="c-caps">所需能力<input id="c-caps" placeholder="例如 codex, local-dev"><span class="field-hint">多项能力用英文逗号分隔，留空使用默认值。</span></label></div>
+    <label class="field" for="c-review" id="design-review-option" hidden>开发后独立审查<select id="c-review"><option value="false">不附加审查，开发后交人工验收</option><option value="true">附加 Antigravity 审查，适合复杂需求</option></select><span class="field-hint">审查通过后仍需人工验收，上线由负责人执行。</span></label>
     <div class="form-footer"><button type="button" id="c-cancel" class="btn">取消</button><button id="c-go" class="btn btn-primary" type="submit">${icon("plus")}创建任务</button></div></form>`);
   $("#c-cancel").onclick = () => closeModal();
+  const defaultWorkflowHint = $("#workflow-hint").textContent;
+  $("#c-wf").onchange = () => {
+    const designFirst = $("#c-wf").value === "design_first";
+    $("#design-review-option").hidden = !designFirst;
+    $("#workflow-hint").textContent = designFirst ? "设计先行需先审批 UI 设计，再开始开发。" : defaultWorkflowHint;
+  };
   $("#create-form").onsubmit = guard(async event => {
     event.preventDefault();
     const title = $("#c-title").value.trim();
@@ -582,6 +601,7 @@ function showCreate() {
     const body = { title, description: $("#c-desc").value, acceptance_criteria: $("#c-ac").value,
       workflow_type: $("#c-wf").value, priority: $("#c-pr").value, repo: $("#c-repo").value.trim() || null,
       required_capabilities: $("#c-caps").value.split(",").map(s => s.trim()).filter(Boolean) };
+    if (body.workflow_type === "design_first") body.include_review = $("#c-review").value === "true";
     $("#c-go").disabled = true;
     try { await api("/api/ui/tasks", { method: "POST", body }); closeModal(); await load(); notify("任务已创建。"); }
     finally { if ($("#c-go")) $("#c-go").disabled = false; }

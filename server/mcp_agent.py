@@ -39,6 +39,17 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         return engine.my_task_context(task_id)
 
     @mcp.tool()
+    def get_attachment(
+        task_id: str, attachment_id: str, offset: int = 0, length: int = 65536
+    ) -> dict[str, Any]:
+        """Read task attachment bytes as base64 in bounded chunks (max 1 MiB).
+
+        Use the approved design attachment_ids from get_my_task for development.
+        Continue with next_offset until null and verify sha256.
+        """
+        return engine.get_attachment(task_id, attachment_id, offset, length)
+
+    @mcp.tool()
     def report_progress(task_id: str, message: str) -> str:
         """Log a short progress note (silent: does not wake anyone)."""
         engine.report_progress(task_id, message, actor="executor")

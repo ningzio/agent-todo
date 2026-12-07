@@ -32,6 +32,7 @@ class WorkflowType(StrEnum):
     SIMPLE = "simple"
     RESEARCH = "research"
     DEV_REVIEW = "dev_review"
+    DESIGN_FIRST = "design_first"
 
 
 class Priority(StrEnum):
@@ -67,6 +68,8 @@ class EventType(StrEnum):
     STAGE_COMPLETED = "stage_completed"
     STAGE_ADVANCED = "stage_advanced"
     STAGE_RETRIED = "stage_retried"
+    DESIGN_APPROVED = "design_approved"
+    DESIGN_REWORK_REQUESTED = "design_rework_requested"
     REWORK_REQUESTED = "rework_requested"
     LEASE_EXPIRED = "lease_expired"
     RETRY = "retry"
@@ -115,6 +118,7 @@ class TaskCreate(BaseModel):
     base_branch: str | None = None
     context_refs: list[str] = Field(default_factory=list)
     workflow_type: WorkflowType = WorkflowType.SIMPLE
+    include_review: bool = False  # optional cross-review after design_first develop
     required_capabilities: list[str] = Field(default_factory=list)  # first-stage machine pin
     stage_executor: str | None = None  # override the first stage's executor
     preferred_worker_id: str | None = None
@@ -150,6 +154,7 @@ class WorkerFinalizeRequest(BaseModel):
     worker_id: str
     exit_code: int = 0
     stage: str | None = None
+    stage_attempt_id: str | None = None
     session_ref: dict[str, Any] | None = None
     artifacts: dict[str, Any] | None = None
     summary: str | None = None

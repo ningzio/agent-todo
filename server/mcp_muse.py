@@ -15,7 +15,8 @@ from .engine import TaskEngine, summarize
 INSTRUCTIONS = (
     "AgentTodo orchestrator. Register tasks for local agents (Codex / Antigravity), "
     "answer their clarification questions, accept or rework finished tasks, and "
-    "retry only a failed/blocked dev_review review stage when dev output is present. "
+    "approve_design or request_design_rework at the design_first human gate; "
+    "retry only a failed/blocked review stage when development output is present. "
     "You are woken by email when a task is blocked, failed or ready for review. "
     "Write clear acceptance_criteria: executors use it to know when they are done."
 )
@@ -50,10 +51,14 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         executor: str | None = None,
         allow_subtasks: bool = False,
         draft: bool = False,
+        include_review: bool = False,
     ) -> dict[str, Any]:
-        """Register a task. workflow_type: simple | research | dev_review
+        """Register a task. workflow_type: simple | research | dev_review | design_first
         (dev_review = Codex develops on branch agent/<id>, Antigravity reviews,
         auto-rework up to 2 rounds). repo is a repo name known to the workers.
+        design_first = Codex design -> human design_review gate -> Codex develop;
+        include_review=true adds Antigravity review after develop (default false).
+        Always stops at in_review for final human acceptance.
         When scheduling multiple tasks touching the same repo, set depends_on
         (so the second task starts after the first is merged) or specify an
         explicit base_branch, avoiding parallel baseline drift.
@@ -69,6 +74,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
                 repo=repo,
                 base_branch=base_branch,
                 workflow_type=WorkflowType(workflow_type),
+                include_review=include_review,
                 required_capabilities=required_capabilities or [],
                 stage_executor=executor,
                 priority=Priority(priority),
@@ -128,18 +134,37 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         workflow_type: str | None = None,
         required_capabilities: list[str] | None = None,
         priority: str | None = None,
+        include_review: bool | None = None,
     ) -> dict[str, Any]:
         """Approve a draft (e.g. an executor's follow-up proposal) so it gets queued."""
         overrides = {
             "workflow_type": workflow_type,
             "required_capabilities": required_capabilities,
             "priority": priority,
+            "include_review": include_review,
         }
         return summarize(engine.approve_proposal(task_id, overrides, actor="muse"))
 
     @mcp.tool()
+    def approve_design(task_id: str) -> dict[str, Any]:
+        """Approve a design_first task at design_review; queue develop.
+
+        Inspect the design attachments and obtain the user's approval first.
+        Executors cannot make this decision. This does not accept or deploy code.
+        """
+        return summarize(engine.approve_design(task_id, actor="muse"))
+
+    @mcp.tool()
+    def request_design_rework(task_id: str, feedback: str) -> dict[str, Any]:
+        """Return design_review to design with required feedback and a fresh session.
+
+        Keeps development artifacts intact; a new design must pass approval again.
+        """
+        return summarize(engine.request_design_rework(task_id, feedback, actor="muse"))
+
+    @mcp.tool()
     def complete_task(task_id: str, note: str = "") -> dict[str, Any]:
-        """Accept an in_review task as done."""
+        """Accept a final in_review task as done (not a design approval gate)."""
         return summarize(engine.complete_task(task_id, note, actor="muse"))
 
     @mcp.tool()
@@ -149,7 +174,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
     @mcp.tool()
     def retry_review(task_id: str) -> dict[str, Any]:
-        """Retry only the review stage of a failed/blocked dev_review task.
+        """Retry only the review stage of a failed/blocked dev_review or design_first task.
 
         Requires current_stage=review and dev branch_name or commit_sha metadata.
         Keeps dev results and review_round unchanged, resets review retries, and

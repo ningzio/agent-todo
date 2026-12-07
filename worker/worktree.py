@@ -162,6 +162,8 @@ class WorktreeManager:
         repo_name = task.get("repo")
         if not repo_name:
             workdir = self.scratch_root / tid
+            if task.get("workflow_type") == "design_first":
+                workdir /= task.get("current_stage") or "design"
             workdir.mkdir(parents=True, exist_ok=True)
             return WorktreeHandle(
                 workdir=workdir,
@@ -210,8 +212,10 @@ class WorktreeManager:
                 repo_path, "worktree", "add", "--detach", str(workdir), target_ref
             )
             output_dir: Path | None = None
-            if stage == "research":
+            if stage in {"research", "design"}:
                 output_dir = self.scratch_root / tid
+                if stage == "design":
+                    output_dir /= "design"
                 output_dir.mkdir(parents=True, exist_ok=True)
             return WorktreeHandle(
                 workdir=workdir,
@@ -225,6 +229,8 @@ class WorktreeManager:
         workdir = self.worktree_root / repo_name / tid
         workdir.parent.mkdir(parents=True, exist_ok=True)
         output_dir = self.scratch_root / tid
+        if task.get("workflow_type") == "design_first":
+            output_dir /= stage
         output_dir.mkdir(parents=True, exist_ok=True)
 
         if workdir.exists() and (workdir / ".git").exists():

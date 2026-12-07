@@ -10,8 +10,9 @@ from .models import WorkflowType
 @dataclass(frozen=True)
 class StageDef:
     name: str
-    default_executor: str  # "codex" | "antigravity" | "auto"
+    default_executor: str  # "codex" | "antigravity" | "auto" | "human"
     default_permission: str  # "readonly" | "workspace-write"
+    human_gate: bool = False
 
 
 WORKFLOWS: dict[str, tuple[StageDef, ...]] = {
@@ -19,6 +20,12 @@ WORKFLOWS: dict[str, tuple[StageDef, ...]] = {
     WorkflowType.RESEARCH.value: (StageDef("research", "antigravity", "readonly"),),
     WorkflowType.DEV_REVIEW.value: (
         StageDef("dev", "codex", "workspace-write"),
+        StageDef("review", "antigravity", "readonly"),
+    ),
+    WorkflowType.DESIGN_FIRST.value: (
+        StageDef("design", "codex", "readonly"),
+        StageDef("design_review", "human", "readonly", human_gate=True),
+        StageDef("develop", "codex", "workspace-write"),
         StageDef("review", "antigravity", "readonly"),
     ),
 }
@@ -35,12 +42,23 @@ def get_stage_def(workflow_type: str, stage: str) -> StageDef:
     raise KeyError(f"unknown stage {stage!r} for workflow {workflow_type!r}")
 
 
-def get_next_stage(workflow_type: str, stage: str) -> StageDef | None:
+def get_next_stage(
+    workflow_type: str, stage: str, *, include_review: bool = False
+) -> StageDef | None:
+    if workflow_type == WorkflowType.DESIGN_FIRST.value and stage == "develop" and not include_review:
+        return None
     stages = WORKFLOWS[workflow_type]
     for i, s in enumerate(stages):
         if s.name == stage:
             return stages[i + 1] if i + 1 < len(stages) else None
     raise KeyError(f"unknown stage {stage!r} for workflow {workflow_type!r}")
+
+
+def get_development_stage(workflow_type: str) -> StageDef:
+    """Development rework keeps an approved design intact."""
+    if workflow_type == WorkflowType.DESIGN_FIRST.value:
+        return get_stage_def(workflow_type, "develop")
+    return get_initial_stage(workflow_type)
 
 
 def effective_capabilities(
