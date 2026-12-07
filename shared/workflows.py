@@ -43,9 +43,22 @@ def get_next_stage(workflow_type: str, stage: str) -> StageDef | None:
     raise KeyError(f"unknown stage {stage!r} for workflow {workflow_type!r}")
 
 
-def effective_capabilities(required: list[str], stage_executor: str) -> set[str]:
-    """Capabilities a worker must advertise to run the current stage."""
-    caps = set(required)
+def effective_capabilities(
+    required: list[str],
+    stage_executor: str,
+    *,
+    workflow_type: str,
+    current_stage: str,
+) -> set[str]:
+    """Require machine pins only for the initial stage, including its rework.
+
+    Later stages can run on another machine with their own executor capability.
+    """
+    caps = (
+        set(required)
+        if current_stage == get_initial_stage(workflow_type).name
+        else set()
+    )
     if stage_executor and stage_executor != "auto":
         caps.add(stage_executor)
     return caps

@@ -53,7 +53,8 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         """Register a task. workflow_type: simple | research | dev_review
         (dev_review = Codex develops on branch agent/<id>, Antigravity reviews,
         auto-rework up to 2 rounds). repo is a repo name known to the workers.
-        required_capabilities e.g. ["macos"] or ["server-ops"] to pick a machine.
+        required_capabilities e.g. ["macos"] or ["server-ops"] picks the first-stage
+        machine (also for rework); later stages require only their own executor.
         executor optionally overrides the first stage's agent (codex|antigravity).
         draft=true parks it until approve_proposal."""
         task = engine.create_task(

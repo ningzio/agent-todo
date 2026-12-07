@@ -457,7 +457,10 @@ class Database:
                 t = _decode_task(row)
                 assert t is not None
                 if not effective_capabilities(
-                    t["required_capabilities"], t["stage_executor"]
+                    t["required_capabilities"],
+                    t["stage_executor"],
+                    workflow_type=t["workflow_type"],
+                    current_stage=t["current_stage"],
                 ) <= caps:
                     continue
                 if t["depends_on"]:

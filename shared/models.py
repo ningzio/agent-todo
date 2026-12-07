@@ -114,7 +114,7 @@ class TaskCreate(BaseModel):
     base_branch: str | None = None
     context_refs: list[str] = Field(default_factory=list)
     workflow_type: WorkflowType = WorkflowType.SIMPLE
-    required_capabilities: list[str] = Field(default_factory=list)
+    required_capabilities: list[str] = Field(default_factory=list)  # first-stage machine pin
     stage_executor: str | None = None  # override the first stage's executor
     preferred_worker_id: str | None = None
     model: str | None = None

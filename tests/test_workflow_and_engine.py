@@ -121,6 +121,63 @@ def test_capability_and_priority_routing(stack):
     assert e.claim("mac", CAPS_ALL)["id"] == mac_only["id"]
 
 
+def test_dev_review_machine_pin_only_constrains_initial_stage(stack):
+    e = stack.engine
+    t = mk(
+        e,
+        workflow_type=WorkflowType.DEV_REVIEW,
+        repo="r",
+        required_capabilities=["server-ops"],
+    )
+    tid = t["id"]
+    osaka_caps = ["codex", "server-ops"]
+    mac_caps = ["codex", "antigravity", "macos"]
+
+    # Dev still needs both the pinned machine capability and its executor.
+    assert e.claim("mac", mac_caps) is None
+    assert e.claim("osaka", ["server-ops"]) is None
+    dev = e.claim("osaka", osaka_caps)
+    assert dev["id"] == tid and dev["current_stage"] == "dev"
+
+    queued = e.submit_stage_result(tid, "dev done", {"branch_name": f"agent/{tid}"})
+    assert queued["status"] == "queued" and queued["current_stage"] == "review"
+    assert queued["required_capabilities"] == ["server-ops"]
+    assert e.claim("osaka", osaka_caps) is None  # cannot run Antigravity
+    review = e.claim("mac", ["antigravity"])
+    assert review is not None
+    assert review["id"] == tid and review["current_stage"] == "review"
+    assert review["session_refs"]["dev"]["worker_id"] == "osaka"
+    assert review["session_refs"]["review"]["worker_id"] == "mac"
+
+    # Returning to the first stage restores the machine pin for rework.
+    rework = e.submit_stage_result(tid, "fix this", verdict="changes_requested")
+    assert rework["current_stage"] == "dev" and rework["review_round"] == 1
+    assert e.claim("mac", mac_caps) is None
+    assert e.claim("osaka", osaka_caps)["id"] == tid
+
+
+@pytest.mark.parametrize("workflow_type", [WorkflowType.SIMPLE, WorkflowType.RESEARCH])
+@pytest.mark.parametrize("executor", [None, "auto", "custom-executor"])
+def test_single_stage_machine_pin_and_executor_are_both_required(
+    stack, workflow_type, executor
+):
+    e = stack.engine
+    t = mk(
+        e,
+        workflow_type=workflow_type,
+        stage_executor=executor,
+        required_capabilities=["server-ops"],
+    )
+    stage_executor = t["stage_executor"]
+    assert e.claim("mac", ["codex", "antigravity", "custom-executor", "macos"]) is None
+    if stage_executor != "auto":
+        assert e.claim("osaka", ["server-ops"]) is None
+    caps = (
+        ["server-ops"] if stage_executor == "auto" else ["server-ops", stage_executor]
+    )
+    assert e.claim("osaka", caps)["id"] == t["id"]
+
+
 def test_finalize_noop_when_agent_already_moved_task(stack):
     e = stack.engine
     t = mk(e)
