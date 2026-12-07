@@ -37,10 +37,10 @@ const STAGE = { execute: "执行", research: "调研", dev: "开发", review: "�
 const PRIORITY = { P0: "紧急", P1: "常规", P2: "低优先级" };
 const EVENT = { created: "创建任务", proposed: "提出建议", approved: "批准执行", claimed: "领取任务", progress: "进度更新", clarification_requested: "请求澄清", clarification_answered: "已答复", stage_completed: "阶段完成", stage_advanced: "进入下一阶段", stage_retried: "单独重试阶段", rework_requested: "打回重做", lease_expired: "执行租约到期", retry: "重新执行", finalized: "执行结束", completed: "确认完成", failed: "执行失败", cancelled: "取消任务", notified: "已发送通知", notification_suppressed: "通知已合并" };
 const BUCKETS = [
-  { id: "queued", name: "排队中", statuses: ["draft", "queued"], icon: "queue", note: "已就绪，等待可用节点" },
-  { id: "running", name: "运行中", statuses: ["running"], icon: "clock", note: "执行节点正在推进工作" },
-  { id: "in_review", name: "待验收", statuses: ["in_review"], icon: "review", note: "结果已备齐，等你验收" },
-  { id: "done", name: "已完成", statuses: ["done", "failed", "cancelled"], icon: "check", note: "最近验收通过的工作" },
+  { id: "queued", name: "排队中", statuses: ["draft", "queued"] },
+  { id: "running", name: "运行中", statuses: ["running"] },
+  { id: "in_review", name: "待验收", statuses: ["in_review"] },
+  { id: "done", name: "已完成", statuses: ["done", "failed", "cancelled"] },
 ];
 Object.assign(EVENT, { attachment_added: "添加附件", artifact_cleanup: "产物清理" });
 
@@ -133,12 +133,13 @@ function renderLogin(message = "") {
     finally { button.disabled = false; }
   });
 }
+const workerOnline = worker => worker.online && Date.now() - new Date(worker.last_heartbeat_at).getTime() < 60000;
 function workerBar() {
   if (!state.workers.length) return '<p class="muted">暂无执行节点，等待节点连接。</p>';
   return state.workers.map(w => {
-    const fresh = w.online && Date.now() - new Date(w.last_heartbeat_at).getTime() < 60000;
+    const fresh = workerOnline(w);
     return `<div class="worker" aria-label="${esc(w.id)}，${fresh ? "在线" : "离线"}">
-      ${icon("worker")}<b title="${esc(w.id)}">${esc(w.id)}</b><span class="${fresh ? "online" : "offline"}"><span class="dot"></span> ${fresh ? "在线" : "离线"}</span>
+      <b title="${esc(w.id)}">${esc(w.id)}</b><span class="${fresh ? "online" : "offline"}"><span class="dot"></span> ${fresh ? "在线" : "离线"}</span>
       <time data-heartbeat="${esc(w.last_heartbeat_at)}" datetime="${esc(w.last_heartbeat_at)}" title="${esc(formatTime(w.last_heartbeat_at))}">心跳 ${relativeTime(w.last_heartbeat_at)}</time>
       ${(w.capabilities || []).map(c => `<span class="worker-cap" title="${esc(c)}">${esc(c)}</span>`).join("")}<span class="muted">并发 ${esc(w.running_count)}/${esc(w.max_concurrency)}</span></div>`;
   }).join("");
@@ -149,7 +150,7 @@ function taskWorker(t) {
 function executorLabel(t) {
   const executor = t.executor || t.stage_executor;
   if (!executor) return '<span class="engine">待分配执行端</span>';
-  return `<span class="engine"><span class="engine-mark ${executor === "antigravity" ? "ag" : ""}" aria-hidden="true">${esc(executor.slice(0, 1))}</span>${esc(executor)}</span>`;
+  return `<span class="engine">${esc(executor)}</span>`;
 }
 function progressSentence(t) {
   const fallback = { draft: "等待批准后进入队列", queued: "等待可用执行节点", running: "等待进度更新…",
@@ -167,8 +168,8 @@ function card(t) {
     <div class="card-top"><span class="task-id">${esc(t.id)}</span>${executorLabel(t)}</div>
     <h3>${esc(t.title)}</h3><p class="card-progress card-summary" title="${esc(progress)}">${t.status === "running" ? '<span class="dot"></span>' : ""}${esc(progress)}</p>
     ${t.needs_human ? `<div class="human-label">${icon("alert")}需要人工处理</div>` : ""}
-    <div class="card-stage"><span>${icon(t.status === "done" ? "check" : t.status === "running" ? "clock" : "queue")}${esc(STAGE[t.stage] || t.stage)}</span><span class="priority ${t.priority === "P0" ? "urgent" : ""}">${esc(t.priority)} ${esc(PRIORITY[t.priority] || "")}</span></div>
-    <div class="card-bottom"><span class="card-worker" title="执行节点：${esc(taskWorker(t))}">${icon("worker")}${esc(taskWorker(t))}</span><time title="${esc(formatTime(t.last_progress_at || t.updated_at))}">${esc(relativeTime(t.last_progress_at || t.updated_at))}</time></div>
+    <div class="card-stage"><span>${esc(STAGE[t.stage] || t.stage)}</span><span class="priority ${t.priority === "P0" ? "urgent" : ""}">${esc(t.priority)} ${esc(PRIORITY[t.priority] || "")}</span></div>
+    <div class="card-bottom"><span class="card-worker" title="执行节点：${esc(taskWorker(t))}">${esc(taskWorker(t))}</span><time title="${esc(formatTime(t.last_progress_at || t.updated_at))}">${esc(relativeTime(t.last_progress_at || t.updated_at))}</time></div>
     ${["draft", "failed", "cancelled"].includes(t.status) ? `<div class="card-state">${statusBadge(t.status)}</div>` : ""}
     ${t.status === "in_review" ? `<div class="card-review-action">查看结果与附件${icon("arrow")}</div>` : ""}</article>`;
 }
@@ -190,15 +191,15 @@ function renderBoardTasks() {
     const ended = group.items.filter(t => ["failed", "cancelled"].includes(t.status));
     const active = group.items.filter(t => !["draft", "failed", "cancelled"].includes(t.status));
     return `<section class="column ${state.column === group.id ? "mobile-active" : ""}" data-column-section="${group.id}" aria-label="${group.name}">
-      <div class="column-heading"><h2>${icon(group.icon)}${group.name}<span class="column-count">${group.items.length}</span></h2><span class="column-code">${group.id}</span></div><p class="column-note">${group.note}</p>
-      ${drafts.length ? `<section class="draft-group" aria-label="待提议"><h3>${icon("inbox")}待提议 <span>${drafts.length}</span></h3><div class="column-list">${drafts.map(card).join("")}</div></section>` : ""}
-      <div class="column-list">${active.map(card).join("") || '<p class="column-empty">暂无任务</p>'}</div>
+      <div class="column-heading"><h2>${group.name}<span class="column-count">${group.id === "done" ? active.length : group.items.length}</span></h2></div>
+      ${drafts.length ? `<section class="draft-group" aria-label="待提议"><h3>待提议 <span>${drafts.length}</span></h3><div class="column-list">${drafts.map(card).join("")}</div></section>` : ""}
+      <div class="column-list">${active.map(card).join("") || (group.items.length ? "" : '<p class="column-empty">暂无任务</p>')}</div>
       ${ended.length ? `<details class="ended-group" id="ended-tasks"${state.endedOpen || ["failed", "cancelled"].includes(state.status) ? " open" : ""}><summary>已结束 <span>${ended.length}</span>${icon("chevron")}</summary><p>失败与取消的任务</p><div class="column-list">${ended.map(card).join("")}</div></details>` : ""}
       ${group.id === "queued" ? `<button class="add-card" id="add-task">${icon("plus")}添加任务</button>` : ""}
-      ${group.id === "in_review" && active.length ? '<p class="column-hint">验收通过后，移至已完成</p>' : ""}</section>`;
+      </section>`;
   }).join("");
-  $("#board-content").innerHTML = `${blocked.length ? `<section class="blocked-zone" aria-labelledby="blocked-title"><h2 id="blocked-title">${icon("alert")}${blocked.length} 项工作需要你处理</h2>${blocked.map(t => `<article class="blocked-strip card" data-id="${esc(t.id)}" data-status="blocked" role="button" tabindex="0" aria-label="查看 ${esc(t.id)} ${esc(t.title)}"><span class="strip-icon">${icon("alert")}</span><div><h3><span class="task-id">${esc(t.id)}</span>${esc(t.title)}</h3><p>${executorLabel(t)}<span>${esc(taskWorker(t))}</span><span>${esc(t.priority)} ${esc(PRIORITY[t.priority])}</span></p><p class="blocked-progress">${esc(progressSentence({ ...t, last_progress_message: t.blocking_question || t.last_progress_message }))}</p></div><span class="strip-action">查看问题${icon("chevron")}</span></article>`).join("")}</section>` : ""}
-    <nav class="mobile-columns" aria-label="切换状态列">${groups.map(g => `<button data-column="${g.id}" aria-pressed="${state.column === g.id}">${g.name}<span>${g.items.length}</span></button>`).join("")}</nav>
+  $("#board-content").innerHTML = `${blocked.length ? `<section class="blocked-zone" aria-labelledby="blocked-title"><h2 id="blocked-title">${icon("alert")}阻塞 · ${blocked.length} 项工作需要你处理</h2>${blocked.map(t => `<article class="blocked-strip card" data-id="${esc(t.id)}" data-status="blocked" role="button" tabindex="0" aria-label="查看 ${esc(t.id)} ${esc(t.title)}"><div><h3><span class="task-id">${esc(t.id)}</span>${esc(t.title)}</h3><p>${executorLabel(t)}<span>${esc(taskWorker(t))}</span><span>${esc(t.priority)} ${esc(PRIORITY[t.priority])}</span></p><p class="blocked-progress">${esc(progressSentence({ ...t, last_progress_message: t.blocking_question || t.last_progress_message }))}</p></div><span class="strip-action">查看问题${icon("chevron")}</span></article>`).join("")}</section>` : ""}
+    <nav class="mobile-columns" aria-label="切换状态列">${groups.map(g => `<button data-column="${g.id}" aria-pressed="${state.column === g.id}">${g.name}<span>${g.id === "done" ? g.items.filter(t => t.status === "done").length : g.items.length}</span></button>`).join("")}</nav>
     ${!tasks.length ? `<div class="empty-state">${icon("inbox")}<p class="empty-title">${state.tasks.length ? "没有匹配的任务" : "暂无任务"}</p><p>${state.tasks.length ? "试试其他关键词或筛选条件。" : "点击「新建任务」，开始安排工作。"}</p>${state.tasks.length ? '<button id="clear-filters" class="btn">清除筛选</button>' : ""}</div>` : ""}
     <div class="board-grid">${columns}</div>`;
   $("#board-count").textContent = `${tasks.length} / ${state.tasks.length} 个任务`;
@@ -223,16 +224,15 @@ function renderBoard() {
   const selection = focusedId === "board-search" ? [focused.selectionStart, focused.selectionEnd] : null;
   const attention = state.tasks.filter(t => ["blocked", "in_review"].includes(t.status)).length;
   const filters = [["all", "全部任务", state.tasks.length], ["attention", "待我处理", attention], ["running", "运行中", state.tasks.filter(t => t.status === "running").length]];
-  root.innerHTML = `<header class="topbar" data-background>${brand(true)}<span class="header-current">任务流</span><button id="menu" class="btn icon-btn" aria-label="看板菜单" aria-expanded="${state.menuOpen}">${icon("menu")}</button><nav class="actions ${state.menuOpen ? "menu-open" : ""}" aria-label="看板操作">
+  root.innerHTML = `<header class="topbar" data-background>${brand(false)}<button id="menu" class="btn icon-btn" aria-label="看板菜单" aria-expanded="${state.menuOpen}">${icon("menu")}</button><nav class="actions ${state.menuOpen ? "menu-open" : ""}" aria-label="看板操作">
     <button id="ob" class="btn btn-quiet">${icon("inbox")}发件箱</button><button id="refresh" class="btn btn-quiet">${icon("refresh")}刷新</button><button id="out" class="btn btn-quiet">${icon("logout")}退出</button></nav></header>
-    <nav class="board-rail" aria-label="快捷操作" data-background><a href="#board-title" class="rail-item active" aria-label="任务看板">${icon("board")}</a><button id="rail-new" class="rail-item" aria-label="新建任务">${icon("plus")}</button><button id="rail-ob" class="rail-item" aria-label="通知发件箱">${icon("inbox")}</button></nav>
-    <main class="workspace" data-background><div class="board-intro"><div><h1 id="board-title">任务流</h1><p>让每一项工作，向前一步。</p></div><div class="intro-actions"><details class="worker-panel"><summary aria-label="查看执行节点"><span class="section-label">执行节点 <span class="muted">${state.workers.filter(w => w.online).length} 个在线</span></span>${state.workers.slice(0, 3).map(w => `<span class="worker-pill"><i class="dot ${w.online ? "online" : "offline"}"></i>${esc(w.name || w.id)}<b>${esc(w.running_count)}/${esc(w.max_concurrency)}</b></span>`).join("")}</summary><div class="worker-list">${workerBar()}</div></details><button id="new" class="btn btn-primary" aria-label="新建任务">${icon("plus")}<span>新建任务</span></button></div></div>
-    <div class="board-toolbar"><div class="board-view">${icon("board")}看板 <span id="board-count" class="muted" role="status"></span></div><div class="filter-tabs" aria-label="任务范围">${filters.map(([id, label, count]) => `<button data-filter="${id}" aria-pressed="${state.filter === id}">${label}<span>${count}</span></button>`).join("")}</div>
+    <aside class="board-rail" aria-label="任务空间" data-background><nav class="rail-module rail-navigation" aria-label="导航"><a href="#board-title" class="rail-item active" aria-current="page">任务看板</a><button id="rail-ob" class="rail-item">通知发件箱</button></nav><div class="rail-modules"><section class="rail-module worker-panel" aria-label="执行节点"><h2 class="section-label">执行节点 <span class="muted">${state.workers.filter(workerOnline).length} 个在线</span></h2><div class="worker-list">${workerBar()}</div></section></div></aside>
+    <main class="workspace" data-background><div class="board-intro"><h1 id="board-title" tabindex="-1">任务流</h1><div class="intro-actions"><button id="new" class="btn btn-primary" aria-label="新建任务">${icon("plus")}<span>新建任务</span></button></div></div>
+    <div class="board-toolbar"><div class="board-view"><span id="board-count" class="muted" role="status"></span></div><div class="filter-tabs" aria-label="任务范围">${filters.map(([id, label, count]) => `<button data-filter="${id}" aria-pressed="${state.filter === id}">${label}<span>${count}</span></button>`).join("")}</div>
       <div class="board-filters"><label class="search-field">${icon("search")}<input type="search" id="board-search" placeholder="搜索任务" aria-label="搜索任务" value="${esc(state.search)}"></label><select id="status-filter" aria-label="筛选任务状态"><option value="all">全部状态</option>${Object.entries(STATUS).map(([value, label]) => `<option value="${value}"${state.status === value ? " selected" : ""}>${label}</option>`).join("")}</select></div></div>
-    <div id="board-content"></div><footer class="board-footer"><span><i class="dot online"></i>${state.workers.filter(w => w.online).length} 个执行节点在线</span><span class="sync-note">${icon("refresh")}最近同步 ${esc(formatTime(state.loadedAt))}</span></footer></main><div id="modal"></div>`;
+    <div id="board-content"></div><footer class="board-footer"><span>${state.workers.filter(workerOnline).length} 个执行节点在线</span><span class="sync-note">最近同步 ${esc(formatTime(state.loadedAt))}</span></footer></main><div id="modal"></div>`;
   renderBoardTasks();
   $("#new").onclick = showCreate;
-  $("#rail-new").onclick = showCreate;
   $("#ob").onclick = $("#rail-ob").onclick = guard(showOutbox);
   $("#menu").onclick = () => { state.menuOpen = !state.menuOpen; $("#menu").setAttribute("aria-expanded", String(state.menuOpen)); $(".actions").classList.toggle("menu-open", state.menuOpen); };
   $("#refresh").onclick = guard(async () => { state.menuOpen = false; $("#refresh").disabled = true; try { await load(); } finally { if ($("#refresh")) $("#refresh").disabled = false; } });
@@ -487,10 +487,10 @@ async function showDetail(id) {
   const view = detailView(id), attachments = d.attachments || [], events = d.events || [];
   const prUrl = safeUrl(artifacts.pr_url);
   const parts = [
-    { id: "detail-description", title: "描述", text: t.description, open: (t.description || "").length < 1200 },
-    { id: "detail-criteria", title: "验收标准", text: t.acceptance_criteria, open: (t.acceptance_criteria || "").length < 1200 },
     { id: "detail-result", title: "结果", text: t.result_summary, open: (t.result_summary || "").length < 1200,
       extra: `<div class="artifacts">${t.repo ? `<div class="artifact"><span>仓库</span><code>${esc(t.repo)}</code></div>` : ""}${artifacts.branch_name ? `<div class="artifact"><span>分支</span><code>${esc(artifacts.branch_name)}</code></div>` : ""}${prUrl ? `<div class="artifact"><span>交付</span><a href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer">查看合并请求</a></div>` : ""}</div>` },
+    { id: "detail-description", title: "描述", text: t.description, open: (t.description || "").length < 1200 },
+    { id: "detail-criteria", title: "验收标准", text: t.acceptance_criteria, open: (t.acceptance_criteria || "").length < 1200 },
     { id: "detail-events", title: `事件（${events.length}）`, open: false },
   ];
   const action = (id, label, symbol, style = "") => `<button id="a-${id}" class="btn ${style}"${id === "cancel" ? ' title="取消当前任务" aria-description="进入取消任务确认表单"' : ""}>${icon(symbol)}${label}</button>`;
@@ -518,7 +518,7 @@ async function showDetail(id) {
     <div><dt>执行端 / worker</dt><dd>${esc(t.stage_executor || "尚未分配")} / ${esc(taskWorker(t))}</dd></div><div><dt>优先级 / 审查轮次</dt><dd>${esc(PRIORITY[t.priority] || t.priority)} · 审查 ${esc(t.review_round)}/${esc(t.max_review_rounds)} 轮</dd></div>
     <div class="detail-progress"><dt>最后进展</dt><dd class="${isStale ? "stale-progress" : ""}">${esc(progressText)}</dd></div></dl>`;
   renderTaskDetail(t.title, `${actions.length ? `<div class="detail-actions" aria-label="任务操作">${actions.join("")}</div>` : ""}
-    <nav class="task-stage-strip" aria-label="任务所处流程">${BUCKETS.map((g, i) => `${i ? '<i aria-hidden="true"></i>' : ""}<span class="${g.statuses.includes(t.status) ? `current ${g.id}` : ""}"${g.statuses.includes(t.status) ? ' aria-current="step"' : ""}>${icon(g.icon)}${g.name}</span>`).join("")}</nav>
+    <div class="detail-status" aria-label="当前任务状态">${statusBadge(t.status)}<span>${esc(WORKFLOW[t.workflow_type] || t.workflow_type)} / ${esc(STAGE[t.current_stage] || t.current_stage)}</span></div>
     <div class="detail-layout"><div class="detail-primary"><section class="detail-section" id="detail-attachments"><h3>附件（${attachments.length}）</h3>${attachments.length ? '<ul class="attachment-list"></ul><button id="attachments-more" class="btn" type="button"></button>' : '<p class="muted">暂无附件</p>'}</section>
     ${t.blocking_question ? `<aside class="question"><h3>待答复的问题</h3><div class="markdown">${md(t.blocking_question)}</div></aside>` : ""}
     ${detailSections(parts.slice(0, 3), view)}
