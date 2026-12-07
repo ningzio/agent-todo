@@ -90,6 +90,30 @@ def test_stateless_initialize_then_independent_calls(client):
     assert rpc(client, "/mcp/muse", "muse-tok", "tools/list", rid=2).status_code == 200
 
 
+def test_execution_contract_is_visible_in_mcp_tool_descriptions(client):
+    agent = rpc(client, "/mcp/agent", "agent-tok", "tools/list").json()["result"]["tools"]
+    descriptions = {t["name"]: " ".join(t["description"].split()) for t in agent}
+    clarification = descriptions["request_clarification"]
+    for phrase in (
+        "STOP working immediately", "missing info/decisions", "secret/redaction/security",
+        "unauthorized destructive operations", "unexpected repo baseline conflicts",
+        "Never bypass security boundaries or guess past ambiguity",
+    ):
+        assert phrase in clarification
+    result = descriptions["submit_stage_result"]
+    for phrase in (
+        "stored untruncated", "reports/verification notes here", "NOT as committed",
+        "writable output directory", "verdict is required", "approved", "changes_requested",
+        "attachments", "persisted on the Hub",
+    ):
+        assert phrase in result
+    muse = rpc(client, "/mcp/muse", "muse-tok", "tools/list").json()["result"]["tools"]
+    create = next(t for t in muse if t["name"] == "create_task")
+    description = " ".join(create["description"].split())
+    assert "depends_on" in description and "base_branch" in description
+    assert "after the first is merged" in description and "parallel baseline drift" in description
+
+
 def test_end_to_end_dev_review_through_mcp_and_worker_api(client):
     t = call(client, "/mcp/muse", "muse-tok", "create_task", {
         "title": "add login", "workflow_type": "dev_review", "repo": "app",
@@ -105,6 +129,14 @@ def test_end_to_end_dev_review_through_mcp_and_worker_api(client):
 
     ctx = call(client, "/mcp/agent", "agent-tok", "get_my_task", {"task_id": tid})
     assert ctx["stage"] == "dev" and ctx["branch"] == f"agent/{tid}"
+    assert len(ctx["execution_rules"]) == 5
+    rules = " ".join(ctx["execution_rules"])
+    for required in (
+        "request_clarification and STOP", "secret/redaction/security", "baseline conflicts",
+        "submit_stage_result.summary", "output_dir", "output_files", "attachments",
+        f"agent/{tid}", "Readonly/research", "propose_followup_task", "verdict",
+    ):
+        assert required in rules
     call(client, "/mcp/agent", "agent-tok", "report_progress",
          {"task_id": tid, "message": "halfway"})
     stage = call(client, "/mcp/agent", "agent-tok", "submit_stage_result", {

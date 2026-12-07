@@ -116,6 +116,45 @@ class WorktreeManager:
                 return ref
         raise WorktreeError(f"cannot resolve any base ref in {repo_path}")
 
+    async def _auto_commit_warnings(
+        self, handle: WorktreeHandle, status: str, base_ref: str
+    ) -> list[str]:
+        """Flag untracked task evidence, except in existing static asset trees."""
+        suspicious: list[Path] = []
+        entries = iter(status.split("\0"))
+        for entry in entries:
+            if entry.startswith("?? "):
+                path = Path(entry[3:])
+                name = path.name.lower()
+                if (
+                    path.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+                    or ("report" in name and path.suffix.lower() == ".md")
+                    or "screenshot" in name
+                ):
+                    suspicious.append(path)
+            elif "R" in entry[:2] or "C" in entry[:2]:
+                # Porcelain -z renames/copies have a second (source) pathname.
+                next(entries, None)
+        if not suspicious:
+            return []
+
+        _, tracked, _ = await self._git(
+            handle.workdir, "ls-tree", "-r", "--name-only", "-z", base_ref
+        )
+        static_dirs: set[Path] = set()
+        for filename in tracked.split("\0"):
+            parts = Path(filename).parts
+            for i, part in enumerate(parts[:-1]):
+                if part.lower() in {"assets", "static", "public", "images", "img"}:
+                    static_dirs.add(Path(*parts[: i + 1]))
+        output_dir = handle.output_dir or self.scratch_root
+        return [
+            f"Auto-commit includes suspected task artifact {str(path)!r}; "
+            f"save task evidence in {output_dir} and register output_files instead."
+            for path in suspicious
+            if not any(path.is_relative_to(root) for root in static_dirs)
+        ]
+
     # ------------------------------------------------------------ lifecycle
 
     async def prepare(self, task: dict[str, Any]) -> WorktreeHandle:
@@ -259,12 +298,20 @@ class WorktreeManager:
                     artifacts["output_files"] = output_files
             return artifacts
 
+        base_ref = await self._resolve_base_ref(
+            handle.repo_path, task.get("base_branch")
+        )
+        artifacts = {"branch_name": handle.branch_name}
         auto_committed = False
         if self.auto_commit:
             _, st_out, _ = await self._git(
-                handle.workdir, "status", "--porcelain", check=False
+                handle.workdir, "status", "--porcelain=v1", "-z",
+                "--untracked-files=all",
             )
             if st_out:
+                warnings = await self._auto_commit_warnings(handle, st_out, base_ref)
+                if warnings:
+                    artifacts["auto_commit_warnings"] = warnings
                 await self._git(handle.workdir, "add", "-A")
                 _, name_out, _ = await self._git(
                     handle.workdir, "config", "--get", "user.name", check=False
@@ -286,11 +333,8 @@ class WorktreeManager:
 
         rc, sha, _ = await self._git(handle.workdir, "rev-parse", "HEAD", check=False)
         if rc != 0 or not sha:
-            return {"branch_name": handle.branch_name, "auto_committed": auto_committed}
+            return {**artifacts, "auto_committed": auto_committed}
 
-        base_ref = await self._resolve_base_ref(
-            handle.repo_path, task.get("base_branch")
-        )
         changed_files: list[str] = []
         rc_diff, diff_out, _ = await self._git(
             handle.workdir,
@@ -323,13 +367,12 @@ class WorktreeManager:
             )
             pushed = True
 
-        artifacts: dict[str, Any] = {
-            "branch_name": handle.branch_name,
+        artifacts.update({
             "commit_sha": sha,
             "changed_files": changed_files,
             "auto_committed": auto_committed,
             "pushed": pushed,
-        }
+        })
         if handle.output_dir is not None:
             output_files = collect_output_files(handle.output_dir)
             if output_files:

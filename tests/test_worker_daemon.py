@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import subprocess
 from pathlib import Path
 
@@ -81,11 +82,23 @@ async def test_daemon_end_to_end_dev_review_with_real_git_and_mcp(
 
 async def _run_e2e(tmp_path, settings, app, hub, async_client):
     repo = _make_repo(tmp_path)
+    report = "Implemented feature. Verification: feature file committed; evidence kept outside git."
+    screenshot_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
 
     class FakeCodex:
         name = "codex"
 
         async def run(self, task, handle, prompt, *, is_resume, session_ref, on_progress=None):
+            assert handle.output_dir == tmp_path / "sc" / task["id"]
+            assert handle.output_dir.is_dir() and str(handle.output_dir) in prompt
+            context = await _mcp_call(
+                async_client, settings.agent_mcp_token, "get_my_task", {"task_id": task["id"]}
+            )
+            assert len(context["structuredContent"]["execution_rules"]) == 5
+            (handle.output_dir / "report.md").write_text(report)
+            (handle.output_dir / "screenshot.png").write_bytes(screenshot_bytes)
             (handle.workdir / "feat.txt").write_text("v1\n")
             _git(handle.workdir, "config", "user.email", "t@e.com")
             _git(handle.workdir, "config", "user.name", "T")
@@ -95,7 +108,15 @@ async def _run_e2e(tmp_path, settings, app, hub, async_client):
                 async_client,
                 settings.agent_mcp_token,
                 "submit_stage_result",
-                {"task_id": task["id"], "summary": "implemented feature"},
+                {
+                    "task_id": task["id"], "summary": report,
+                    # Deliberately omit the screenshot path: publish must discover it.
+                    "output_files": [str(handle.output_dir / "report.md")],
+                    "attachments": [{
+                        "filename": "screenshot.png", "media_type": "image/png",
+                        "content_base64": base64.b64encode(screenshot_bytes).decode(),
+                    }],
+                },
             )
             return ExecutionResult(
                 exit_code=0,
@@ -161,6 +182,22 @@ async def _run_e2e(tmp_path, settings, app, hub, async_client):
     assert mid["status"] == "queued" and mid["current_stage"] == "review"
     assert mid["session_refs"]["dev"]["thread_id"] == "th-99"
     assert mid["artifacts"]["pushed"] is True
+    assert mid["result_summary"] == report
+    output_dir = tmp_path / "sc" / task["id"]
+    assert mid["artifacts"]["output_dir"] == str(output_dir)
+    assert mid["artifacts"]["output_files"] == [
+        str(output_dir / "report.md"), str(output_dir / "screenshot.png"),
+    ]
+    assert mid["artifacts"]["changed_files"] == ["feat.txt"]
+    assert "auto_commit_warnings" not in mid["artifacts"]
+    remote_tree = subprocess.check_output(
+        ["git", "ls-tree", "-r", "--name-only", f"agent/{task['id']}"], cwd=tmp_path / "origin.git",
+        text=True,
+    ).splitlines()
+    assert remote_tree == ["a.txt", "feat.txt"]
+    attachments = app.state.engine.list_attachments(task["id"])
+    assert len(attachments) == 1 and attachments[0]["name"] == "screenshot.png"
+    assert app.state.engine.attachments.file_path(attachments[0]).read_bytes() == screenshot_bytes
 
     assert await daemon.poll_once() is True
     await asyncio.gather(*list(daemon._running.values()))
@@ -168,6 +205,7 @@ async def _run_e2e(tmp_path, settings, app, hub, async_client):
     assert final["status"] == "in_review"
     assert final["session_refs"]["review"]["session_id"] == "agy-1"
     assert len(app.state.db.list_outbox()) == 1
+    assert app.state.db.get_task(task["id"])["artifacts"]["output_files"] == mid["artifacts"]["output_files"]
 
 
 async def test_daemon_fallback_and_retry_failure(tmp_path, settings):
