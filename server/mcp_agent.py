@@ -46,8 +46,10 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
     @mcp.tool()
     def request_clarification(task_id: str, question: str) -> str:
-        """Pause the task because information/decision is missing. Muse is notified;
-        you should stop working after calling this."""
+        """Pause the task and notify Muse, then STOP working immediately.
+        Call this whenever blocked by missing info/decisions, secret/redaction/security
+        boundaries, unauthorized destructive operations, or unexpected repo baseline
+        conflicts. Never bypass security boundaries or guess past ambiguity."""
         engine.request_clarification(task_id, question, actor="executor")
         return "task blocked; stop now, you will be resumed with the answer"
 
@@ -76,12 +78,12 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         attachments: list[AttachmentUpload] | None = None,
     ) -> dict[str, Any]:
         """Finish the current stage. summary: full report or concise outcome
-        describing what was done (long research reports are stored untruncated).
-        output_files: absolute paths of any deliverable files written to disk.
+        (stored untruncated — put reports/verification notes here, NOT as committed
+        files in the git repo). output_files: absolute paths of deliverable files/
+        screenshots saved in the task's writable output directory.
         attachments: optional {filename, content_base64, media_type} uploads;
-        bytes are persisted on the Hub before completing the stage. Reports
-        belong in summary and screenshots in attachments, never in git.
-        In a review stage verdict is required: 'approved' or
+        bytes are persisted on the Hub before completing the stage.
+        For review stage, verdict is required: 'approved' or
         'changes_requested' (put concrete required changes in summary)."""
         artifacts = {
             k: v

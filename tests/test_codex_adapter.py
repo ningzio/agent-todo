@@ -85,13 +85,21 @@ print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", 
     )
     workdir = tmp_path / "wt2"
     workdir.mkdir()
-    handle = WorktreeHandle(workdir=workdir, repo_path=None, branch_name="agent/T-2", is_git=True)
+    output_dir = tmp_path / "scratch" / "T-2"
+    output_dir.mkdir(parents=True)
+    handle = WorktreeHandle(
+        workdir=workdir, repo_path=None, branch_name="agent/T-2", is_git=True,
+        output_dir=output_dir,
+    )
+    from worker.prompt import build_prompt
+    task = {"id": "T-2", "permission_mode": "workspace-write", "current_stage": "dev"}
+    prompt = build_prompt(task, handle, is_resume=True)
     adapter = CodexAdapter(codex_bin=str(stub), hub_url="http://127.0.0.1:8080", agent_mcp_token="tok")
 
     res = await adapter.run(
-        {"id": "T-2", "permission_mode": "workspace-write"},
+        task,
         handle,
-        "fix review",
+        prompt,
         is_resume=True,
         session_ref={"thread_id": "th_prev"},
     )
@@ -102,12 +110,13 @@ print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", 
     rec = json.loads(record_file.read_text())
     argv = rec["argv"]
     assert argv[:2] == ["exec", "resume"]
-    assert "-C" not in argv and "-s" not in argv
+    assert "-C" not in argv and "-s" not in argv and "--add-dir" not in argv
     assert "--trust" in argv
     assert 'approval_policy="never"' in argv
     assert 'mcp_servers.agent_todo.default_tools_approval_mode="approve"' in argv
     assert 'sandbox_mode="danger-full-access"' in argv
-    assert argv[-2:] == ["th_prev", "fix review"]
+    assert argv[-2:] == ["th_prev", prompt]
+    assert str(output_dir) in argv[-1]
     assert rec["cwd"] == str(workdir.resolve())
 
 

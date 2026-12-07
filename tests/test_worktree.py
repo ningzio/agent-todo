@@ -44,12 +44,13 @@ def git_env(tmp_path):
     return type("GitEnv", (), {"origin": origin, "repo": repo, "mgr": mgr, "tmp": tmp_path})
 
 
-async def test_dev_worktree_creates_branch_publishes_and_reuses_on_resume(git_env):
+@pytest.mark.parametrize("stage", ["dev", "execute"])
+async def test_dev_worktree_creates_branch_publishes_and_reuses_on_resume(git_env, stage):
     task = {
         "id": "T-1",
         "repo": "app",
         "base_branch": "main",
-        "current_stage": "dev",
+        "current_stage": stage,
         "permission_mode": "workspace-write",
     }
     h1 = await git_env.mgr.prepare(task)
@@ -61,21 +62,48 @@ async def test_dev_worktree_creates_branch_publishes_and_reuses_on_resume(git_en
     _git(h1.workdir, "add", "feature.py")
     _git(h1.workdir, "commit", "-m", "add feature")
 
-    assert h1.output_dir is not None and not h1.output_dir.is_relative_to(h1.workdir)
+    assert h1.output_dir == git_env.tmp / "scratch" / task["id"]
+    assert h1.output_dir.is_dir() and not h1.output_dir.is_relative_to(h1.workdir)
     screenshot = h1.output_dir / "screenshot.png"
     screenshot.write_bytes(b"image")
+    report = h1.output_dir / "report.md"
+    report.write_text("Verification notes\n", encoding="utf-8")
+    from worker.adapters.antigravity import AntigravityCliAdapter
+    from worker.adapters.codex import CodexAdapter
     from worker.prompt import build_prompt
-    prompt = build_prompt({**task, "title": "feature", "workflow_type": "simple"}, h1, is_resume=False)
-    assert "Commit your changes" in prompt and "do not modify repository branches" not in prompt
-    assert str(h1.output_dir) in prompt and "task attachments" in prompt
+
+    prompt_task = {**task, "title": "feature", "workflow_type": "simple"}
+    codex = CodexAdapter(
+        hub_url="http://hub.test", agent_mcp_token="test", write_sandbox="workspace-write"
+    )
+    agy = AntigravityCliAdapter(hub_url="http://hub.test", agent_mcp_token="test")
+    for resume in (False, True):
+        prompt = build_prompt(prompt_task, h1, is_resume=resume)
+        assert str(h1.output_dir) in prompt
+        codex_cmd = codex.build_command(
+            task, h1, prompt, out_file=git_env.tmp / "last.txt",
+            is_resume=resume, thread_id="thread" if resume else None,
+        )
+        if resume:
+            assert "--add-dir" not in codex_cmd and str(h1.output_dir) in codex_cmd[-1]
+        else:
+            assert str(h1.output_dir) in [
+                codex_cmd[i + 1] for i, arg in enumerate(codex_cmd) if arg == "--add-dir"
+            ]
+        agy_cmd = agy.build_command(
+            task, prompt, is_resume=resume, session_id="session" if resume else None, handle=h1
+        )
+        assert agy_cmd[agy_cmd.index("--add-dir") + 1] == str(h1.output_dir)
     artifacts = await git_env.mgr.publish(h1, task)
     assert artifacts["branch_name"] == "agent/T-1"
     assert artifacts["auto_committed"] is False
     assert artifacts["pushed"] is True
     assert artifacts["changed_files"] == ["feature.py"]
     assert artifacts["commit_sha"]
-    assert artifacts["output_files"] == [str(screenshot.resolve())]
-    assert "screenshot.png" not in _git(h1.workdir, "ls-files")
+    assert artifacts["output_dir"] == str(h1.output_dir)
+    assert artifacts["output_files"] == [str(report), str(screenshot)]
+    assert "auto_commit_warnings" not in artifacts
+    assert _git(h1.workdir, "diff", "--name-only", "main...HEAD") == "feature.py"
 
     # Remote origin now has agent/T-1
     remote_refs = _git(git_env.origin, "branch")
@@ -85,6 +113,7 @@ async def test_dev_worktree_creates_branch_publishes_and_reuses_on_resume(git_en
     (h1.workdir / "wip.txt").write_text("wip\n", encoding="utf-8")
     h2 = await git_env.mgr.prepare(task)
     assert h2.workdir == h1.workdir
+    assert h2.output_dir == h1.output_dir and report.exists() and screenshot.exists()
     assert (h2.workdir / "wip.txt").exists()
 
 
@@ -168,6 +197,46 @@ async def test_publish_auto_commits_uncommitted_files_without_git_identity(git_e
     assert artifacts["changed_files"] == ["HELLO.md"]
     assert _git(h.workdir, "status", "--porcelain") == ""
     assert "HELLO.md" in _git(git_env.origin, "ls-tree", "--name-only", "-r", "agent/T-6")
+
+
+async def test_auto_commit_warns_for_stray_artifacts_except_existing_static_dirs(git_env):
+    for filename in ("web/static/site.css", "assets/logo.svg", "existing_report.md"):
+        path = git_env.repo / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("baseline\n")
+    _git(git_env.repo, "add", ".")
+    _git(git_env.repo, "commit", "-m", "existing assets")
+    _git(git_env.repo, "push", "origin", "main")
+    task = {
+        "id": "T-9", "repo": "app", "base_branch": "main",
+        "current_stage": "dev", "permission_mode": "workspace-write",
+    }
+    h = await git_env.mgr.prepare(task)
+    suspect = [
+        "REPORT.md", "evidence/验证 screen.png", "evidence/photo.JPG",
+        "evidence/shot.jpeg", "evidence/screenshot.txt", "new/images/shot.png",
+        "evidence/multi\nline report.md",
+    ]
+    legitimate = [
+        "feature.py", "report.py", "docs/design.md", "existing_report.md",
+        "web/static/new/icon.png", "assets/new-logo.jpg",
+    ]
+    for filename in suspect + legitimate:
+        path = h.workdir / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("new content\n")
+
+    artifacts = await git_env.mgr.publish(h, task)
+
+    warnings = artifacts["auto_commit_warnings"]
+    assert len(warnings) == len(suspect)
+    for filename in suspect:
+        assert any(repr(filename) in warning for warning in warnings)
+    for filename in legitimate:
+        assert not any(repr(filename) in warning for warning in warnings)
+    assert all(str(h.output_dir) in warning for warning in warnings)
+    assert artifacts["auto_committed"] and artifacts["pushed"]
+    assert _git(h.workdir, "status", "--porcelain") == ""
 
 
 async def test_research_and_non_git_publish_collects_output_files(git_env):

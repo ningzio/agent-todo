@@ -1,0 +1,72 @@
+from __future__ import annotations
+
+import re
+
+import pytest
+
+from worker.prompt import build_prompt
+from worker.worktree import WorktreeHandle
+
+
+@pytest.mark.parametrize(
+    "stage,repo,permission,has_output,expected",
+    [
+        ("dev", "app", "workspace-write", True, "First check `git status`"),
+        ("execute", "app", "workspace-write", True, "Commit only clean code changes"),
+        ("review", "app", "readonly", False, 'verdict="approved"'),
+        ("research", "app", "readonly", True, "without modifying repository files"),
+        ("execute", None, "readonly", True, "Submit the complete report"),
+        ("execute", "app", "readonly", False, "Stay strictly read-only"),
+    ],
+)
+def test_first_prompt_includes_protocol_and_matching_stage_contract(
+    tmp_path, stage, repo, permission, has_output, expected
+):
+    workdir = tmp_path / "repo" if repo else tmp_path / "scratch" / "T-1"
+    output_dir = (tmp_path / "scratch" / "T-1") if has_output else None
+    handle = WorktreeHandle(
+        workdir=workdir, repo_path=tmp_path / "app" if repo else None,
+        branch_name="agent/T-1" if repo else None, is_git=bool(repo), output_dir=output_dir,
+    )
+    task = {
+        "id": "T-1", "title": "test", "workflow_type": "simple",
+        "current_stage": stage, "repo": repo, "permission_mode": permission,
+        "base_branch": "release",
+    }
+
+    prompt = build_prompt(task, handle, is_resume=False)
+
+    assert re.findall(r"^\d+\.", prompt, re.MULTILINE) == [f"{n}." for n in range(1, 7)]
+    for requirement in (
+        'get_my_task(task_id="T-1")', "report_progress", "only when meaningful",
+        "secret/redaction/security", "unauthorized destructive", "baseline conflicts",
+        "request_clarification", "STOP immediately", "Never bypass boundaries or guess",
+        "submit_stage_result.summary", "output_files", "upload_attachment",
+        "review notes or temporary artifacts", "explicitly requires repository documentation",
+        "agent/T-1", "main/master", "never force-push", "tracked repository files",
+        "propose_followup_task", "draft", expected,
+    ):
+        assert requirement in prompt
+    if output_dir and output_dir != workdir:
+        assert f"Writable output directory: {output_dir}" in prompt
+    if stage == "review":
+        assert "Review against `release` (`git diff`)" in prompt
+        assert "no stray reports/screenshots in git" in prompt
+        assert 'verdict="changes_requested"' in prompt
+    if stage in {"dev", "execute"} and permission == "workspace-write":
+        assert "Submit the complete report" not in prompt
+        assert "`branch_name`, `commit_sha`, `changed_files`" in prompt
+
+
+def test_resume_retains_output_path_and_delivery_and_stop_rules(tmp_path):
+    output_dir = tmp_path / "scratch" / "T-1"
+    handle = WorktreeHandle(
+        workdir=tmp_path / "repo", repo_path=tmp_path / "app",
+        branch_name="agent/T-1", is_git=True, output_dir=output_dir,
+    )
+    prompt = build_prompt({"id": "T-1", "current_stage": "dev"}, handle, is_resume=True)
+    assert str(output_dir) in prompt
+    assert "get_my_task" in prompt and "output_files" in prompt
+    assert "reports/verification notes in summary" in prompt and "attachments" in prompt
+    assert "request_clarification" in prompt and "STOP immediately" in prompt
+    assert "baseline conflicts" in prompt and "never bypass boundaries or guess" in prompt

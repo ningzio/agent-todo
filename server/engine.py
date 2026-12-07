@@ -677,6 +677,16 @@ class TaskEngine:
             "workflow_type": task["workflow_type"],
             "stage": task["current_stage"],
             "permission_mode": task["permission_mode"],
+            "execution_rules": [
+                "On missing info/decisions, unclear acceptance, secret/redaction/security boundaries, "
+                "unauthorized destruction or baseline conflicts: request_clarification and STOP; never bypass or guess.",
+                "Reports/verification go in submit_stage_result.summary; screenshots/files in output_dir + "
+                "output_files and attachments, never committed (except explicitly required repo docs).",
+                f"Repo writes only on agent/{task['id']}; never main/master or force-push. "
+                "Readonly/research: no tracked-file edits.",
+                "Check git status/recent commits against baseline; keep scope narrow; propose_followup_task creates drafts.",
+                "Always submit_stage_result; review requires verdict approved/changes_requested.",
+            ],
             "review_round": task["review_round"],
             "context_refs": task["context_refs"],
             "artifacts": task["artifacts"],

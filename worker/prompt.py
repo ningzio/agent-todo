@@ -19,8 +19,12 @@ def build_prompt(
             f"First call MCP tool `agent_todo.get_my_task(task_id=\"{tid}\")` to read "
             "the latest clarification answer or review feedback.\n"
             "Then address the feedback/requirements and finish by calling "
-            "`agent_todo.submit_stage_result`. Put reports in the task summary, "
-            "screenshots/logs in task attachments, never in git."
+            "`agent_todo.submit_stage_result` (review requires verdict approved/changes_requested). "
+            "Put reports/verification notes in summary; save screenshots/logs in output_dir, "
+            "register output_files and upload bytes as attachments; never commit task evidence. "
+            "For missing info/decisions, unclear acceptance, secret/redaction/security boundaries, "
+            "unauthorized destructive operations or unexpected baseline conflicts, call "
+            "`request_clarification` and STOP immediately; never bypass boundaries or guess."
             + (f" Writable scratch output directory: {handle.output_dir}" if handle.output_dir else "")
         )
 
@@ -59,39 +63,56 @@ def build_prompt(
     lines += [
         "",
         "Instructions (use the `agent_todo` MCP tools):",
-        f"1. Call `get_my_task(task_id=\"{tid}\")` to inspect full task context and any prior history.",
-        "2. Report brief milestones via `report_progress` only when meaningful.",
-        "3. If blocked by missing info or a user decision, call `request_clarification(task_id, question)` and stop immediately.",
-        "4. If you notice unrelated tech debt or follow-up bugs, use `propose_followup_task` (creates a draft).",
-        "Reports belong in the task result summary; screenshots/logs belong in task attachments, never in git. "
-        "Upload bytes with `upload_attachment` (filename, content_base64, media_type), or include `attachments` "
-        "in `submit_stage_result`. `output_files` are local references only, not uploads.",
+        f"1. Call `get_my_task(task_id=\"{tid}\")` to inspect full task context and any prior history. "
+        "Read the complete spec, acceptance criteria and clarification/review feedback before editing; "
+        "do not rely on the launch excerpt alone.",
+        "2. Report brief milestones via `report_progress` only when meaningful. "
+        "Describe concrete completed progress; avoid routine pings.",
+        "3. For missing info/decisions, unclear acceptance, secret/redaction/security boundaries, "
+        "unauthorized destructive operations or unexpected baseline conflicts, call "
+        "`request_clarification(task_id, question)` and STOP immediately. Never bypass boundaries or guess. "
+        "Do not work around denied permissions, expose secrets, choose redactions yourself, or continue "
+        "editing/testing/publishing while waiting for an answer.",
+        "4. Put reports/conclusions/verification notes in `submit_stage_result.summary`. Save screenshots/logs "
+        "and deliverable files in output_dir and register absolute paths in `output_files`. Never commit task "
+        "reports, evidence screenshots, review notes or temporary artifacts unless acceptance explicitly "
+        "requires repository documentation. Upload screenshot/log bytes via `upload_attachment` or "
+        "`submit_stage_result.attachments`; `output_files` are local references, not uploads. "
+        "output_dir is the writable output directory above (the working directory for non-repo tasks). "
+        "Keep deliverables outside the repository even when they document code verification.",
+        f"5. Repository writes only on `agent/{tid}`; never switch to or modify main/master, never force-push. "
+        "Readonly/research stages must not modify tracked repository files. Inspect the current branch "
+        "before edits; preserve existing work and verify recent commits match the assigned base.",
     ]
 
+    contract = (
+        "6. Keep scope narrow; use `propose_followup_task` for unrelated work (draft). "
+        "Always finish with `submit_stage_result` (`summary`; review requires `verdict`). "
+        "Explain verification methods/results for each acceptance criterion, including limitations, "
+        "in the summary so the next reviewer can check the evidence. "
+    )
     if stage == "review":
         base = task.get("base_branch") or "main"
-        lines.append(
-            f"5. Review changes on this branch against `{base}` (`git diff`), run relevant checks/tests, "
-            "verify acceptance criteria, and finish by calling `submit_stage_result` with "
-            "`verdict=\"approved\"` or `verdict=\"changes_requested\"` plus concrete feedback in `summary`."
+        contract += (
+            f"Review against `{base}` (`git diff`), run relevant checks/tests, verify acceptance criteria "
+            "including no stray reports/screenshots in git, and submit `verdict=\"approved\"` or "
+            "`verdict=\"changes_requested\"` with concrete feedback."
         )
     elif not handle.is_git or (task.get("permission_mode") == "readonly" and handle.output_dir is not None) or stage == "research":
         out_dir = handle.output_dir or handle.workdir
-        lines.append(
-            f"5. Write any report or output files into the writable scratch directory `{out_dir}` "
-            "(do not modify repository branches if inspecting a repo). Finish by calling "
-            "`submit_stage_result` with the complete report in `summary` and any created file paths "
-            "in `output_files`."
+        contract += (
+            f"Write report/output files into `{out_dir}` without modifying repository files. "
+            "Submit the complete report in `summary` and created paths in `output_files`."
         )
     elif readonly:
-        lines.append(
-            "5. Stay strictly read-only. Finish by calling `submit_stage_result` with a clear summary."
-        )
+        contract += "Stay strictly read-only; submit a clear summary."
     else:
-        lines.append(
-            "5. Commit your changes on this feature branch (never touch main/master), run tests, "
-            "and finish by calling `submit_stage_result` with `summary`, `branch_name`, `commit_sha`, "
-            "`changed_files`, and `test_summary`."
+        contract += (
+            "First check `git status` and recent commits against the expected baseline. "
+            "Commit only clean code changes and required repo documentation on this feature branch and run tests. "
+            "Save artifacts in output_dir; submit `branch_name`, `commit_sha`, `changed_files`, "
+            "`test_summary` and `output_files`."
         )
+    lines.append(contract)
 
     return "\n".join(lines)

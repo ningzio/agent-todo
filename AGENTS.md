@@ -58,7 +58,8 @@ Guidance for coding agents working in `agent-todo`.
    - Enforce the `repos` allowlist (`WorkerConfig.repos`); reject unlisted repo names.
    - Write stages (`dev`, `execute`) use `<worktree_root>/<repo>/<task_id>` on branch `agent/<task_id>`. `WorktreeManager.publish()` deterministically auto-commits any uncommitted changes (`auto_commit=True`) and pushes `agent/<task_id>`.
    - Readonly stages (`review`, `research`) use detached `<worktree_root>/<repo>/<task_id>-<stage>` so same-machine `dev` + `review` never collide. Never mutate `main`/`master` or force-push.
-   - `research` and non-repo tasks receive a writable scratch directory (`<scratch_root>/<task_id>`) via `WorktreeHandle.output_dir`; `WorktreeManager.publish()` collects persisted files into `artifacts.output_files` (and `artifacts.output_dir`). Only repo `review` stays strictly read-only.
+   - Write stages, `research` and non-repo tasks receive a writable scratch directory (`<scratch_root>/<task_id>`) via `WorktreeHandle.output_dir`; `WorktreeManager.publish()` collects persisted files into `artifacts.output_files` (and `artifacts.output_dir`). Only repo `review` stays strictly read-only.
+   - Before auto-commit, `publish()` records suspected untracked task artifacts in `artifacts.auto_commit_warnings`, except under static asset directories already present on the base ref.
 7. **Adding new agent harnesses (`opencode`, `pi`, etc.)**:
    - Implement `ExecutorAdapter` (`worker/adapters/base.py`), register in `worker/main.py` (`build_adapters`), and keep heavy/platform SDKs as optional extras in `pyproject.toml`.
    - Pass `AGENT_MCP_TOKEN` to child processes via environment variables, never CLI arguments.
@@ -70,4 +71,3 @@ Guidance for coding agents working in `agent-todo`.
 
 - **Tests**: Use temporary SQLite files (`tmp_path`) and `Settings(run_background_loop=False)`. For async ASGI tests exercising the FastMCP lifespan, enter `app.router.lifespan_context(app)` in the test's own async context (not an async generator fixture) to avoid `anyio` cancel-scope task-mismatch errors on teardown.
 - **Public repository**: This repository is public (`ningzio/agent-todo`). Never commit `.env`, `data/`, `.venv/`, real tokens, API keys, or private server IPs.
-- **Task deliverables**: Put task reports in `submit_stage_result.summary` and screenshots/logs in task attachments (`upload_attachment` or `submit_stage_result.attachments`). Generate files in the task's scratch `output_dir`, outside git; `output_files` only records local paths and does not upload bytes. Do not commit task reports or screenshots to this repository.
