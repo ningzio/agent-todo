@@ -14,7 +14,8 @@ from .engine import TaskEngine, summarize
 
 INSTRUCTIONS = (
     "AgentTodo orchestrator. Register tasks for local agents (Codex / Antigravity), "
-    "answer their clarification questions, and accept or rework finished tasks. "
+    "answer their clarification questions, accept or rework finished tasks, and "
+    "retry only a failed/blocked dev_review review stage when dev output is present. "
     "You are woken by email when a task is blocked, failed or ready for review. "
     "Write clear acceptance_criteria: executors use it to know when they are done."
 )
@@ -145,6 +146,16 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
     def request_rework(task_id: str, feedback: str) -> dict[str, Any]:
         """Send an in_review (or failed) task back for another round with feedback."""
         return summarize(engine.request_rework(task_id, feedback, actor="muse"))
+
+    @mcp.tool()
+    def retry_review(task_id: str) -> dict[str, Any]:
+        """Retry only the review stage of a failed/blocked dev_review task.
+
+        Requires current_stage=review and dev branch_name or commit_sha metadata.
+        Keeps dev results and review_round unchanged, resets review retries, and
+        starts a fresh review session. Use request_rework to rerun dev instead.
+        """
+        return summarize(engine.retry_review(task_id, actor="muse"))
 
     @mcp.tool()
     def cancel_task(task_id: str, reason: str = "") -> dict[str, Any]:

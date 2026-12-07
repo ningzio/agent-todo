@@ -45,6 +45,183 @@ def test_dev_review_happy_path(stack):
     assert stack.db.get_task(t["id"])["status"] == "done"
 
 
+def test_retry_review_requeues_only_review_and_preserves_dev(stack):
+    e = stack.engine
+    t = mk(e, workflow_type=WorkflowType.DEV_REVIEW, max_retries=0,
+           required_capabilities=["server-ops"])
+    tid = t["id"]
+    branch = f"agent/{tid}"
+    commit = "abc123"
+
+    claim(e, "dev-worker", ["codex", "server-ops"])
+    e.submit_stage_result(
+        tid, "dev completed", {"branch_name": branch, "commit_sha": commit}
+    )
+    # Worker finalization records the published checkout identity after the
+    # dev result has already advanced the task into review.
+    e.finalize_from_worker(
+        tid,
+        WorkerFinalizeRequest(
+            worker_id="dev-worker",
+            stage="dev",
+            exit_code=0,
+            session_ref={"executor": "codex", "thread_id": "dev-session"},
+            artifacts={"branch_name": branch, "commit_sha": commit},
+        ),
+    )
+    before_failure = stack.db.get_task(tid)
+    assert before_failure["session_refs"]["dev"]["branch_name"] == branch
+    assert before_failure["session_refs"]["dev"]["commit_sha"] == commit
+    dev_ref = before_failure["session_refs"]["dev"].copy()
+    artifacts = before_failure["artifacts"].copy()
+
+    claim(e, "review-worker", ["antigravity"])
+    e.finalize_from_worker(
+        tid,
+        WorkerFinalizeRequest(
+            worker_id="review-worker",
+            stage="review",
+            exit_code=1,
+            summary="User location is not supported",
+            session_ref={"executor": "antigravity", "session_id": "failed-review"},
+        ),
+    )
+    failed = stack.db.get_task(tid)
+    assert failed["status"] == "failed" and failed["current_stage"] == "review"
+    assert failed["review_round"] == 0 and failed["retry_count"] == 1
+
+    queued = e.retry_review(tid)
+    assert queued["status"] == "queued" and queued["current_stage"] == "review"
+    assert queued["stage_executor"] == "antigravity"
+    assert queued["permission_mode"] == "readonly"
+    assert queued["retry_count"] == 0 and queued["review_round"] == 0
+    assert queued["needs_human"] is False and queued["finished_at"] is None
+    assert queued["session_refs"]["dev"] == dev_ref
+    assert "review" not in queued["session_refs"]  # next run starts a fresh session
+    assert queued["artifacts"] == artifacts
+    retry_event = stack.db.list_events(tid)[-1]
+    assert retry_event["event_type"] == "stage_retried"
+    assert retry_event["payload"]["stage"] == "review"
+    assert retry_event["payload"]["review_round"] == 0
+
+    assert e.claim("dev-worker", ["codex", "server-ops"]) is None
+    claimed = claim(e, "mac-review", ["antigravity"])
+    assert claimed["id"] == tid and claimed["current_stage"] == "review"
+    assert claimed["session_refs"]["dev"] == dev_ref
+    assert claimed["required_capabilities"] == ["server-ops"]
+    assert sum(
+        "stage=dev" in event["content"]
+        for event in stack.db.list_events(tid)
+        if event["event_type"] == "claimed"
+    ) == 1
+    assert any(
+        item["event_type"] == "stage_retried"
+        for item in e.my_task_context(tid)["history"]
+    )
+
+
+@pytest.mark.parametrize("workflow", [WorkflowType.SIMPLE, WorkflowType.RESEARCH])
+def test_retry_review_rejects_other_workflows_without_mutation(stack, workflow):
+    e = stack.engine
+    task = mk(e, workflow_type=workflow, max_retries=0)
+    claim(e)
+    e.finalize_from_worker(
+        task["id"], WorkerFinalizeRequest(worker_id="mac", exit_code=1)
+    )
+    before = e.task_detail(task["id"])
+    with pytest.raises(EngineError, match="only supported for dev_review"):
+        e.retry_review(task["id"])
+    assert e.task_detail(task["id"]) == before
+
+
+def test_retry_review_rejects_incomplete_dev_and_missing_artifact(stack):
+    e = stack.engine
+    incomplete = mk(e, workflow_type=WorkflowType.DEV_REVIEW, max_retries=0)
+    claim(e, "dev-worker")
+    e.finalize_from_worker(
+        incomplete["id"],
+        WorkerFinalizeRequest(
+            worker_id="dev-worker", stage="dev", exit_code=1, summary="dev failed"
+        ),
+    )
+    with pytest.raises(EngineError, match="dev stage to be complete"):
+        e.retry_review(incomplete["id"])
+
+    missing_artifact = mk(e, workflow_type=WorkflowType.DEV_REVIEW, max_retries=0)
+    claim(e, "dev-worker")
+    e.submit_stage_result(missing_artifact["id"], "dev completed without checkout refs")
+    claim(e, "review-worker")
+    e.finalize_from_worker(
+        missing_artifact["id"],
+        WorkerFinalizeRequest(
+            worker_id="review-worker", stage="review", exit_code=1
+        ),
+    )
+    with pytest.raises(EngineError, match="requires completed dev branch_name or commit_sha"):
+        e.retry_review(missing_artifact["id"])
+
+
+@pytest.mark.parametrize("metadata_key", ["branch_name", "commit_sha"])
+def test_retry_blocked_review_keeps_round_and_supports_legacy_artifacts(stack, metadata_key):
+    e = stack.engine
+    task = mk(e, workflow_type=WorkflowType.DEV_REVIEW)
+    tid = task["id"]
+    artifacts = {metadata_key: f"agent/{tid}" if metadata_key == "branch_name" else "abc123"}
+    claim(e, "dev-worker")
+    e.submit_stage_result(tid, "dev result", artifacts)
+    claim(e, "review-worker")
+    e.submit_stage_result(tid, "fix edge case", verdict="changes_requested")
+    claim(e, "dev-worker")
+    e.submit_stage_result(tid, "edge case fixed", artifacts)
+    claim(e, "review-worker")
+    e.request_clarification(tid, "review runtime unavailable; retry when repaired")
+
+    # Legacy tasks have checkout metadata in artifacts, but not session_refs.
+    before = e.task_detail(tid)
+    assert metadata_key not in before["task"]["session_refs"]["dev"]
+    assert before["task"]["review_round"] == 1
+    result = e.retry_review(tid)
+    assert result["status"] == "queued" and result["current_stage"] == "review"
+    assert result["review_round"] == 1
+    assert result["blocking_question"] is None and result["needs_human"] is False
+    assert result["preferred_worker_id"] is None
+    assert result["locked_by_worker_id"] is None and result["lease_expires_at"] is None
+    assert result["session_refs"]["dev"][metadata_key] == artifacts[metadata_key]
+    assert result["artifacts"] == artifacts
+    assert result["result_summary"] == "edge case fixed"
+    assert e.task_detail(tid)["events"][:-1] == before["events"]
+    assert claim(e, "another-mac")["current_stage"] == "review"
+
+
+@pytest.mark.parametrize("status", ["draft", "queued", "running", "in_review", "done", "cancelled"])
+def test_retry_review_only_accepts_failed_or_blocked(stack, status):
+    e = stack.engine
+    task = mk(e, workflow_type=WorkflowType.DEV_REVIEW)
+    # Simulate persisted task states to exercise all disallowed statuses.
+    stack.db.update_task(task["id"], status=status, current_stage="review")
+    before = e.task_detail(task["id"])
+    with pytest.raises(EngineError, match="expected failed/blocked"):
+        e.retry_review(task["id"])
+    assert e.task_detail(task["id"]) == before
+
+
+def test_retry_review_respects_worker_cleanup_reservation(stack):
+    e = stack.engine
+    task = mk(e, workflow_type=WorkflowType.DEV_REVIEW, max_retries=0)
+    tid = task["id"]
+    claim(e)
+    e.submit_stage_result(tid, "done", {"branch_name": f"agent/{tid}"})
+    claim(e)
+    e.finalize_from_worker(tid, WorkerFinalizeRequest(worker_id="mac", exit_code=1))
+    finished_at = "2000-01-01T00:00:00.000+00:00"
+    stack.db.update_task(tid, finished_at=finished_at)
+    e.cleanup.begin_worker(tid, "cleanup-worker", finished_at)
+    before = e.task_detail(tid)
+    with pytest.raises(EngineError, match="cleanup in progress"):
+        e.retry_review(tid)
+    assert e.task_detail(tid) == before
+
+
 def test_review_requires_verdict(stack):
     e = stack.engine
     t = mk(e, workflow_type=WorkflowType.DEV_REVIEW)

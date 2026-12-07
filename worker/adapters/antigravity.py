@@ -366,12 +366,14 @@ class WarmSessionPool:
         permission_mode: str,
         model: str,
         factory: Callable[[], Any],
+        reuse: bool = True,
     ) -> Any:
         await self.evict_expired()
         existing = self._pool.get(key)
         if existing is not None:
             if (
-                existing.workdir == workdir
+                reuse
+                and existing.workdir == workdir
                 and existing.permission_mode == permission_mode
                 and existing.model == model
             ):
@@ -512,6 +514,7 @@ class AntigravityAdapter:
             workdir=str(handle.workdir),
             permission_mode=permission_mode,
             model=model,
+            reuse=is_resume,
             factory=lambda: sdk["Agent"](
                 self._build_config(sdk, task, handle, model)
             ),

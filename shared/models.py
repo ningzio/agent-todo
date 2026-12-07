@@ -66,6 +66,7 @@ class EventType(StrEnum):
     CLARIFICATION_ANSWERED = "clarification_answered"
     STAGE_COMPLETED = "stage_completed"
     STAGE_ADVANCED = "stage_advanced"
+    STAGE_RETRIED = "stage_retried"
     REWORK_REQUESTED = "rework_requested"
     LEASE_EXPIRED = "lease_expired"
     RETRY = "retry"

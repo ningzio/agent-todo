@@ -59,7 +59,7 @@ same-host worker (`deploy/osaka-worker.service`) can connect directly over loopb
 | Path | Auth | Purpose |
 | :--- | :--- | :--- |
 | `/` | admin token login (cookie) | Web dashboard |
-| `/mcp/muse` | `Bearer MUSE_MCP_TOKEN` | Orchestrator MCP (11 tools), stateless Streamable HTTP |
+| `/mcp/muse` | `Bearer MUSE_MCP_TOKEN` | Orchestrator MCP (12 tools), stateless Streamable HTTP |
 | `/mcp/agent` | `Bearer AGENT_MCP_TOKEN` | Executor MCP (7 tools), stateless Streamable HTTP |
 | `/api/workers/{heartbeat,claim,tasks/<id>/finalize}` | `Bearer WORKER_TOKEN` | Worker pull API |
 | `/api/ui/*`, `/api/auth/*` | admin cookie or `Bearer ADMIN_TOKEN` | Dashboard API |
@@ -94,6 +94,31 @@ are `ATTACHMENT_MAX_FILE_BYTES=10485760` (10 MiB) and
 emails only add an attachment count; they never read or embed attachment bytes.
 Docker Compose persists attachments in a dedicated local volume at
 `/app/attachments`, outside the source checkout.
+
+## Retrying review without rerunning dev
+
+Muse can call `retry_review(task_id)` for a `dev_review` task in `failed` or
+`blocked` with `current_stage=review`. The task must have dev `branch_name` or
+`commit_sha` metadata in `session_refs.dev`; older tasks that stored it only in
+`artifacts` are supported and have that metadata copied into the dev reference.
+New dev worker finalizations save their checkout metadata in both places.
+Tasks still in dev, tasks without dev checkout metadata, and `simple`/`research`
+workflows are explicitly rejected.
+
+This queues **only review**, with the review executor and readonly permission.
+Dev session data, branch/commit, artifacts, attachments, result summary and
+`review_round` remain intact. The failed review session and worker affinity are
+cleared, allowing a fresh review session on any eligible worker. `retry_count`
+resets to zero (a new runtime retry budget), and `needs_human`, `blocking_question`
+and `finished_at` are cleared. It does not consume an additional changes-requested
+round. A worker cleanup reservation prevents this operation until it is released.
+
+The dashboard provides **仅重试审查** for eligible tasks via the admin-protected
+`POST /api/ui/tasks/<id>/retry-review`. A `stage_retried` event records the actor,
+stage, retained dev checkout, unchanged review round, and retry counter reset;
+it is visible in task detail, the dashboard timeline and executor history.
+`request_rework` keeps its existing meaning: restart the workflow from its first
+stage (dev for `dev_review`).
 
 ## Artifact retention and cleanup
 

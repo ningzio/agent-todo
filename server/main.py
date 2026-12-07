@@ -279,6 +279,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def ui_rework(task_id: str, body: FeedbackBody) -> dict[str, Any]:
         return summarize(engine.request_rework(task_id, body.feedback, actor="admin"))
 
+    @app.post("/api/ui/tasks/{task_id}/retry-review", dependencies=admin)
+    def ui_retry_review(task_id: str) -> dict[str, Any]:
+        return summarize(engine.retry_review(task_id, actor="admin"))
+
     @app.post("/api/ui/tasks/{task_id}/cancel", dependencies=admin)
     def ui_cancel(task_id: str, body: ReasonBody) -> dict[str, Any]:
         return summarize(engine.cancel_task(task_id, body.reason, actor="admin"))
