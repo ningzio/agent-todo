@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from typing import Any
+from uuid import uuid4
 
 from shared.models import (
     TERMINAL_STATUSES,
@@ -19,6 +20,7 @@ from shared.models import (
 )
 from shared.workflows import (
     WORKFLOWS,
+    get_development_stage,
     get_initial_stage,
     get_next_stage,
     get_stage_def,
@@ -52,6 +54,7 @@ def summarize(task: dict[str, Any]) -> dict[str, Any]:
         "title": task["title"],
         "status": task["status"],
         "workflow_type": task["workflow_type"],
+        "include_review": task["include_review"],
         "stage": task["current_stage"],
         "executor": task["stage_executor"],
         "priority": task["priority"],
@@ -110,6 +113,10 @@ class TaskEngine:
         refs[stage] = {**refs.get(stage, {}), **ref}
         return refs
 
+    def _design_attachment_ids(self, task: dict[str, Any]) -> list[str]:
+        previous = set(task["session_refs"].get("design", {}).get("attachment_ids_before", []))
+        return [a["id"] for a in self.list_attachments(task["id"]) if a["id"] not in previous]
+
     # -------------------------------------------------------------- create
 
     def create_task(
@@ -145,6 +152,7 @@ class TaskEngine:
                     "base_branch": data.base_branch,
                     "context_refs": data.context_refs,
                     "workflow_type": data.workflow_type.value,
+                    "include_review": data.include_review,
                     "current_stage": stage.name,
                     "stage_executor": data.stage_executor or stage.default_executor,
                     "required_capabilities": data.required_capabilities,
@@ -236,6 +244,7 @@ class TaskEngine:
                 "description",
                 "notify_policy",
                 "stage_executor",
+                "include_review",
             }
             for k, v in overrides.items():
                 if k in allowed and v is not None:
@@ -258,10 +267,24 @@ class TaskEngine:
 
     # ------------------------------------------------------------- worker
 
+    @staticmethod
+    def _claimable_stage(task: dict[str, Any]) -> bool:
+        if task["workflow_type"] != WorkflowType.DESIGN_FIRST.value:
+            return True
+        stage = get_stage_def(task["workflow_type"], task["current_stage"])
+        if stage.human_gate:
+            return False
+        # Enforce approval independently of status, capabilities and affinity.
+        # Even an accidentally queued develop/review stage cannot skip the gate.
+        return stage.name == "design" or bool(
+            task["session_refs"].get("design_review", {}).get("approved_at")
+        )
+
     def claim(self, worker_id: str, capabilities: list[str]) -> dict[str, Any] | None:
         with self.db.transaction():
             task = self.db.claim_next_task(
-                worker_id, capabilities, self.settings.lease_seconds
+                worker_id, capabilities, self.settings.lease_seconds,
+                eligible=self._claimable_stage,
             )
             if task is None:
                 return None
@@ -269,6 +292,12 @@ class TaskEngine:
             refs = self._merge_session_ref(
                 task, task["current_stage"], {"worker_id": worker_id}
             )
+            if task["workflow_type"] == WorkflowType.DESIGN_FIRST.value:
+                refs[task["current_stage"]]["claim_id"] = uuid4().hex
+                if task["current_stage"] == "design":
+                    refs["design"].setdefault("attachment_ids_before", [
+                        a["id"] for a in self.list_attachments(task["id"])
+                    ])
             return self.db.update_task(task["id"], session_refs=refs)
 
     def heartbeat(self, req) -> dict[str, Any]:
@@ -441,8 +470,24 @@ class TaskEngine:
                 raise EngineError(f"invalid verdict {verdict!r}")
             with self.attachments.add_many(task_id, attachments or []) as records:
                 self._attachment_events(task_id, records, actor)
-                merged = self._merge_artifacts(task["artifacts"], artifacts or {})
-                self.db.update_task(task_id, result_summary=summary, artifacts=merged)
+                if (task["workflow_type"] == WorkflowType.DESIGN_FIRST.value
+                        and task["current_stage"] == "design"):
+                    # Design output belongs to its stage, never to the published
+                    # development checkout. Attachments still use the task store.
+                    design = task["session_refs"].get("design", {})
+                    self.db.update_task(
+                        task_id, result_summary=summary,
+                        session_refs=self._merge_session_ref(task, "design", {
+                            "summary": summary,
+                            "artifacts": self._merge_artifacts(
+                                design.get("artifacts", {}), artifacts or {}
+                            ),
+                            "attachment_ids": self._design_attachment_ids(task),
+                        }),
+                    )
+                else:
+                    merged = self._merge_artifacts(task["artifacts"], artifacts or {})
+                    self.db.update_task(task_id, result_summary=summary, artifacts=merged)
                 self.db.add_event(
                     task_id, actor, EventType.STAGE_COMPLETED,
                     f"[{task['current_stage']}] {summary}",
@@ -456,7 +501,7 @@ class TaskEngine:
         self, task: dict[str, Any], verdict: str | None, allow_missing_verdict: bool
     ) -> None:
         wf, stage = task["workflow_type"], task["current_stage"]
-        if wf == WorkflowType.DEV_REVIEW.value and stage == "review":
+        if wf in {WorkflowType.DEV_REVIEW.value, WorkflowType.DESIGN_FIRST.value} and stage == "review":
             if verdict == ReviewVerdict.CHANGES_REQUESTED.value:
                 return self._request_changes(task)
             if verdict == ReviewVerdict.APPROVED.value or allow_missing_verdict:
@@ -470,13 +515,13 @@ class TaskEngine:
                     needs_human=bool(note) or task["needs_human"],
                 )
                 return self._notify(task["id"], "in_review")
-        nxt = get_next_stage(wf, stage)
+        nxt = get_next_stage(wf, stage, include_review=task["include_review"])
         if nxt is None:
             self._release(task, status=TaskStatus.IN_REVIEW.value)
             return self._notify(task["id"], "in_review")
         self._release(
             task,
-            status=TaskStatus.QUEUED.value,
+            status=(TaskStatus.IN_REVIEW if nxt.human_gate else TaskStatus.QUEUED).value,
             current_stage=nxt.name,
             stage_executor=nxt.default_executor,
             permission_mode=nxt.default_permission,
@@ -486,6 +531,8 @@ class TaskEngine:
             task["id"], "system", EventType.STAGE_ADVANCED,
             f"{stage} -> {nxt.name} ({nxt.default_executor})",
         )
+        if nxt.human_gate:
+            self._notify(task["id"], nxt.name)
 
     def _request_changes(self, task: dict[str, Any]) -> None:
         if task["review_round"] >= task["max_review_rounds"]:
@@ -499,7 +546,7 @@ class TaskEngine:
                 ),
             )
             return self._notify(task["id"], "blocked")
-        first = get_initial_stage(task["workflow_type"])
+        first = get_development_stage(task["workflow_type"])
         dev_ref = task["session_refs"].get(first.name, {})
         self._release(
             task,
@@ -522,26 +569,48 @@ class TaskEngine:
         with self.db.transaction():
             task = self._get(task_id)
             stage = req.stage or task["current_stage"]
+            design_first = task["workflow_type"] == WorkflowType.DESIGN_FIRST.value
+            if design_first:
+                expected = task["session_refs"].get(stage, {}).get("claim_id")
+                if not req.stage_attempt_id or req.stage_attempt_id != expected:
+                    # Stage-level rework may already be running on another node.
+                    # A previous attempt cannot restore its session or finish it.
+                    self.db.add_event(
+                        task_id, f"worker:{req.worker_id}", EventType.FINALIZED,
+                        "ignored stale finalizer: stage attempt no longer matches",
+                        {"stage": stage, "ignored": True},
+                    )
+                    return self._get(task_id)
             updates: dict[str, Any] = {}
             session_ref = dict(req.session_ref or {})
-            if stage == "dev" and req.artifacts:
+            if design_first:
+                session_ref.pop("claim_id", None)  # issued only by the engine
+            if stage in {"dev", "develop"} and req.artifacts:
                 # Keep the dev checkout identity with its session reference so
                 # a failed review can be retried without rerunning dev.
                 for key in ("branch_name", "commit_sha"):
                     if req.artifacts.get(key):
                         session_ref[key] = req.artifacts[key]
+            if design_first and stage == "design":
+                design = task["session_refs"].get("design", {})
+                session_ref["artifacts"] = self._merge_artifacts(
+                    design.get("artifacts", {}), req.artifacts or {}
+                )
+                session_ref.setdefault("summary", design.get("summary") or req.summary or "")
+                session_ref["attachment_ids"] = self._design_attachment_ids(task)
             if session_ref:
                 updates["session_refs"] = self._merge_session_ref(
                     task, stage, {**session_ref, "worker_id": req.worker_id}
                 )
-            if req.artifacts:
+            if req.artifacts and not (design_first and stage == "design"):
                 updates["artifacts"] = self._merge_artifacts(
                     task["artifacts"], req.artifacts
                 )
             if updates:
                 task = self.db.update_task(task_id, **updates)
 
-            if task["status"] != TaskStatus.RUNNING.value:
+            if (task["status"] != TaskStatus.RUNNING.value
+                    or (design_first and stage != task["current_stage"])):
                 # The agent already moved the task via MCP; never overwrite it.
                 self.db.add_event(
                     task_id, f"worker:{req.worker_id}", EventType.FINALIZED,
@@ -578,10 +647,63 @@ class TaskEngine:
 
     # ---------------------------------------------------- orchestrator ops
 
+    def _require_design_gate(self, task: dict[str, Any]) -> None:
+        if (task["workflow_type"] != WorkflowType.DESIGN_FIRST.value
+                or task["current_stage"] != "design_review"):
+            raise EngineError("design decision requires a design_first task at design_review")
+        self._require_status(task, TaskStatus.IN_REVIEW)
+
+    def approve_design(self, task_id: str, actor: str = "muse") -> dict[str, Any]:
+        """Human approval is the only transition from design_review to develop."""
+        with self.db.transaction():
+            task = self._get(task_id)
+            self._require_design_gate(task)
+            develop = get_stage_def(task["workflow_type"], "develop")
+            refs = self._merge_session_ref(task, "design_review", {
+                "approved_at": now_iso(), "approved_by": actor,
+                "design": task["session_refs"].get("design", {}),
+            })
+            self._release(
+                task, status=TaskStatus.QUEUED.value, current_stage=develop.name,
+                stage_executor=develop.default_executor, permission_mode=develop.default_permission,
+                session_refs=refs, preferred_worker_id=None, retry_count=0,
+                needs_human=False, blocking_question=None, finished_at=None,
+                last_progress_at=None, last_progress_message=None,
+            )
+            self.db.add_event(task_id, actor, EventType.DESIGN_APPROVED,
+                              "design_review -> develop: design approved",
+                              {"stage": "develop", "approval": refs["design_review"]})
+        return self._get(task_id)
+
+    def request_design_rework(self, task_id: str, feedback: str, actor: str = "muse") -> dict[str, Any]:
+        """Restart only design with feedback and a fresh executor session."""
+        with self.db.transaction():
+            task = self._get(task_id)
+            self._require_design_gate(task)
+            if not feedback.strip():
+                raise EngineError("design rework feedback is required")
+            design = get_stage_def(task["workflow_type"], "design")
+            refs = dict(task["session_refs"])
+            previous = refs.pop("design", {})
+            refs.pop("design_review", None)
+            self._release(
+                task, status=TaskStatus.QUEUED.value, current_stage=design.name,
+                stage_executor=design.default_executor, permission_mode=design.default_permission,
+                session_refs=refs, preferred_worker_id=previous.get("worker_id"),
+                retry_count=0, needs_human=False, blocking_question=None,
+                finished_at=None, result_summary=None,
+                last_progress_at=None, last_progress_message=None,
+            )
+            self.db.add_event(task_id, actor, EventType.DESIGN_REWORK_REQUESTED, feedback,
+                              {"stage": "design", "previous_design": previous, "design_session_reset": True})
+        return self._get(task_id)
+
     def complete_task(self, task_id: str, note: str = "", actor: str = "muse") -> dict[str, Any]:
         with self.db.transaction():
             task = self._get(task_id)
             self._require_status(task, TaskStatus.IN_REVIEW)
+            if task["current_stage"] == "design_review":
+                raise EngineError("design approval is required; use approve_design instead of complete_task")
             self.db.update_task(
                 task_id, status=TaskStatus.DONE.value, finished_at=now_iso(),
                 needs_human=False,
@@ -595,9 +717,15 @@ class TaskEngine:
         with self.db.transaction():
             task = self._get(task_id)
             self._require_status(task, TaskStatus.IN_REVIEW, TaskStatus.FAILED)
+            if task["current_stage"] == "design_review":
+                raise EngineError("use request_design_rework with feedback at the design gate")
             if self.db.cleanup_reservation(task_id):
                 raise EngineError("artifact cleanup in progress; finish/release the cleanup reservation first")
-            first = get_initial_stage(task["workflow_type"])
+            first = (
+                get_development_stage(task["workflow_type"])
+                if task["workflow_type"] == WorkflowType.DESIGN_FIRST.value and task["current_stage"] != "design"
+                else get_initial_stage(task["workflow_type"])
+            )
             ref = task["session_refs"].get(first.name, {})
             self.db.update_task(
                 task_id,
@@ -624,9 +752,11 @@ class TaskEngine:
         """
         with self.db.transaction():
             task = self._get(task_id)
-            if task["workflow_type"] != WorkflowType.DEV_REVIEW.value:
+            if task["workflow_type"] not in {
+                WorkflowType.DEV_REVIEW.value, WorkflowType.DESIGN_FIRST.value,
+            }:
                 raise EngineError(
-                    "review stage retry is only supported for dev_review tasks"
+                    "review stage retry is only supported for dev_review or design_first tasks"
                 )
             self._require_status(task, TaskStatus.FAILED, TaskStatus.BLOCKED)
             if task["current_stage"] != "review":
@@ -640,7 +770,8 @@ class TaskEngine:
                 )
 
             refs = dict(task["session_refs"])
-            dev_ref = dict(refs.get("dev") or {})
+            dev_stage = get_development_stage(task["workflow_type"]).name
+            dev_ref = dict(refs.get(dev_stage) or {})
             # Older tasks stored worktree metadata only in artifacts. Promote it
             # so both existing and new tasks have the same stage reference shape.
             for key in ("branch_name", "commit_sha"):
@@ -649,9 +780,9 @@ class TaskEngine:
             if not dev_ref.get("branch_name") and not dev_ref.get("commit_sha"):
                 raise EngineError(
                     "review stage retry requires completed dev branch_name or "
-                    "commit_sha in session_refs['dev'] or artifacts"
+                    f"commit_sha in session_refs['{dev_stage}'] or artifacts"
                 )
-            refs["dev"] = dev_ref
+            refs[dev_stage] = dev_ref
             # A manual stage retry starts a new review session without changing
             # the completed dev session or its checked-out branch.
             refs.pop("review", None)
@@ -747,6 +878,7 @@ class TaskEngine:
         relevant = {
             "clarification_requested", "clarification_answered",
             "rework_requested", "stage_completed", "stage_retried",
+            "design_approved", "design_rework_requested",
         }
         events = [e for e in self.db.list_events(task_id, 100) if e["event_type"] in relevant]
         return {
@@ -758,6 +890,8 @@ class TaskEngine:
             "base_branch": task["base_branch"],
             "branch": f"agent/{task['id']}",
             "workflow_type": task["workflow_type"],
+            "include_review": task["include_review"],
+            "design": task["session_refs"].get("design_review") or task["session_refs"].get("design"),
             "stage": task["current_stage"],
             "permission_mode": task["permission_mode"],
             "execution_rules": [

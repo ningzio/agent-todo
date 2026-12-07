@@ -70,3 +70,23 @@ def test_resume_retains_output_path_and_delivery_and_stop_rules(tmp_path):
     assert "reports/verification notes in summary" in prompt and "attachments" in prompt
     assert "request_clarification" in prompt and "STOP immediately" in prompt
     assert "baseline conflicts" in prompt and "never bypass boundaries or guess" in prompt
+
+
+@pytest.mark.parametrize("stage", ["design", "develop"])
+@pytest.mark.parametrize("resume", [False, True])
+def test_design_first_stage_contracts_apply_on_first_run_and_resume(tmp_path, stage, resume):
+    handle = WorktreeHandle(
+        workdir=tmp_path / "repo", repo_path=tmp_path / "app", branch_name=None if stage == "design" else "agent/T-1",
+        is_git=True, output_dir=tmp_path / "scratch" / "T-1" / stage,
+    )
+    prompt = build_prompt({
+        "id": "T-1", "title": "UI task", "workflow_type": "design_first", "current_stage": stage,
+        "permission_mode": "readonly" if stage == "design" else "workspace-write",
+    }, handle, is_resume=resume)
+    if stage == "design":
+        assert "without modifying repository files" in prompt
+        assert "human approval is required before development" in prompt
+        assert "Upload the design previews as task attachments" in prompt
+    else:
+        assert "Implement the approved design" in prompt
+        assert "agent_todo.get_attachment" in prompt

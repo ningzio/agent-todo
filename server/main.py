@@ -80,6 +80,7 @@ class ApproveBody(BaseModel):
     workflow_type: str | None = None
     required_capabilities: list[str] | None = None
     priority: str | None = None
+    include_review: bool | None = None
 
 
 async def _background_loop(app: FastAPI) -> None:
@@ -278,6 +279,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/ui/tasks/{task_id}/complete", dependencies=admin)
     def ui_complete(task_id: str, body: NoteBody) -> dict[str, Any]:
         return summarize(engine.complete_task(task_id, body.note, actor="admin"))
+
+    @app.post("/api/ui/tasks/{task_id}/approve-design", dependencies=admin)
+    def ui_approve_design(task_id: str) -> dict[str, Any]:
+        return summarize(engine.approve_design(task_id, actor="admin"))
+
+    @app.post("/api/ui/tasks/{task_id}/design-rework", dependencies=admin)
+    def ui_design_rework(task_id: str, body: FeedbackBody) -> dict[str, Any]:
+        return summarize(engine.request_design_rework(task_id, body.feedback, actor="admin"))
 
     @app.post("/api/ui/tasks/{task_id}/rework", dependencies=admin)
     def ui_rework(task_id: str, body: FeedbackBody) -> dict[str, Any]:

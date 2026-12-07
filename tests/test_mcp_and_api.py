@@ -17,10 +17,12 @@ MUSE_TOOLS = {
     "create_task", "list_tasks", "get_task_detail", "answer_clarification", "retry_review",
     "approve_proposal", "complete_task", "request_rework", "cancel_task",
     "list_workers", "list_attachments", "get_attachment",
+    "approve_design", "request_design_rework",
 }
 AGENT_TOOLS = {
     "get_my_task", "report_progress", "request_clarification",
     "submit_stage_result", "propose_followup_task", "create_subtask", "upload_attachment",
+    "get_attachment",
 }
 
 
@@ -235,6 +237,90 @@ def test_end_to_end_dev_review_through_mcp_and_worker_api(client):
     # The in_review email was queued exactly once for Muse.
     outbox = client.app.state.db.list_outbox()
     assert len(outbox) == 1 and outbox[0]["recipient"] == "muse@test.dev"
+
+
+@pytest.mark.parametrize("actor", ["muse", "admin"])
+@pytest.mark.parametrize("include_review", [False, True])
+def test_design_first_decisions_and_paths_through_real_mcp_and_rest(client, actor, include_review):
+    import base64
+
+    admin = {"Authorization": "Bearer adm"}
+    task = call(client, "/mcp/muse", "muse-tok", "create_task", {
+        "title": "Design-first integration", "workflow_type": "design_first", "include_review": include_review,
+    })
+    tid = task["id"]
+    assert task["include_review"] == include_review
+
+    def claim(executor):
+        return client.post("/api/workers/claim", headers=WORKER, json={
+            "worker_id": executor, "capabilities": [executor],
+        }).json()["task"]
+
+    for revision in (1, 2):
+        assert claim("codex")["current_stage"] == "design"
+        gate = call(client, "/mcp/agent", "agent-tok", "submit_stage_result", {
+            "task_id": tid, "summary": f"Design revision {revision}",
+            "attachments": [{"filename": f"design-{revision}.html", "media_type": "text/html",
+                             "content_base64": base64.b64encode(b"<h1>Task page</h1>").decode()}],
+        })
+        assert gate["status"] == "in_review" and gate["stage"] == "design_review"
+        assert claim("codex") is None and claim("antigravity") is None
+        for path in ("approve-design", "design-rework"):
+            assert client.post(f"/api/ui/tasks/{tid}/{path}", json={"feedback": "revise"}).status_code == 401
+            assert client.post(f"/api/ui/tasks/{tid}/{path}", headers=WORKER, json={"feedback": "revise"}).status_code == 401
+        assert client.post(f"/api/ui/tasks/{tid}/complete", headers=admin, json={}).status_code == 400
+        if revision == 1:
+            if actor == "muse":
+                rework = call(client, "/mcp/muse", "muse-tok", "request_design_rework", {
+                    "task_id": tid, "feedback": "Increase contrast of the primary action",
+                })
+            else:
+                bad = client.post(f"/api/ui/tasks/{tid}/design-rework", headers=admin, json={"feedback": " "})
+                assert bad.status_code == 400
+                rework = client.post(f"/api/ui/tasks/{tid}/design-rework", headers=admin,
+                                     json={"feedback": "Increase contrast of the primary action"}).json()
+            assert rework["status"] == "queued" and rework["stage"] == "design"
+
+    if actor == "muse":
+        result = call(client, "/mcp/muse", "muse-tok", "approve_design", {"task_id": tid})
+    else:
+        result = client.post(f"/api/ui/tasks/{tid}/approve-design", headers=admin).json()
+    assert result["stage"] == "develop" and result["status"] == "queued"
+    # The executor can retrieve the exact approved revision across worker hosts.
+    ctx = call(client, "/mcp/agent", "agent-tok", "get_my_task", {"task_id": tid})
+    attachment_ids = ctx["design"]["design"]["attachment_ids"]
+    assert len(attachment_ids) == 1
+    attachment = call(client, "/mcp/agent", "agent-tok", "get_attachment", {
+        "task_id": tid, "attachment_id": attachment_ids[0],
+    })
+    assert attachment["name"] == "design-2.html"
+    assert base64.b64decode(attachment["content_base64"]) == b"<h1>Task page</h1>"
+    assert claim("codex")["current_stage"] == "develop"
+    after = call(client, "/mcp/agent", "agent-tok", "submit_stage_result", {
+        "task_id": tid, "summary": "Implemented approved design", "branch_name": f"agent/{tid}",
+    })
+    if include_review:
+        assert after["stage"] == "review" and after["status"] == "queued"
+        assert claim("antigravity")["current_stage"] == "review"
+        after = call(client, "/mcp/agent", "agent-tok", "submit_stage_result", {
+            "task_id": tid, "summary": "Approved review", "verdict": "approved",
+        })
+    assert after["status"] == "in_review" and after["stage"] != "design_review"
+    detail = client.get(f"/api/ui/tasks/{tid}", headers=admin).json()
+    decisions = [event for event in detail["events"] if event["event_type"] in {"design_approved", "design_rework_requested"}]
+    assert [event["actor"] for event in decisions] == [actor, actor]
+    assert detail["task"]["artifacts"] == {"branch_name": f"agent/{tid}"}
+
+
+def test_design_first_dashboard_creation_and_draft_review_option(client):
+    admin = {"Authorization": "Bearer adm"}
+    created = client.post("/api/ui/tasks", headers=admin, json={
+        "title": "Draft design task", "workflow_type": "design_first", "draft": True,
+    }).json()
+    approved = call(client, "/mcp/muse", "muse-tok", "approve_proposal", {
+        "task_id": created["id"], "include_review": True,
+    })
+    assert approved["stage"] == "design" and approved["include_review"] is True
 
 
 def test_executor_proposal_then_muse_approves(client):

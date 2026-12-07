@@ -12,6 +12,19 @@ def build_prompt(
 ) -> str:
     tid = task["id"]
     stage = task.get("current_stage") or "execute"
+    stage_guidance = ""
+    if task.get("workflow_type") == "design_first":
+        if stage == "design":
+            stage_guidance = (
+                "Design stage only: produce UI mockups/static files in output_dir without modifying repository files. "
+                "Upload the design previews as task attachments and describe the proposal in summary. "
+                "Stop after submitting the design; human approval is required before development."
+            )
+        elif stage == "develop":
+            stage_guidance = (
+                "Implement the approved design from get_my_task.design (approval snapshot, summary and attachment_ids). "
+                "Retrieve the approved design attachments with agent_todo.get_attachment before implementing."
+            )
 
     if is_resume:
         return (
@@ -26,6 +39,7 @@ def build_prompt(
             "unauthorized destructive operations or unexpected baseline conflicts, call "
             "`request_clarification` and STOP immediately; never bypass boundaries or guess."
             + (f" Writable scratch output directory: {handle.output_dir}" if handle.output_dir else "")
+            + (f"\n{stage_guidance}" if stage_guidance else "")
         )
 
     readonly = is_strictly_readonly(task, handle)
@@ -114,5 +128,7 @@ def build_prompt(
             "`test_summary` and `output_files`."
         )
     lines.append(contract)
+    if stage_guidance:
+        lines += ["", stage_guidance]
 
     return "\n".join(lines)

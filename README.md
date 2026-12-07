@@ -80,6 +80,7 @@ workers now provide a scratch `output_dir` for these files too.
 Muse uses `list_attachments(task_id)` and
 `get_attachment(task_id, attachment_id, offset=0, length=65536)`. Content is strict
 base64; continue from `next_offset` until null and verify the returned SHA-256.
+Executors can also use `get_attachment` to read approved design attachments.
 Reads are capped at 1 MiB per call. Task detail includes attachment names, sizes
 and media types. Dashboard downloads use the admin-protected
 `GET /api/ui/tasks/<id>/attachments/<attachment_id>`; files always download as
@@ -95,6 +96,48 @@ emails only add an attachment count; they never read or embed attachment bytes.
 Docker Compose persists attachments in a dedicated local volume at
 `/app/attachments`, outside the source checkout.
 
+## Design before development
+
+Create a task with `workflow_type="design_first"` in Muse's `create_task` tool or
+the dashboard's **设计先行** workflow. Set `include_review=true` to add an
+Antigravity review after development; the default is no extra review.
+
+The stages are `design` (Codex) → `design_review` (human gate) → `develop`
+(Codex) → optional `review` (Antigravity) → final `in_review`. The design gate
+uses `status=in_review, current_stage=design_review`, shown as **待设计审批**.
+Workers cannot claim the gate or any development/review stage without an
+explicit design approval. `complete_task` cannot skip the gate.
+
+Inspect the design attachments, then use Muse's `approve_design(task_id)` or
+the dashboard's **批准设计并开发** button. To revise a design, use
+`request_design_rework(task_id, feedback)` or **打回设计**; nonempty feedback is
+required. Rework starts a fresh design session and returns to approval again.
+Both dashboard actions use admin-protected POST routes:
+`/api/ui/tasks/<id>/approve-design` and `/api/ui/tasks/<id>/design-rework`.
+
+Design runs in a detached, readonly repository worktree with writable scratch
+output at `<scratch_root>/<id>/design`. Mockups/screenshots use task attachments;
+design metadata stays under `session_refs.design`. Approval saves the reviewed
+revision in `session_refs.design_review`; `get_my_task.design` gives developers
+that snapshot, including attachment IDs. Development uses `agent/<id>` and a
+separate `<scratch_root>/<id>/develop` output directory. Design files are never
+auto-committed onto the development branch.
+Use workers from this version for `design_first`: their finalization includes the
+engine-issued `stage_attempt_id`. Stale or missing attempt IDs are ignored for
+this workflow, so an old worker's delayed exit cannot finish a replacement run.
+Existing workflows retain their previous finalization behavior.
+
+Design approval notifications have a distinct `DESIGN_REVIEW / 待设计审批`
+subject and suggest the design decision tools. `immediate` and `on_attention`
+enqueue immediately; `digest` delays; `never` stays silent. A `parent_done`
+child wakes Muse for its own design gate without waiting for siblings, and the
+gate does not count as settled for the parent's final rollup. Deduplication,
+cooldown and email threading use the existing dispatcher.
+
+Review rework and final acceptance rework return to `develop`, preserving the
+approved design. Final `in_review` still waits for human acceptance; merging and
+deployment remain manual. The existing workflows keep their current behavior.
+
 ## Retrying review without rerunning dev
 
 Muse can call `retry_review(task_id)` for a `dev_review` task in `failed` or
@@ -104,6 +147,8 @@ Muse can call `retry_review(task_id)` for a `dev_review` task in `failed` or
 New dev worker finalizations save their checkout metadata in both places.
 Tasks still in dev, tasks without dev checkout metadata, and `simple`/`research`
 workflows are explicitly rejected.
+The same operation supports `design_first` reviews using `session_refs.develop`
+and retains the design approval snapshot.
 
 This queues **only review**, with the review executor and readonly permission.
 Dev session data, branch/commit, artifacts, attachments, result summary and
@@ -151,7 +196,7 @@ Hub attachments and remote worker files live on different hosts. Clean both:
    ```
 
    This cleans exact task scratch directories and allowlisted, registered
-   `agent/<id>` or detached worktrees (`<id>`, `<id>-review`, `<id>-research`).
+   `agent/<id>` or detached worktrees (`<id>`, `<id>-review`, `<id>-research`, `<id>-design`).
    It skips symlinks, locked/unexpected branches, unknown repos and primary
    checkouts. It never trusts paths from task artifact metadata. Git worktrees
    are removed through `git worktree remove`, without deleting branches or
@@ -173,7 +218,7 @@ automatically. A failed API/network call cannot authorize deletion.
 
 ## Layout
 
-- `shared/` models + workflow templates (`simple`, `research`, `dev_review`)
+- `shared/` models + workflow templates (`simple`, `research`, `dev_review`, `design_first`)
 - `server/` FastAPI app, SQLite (WAL) db, workflow engine, MCP servers, notifier
 - `server/notifier/` `EmailProvider` interface: `console`, `resend`, `smtp`
 - `worker/` multi-node daemon, `git worktree` feature-branch manager, `codex` & `antigravity` adapters

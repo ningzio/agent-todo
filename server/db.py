@@ -9,7 +9,7 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from shared.models import PRIORITY_RANK, TaskStatus
 from shared.workflows import effective_capabilities
@@ -35,6 +35,7 @@ TASK_COLUMNS: dict[str, str] = {
     "base_branch": "TEXT",
     "context_refs_json": "TEXT NOT NULL DEFAULT '[]'",
     "workflow_type": "TEXT NOT NULL",
+    "include_review": "INTEGER NOT NULL DEFAULT 0",
     "current_stage": "TEXT NOT NULL",
     "stage_executor": "TEXT NOT NULL",
     "required_capabilities_json": "TEXT NOT NULL DEFAULT '[]'",
@@ -92,6 +93,7 @@ def _decode_task(row: sqlite3.Row | None) -> dict[str, Any] | None:
     for f in JSON_FIELDS:
         d[f] = json.loads(d.pop(f + "_json") or ("{}" if f in ("session_refs", "artifacts") else "[]"))
     d["allow_subtasks"] = bool(d["allow_subtasks"])
+    d["include_review"] = bool(d["include_review"])
     d["needs_human"] = bool(d["needs_human"])
     return d
 
@@ -447,7 +449,8 @@ class Database:
             )
 
     def claim_next_task(
-        self, worker_id: str, capabilities: list[str], lease_seconds: int
+        self, worker_id: str, capabilities: list[str], lease_seconds: int,
+        *, eligible: Callable[[dict[str, Any]], bool] | None = None,
     ) -> dict[str, Any] | None:
         caps = set(capabilities)
         with self.transaction() as c:
@@ -456,6 +459,8 @@ class Database:
             for row in rows:
                 t = _decode_task(row)
                 assert t is not None
+                if eligible is not None and not eligible(t):
+                    continue
                 if not effective_capabilities(
                     t["required_capabilities"],
                     t["stage_executor"],

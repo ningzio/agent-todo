@@ -202,6 +202,7 @@ class WorkerDaemon:
                         worker_id=self.config.worker_id,
                         exit_code=exit_code,
                         stage=stage,
+                        stage_attempt_id=(task.get("session_refs") or {}).get(stage, {}).get("claim_id"),
                         session_ref=session_ref or None,
                         artifacts=artifacts or None,
                         summary=summary or None,

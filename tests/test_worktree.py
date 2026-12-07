@@ -280,3 +280,41 @@ async def test_research_and_non_git_publish_collects_output_files(git_env):
     assert art2["output_dir"] == str(h2.output_dir.resolve())
     assert art2["output_files"] == [str(out_file.resolve())]
     assert "pushed" not in art2
+
+
+async def test_design_worktree_and_outputs_are_isolated_from_development(git_env):
+    task = {
+        "id": "T-10", "repo": "app", "workflow_type": "design_first", "base_branch": "main",
+        "current_stage": "design", "permission_mode": "readonly",
+    }
+    design = await git_env.mgr.prepare(task)
+    assert design.workdir.name == "T-10-design" and design.branch_name is None
+    assert _git(design.workdir, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+    assert design.output_dir == git_env.tmp / "scratch" / "T-10" / "design"
+    preview = design.output_dir / "preview.html"
+    preview.write_text("<h1>Design preview</h1>")
+    # Even a stray repo edit in the design checkout can never be auto-committed
+    # or carried into the feature branch by publish/prepare.
+    (design.workdir / "stray-design.txt").write_text("do not publish")
+    artifacts = await git_env.mgr.publish(design, task)
+    assert artifacts == {"output_dir": str(design.output_dir), "output_files": [str(preview)]}
+    assert "agent/T-10" not in _git(git_env.origin, "branch")
+    develop_task = {**task, "current_stage": "develop", "permission_mode": "workspace-write"}
+    develop = await git_env.mgr.prepare(develop_task)
+    assert develop.workdir.name == "T-10" and develop.branch_name == "agent/T-10"
+    assert develop.output_dir == git_env.tmp / "scratch" / "T-10" / "develop"
+    assert not (develop.workdir / "stray-design.txt").exists()
+    assert await git_env.mgr.publish(develop, develop_task)
+    assert "output_files" not in await git_env.mgr.publish(develop, develop_task)
+    reworked = await git_env.mgr.prepare(task)
+    assert not (reworked.workdir / "stray-design.txt").exists()
+    assert preview.exists()
+    assert _git(develop.workdir, "status", "--porcelain") == ""
+
+
+async def test_non_repo_design_first_stage_outputs_are_separate(git_env):
+    task = {"id": "T-11", "workflow_type": "design_first", "permission_mode": "readonly", "current_stage": "design"}
+    design = await git_env.mgr.prepare(task)
+    develop = await git_env.mgr.prepare({**task, "current_stage": "develop", "permission_mode": "workspace-write"})
+    assert design.workdir == git_env.tmp / "scratch" / "T-11" / "design"
+    assert develop.workdir == git_env.tmp / "scratch" / "T-11" / "develop"
