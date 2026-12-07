@@ -286,7 +286,7 @@ async def test_daemon_review_retry_uses_published_dev_and_fresh_review_session(t
         cfg = WorkerConfig(
             worker_id="mac-local", hub_url="http://hub.test",
             worker_token=settings.worker_token, agent_mcp_token=settings.agent_mcp_token,
-            capabilities=["codex", "antigravity"], repos={"app": str(repo)},
+            capabilities=["codex", "antigravity", "server-ops"], repos={"app": str(repo)},
             worktree_root=str(tmp_path / "wt"), scratch_root=str(tmp_path / "sc"),
         )
         daemon = WorkerDaemon(cfg, hub, WorktreeManager(
@@ -295,6 +295,7 @@ async def test_daemon_review_retry_uses_published_dev_and_fresh_review_session(t
         task = app.state.engine.create_task(TaskCreate(
             title="retry only review", repo="app", base_branch="main",
             workflow_type=WorkflowType.DEV_REVIEW, max_retries=0,
+            required_capabilities=["server-ops"],
         ))
 
         assert await daemon.poll_once()
@@ -302,6 +303,7 @@ async def test_daemon_review_retry_uses_published_dev_and_fresh_review_session(t
         dev_done = app.state.db.get_task(task["id"])
         dev_ref = dev_done["session_refs"]["dev"].copy()
         assert dev_ref["branch_name"] == f"agent/{task['id']}" and dev_ref["commit_sha"]
+        cfg.capabilities = ["antigravity", "macos"]
         assert await daemon.poll_once()
         await asyncio.gather(*list(daemon._running.values()))
         assert app.state.db.get_task(task["id"])["status"] == "failed"

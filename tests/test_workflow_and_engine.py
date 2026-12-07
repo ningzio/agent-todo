@@ -47,12 +47,13 @@ def test_dev_review_happy_path(stack):
 
 def test_retry_review_requeues_only_review_and_preserves_dev(stack):
     e = stack.engine
-    t = mk(e, workflow_type=WorkflowType.DEV_REVIEW, max_retries=0)
+    t = mk(e, workflow_type=WorkflowType.DEV_REVIEW, max_retries=0,
+           required_capabilities=["server-ops"])
     tid = t["id"]
     branch = f"agent/{tid}"
     commit = "abc123"
 
-    claim(e, "dev-worker")
+    claim(e, "dev-worker", ["codex", "server-ops"])
     e.submit_stage_result(
         tid, "dev completed", {"branch_name": branch, "commit_sha": commit}
     )
@@ -74,7 +75,7 @@ def test_retry_review_requeues_only_review_and_preserves_dev(stack):
     dev_ref = before_failure["session_refs"]["dev"].copy()
     artifacts = before_failure["artifacts"].copy()
 
-    claim(e, "review-worker")
+    claim(e, "review-worker", ["antigravity"])
     e.finalize_from_worker(
         tid,
         WorkerFinalizeRequest(
@@ -103,9 +104,11 @@ def test_retry_review_requeues_only_review_and_preserves_dev(stack):
     assert retry_event["payload"]["stage"] == "review"
     assert retry_event["payload"]["review_round"] == 0
 
-    claimed = claim(e, "mac-review")
+    assert e.claim("dev-worker", ["codex", "server-ops"]) is None
+    claimed = claim(e, "mac-review", ["antigravity"])
     assert claimed["id"] == tid and claimed["current_stage"] == "review"
     assert claimed["session_refs"]["dev"] == dev_ref
+    assert claimed["required_capabilities"] == ["server-ops"]
     assert sum(
         "stage=dev" in event["content"]
         for event in stack.db.list_events(tid)
