@@ -20,6 +20,8 @@ const ICONS = {
   folder: '<path d="M3 7V4h6l2 3h10v13H3Z"/>',
   chevron: '<path d="m9 5 7 7-7 7"/>',
   worker: '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/>',
+  file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M8 13h8m-8 4h5"/>',
+  download: '<path d="M12 3v12m-4-4 4 4 4-4M4 16v5h16v-5"/>',
 };
 const icon = name => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ICONS.clock}</svg>`;
 const STATUS = { draft: "待提议", blocked: "阻塞", in_review: "待验收", queued: "排队中", running: "运行中", done: "已完成", failed: "失败", cancelled: "已取消" };
@@ -95,7 +97,7 @@ async function api(path, options = {}) {
   } catch { throw new Error("网络连接失败，请检查连接后重试。"); }
   if (response.status === 401) { renderLogin(state.authenticated ? "登录已过期，请重新输入管理令牌。" : ""); throw new Error("登录已过期"); }
   if (!response.ok) throw new Error(response.status === 400 || response.status === 422
-    ? "操作未完成，请检查表单内容和任务当前状态。" : "服务暂时不可用，请稍后刷新重试。");
+    ? "操作未完成。请检查填写内容；若任务状态已更新，请返回任务后重试。" : "服务暂时不可用，请稍后刷新重试。");
   return response.json();
 }
 const brand = context => `<div class="brand"><span class="brand-mark">${icon("logo")}</span><span class="brand-name">AgentTodo</span>${context ? '<span class="brand-context">任务空间</span>' : ""}</div>`;
@@ -160,11 +162,11 @@ function renderBoard() {
     <div class="column-list">${group.items.map(card).join("") || '<div class="empty-state">暂无任务</div>'}</div></section>`).join("");
   root.innerHTML = `<header class="topbar" data-background>${brand(true)}<nav class="actions" aria-label="看板操作">
     <button id="new" class="btn btn-primary">${icon("plus")}新建任务</button><button id="ob" class="btn">${icon("inbox")}发件箱</button>
-    <button id="refresh" class="btn">${icon("refresh")}刷新</button><button id="out" class="btn">${icon("logout")}退出</button></nav></header>
-    <main class="workspace" data-background><div class="board-intro"><div><h1>任务看板</h1><p>${attention ? `${attention} 项任务等待处理，关注阻塞与待验收事项。` : "跟踪执行进度，让每项工作有迹可循。"}</p></div><span class="sync-note" role="status">最近同步 ${formatTime(state.loadedAt)}</span></div>
+    <button id="refresh" class="btn btn-quiet">${icon("refresh")}刷新</button><button id="out" class="btn btn-quiet">${icon("logout")}退出</button></nav></header>
+    <main class="workspace" data-background><div class="board-intro"><div><h1>任务看板</h1><p>${attention ? `${attention} 项任务等待处理，关注阻塞与待验收事项。` : "跟踪执行进度，让每项工作有迹可循。"}</p></div><span class="sync-note" role="status">${icon("refresh")}最近同步 ${formatTime(state.loadedAt)}</span></div>
     <section class="worker-panel" aria-label="执行节点"><h2 class="section-label">执行节点 <span class="muted">${state.workers.filter(w => w.online).length} 个在线</span></h2><div class="worker-list">${workerBar()}</div></section>
-    <div class="board-toolbar"><div class="board-tab">全部任务 <span class="count">${state.tasks.length}</span></div><div class="empty-columns">${groups.filter(g => !g.items.length).map(g => `<button class="empty-toggle" data-toggle="${g.id}" aria-expanded="${state.expanded.has(g.id)}">${g.name}<span>0</span>${state.expanded.has(g.id) ? "收起" : "展开"}${icon("chevron")}</button>`).join("")}</div></div>
-    ${visible.length ? `<div class="board-grid" style="--columns: ${visible.length}">${columns}</div>` : `<div class="empty-state">${icon("inbox")}<p>暂无任务</p><p>点击「新建任务」，开始安排工作。</p></div>`}</main><div id="modal"></div>`;
+    <div class="board-toolbar"><div class="board-tab">全部任务 <span class="count">${state.tasks.length}</span></div><div class="empty-columns">${groups.some(g => !g.items.length) ? '<span class="empty-columns-label">空分组</span>' : ""}${groups.filter(g => !g.items.length).map(g => `<button class="empty-toggle" data-toggle="${g.id}" aria-expanded="${state.expanded.has(g.id)}">${g.name}<span>0</span>${state.expanded.has(g.id) ? "收起" : "展开"}${icon("chevron")}</button>`).join("")}</div></div>
+    ${visible.length ? `<div class="board-grid" style="--columns: ${visible.length}">${columns}</div>` : `<div class="empty-state">${icon("inbox")}<p class="empty-title">暂无任务</p><p>点击「新建任务」，开始安排工作。</p></div>`}</main><div id="modal"></div>`;
   $("#new").onclick = showCreate;
   $("#ob").onclick = guard(showOutbox);
   $("#refresh").onclick = guard(async () => { $("#refresh").disabled = true; try { await load(); } finally { if ($("#refresh")) $("#refresh").disabled = false; } });
@@ -225,7 +227,7 @@ async function showDetail(id) {
   const d = await api(`/api/ui/tasks/${encodeURIComponent(id)}`);
   if (request !== detailRequest || !state.authenticated) return;
   const t = d.task, artifacts = t.artifacts || {};
-  const action = (id, label, symbol, style = "") => `<button id="a-${id}" class="btn ${style}">${icon(symbol)}${label}</button>`;
+  const action = (id, label, symbol, style = "") => `<button id="a-${id}" class="btn ${style}"${id === "cancel" ? ' title="取消当前任务" aria-description="进入取消任务确认表单"' : ""}>${icon(symbol)}${label}</button>`;
   const actions = [];
   if (t.status === "draft") actions.push(action("approve", "批准执行", "check", "btn-primary"));
   if (t.status === "blocked") actions.push(action("clarify", "答复问题", "plus", "btn-primary"));
@@ -238,12 +240,12 @@ async function showDetail(id) {
   const isStale = t.status === "running" && ((pAge !== null && pAge > 180) || (pAge === null && sAge !== null && sAge > 120));
   const progressText = t.last_progress_at
     ? `${formatTime(t.last_progress_at)}（${relativeTime(t.last_progress_at)}）${t.last_progress_message ? " · " + t.last_progress_message : ""}`
-    : "暂无进展";
+    : "暂无进度记录";
   const prUrl = safeUrl(artifacts.pr_url);
   const related = (title, tasks) => tasks?.length ? `<section class="detail-section"><h3>${title}</h3>${tasks.map(p => `<div class="related"><a href="#" data-open="${esc(p.id)}">${esc(p.id)} ${esc(p.title)}</a>${p.status ? ` ${statusBadge(p.status)}` : ""}</div>`).join("")}</section>` : "";
   modal(t.title, `<dl class="detail-meta"><div><dt>任务状态</dt><dd>${statusBadge(t.status)}<span class="enum">${esc(t.status)}</span></dd></div>
     <div><dt>工作流 / 当前阶段</dt><dd>${esc(WORKFLOW[t.workflow_type] || t.workflow_type)} / ${esc(STAGE[t.current_stage] || t.current_stage)}</dd></div>
-    <div><dt>执行器</dt><dd>${esc(t.stage_executor || "尚未分配")}</dd></div><div><dt>优先级 / 审查轮次</dt><dd>${esc(PRIORITY[t.priority] || t.priority)} / ${esc(t.review_round)} / ${esc(t.max_review_rounds)} 轮</dd></div>
+    <div><dt>执行器</dt><dd>${esc(t.stage_executor || "尚未分配")}</dd></div><div><dt>优先级 / 审查轮次</dt><dd>${esc(PRIORITY[t.priority] || t.priority)} · 审查 ${esc(t.review_round)}/${esc(t.max_review_rounds)} 轮</dd></div>
     <div class="detail-progress"><dt>最后进展</dt><dd class="${isStale ? "stale-progress" : ""}">${esc(progressText)}</dd></div></dl>
     ${actions.length ? `<div class="detail-actions" aria-label="任务操作">${actions.join("")}</div>` : ""}
     ${t.blocking_question ? `<aside class="question"><h3>待答复的问题</h3><div class="markdown">${md(t.blocking_question)}</div></aside>` : ""}
@@ -253,7 +255,7 @@ async function showDetail(id) {
     ${artifacts.branch_name ? `<div class="artifact"><span>分支</span><code>${esc(artifacts.branch_name)}</code></div>` : ""}
     ${prUrl ? `<div class="artifact"><span>交付</span><a href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer">查看合并请求</a></div>` : ""}</div></section>
     <section class="detail-section"><h3>附件${d.attachments?.length ? `（${d.attachments.length}）` : ""}</h3>
-    ${d.attachments?.length ? `<ul class="attachment-list">${d.attachments.map(a => `<li><a download href="/api/ui/tasks/${encodeURIComponent(t.id)}/attachments/${encodeURIComponent(a.id)}">${esc(a.name)}</a><span class="muted">${esc(a.size_bytes)} 字节 · ${esc(a.media_type)}</span></li>`).join("")}</ul>` : '<p class="muted">暂无附件</p>'}</section>
+    ${d.attachments?.length ? `<ul class="attachment-list">${d.attachments.map(a => `<li><a download href="/api/ui/tasks/${encodeURIComponent(t.id)}/attachments/${encodeURIComponent(a.id)}">${icon("file")}<span class="attachment-info"><span class="attachment-name">${esc(a.name)}</span><span class="muted attachment-meta">${esc(a.size_bytes)} 字节 · ${esc(a.media_type)}</span></span><span class="attachment-download">${icon("download")}下载</span></a></li>`).join("")}</ul>` : '<p class="muted">暂无附件</p>'}</section>
     ${related("后续提议", d.proposals)}${related("子任务", d.children)}
     <section class="detail-section"><h3>事件</h3>${d.events?.length ? `<ol class="timeline">${d.events.map(e => `<li class="${e.event_type === "progress" ? "is-progress" : ""}"><time datetime="${esc(e.created_at)}">${esc(formatTime(e.created_at))}</time>
       <div class="event-label"><strong>${esc(EVENT[e.event_type] || "任务更新")}</strong><span class="muted"> ${esc(e.actor === "admin" ? "管理员" : e.actor === "system" ? "系统" : e.actor)}</span></div><div class="markdown">${md(e.content)}</div></li>`).join("")}</ol>` : '<p class="muted">暂无事件</p>'}</section>`, t.id);
@@ -270,10 +272,10 @@ async function showDetail(id) {
   };
   const on = (key, fn) => { const el = $(`#a-${key}`); if (el) el.onclick = guard(fn); };
   on("approve", () => act("approve", {}));
-  on("clarify", () => showFeedback("答复问题", "说明你的决定，执行器将据此继续任务。", "提交答复", "answer", act, "clarify", id));
+  on("clarify", () => showFeedback("答复问题", "说明你的决定，执行器将据此继续任务。", "提交答复", "answer", act, "clarify", id, t.title, t.blocking_question));
   on("done", () => act("complete", { note: "" }));
-  on("rework", () => showFeedback("打回重做", "写明需要修改的内容与预期结果。", "提交反馈", "feedback", act, "rework", id));
-  on("cancel", () => showFeedback("取消任务", "确认取消此任务？可填写原因，便于后续追溯。", "确认取消", "reason", act, "cancel", id));
+  on("rework", () => showFeedback("打回重做", "写明需要修改的内容与预期结果。", "提交反馈", "feedback", act, "rework", id, t.title));
+  on("cancel", () => showFeedback("取消任务", "确认取消此任务？可填写原因，便于后续追溯。", "确认取消", "reason", act, "cancel", id, t.title));
   on("refresh", () => showDetail(id));
   if (t.status === "running") {
     const activeReq = detailRequest;
@@ -282,9 +284,9 @@ async function showDetail(id) {
     }, 5000);
   }
 }
-function showFeedback(title, hint, label, key, act, path, taskId) {
-  modal(title, `<form id="feedback-form" class="form-stack"><p class="muted">${hint}</p><label class="field" for="feedback-text">${key === "reason" ? "取消原因（选填）" : "补充说明"}<textarea id="feedback-text" rows="6" ${key !== "reason" ? "required" : ""}></textarea></label>
-    <div class="form-footer"><button type="button" class="btn" id="feedback-back">返回任务</button><button type="submit" class="btn ${key === "reason" ? "btn-danger" : "btn-primary"}" id="feedback-go">${label}</button></div></form>`);
+function showFeedback(title, hint, label, key, act, path, taskId, taskTitle, question) {
+  modal(title, `<form id="feedback-form" class="form-stack"><div><p>${esc(taskTitle)}</p><p class="muted">${hint}</p></div>${question ? `<aside class="question"><h3>待答复的问题</h3><div class="markdown">${md(question)}</div></aside>` : ""}<label class="field" for="feedback-text">${key === "reason" ? "取消原因（选填）" : "补充说明"}<textarea id="feedback-text" rows="6" ${key !== "reason" ? "required" : ""}></textarea></label>
+    <div class="form-footer"><button type="button" class="btn" id="feedback-back">返回任务</button><button type="submit" class="btn ${key === "reason" ? "btn-danger" : "btn-primary"}" id="feedback-go">${label}</button></div></form>`, taskId);
   $("#feedback-back").onclick = guard(() => showDetail(taskId));
   $("#feedback-form").onsubmit = guard(async event => {
     event.preventDefault();
@@ -301,7 +303,7 @@ function showCreate() {
     <label class="field" for="c-title">任务标题<input id="c-title" placeholder="这项任务需要完成什么？" required maxlength="500"></label>
     <label class="field" for="c-desc">描述<textarea id="c-desc" rows="5" placeholder="补充背景、范围与实现要求"></textarea><span class="field-hint">支持标题、列表、链接与代码等 Markdown 格式。</span></label>
     <label class="field" for="c-ac">验收标准<textarea id="c-ac" rows="3" placeholder="列出可验证的完成条件"></textarea></label>
-    <div class="form-grid"><label class="field" for="c-wf">工作流<select id="c-wf"><option value="simple">直接执行</option><option value="research">调研</option><option value="dev_review">开发与审查</option></select></label>
+    <div class="form-grid"><label class="field" for="c-wf">工作流<select id="c-wf" aria-describedby="workflow-hint"><option value="simple">直接执行</option><option value="research">调研</option><option value="dev_review">开发与审查</option></select><span id="workflow-hint" class="field-hint">直接执行适合明确任务；调研用于收集信息；开发与审查包含独立审查阶段。</span></label>
     <label class="field" for="c-pr">优先级<select id="c-pr"><option value="P1">常规</option><option value="P0">紧急</option><option value="P2">低优先级</option></select></label>
     <label class="field" for="c-repo">仓库<input id="c-repo" placeholder="例如 agent-todo"></label>
     <label class="field" for="c-caps">所需能力<input id="c-caps" placeholder="例如 codex, local-dev"><span class="field-hint">多项能力用英文逗号分隔，留空使用默认值。</span></label></div>
