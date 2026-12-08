@@ -163,9 +163,46 @@ def test_empty_results_exact_boundary_and_unaccepted_review(query_client):
     assert "exceeds text length" in error(client, "get_task_detail", task_id=reviewed["id"], result_offset=11)
 
 
+def test_task_query_events_expose_total_and_id_cursor(query_client):
+    client = query_client
+    engine, db = client.app.state.engine, client.app.state.db
+    task = engine.create_task(TaskCreate(title="query event pagination"))
+    for i in range(120):
+        db.add_event(task["id"], "system", "progress", f"event {i + 1}")
+
+    first = query(client, "get_task_detail", task_id=task["id"], events_limit=50)
+    assert first["events_total"] == 121
+    assert first["has_more"] is True
+    assert len(first["events"]) == 50
+    db.add_event(task["id"], "system", "progress", "new event between pages")
+    second = query(
+        client,
+        "get_task_detail",
+        task_id=task["id"],
+        events_limit=50,
+        events_before_id=first["next_cursor"],
+    )
+    third = query(
+        client,
+        "get_task_detail",
+        task_id=task["id"],
+        events_limit=50,
+        events_cursor=second["next_cursor"],
+    )
+    ids = [event["id"] for page in (first, second, third) for event in page["events"]]
+    assert len(ids) == 121 and len(set(ids)) == 121
+    assert sorted(ids) == list(range(1, len(ids) + 1))
+    assert third["events_total"] == 122
+    assert third["has_more"] is False and third["next_cursor"] is None
+
+
 @pytest.mark.parametrize("tool,args", [
     ("get_task_detail", {"result_offset": -1}),
     ("get_task_detail", {"result_length": 0}),
+    ("get_task_detail", {"events_before_id": 0}),
+    ("get_task_detail", {"events_cursor": -1}),
+    ("get_task_detail", {"events_offset": -1}),
+    ("get_task_detail", {"events_before_id": 2, "events_cursor": 3}),
     ("get_task_detail", {"result_length": 20001}),
     ("get_task_detail", {"events_limit": -1}),
     ("get_task_detail", {"events_limit": 51}),

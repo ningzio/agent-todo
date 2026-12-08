@@ -432,14 +432,65 @@ class Database:
             ).fetchone()
         return int(row["mid"])
 
-    def list_events(self, task_id: str, limit: int = 50) -> list[dict[str, Any]]:
+    def count_events(self, task_id: str) -> int:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM (SELECT * FROM task_events WHERE task_id=? "
-                "ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
-                (task_id, limit),
-            ).fetchall()
-        return [self._decode_event(r) for r in rows]
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS total FROM task_events WHERE task_id=?", (task_id,)
+            ).fetchone()
+        return int(row["total"])
+
+    def list_events(
+        self,
+        task_id: str,
+        limit: int = 50,
+        *,
+        before_id: int | None = None,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        if limit < 0:
+            raise ValueError("event limit must be nonnegative")
+        if before_id is not None and before_id < 1:
+            raise ValueError("before_id must be positive")
+        if offset < 0:
+            raise ValueError("event offset must be nonnegative")
+        if limit == 0:
+            return []
+        with self._lock:
+            if before_id is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM task_events WHERE task_id=? AND id<? "
+                    "ORDER BY id DESC LIMIT ?",
+                    (task_id, before_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM task_events WHERE task_id=? "
+                    "ORDER BY id DESC LIMIT ? OFFSET ?",
+                    (task_id, limit, offset),
+                ).fetchall()
+        return [self._decode_event(r) for r in reversed(rows)]
+
+    def event_page(
+        self, task_id: str, limit: int, *, before_id: int | None = None, offset: int = 0
+    ) -> dict[str, Any]:
+        """Page newest-first by ID, retaining the legacy oldest-first order within a page.
+
+        An exclusive ID cursor takes precedence over offset so new events cannot
+        shift subsequent pages. Count and page share the connection's read lock.
+        """
+        if limit < 0:
+            raise ValueError("event limit must be nonnegative")
+        with self._lock:
+            total = self.count_events(task_id)
+            page = self.list_events(task_id, limit + 1, before_id=before_id, offset=offset)
+        has_more = len(page) > limit
+        events = page[-limit:] if limit else []
+        return {
+            "events": events,
+            "events_total": total,
+            "has_more": has_more,
+            "next_cursor": events[0]["id"] if has_more and events else None,
+        }
 
     # ------------------------------------------------------------- workers
 

@@ -346,7 +346,7 @@ body:has(.workspace) { background: #f7f6f3; }
 .attachment-preview img, .thumbnail-error { width: 110px; height: 75px; object-fit: contain; flex: 0 0 auto; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: var(--radius-xs); }
 .thumbnail-error { display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: var(--text-xs); }
 .attachment-save { min-width: 44px; min-height: 44px; display: flex; justify-content: center; align-items: center; flex: 0 0 auto; color: var(--muted); }
-#attachments-more, #events-more { margin-top: var(--space-3); }
+#attachments-more { margin-top: var(--space-3); }
 .attachment-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: var(--space-1); }
 .attachment-name { color: var(--blue); }
 .attachment-meta { font-size: var(--text-xs); }
@@ -393,6 +393,7 @@ body:has(.workspace) { background: #f7f6f3; }
 .timeline .event-label { font-size: var(--text-sm); }
 .event-latest { display: inline-block; font-size: 11px; color: var(--primary); background: #f0f2ff; padding: 1px 5px; margin-inline: var(--space-2); border-radius: 3px; }
 .events-new { margin-bottom: var(--space-5); color: var(--primary); }
+.events-status { min-height: 1.25em; margin-top: var(--space-3); }
 .question #clarification-form { margin-top: var(--space-4); }
 .clarification-history { margin-top: var(--space-4); }
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); }

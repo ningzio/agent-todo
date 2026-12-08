@@ -248,8 +248,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/api/ui/tasks/{task_id}", dependencies=admin)
-    def ui_task(task_id: str) -> dict[str, Any]:
-        return engine.task_detail(task_id, events_limit=100)
+    def ui_task(
+        task_id: str,
+        events_limit: int = 100,
+        events_before_id: int | None = None,
+        events_cursor: int | None = None,
+        events_offset: int = 0,
+    ) -> dict[str, Any]:
+        return engine.task_detail(
+            task_id,
+            events_limit=events_limit,
+            events_before_id=events_before_id,
+            events_cursor=events_cursor,
+            events_offset=events_offset,
+        )
 
     @app.get("/api/ui/tasks/{task_id}/attachments/{attachment_id}", dependencies=admin)
     def ui_attachment(task_id: str, attachment_id: str, preview: bool = False) -> Response:

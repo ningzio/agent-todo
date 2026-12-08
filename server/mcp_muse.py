@@ -103,11 +103,27 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         ]
 
     @mcp.tool()
-    def get_task_detail(task_id: str, events_limit: int = 20) -> dict[str, Any]:
+    def get_task_detail(
+        task_id: str,
+        events_limit: int = 20,
+        events_before_id: int | None = None,
+        events_cursor: int | None = None,
+        events_offset: int = 0,
+    ) -> dict[str, Any]:
         """Full task: spec, artifacts (branch/PR), blocking question,
         last_progress_at / last_progress_message, recent events (including
-        periodic progress events), subtasks and follow-up draft proposals."""
-        return engine.task_detail(task_id, events_limit)
+        periodic progress events), subtasks and follow-up draft proposals.
+        events_total is the full count; when has_more, pass next_cursor as
+        events_before_id (or events_cursor) to read older events. ID cursors
+        take precedence over events_offset; each page stays oldest first.
+        """
+        return engine.task_detail(
+            task_id,
+            events_limit,
+            events_before_id=events_before_id,
+            events_cursor=events_cursor,
+            events_offset=events_offset,
+        )
 
     @mcp.tool()
     def list_attachments(task_id: str) -> list[dict[str, Any]]:
