@@ -60,12 +60,55 @@ same-host worker (`deploy/osaka-worker.service`) can connect directly over loopb
 | :--- | :--- | :--- |
 | `/` | admin token login (cookie) | Web dashboard |
 | `/mcp/muse` | `Bearer MUSE_MCP_TOKEN` | Orchestrator MCP (12 tools), stateless Streamable HTTP |
-| `/mcp/agent` | `Bearer AGENT_MCP_TOKEN` | Executor MCP (7 tools), stateless Streamable HTTP |
+| `/mcp/agent` | `Bearer AGENT_MCP_TOKEN` | Executor MCP, including read-only cross-task queries, stateless Streamable HTTP |
 | `/api/workers/{heartbeat,claim,tasks/<id>/finalize}` | `Bearer WORKER_TOKEN` | Worker pull API |
 | `/api/ui/*`, `/api/auth/*` | admin cookie or `Bearer ADMIN_TOKEN` | Dashboard API |
 | `/api/admin/cleanup`, `/api/admin/cleanup/events` | admin cookie or `Bearer ADMIN_TOKEN` | Preview/confirm Hub attachment cleanup and inspect audit events |
 | `/api/workers/cleanup/candidates`, `/api/workers/tasks/<id>/cleanup/{begin,finish}` | `Bearer WORKER_TOKEN` | Worker cleanup eligibility, reservation and audit |
 | `/health` | none | Liveness |
+
+## Reading related tasks as an executor
+
+When a brief references another task (for example, `依据见 T-92`), call
+`get_task_detail(task_id="T-92")` on `/mcp/agent` before starting work. It returns
+the title, description, status, workflow/stage, acceptance criteria and decisions,
+the latest stored result, recent event previews and an attachment inventory.
+Missing task IDs return explicit tool errors. Reads never change task state or
+append events; the Muse and executor endpoints still require their own tokens.
+
+`result.text` defaults to 12,000 Unicode characters per page (maximum 20,000).
+Pass `result.next_offset` as `result_offset` until it is null to reconstruct the
+complete stored result. Each page includes `offset`, `returned_chars`,
+`total_chars`, `truncated` and a SHA-256 of the full UTF-8 text; restart the read
+if the hash changes. `truncated` is true whenever the page omits any characters,
+including earlier characters on the final page. A missing result has `text=null`, distinct from empty text.
+Out-of-range offsets and invalid page sizes return errors.
+
+`events_limit` defaults to 10 (0 to 50 allowed). `events_window.has_older` marks
+omitted older events; previews are limited to 500 characters with explicit
+`content_truncated` and `content_total_chars`. Event payloads are omitted.
+`acceptance.latest_decision` and `acceptance.latest_review` are selected
+independently of that window, so progress messages cannot hide an old decision.
+`get_task_event(task_id, event_id, offset=0, length=12000)` retrieves the full
+content of a previewed event, including earlier stage reports or long acceptance
+notes, using the same character pagination and hash metadata. Final acceptance
+is indicated by `acceptance.accepted`; a review verdict alone is not acceptance.
+
+Use `search_tasks(keyword="research", status="done", limit=20, offset=0)` to
+discover related task IDs. Both filters are optional and combine with AND;
+keyword matching is a literal title substring (ASCII case-insensitive), including
+literal `%` and `_`. Results are compact, newest task number first, without
+report previews. Follow `next_offset` until null; pages allow 1 to 100 tasks.
+Search uses offsets over the current matching tasks, so concurrent task changes
+can require restarting pagination. The three new tools are annotated read-only
+and expose no mutation parameters.
+
+Details list Hub attachment metadata only (including name and size).
+The existing `get_attachment` already supports bounded, authenticated reads of
+Hub uploads for a supplied task ID, so no new download endpoint is needed.
+Worker-local `output_files` are local references; querying another task does not
+retrieve those files. Reports intended for other workers must be submitted in
+full through `submit_stage_result.summary` or uploaded as Hub attachments.
 
 ## Task attachments
 
