@@ -288,17 +288,83 @@ class TaskEngine:
             )
             if task is None:
                 return None
-            # Remember which worker ran this stage -> affinity for resume/rework.
+            stage = task["current_stage"]
+            # Remember which worker ran this stage -> affinity for resume/rework,
+            # and issue a fresh per-claim attempt id across all workflows.
             refs = self._merge_session_ref(
-                task, task["current_stage"], {"worker_id": worker_id}
+                task,
+                stage,
+                {
+                    "worker_id": worker_id,
+                    "claim_id": uuid4().hex,
+                    "executor": task["stage_executor"],
+                },
             )
             if task["workflow_type"] == WorkflowType.DESIGN_FIRST.value:
-                refs[task["current_stage"]]["claim_id"] = uuid4().hex
-                if task["current_stage"] == "design":
+                if stage == "design":
                     refs["design"].setdefault("attachment_ids_before", [
                         a["id"] for a in self.list_attachments(task["id"])
                     ])
-            return self.db.update_task(task["id"], session_refs=refs)
+            return self.db.update_task(
+                task["id"],
+                session_refs=refs,
+                agent_seen_at=None,
+                last_agent_activity_at=None,
+            )
+
+    @staticmethod
+    def _task_state_snapshot(task: dict[str, Any]) -> dict[str, Any]:
+        stage = task["current_stage"]
+        stage_ref = task["session_refs"].get(stage, {})
+        if not isinstance(stage_ref, dict):
+            stage_ref = {}
+        return {
+            "id": task["id"],
+            "status": task["status"],
+            "current_stage": stage,
+            "stage_executor": task["stage_executor"],
+            "locked_by_worker_id": task["locked_by_worker_id"],
+            "last_progress_at": task.get("last_progress_at"),
+            "last_progress_message": task.get("last_progress_message"),
+            "claim_id": stage_ref.get("claim_id"),
+            "agent_seen_at": task.get("agent_seen_at"),
+            "last_agent_activity_at": task.get("last_agent_activity_at"),
+            "updated_at": task["updated_at"],
+        }
+
+    def worker_task_state(self, task_id: str) -> dict[str, Any]:
+        return self._task_state_snapshot(self._get(task_id))
+
+    def _is_settled_for_worker(self, task: dict[str, Any], worker_id: str) -> bool:
+        status = task["status"]
+        if status in {
+            TaskStatus.IN_REVIEW.value,
+            TaskStatus.BLOCKED.value,
+            TaskStatus.DONE.value,
+        }:
+            return True
+        if status in {TaskStatus.QUEUED.value, TaskStatus.RUNNING.value}:
+            cur_stage = task["current_stage"]
+            cur_ref = task["session_refs"].get(cur_stage, {})
+            if isinstance(cur_ref, dict) and cur_ref.get("worker_id") == worker_id:
+                cur_claim = cur_ref.get("claim_id")
+                if not cur_claim or not self.db.has_attempt_event(
+                    task["id"], EventType.STAGE_COMPLETED.value, cur_claim
+                ):
+                    return False
+            for stage_name, ref in task["session_refs"].items():
+                if stage_name == cur_stage or not isinstance(ref, dict):
+                    continue
+                claim_id = ref.get("claim_id")
+                if (
+                    ref.get("worker_id") == worker_id
+                    and claim_id
+                    and self.db.has_attempt_event(
+                        task["id"], EventType.STAGE_COMPLETED.value, claim_id
+                    )
+                ):
+                    return True
+        return False
 
     def heartbeat(self, req) -> dict[str, Any]:
         self.db.heartbeat(
@@ -310,16 +376,30 @@ class TaskEngine:
             req.metadata,
             self.settings.lease_seconds,
         )
-        cancel = []
+        cancel: list[str] = []
+        settled: list[str] = []
+        task_states: dict[str, dict[str, Any]] = {}
         for tid in req.running_task_ids:
             t = self.db.get_task(tid)
-            if (
-                t is None
-                or t["status"] != TaskStatus.RUNNING.value
-                or t["locked_by_worker_id"] != req.worker_id
-            ):
+            if t is None:
                 cancel.append(tid)
-        return {"ok": True, "abort_task_ids": cancel}
+                continue
+            task_states[tid] = self._task_state_snapshot(t)
+            if (
+                t["status"] == TaskStatus.RUNNING.value
+                and t["locked_by_worker_id"] == req.worker_id
+            ):
+                continue
+            if self._is_settled_for_worker(t, req.worker_id):
+                settled.append(tid)
+            else:
+                cancel.append(tid)
+        return {
+            "ok": True,
+            "abort_task_ids": cancel,
+            "settled_task_ids": settled,
+            "task_states": task_states,
+        }
 
     def reclaim_expired_leases(self) -> int:
         n = 0
@@ -362,9 +442,19 @@ class TaskEngine:
     def report_progress(
         self, task_id: str, content: str, actor: str = "executor",
         payload: dict[str, Any] | None = None,
+        *, attempt_id: str | None = None,
     ) -> str | None:
         with self.db.transaction():
-            self._get(task_id)
+            task = self._get(task_id)
+            if task["status"] != TaskStatus.RUNNING.value:
+                return None
+            stage = task["current_stage"]
+            stage_ref = task["session_refs"].get(stage, {})
+            expected = stage_ref.get("claim_id") if isinstance(stage_ref, dict) else None
+            if attempt_id is not None and expected and attempt_id != expected:
+                raise EngineError(
+                    f"stale attempt_id {attempt_id!r} for task {task_id}"
+                )
             clean = _normalize_progress(content, 500)
             if not clean:
                 return None
@@ -372,11 +462,14 @@ class TaskEngine:
             self.db.add_event(
                 task_id, actor, EventType.PROGRESS, clean, payload, created_at=ts
             )
-            self.db.update_task(
-                task_id,
-                last_progress_at=ts,
-                last_progress_message=_normalize_progress(clean, 240),
-            )
+            updates: dict[str, Any] = {
+                "last_progress_at": ts,
+                "last_progress_message": _normalize_progress(clean, 240),
+            }
+            if not actor.startswith("worker:"):
+                updates["agent_seen_at"] = task.get("agent_seen_at") or ts
+                updates["last_agent_activity_at"] = ts
+            self.db.update_task(task_id, **updates)
             return ts
 
     def report_progress_from_worker(
@@ -406,16 +499,35 @@ class TaskEngine:
             return {"ok": True, "last_progress_at": ts}
 
     def request_clarification(
-        self, task_id: str, question: str, actor: str = "executor"
+        self, task_id: str, question: str, actor: str = "executor",
+        *, attempt_id: str | None = None,
     ) -> dict[str, Any]:
         with self.db.transaction():
             task = self._get(task_id)
+            stage = task["current_stage"]
+            stage_ref = task["session_refs"].get(stage, {})
+            if (
+                attempt_id is not None
+                and task["status"] == TaskStatus.BLOCKED.value
+                and self.db.has_attempt_event(
+                    task_id, EventType.CLARIFICATION_REQUESTED.value, attempt_id
+                )
+            ):
+                return task
             self._require_status(task, TaskStatus.RUNNING)
+            expected = stage_ref.get("claim_id") if isinstance(stage_ref, dict) else None
+            if attempt_id is not None and expected and attempt_id != expected:
+                raise EngineError(
+                    f"stale attempt_id {attempt_id!r} for task {task_id}"
+                )
             self._release(
                 task, status=TaskStatus.BLOCKED.value, blocking_question=question
             )
+            payload: dict[str, Any] = {"stage": stage}
+            if expected:
+                payload["attempt_id"] = expected
             self.db.add_event(
-                task_id, actor, EventType.CLARIFICATION_REQUESTED, question
+                task_id, actor, EventType.CLARIFICATION_REQUESTED, question, payload
             )
             self._notify(task_id, "blocked")
         return self._get(task_id)
@@ -460,18 +572,31 @@ class TaskEngine:
         verdict: str | None = None,
         actor: str = "executor",
         attachments: list[AttachmentUpload] | None = None,
+        *,
+        attempt_id: str | None = None,
     ) -> dict[str, Any]:
         with self.db.transaction():
             task = self._get(task_id)
+            if attempt_id is not None and self.db.has_attempt_event(
+                task_id, EventType.STAGE_COMPLETED.value, attempt_id
+            ):
+                return task
             self._require_status(task, TaskStatus.RUNNING)
-            if task["current_stage"] == "review" and not verdict:
+            stage = task["current_stage"]
+            stage_ref = task["session_refs"].get(stage, {})
+            current_claim_id = stage_ref.get("claim_id") if isinstance(stage_ref, dict) else None
+            if attempt_id is not None and current_claim_id and attempt_id != current_claim_id:
+                raise EngineError(
+                    f"stale attempt_id {attempt_id!r} for task {task_id}"
+                )
+            if stage == "review" and not verdict:
                 raise EngineError("verdict is required when submitting the review stage")
             if verdict and verdict not in {v.value for v in ReviewVerdict}:
                 raise EngineError(f"invalid verdict {verdict!r}")
             with self.attachments.add_many(task_id, attachments or []) as records:
                 self._attachment_events(task_id, records, actor)
                 if (task["workflow_type"] == WorkflowType.DESIGN_FIRST.value
-                        and task["current_stage"] == "design"):
+                        and stage == "design"):
                     # Design output belongs to its stage, never to the published
                     # development checkout. Attachments still use the task store.
                     design = task["session_refs"].get("design", {})
@@ -488,11 +613,18 @@ class TaskEngine:
                 else:
                     merged = self._merge_artifacts(task["artifacts"], artifacts or {})
                     self.db.update_task(task_id, result_summary=summary, artifacts=merged)
+                event_payload: dict[str, Any] = {
+                    "verdict": verdict,
+                    "artifacts": artifacts or {},
+                    "attachment_ids": [r["id"] for r in records],
+                    "stage": stage,
+                }
+                if current_claim_id:
+                    event_payload["attempt_id"] = current_claim_id
                 self.db.add_event(
                     task_id, actor, EventType.STAGE_COMPLETED,
-                    f"[{task['current_stage']}] {summary}",
-                    {"verdict": verdict, "artifacts": artifacts or {},
-                     "attachment_ids": [r["id"] for r in records]},
+                    f"[{stage}] {summary}",
+                    event_payload,
                 )
                 self._advance(self._get(task_id), verdict, allow_missing_verdict=False)
         return self._get(task_id)
@@ -570,21 +702,37 @@ class TaskEngine:
             task = self._get(task_id)
             stage = req.stage or task["current_stage"]
             design_first = task["workflow_type"] == WorkflowType.DESIGN_FIRST.value
-            if design_first:
-                expected = task["session_refs"].get(stage, {}).get("claim_id")
-                if not req.stage_attempt_id or req.stage_attempt_id != expected:
-                    # Stage-level rework may already be running on another node.
-                    # A previous attempt cannot restore its session or finish it.
-                    self.db.add_event(
-                        task_id, f"worker:{req.worker_id}", EventType.FINALIZED,
-                        "ignored stale finalizer: stage attempt no longer matches",
-                        {"stage": stage, "ignored": True},
-                    )
-                    return self._get(task_id)
+            stage_ref = task["session_refs"].get(stage, {})
+            expected = stage_ref.get("claim_id") if isinstance(stage_ref, dict) else None
+            strict_attempt = (
+                design_first
+                or task.get("stage_executor") == "cue"
+                or (isinstance(stage_ref, dict) and stage_ref.get("executor") == "cue")
+                or not req.allow_fallback_advance
+            )
+            stale_attempt = (
+                (strict_attempt and (not req.stage_attempt_id or req.stage_attempt_id != expected))
+                or (not strict_attempt and req.stage_attempt_id is not None and req.stage_attempt_id != expected)
+            )
+            if stale_attempt:
+                # Stage-level rework or retry may already be running on another node.
+                # A previous attempt cannot restore its session or finish it.
+                self.db.add_event(
+                    task_id, f"worker:{req.worker_id}", EventType.FINALIZED,
+                    "ignored stale finalizer: stage attempt no longer matches",
+                    {"stage": stage, "ignored": True},
+                )
+                return self._get(task_id)
             updates: dict[str, Any] = {}
             session_ref = dict(req.session_ref or {})
-            if design_first:
-                session_ref.pop("claim_id", None)  # issued only by the engine
+            for engine_owned in (
+                "claim_id",
+                "submitted_attempt_id",
+                "blocked_attempt_id",
+                "agent_seen_at",
+                "last_agent_activity_at",
+            ):
+                session_ref.pop(engine_owned, None)
             if stage in {"dev", "develop"} and req.artifacts:
                 # Keep the dev checkout identity with its session reference so
                 # a failed review can be retried without rerunning dev.
@@ -610,7 +758,7 @@ class TaskEngine:
                 task = self.db.update_task(task_id, **updates)
 
             if (task["status"] != TaskStatus.RUNNING.value
-                    or (design_first and stage != task["current_stage"])):
+                    or stage != task["current_stage"]):
                 # The agent already moved the task via MCP; never overwrite it.
                 self.db.add_event(
                     task_id, f"worker:{req.worker_id}", EventType.FINALIZED,
@@ -626,23 +774,36 @@ class TaskEngine:
             self.db.add_event(
                 task_id, f"worker:{req.worker_id}", EventType.FINALIZED,
                 f"exit_code={req.exit_code}; agent did not report a final state",
-                {"summary": req.summary},
+                {"summary": req.summary, "allow_fallback_advance": req.allow_fallback_advance},
             )
-            if req.exit_code == 0:
+            fallback_allowed = (
+                req.allow_fallback_advance
+                and task.get("stage_executor") != "cue"
+            )
+            if req.exit_code == 0 and fallback_allowed:
                 if req.summary:
                     self.db.update_task(task_id, result_summary=req.summary)
                 self._advance(self._get(task_id), None, allow_missing_verdict=True)
             else:
                 retries = task["retry_count"] + 1
-                if req.summary:
-                    self.db.update_task(task_id, result_summary=req.summary)
-                self.db.add_event(
-                    task_id, "system", EventType.RETRY,
-                    f"non-zero exit ({req.exit_code}); attempt {retries}",
-                )
-                self._retry_or_fail(
-                    self._get(task_id), retries, f"exit code {req.exit_code}"
-                )
+                if req.exit_code == 0 and not fallback_allowed:
+                    reason = "fallback advance disabled: external executor did not submit via MCP"
+                    self.db.update_task(task_id, result_summary=req.summary or reason)
+                    self.db.add_event(
+                        task_id, "system", EventType.RETRY,
+                        f"fallback advance blocked (exit_code=0); attempt {retries}",
+                    )
+                    self._retry_or_fail(self._get(task_id), retries, reason)
+                else:
+                    if req.summary:
+                        self.db.update_task(task_id, result_summary=req.summary)
+                    self.db.add_event(
+                        task_id, "system", EventType.RETRY,
+                        f"non-zero exit ({req.exit_code}); attempt {retries}",
+                    )
+                    self._retry_or_fail(
+                        self._get(task_id), retries, f"exit code {req.exit_code}"
+                    )
         return self._get(task_id)
 
     # ---------------------------------------------------- orchestrator ops
@@ -838,11 +999,32 @@ class TaskEngine:
             self.db.add_event(task_id, actor, EventType.ATTACHMENT_ADDED,
                               f"Attachment: {record['name']} ({record['size_bytes']} bytes)", record)
 
-    def upload_attachment(self, task_id: str, upload: AttachmentUpload) -> dict[str, Any]:
+    def upload_attachment(
+        self,
+        task_id: str,
+        upload: AttachmentUpload,
+        *,
+        actor: str = "executor",
+        attempt_id: str | None = None,
+    ) -> dict[str, Any]:
         with self.db.transaction():
-            self._require_status(self._get(task_id), TaskStatus.RUNNING)
+            task = self._get(task_id)
+            self._require_status(task, TaskStatus.RUNNING)
+            stage = task["current_stage"]
+            stage_ref = task["session_refs"].get(stage, {})
+            expected = stage_ref.get("claim_id") if isinstance(stage_ref, dict) else None
+            if attempt_id is not None and expected and attempt_id != expected:
+                raise EngineError(
+                    f"stale attempt_id {attempt_id!r} for task {task_id}"
+                )
             with self.attachments.add_many(task_id, [upload]) as records:
-                self._attachment_events(task_id, records, "executor")
+                self._attachment_events(task_id, records, actor)
+                ts = now_iso()
+                self.db.update_task(
+                    task_id,
+                    agent_seen_at=task.get("agent_seen_at") or ts,
+                    last_agent_activity_at=ts,
+                )
                 return records[0]
 
     def list_attachments(self, task_id: str) -> list[dict[str, Any]]:
@@ -872,15 +1054,29 @@ class TaskEngine:
             "proposals": [summarize(p) for p in self.db.proposals_from(task_id)],
         }
 
-    def my_task_context(self, task_id: str, events_limit: int = 15) -> dict[str, Any]:
+    def my_task_context(
+        self, task_id: str, events_limit: int = 15, *, record_activity: bool = False
+    ) -> dict[str, Any]:
         """What an executor needs: spec + recent clarifications/review notes."""
         task = self._get(task_id)
+        if record_activity and task["status"] == TaskStatus.RUNNING.value:
+            with self.db.transaction():
+                fresh = self._get(task_id)
+                if fresh["status"] == TaskStatus.RUNNING.value:
+                    ts = now_iso()
+                    task = self.db.update_task(
+                        task_id,
+                        agent_seen_at=fresh.get("agent_seen_at") or ts,
+                        last_agent_activity_at=ts,
+                    )
         relevant = {
             "clarification_requested", "clarification_answered",
             "rework_requested", "stage_completed", "stage_retried",
             "design_approved", "design_rework_requested",
         }
         events = [e for e in self.db.list_events(task_id, 100) if e["event_type"] in relevant]
+        stage_ref = task["session_refs"].get(task["current_stage"], {})
+        attempt_id = stage_ref.get("claim_id") if isinstance(stage_ref, dict) else None
         return {
             "id": task["id"],
             "title": task["title"],
@@ -893,6 +1089,7 @@ class TaskEngine:
             "include_review": task["include_review"],
             "design": task["session_refs"].get("design_review") or task["session_refs"].get("design"),
             "stage": task["current_stage"],
+            "attempt_id": attempt_id,
             "permission_mode": task["permission_mode"],
             "execution_rules": [
                 "On missing info/decisions, unclear acceptance, secret/redaction/security boundaries, "

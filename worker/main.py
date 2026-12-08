@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from datetime import datetime, timezone
 import logging
 import platform
 import signal
@@ -12,6 +13,12 @@ from typing import Any
 from .adapters.antigravity import AntigravityAdapter, AntigravityCliAdapter
 from .adapters.base import ExecutorAdapter
 from .adapters.codex import CodexAdapter
+from .adapters.cue_webhook import (
+    SETTLED_TASK_STATUSES,
+    CueWebhookAdapter,
+    _parse_iso_utc,
+    sanitize_text,
+)
 from .config import WorkerConfig, load_worker_config
 from .hub_client import HubClient
 from .progress import ProgressReporter
@@ -37,10 +44,13 @@ def _merge_artifacts(
     return merged
 
 
-def build_adapters(config: WorkerConfig) -> dict[str, ExecutorAdapter]:
+def build_adapters(
+    config: WorkerConfig, hub: HubClient | None = None
+) -> dict[str, ExecutorAdapter]:
     adapters: dict[str, ExecutorAdapter] = {}
     caps = set(config.capabilities)
     if "codex" in caps:
+        assert config.agent_mcp_token is not None
         adapters["codex"] = CodexAdapter(
             codex_bin=config.codex_bin,
             hub_url=config.hub_url,
@@ -48,6 +58,7 @@ def build_adapters(config: WorkerConfig) -> dict[str, ExecutorAdapter]:
             write_sandbox=config.codex_write_sandbox,
         )
     if "antigravity" in caps:
+        assert config.agent_mcp_token is not None
         if config.antigravity_mode == "cli":
             adapters["antigravity"] = AntigravityCliAdapter(
                 agy_bin=config.antigravity_bin,
@@ -63,6 +74,23 @@ def build_adapters(config: WorkerConfig) -> dict[str, ExecutorAdapter]:
                 max_sessions=config.antigravity_max_sessions,
                 idle_ttl_sec=float(config.antigravity_session_ttl_sec),
             )
+    if "cue" in caps:
+        assert config.cue_webhook_url is not None
+        cue_hub = hub or HubClient(config.hub_url, config.worker_token)
+        adapters["cue"] = CueWebhookAdapter(
+            hub=cue_hub,
+            worker_id=config.worker_id,
+            webhook_url=config.cue_webhook_url,
+            webhook_token=config.cue_webhook_token,
+            ca_bundle=config.cue_webhook_ca_bundle,
+            verify_tls=config.cue_webhook_verify_tls,
+            dispatch_timeout_sec=config.cue_dispatch_timeout_sec,
+            dispatch_max_retries=config.cue_dispatch_max_retries,
+            ack_timeout_sec=config.cue_ack_timeout_sec,
+            idle_timeout_sec=config.cue_idle_timeout_sec,
+            state_poll_interval_sec=config.cue_state_poll_interval_sec,
+            inflight_state_path=config.cue_inflight_state_path,
+        )
     return adapters
 
 
@@ -80,6 +108,14 @@ class WorkerDaemon:
         self.adapters = adapters
         self._running: dict[str, asyncio.Task[None]] = {}
         self._remotely_aborted: set[str] = set()
+        self._shutting_down = False
+
+    def _secrets(self) -> tuple[str | None, ...]:
+        return (
+            self.config.worker_token,
+            self.config.agent_mcp_token,
+            self.config.cue_webhook_token,
+        )
 
     def _pick_adapter(self, executor_name: str) -> ExecutorAdapter:
         if executor_name == "auto" or not executor_name:
@@ -94,7 +130,7 @@ class WorkerDaemon:
         )
 
     async def heartbeat_once(self) -> None:
-        abort_ids = await self.hub.heartbeat(
+        hb = await self.hub.heartbeat(
             worker_id=self.config.worker_id,
             name=self.config.name,
             capabilities=self.config.capabilities,
@@ -102,12 +138,88 @@ class WorkerDaemon:
             running_task_ids=list(self._running),
             metadata={"platform": platform.system().lower()},
         )
-        for tid in abort_ids:
+        for tid in hb.settled_task_ids:
+            state = hb.task_states.get(tid)
+            for adapter in self.adapters.values():
+                notify = getattr(adapter, "notify_settled", None)
+                if callable(notify):
+                    notify(tid, state)
+        for tid in hb.abort_task_ids:
             t = self._running.get(tid)
             if t is not None and not t.done():
                 log.warning("aborting task %s per hub instruction", tid)
                 self._remotely_aborted.add(tid)
                 t.cancel()
+
+    async def recover_inflight_tasks(self) -> list[str]:
+        """Re-attach monitors for persisted external tasks still owned by this worker."""
+        recovered: list[str] = []
+        for adapter in self.adapters.values():
+            journal = getattr(adapter, "journal", None)
+            monitor_fn = getattr(adapter, "monitor_recovered", None)
+            if journal is None or not callable(monitor_fn):
+                continue
+            entries = journal.load()
+            for tid, entry in entries.items():
+                if tid in self._running:
+                    continue
+                stage = entry.get("stage") or "execute"
+                claim_id = entry.get("claim_id")
+                dispatch_id = entry.get("dispatch_id")
+                try:
+                    state = await self.hub.get_task_state(tid)
+                except Exception as exc:  # noqa: BLE001
+                    resp = getattr(exc, "response", None)
+                    status_code = getattr(resp, "status_code", None)
+                    if status_code in {400, 404}:
+                        journal.remove(tid)
+                    else:
+                        log.warning(
+                            "could not verify inflight task %s during startup: %s",
+                            tid,
+                            sanitize_text(str(exc), self._secrets()),
+                        )
+                    continue
+
+                status = state.get("status")
+                cur_stage = state.get("current_stage")
+                owner = state.get("locked_by_worker_id")
+                cur_claim = state.get("claim_id")
+
+                if (
+                    status == "running"
+                    and owner == self.config.worker_id
+                    and cur_stage == stage
+                    and (not claim_id or cur_claim == claim_id)
+                ):
+                    self._running[tid] = asyncio.create_task(
+                        self._execute_recovered_task(adapter, entry),
+                        name=f"task-{tid}",
+                    )
+                    recovered.append(tid)
+                elif status in SETTLED_TASK_STATUSES or (
+                    cur_stage != stage and status in {"queued", "running"}
+                ):
+                    try:
+                        await self.hub.finalize(
+                            tid,
+                            worker_id=self.config.worker_id,
+                            exit_code=0,
+                            stage=stage,
+                            stage_attempt_id=claim_id,
+                            session_ref={
+                                "executor": getattr(adapter, "name", "cue"),
+                                "dispatch_id": dispatch_id,
+                                "settled_status": status,
+                            },
+                            allow_fallback_advance=False,
+                        )
+                    except Exception:  # noqa: BLE001
+                        log.exception("post-restart finalize failed for %s", tid)
+                    journal.remove(tid)
+                else:
+                    journal.remove(tid)
+        return recovered
 
     async def poll_once(self) -> bool:
         if len(self._running) >= self.config.max_concurrency:
@@ -129,6 +241,104 @@ class WorkerDaemon:
         )
         return True
 
+    async def _execute_recovered_task(
+        self, adapter: Any, entry: dict[str, Any]
+    ) -> None:
+        tid = entry["task_id"]
+        stage = entry.get("stage") or "execute"
+        claim_id = entry.get("claim_id")
+        exit_code = 1
+        summary = ""
+        session_ref: dict[str, Any] = {
+            "executor": getattr(adapter, "name", "cue"),
+            "dispatch_id": entry.get("dispatch_id"),
+        }
+        artifacts: dict[str, Any] = {}
+        reporter: ProgressReporter | None = None
+        skip_finalize = False
+
+        try:
+            timeout_sec = float(entry.get("timeout_sec") or 3600)
+            dispatched_dt = _parse_iso_utc(entry.get("dispatched_at"))
+            elapsed = 0.0
+            if dispatched_dt is not None:
+                elapsed = max(
+                    0.0, (datetime.now(timezone.utc) - dispatched_dt).total_seconds()
+                )
+            remaining = max(0.01, timeout_sec - elapsed)
+
+            reporter = ProgressReporter(
+                self.hub,
+                task_id=tid,
+                worker_id=self.config.worker_id,
+                stage=stage,
+                interval_sec=self.config.progress_interval_sec,
+            )
+            reporter.start()
+
+            res = await asyncio.wait_for(
+                adapter.monitor_recovered(entry, on_progress=reporter.emit),
+                timeout=remaining,
+            )
+            exit_code = res.exit_code
+            summary = res.summary
+            session_ref = dict(res.session_ref)
+            artifacts = dict(res.artifacts)
+            skip_finalize = res.skip_finalize
+        except asyncio.TimeoutError:
+            exit_code = 124
+            summary = f"timed out after {entry.get('timeout_sec')}s"
+            log.warning("recovered external task %s timed out", tid)
+            clear_fn = getattr(adapter, "clear_inflight", None)
+            if callable(clear_fn):
+                clear_fn(tid)
+        except asyncio.CancelledError:
+            if tid in self._remotely_aborted:
+                clear_fn = getattr(adapter, "clear_inflight", None)
+                if callable(clear_fn):
+                    clear_fn(tid)
+                skip_finalize = True
+            elif self._shutting_down:
+                log.info(
+                    "worker shutting down; preserving recovered external task %s",
+                    tid,
+                )
+                skip_finalize = True
+            else:
+                clear_fn = getattr(adapter, "clear_inflight", None)
+                if callable(clear_fn):
+                    clear_fn(tid)
+                summary = "worker shutting down"
+            raise
+        except Exception as exc:  # noqa: BLE001
+            exit_code = 1
+            summary = f"worker execution error: {sanitize_text(str(exc), self._secrets())}"
+            log.exception("recovered task %s failed", tid)
+            clear_fn = getattr(adapter, "clear_inflight", None)
+            if callable(clear_fn):
+                clear_fn(tid)
+        finally:
+            if reporter is not None:
+                await reporter.stop()
+            self._running.pop(tid, None)
+            aborted = tid in self._remotely_aborted
+            self._remotely_aborted.discard(tid)
+            if not aborted and not skip_finalize:
+                try:
+                    await self.hub.finalize(
+                        tid,
+                        worker_id=self.config.worker_id,
+                        exit_code=exit_code,
+                        stage=stage,
+                        stage_attempt_id=claim_id,
+                        session_ref=session_ref or None,
+                        artifacts=artifacts or None,
+                        summary=summary or None,
+                        allow_fallback_advance=False,
+                    )
+                except Exception:  # noqa: BLE001
+                    log.exception("finalize failed for recovered %s", tid)
+
     async def _execute_task(self, task: dict[str, Any]) -> None:
         tid = task["id"]
         stage = task.get("current_stage") or "execute"
@@ -138,15 +348,27 @@ class WorkerDaemon:
         artifacts: dict[str, Any] = {}
         handle: WorktreeHandle | None = None
         reporter: ProgressReporter | None = None
+        adapter: ExecutorAdapter | None = None
+        is_external = False
+        allow_fallback_advance = True
+        skip_finalize = False
 
         try:
             adapter = self._pick_adapter(task.get("stage_executor") or "auto")
-            handle = await self.worktrees.prepare(task)
+            is_external = bool(getattr(adapter, "external_execution", False))
+            if is_external:
+                allow_fallback_advance = False
+
             existing_ref = (task.get("session_refs") or {}).get(stage, {})
             is_resume = bool(
                 existing_ref.get("thread_id") or existing_ref.get("session_id")
             )
-            prompt = build_prompt(task, handle, is_resume=is_resume)
+            if is_external and self.config.cue_worktree_mode == "disabled":
+                handle = None
+                prompt = ""
+            else:
+                handle = await self.worktrees.prepare(task)
+                prompt = build_prompt(task, handle, is_resume=is_resume)
             timeout = float(task.get("timeout_sec") or 3600)
 
             reporter = ProgressReporter(
@@ -161,7 +383,7 @@ class WorkerDaemon:
             res = await asyncio.wait_for(
                 adapter.run(
                     task,
-                    handle,
+                    handle,  # type: ignore[arg-type]
                     prompt,
                     is_resume=is_resume,
                     session_ref=existing_ref,
@@ -173,29 +395,58 @@ class WorkerDaemon:
             summary = res.summary
             session_ref = dict(res.session_ref)
             artifacts = dict(res.artifacts)
+            allow_fallback_advance = res.allow_fallback_advance and not is_external
+            skip_finalize = res.skip_finalize
 
-            if exit_code == 0:
+            if exit_code == 0 and handle is not None and not is_external:
                 pub = await self.worktrees.publish(handle, task)
                 artifacts = _merge_artifacts(pub, artifacts)
         except asyncio.TimeoutError:
             exit_code = 124
             summary = f"timed out after {task.get('timeout_sec')}s"
             log.warning("task %s timed out", tid)
+            if is_external and adapter is not None:
+                clear_fn = getattr(adapter, "clear_inflight", None)
+                if callable(clear_fn):
+                    clear_fn(tid)
         except asyncio.CancelledError:
-            if tid not in self._remotely_aborted:
+            if is_external:
+                if tid in self._remotely_aborted:
+                    if adapter is not None:
+                        clear_fn = getattr(adapter, "clear_inflight", None)
+                        if callable(clear_fn):
+                            clear_fn(tid)
+                    skip_finalize = True
+                elif self._shutting_down:
+                    log.info(
+                        "worker shutting down; preserving in-flight external task %s",
+                        tid,
+                    )
+                    skip_finalize = True
+                else:
+                    if adapter is not None:
+                        clear_fn = getattr(adapter, "clear_inflight", None)
+                        if callable(clear_fn):
+                            clear_fn(tid)
+                    summary = "worker shutting down"
+            elif tid not in self._remotely_aborted:
                 summary = "worker shutting down"
             raise
         except Exception as exc:  # noqa: BLE001
             exit_code = 1
-            summary = f"worker execution error: {exc}"
+            summary = f"worker execution error: {sanitize_text(str(exc), self._secrets())}"
             log.exception("task %s failed", tid)
+            if is_external and adapter is not None:
+                clear_fn = getattr(adapter, "clear_inflight", None)
+                if callable(clear_fn):
+                    clear_fn(tid)
         finally:
             if reporter is not None:
                 await reporter.stop()
             self._running.pop(tid, None)
             aborted = tid in self._remotely_aborted
             self._remotely_aborted.discard(tid)
-            if not aborted:
+            if not aborted and not skip_finalize:
                 try:
                     await self.hub.finalize(
                         tid,
@@ -206,6 +457,7 @@ class WorkerDaemon:
                         session_ref=session_ref or None,
                         artifacts=artifacts or None,
                         summary=summary or None,
+                        allow_fallback_advance=allow_fallback_advance,
                     )
                 except Exception:  # noqa: BLE001
                     log.exception("finalize failed for %s", tid)
@@ -244,11 +496,14 @@ class WorkerDaemon:
                 pass
 
     async def run_forever(self, stop_event: asyncio.Event) -> None:
+        self._shutting_down = False
+        await self.recover_inflight_tasks()
         hb = asyncio.create_task(self._heartbeat_loop(stop_event))
         pl = asyncio.create_task(self._poll_loop(stop_event))
         try:
             await stop_event.wait()
         finally:
+            self._shutting_down = True
             hb.cancel()
             pl.cancel()
             for t in list(self._running.values()):
@@ -269,7 +524,7 @@ async def _amain(config_path: str) -> None:
         auto_push=config.auto_push_branch,
         auto_commit=config.auto_commit,
     )
-    adapters = build_adapters(config)
+    adapters = build_adapters(config, hub)
     daemon = WorkerDaemon(config, hub, worktrees, adapters)
 
     stop_event = asyncio.Event()

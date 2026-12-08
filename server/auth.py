@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+from contextvars import ContextVar
 
 from fastapi import Depends, HTTPException, Request
 
@@ -12,6 +13,7 @@ from .config import Settings
 
 COOKIE_NAME = "agent_todo_session"
 MCP_PATHS = ("/mcp/muse", "/mcp/agent")
+current_agent_actor: ContextVar[str] = ContextVar("current_agent_actor", default="executor")
 
 
 def tokens_equal(a: str, b: str) -> bool:
@@ -69,6 +71,19 @@ class BearerTokenMiddleware:
             "/mcp/muse": settings.muse_mcp_token,
             "/mcp/agent": settings.agent_mcp_token,
         }
+        self.agent_tokens: list[tuple[str, str]] = []
+        if settings.agent_mcp_token:
+            self.agent_tokens.append(("executor", settings.agent_mcp_token))
+        for name, tok in settings.parsed_agent_mcp_tokens().items():
+            actor = "executor" if name == "default" else f"executor:{name}"
+            self.agent_tokens.append((actor, tok))
+
+    def _match_agent_actor(self, supplied: str) -> str | None:
+        matched: str | None = None
+        for actor, expected in self.agent_tokens:
+            if tokens_equal(supplied, expected) and matched is None:
+                matched = actor
+        return matched
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -84,7 +99,14 @@ class BearerTokenMiddleware:
         headers = {k.decode().lower(): v.decode() for k, v in scope["headers"]}
         auth = headers.get("authorization", "")
         supplied = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-        if not tokens_equal(supplied, self.tokens[base]):
+        matched_actor: str | None = None
+        if base == "/mcp/agent":
+            matched_actor = self._match_agent_actor(supplied)
+            authorized = matched_actor is not None
+        else:
+            authorized = tokens_equal(supplied, self.tokens[base])
+
+        if not authorized:
             body = json.dumps({"error": "unauthorized"}).encode()
             await send(
                 {
@@ -104,4 +126,10 @@ class BearerTokenMiddleware:
             scope = dict(scope)
             scope["path"] = base + "/"
             scope["raw_path"] = (base + "/").encode()
+        if base == "/mcp/agent" and matched_actor is not None:
+            reset_tok = current_agent_actor.set(matched_actor)
+            try:
+                return await self.app(scope, receive, send)
+            finally:
+                current_agent_actor.reset(reset_tok)
         return await self.app(scope, receive, send)

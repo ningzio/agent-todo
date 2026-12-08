@@ -11,6 +11,7 @@ from pydantic import Field
 
 from shared.models import AttachmentUpload, Priority, TaskCreate, TaskStatus, WorkflowType
 
+from .auth import current_agent_actor
 from .db import Database
 from .engine import TaskEngine, summarize
 from .task_queries import DEFAULT_TEXT_LENGTH, MAX_EVENTS, MAX_SEARCH_RESULTS, MAX_TEXT_LENGTH, TaskQueries
@@ -46,7 +47,7 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
     def get_my_task(task_id: str) -> dict[str, Any]:
         """Task spec, acceptance criteria, branch name, stage, and prior
         clarifications / review feedback."""
-        return engine.my_task_context(task_id)
+        return engine.my_task_context(task_id, record_activity=True)
 
     @mcp.tool(annotations=READ_ONLY)
     def get_task_detail(
@@ -111,30 +112,55 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         return engine.get_attachment(task_id, attachment_id, offset, length)
 
     @mcp.tool()
-    def report_progress(task_id: str, message: str) -> str:
+    def report_progress(
+        task_id: str, message: str, attempt_id: str | None = None
+    ) -> str:
         """Log a short progress note (silent: does not wake anyone)."""
-        engine.report_progress(task_id, message, actor="executor")
-        return "ok"
+        ts = engine.report_progress(
+            task_id,
+            message,
+            actor=current_agent_actor.get(),
+            attempt_id=attempt_id,
+        )
+        return "ok" if ts is not None else "ignored"
 
     @mcp.tool()
-    def request_clarification(task_id: str, question: str) -> str:
+    def request_clarification(
+        task_id: str, question: str, attempt_id: str | None = None
+    ) -> str:
         """Pause the task and notify Muse, then STOP working immediately.
         Call this whenever blocked by missing info/decisions, secret/redaction/security
         boundaries, unauthorized destructive operations, or unexpected repo baseline
         conflicts. Never bypass security boundaries or guess past ambiguity."""
-        engine.request_clarification(task_id, question, actor="executor")
+        engine.request_clarification(
+            task_id,
+            question,
+            actor=current_agent_actor.get(),
+            attempt_id=attempt_id,
+        )
         return "task blocked; stop now, you will be resumed with the answer"
 
     @mcp.tool()
     def upload_attachment(
-        task_id: str, filename: str, content_base64: str, media_type: str | None = None
+        task_id: str,
+        filename: str,
+        content_base64: str,
+        media_type: str | None = None,
+        attempt_id: str | None = None,
     ) -> dict[str, Any]:
         """Upload screenshot/report/log bytes to a running task (strict base64).
         Files stay on the Hub, outside git. Default limits: 10 MiB/file,
         50 MiB/task; Hub settings may override these. Never pass local paths."""
-        return engine.upload_attachment(task_id, AttachmentUpload(
-            filename=filename, content_base64=content_base64, media_type=media_type
-        ))
+        return engine.upload_attachment(
+            task_id,
+            AttachmentUpload(
+                filename=filename,
+                content_base64=content_base64,
+                media_type=media_type,
+            ),
+            actor=current_agent_actor.get(),
+            attempt_id=attempt_id,
+        )
 
     @mcp.tool()
     def submit_stage_result(
@@ -148,6 +174,7 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         output_files: list[str] | None = None,
         test_summary: str | None = None,
         attachments: list[AttachmentUpload] | None = None,
+        attempt_id: str | None = None,
     ) -> dict[str, Any]:
         """Finish the current stage. summary: full report or concise outcome
         (stored untruncated — put reports/verification notes here, NOT as committed
@@ -170,7 +197,13 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
             if v is not None
         }
         task = engine.submit_stage_result(
-            task_id, summary, artifacts, verdict, actor="executor", attachments=attachments
+            task_id,
+            summary,
+            artifacts,
+            verdict,
+            actor=current_agent_actor.get(),
+            attachments=attachments,
+            attempt_id=attempt_id,
         )
         return summarize(task)
 
@@ -196,7 +229,7 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
                 workflow_type=WorkflowType(workflow_type),
                 priority=Priority(priority),
             ),
-            actor="executor",
+            actor=current_agent_actor.get(),
         )
         return summarize(task)
 
@@ -220,7 +253,7 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
                 repo=repo,
                 workflow_type=WorkflowType(workflow_type),
             ),
-            actor="executor",
+            actor=current_agent_actor.get(),
         )
         return summarize(task)
 

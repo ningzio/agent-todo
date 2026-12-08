@@ -38,3 +38,27 @@ mini-agent-gateway = "/Users/ningzi/workspace/mini-agent-gateway"
 # max_concurrency = 2
 # [repos]
 # infra = "/opt/repos/infra"
+
+# --- Cue VM trigger-and-monitor worker ("cue-vm-01") example ---
+# See docs/cue-integration.md for full option & credential details.
+# worker_id = "cue-vm-01"
+# name = "Cue VM Worker"
+# hub_url = "https://todo.ningzio.com"
+# worker_token = "${WORKER_TOKEN}"
+# # agent_mcp_token is intentionally omitted on Cue-only nodes (configured in Cue MCP instead)
+# capabilities = ["cue"]
+# max_concurrency = 1
+# poll_interval_sec = 5.0
+# heartbeat_interval_sec = 20.0
+# cue_webhook_url = "http://127.0.0.1:8787/hooks/agenttodo"
+# cue_webhook_token = "${CUE_WEBHOOK_TOKEN}"
+# # cue_webhook_ca_bundle = "/etc/agent-todo/cue-local-ca.pem"
+# cue_webhook_verify_tls = true
+# cue_dispatch_timeout_sec = 15.0
+# cue_dispatch_max_retries = 2
+# cue_ack_timeout_sec = 120.0
+# cue_idle_timeout_sec = 600.0
+# cue_state_poll_interval_sec = 5.0
+# cue_worktree_mode = "disabled"           # disabled | shared
+# cue_inflight_state_path = "~/.agent-todo/cue-inflight.json"
+# [repos]
