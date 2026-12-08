@@ -136,7 +136,7 @@ def check_board_flow(page, width, tasks):
     assert page.locator('.card[data-id="T-8"] .card-progress').inner_text()
 
 
-def run(baseline=False, baseline_css=None, output_dir=None):
+def run(baseline=False, baseline_css=None, output_dir=None, widths=(1440, 390)):
     output = output_dir or Path.home() / ".agent-todo" / "scratch" / "dashboard-checks"
     output.mkdir(parents=True, exist_ok=True)
     prefix = "before" if baseline else "after"
@@ -150,7 +150,7 @@ def run(baseline=False, baseline_css=None, output_dir=None):
     results = []
     with sync_playwright() as p:
         browser = p.chromium.launch()
-        for width in (1440, 390):
+        for width in widths:
             context = browser.new_context(viewport={"width": width, "height": 960}, device_scale_factor=1)
             page = context.new_page()
             errors, requests = [], []
@@ -224,8 +224,10 @@ def run(baseline=False, baseline_css=None, output_dir=None):
             if not baseline:
                 page.locator(".drawer-body").evaluate("e => e.scrollTop = e.scrollHeight")
                 page.screenshot(path=str(output / f"{prefix}-detail-result-{width}.png"))
-                page.locator(".attachment-list").scroll_into_view_if_needed()
+                page.locator("#tab-attachments").click()
                 page.screenshot(path=str(output / f"{prefix}-attachments-{width}.png"))
+                page.locator(".drawer-body").evaluate("e => e.scrollTop = 0")
+                page.locator("#tab-result").click()
                 page.locator(".drawer-body").evaluate("e => e.scrollTop = 0")
                 metrics = check_dashboard(page, width, requests, tasks, output)
                 metrics["read_recovery"] = read_recovery
@@ -350,6 +352,7 @@ def check_dashboard(page, width, requests, tasks, output):
     expect(drawer.get_by_role("button", name="确认完成")).to_be_visible()
     expect(drawer.get_by_role("button", name="打回重做")).to_be_visible()
     expect(drawer.get_by_role("button", name="仅重试审查")).to_have_count(0)
+    page.locator("#tab-attachments").click()
     expect(drawer.locator(".attachment-list li")).to_have_count(2)
     expect(drawer.locator(".attachment-list")).to_contain_text("2048 字节 · image/png")
     expect(drawer.locator(".attachment-list a").first).to_have_attribute("href", "/api/ui/tasks/T-8/attachments/fixture-shot")
@@ -462,13 +465,15 @@ def check_dashboard(page, width, requests, tasks, output):
     expect(page.locator(".column")).to_have_count(4)
     expect(page.locator('.draft-group .card[data-status="draft"]')).to_have_count(1)
     task_card(page, "T-8").click()
+    page.locator("#tab-related").click()
     page.locator('[data-open="T-5"]').click()
     expect(page.locator(".drawer-kicker")).to_have_text("T-5")
     page.keyboard.press("Escape")
     task_card(page, "T-8").click()
+    page.locator("#tab-related").click()
     page.locator('[data-open="T-9"]').click()
     page.get_by_role("button", name="批准执行").click()
-    expect(page.locator(".detail-meta .status")).to_have_text("排队中")
+    expect(page.locator(".detail-status .status")).to_have_text("排队中")
     assert ("/api/ui/tasks/T-9/approve", {}) in requests
     page.keyboard.press("Escape")
     # Keyboard activation and feedback use the same existing API paths/payloads.
@@ -477,17 +482,18 @@ def check_dashboard(page, width, requests, tasks, output):
     page.get_by_role("button", name="打回重做").click()
     page.locator("#feedback-text").fill("补充回归测试")
     page.get_by_role("button", name="提交反馈").click()
-    expect(page.locator(".detail-meta .status")).to_have_text("排队中")
+    expect(page.locator(".detail-status .status")).to_have_text("排队中")
     expect(page.locator("#notice")).to_have_text("任务已更新。")
     assert ("/api/ui/tasks/T-8/rework", {"feedback": "补充回归测试"}) in requests
     page.keyboard.press("Escape")
     expect(page.locator('.card[data-id="T-8"]')).to_be_focused()
     task_card(page, "T-6").click()
-    expect(page.locator(".question strong")).to_have_text("预发布环境")
     page.get_by_role("button", name="答复问题").click()
-    page.locator("#feedback-text").fill("使用预发布环境")
+    expect(page.locator(".question strong")).to_have_text("预发布环境")
+    expect(page.locator("#clarification-answer")).to_be_focused()
+    page.locator("#clarification-answer").fill("使用预发布环境")
     page.get_by_role("button", name="提交答复").click()
-    expect(page.locator(".detail-meta .status")).to_have_text("排队中")
+    expect(page.locator(".detail-status .status")).to_have_text("排队中")
     expect(page.locator("#notice")).to_have_text("任务已更新。")
     assert ("/api/ui/tasks/T-6/clarify", {"answer": "使用预发布环境"}) in requests
     page.keyboard.press("Escape")
@@ -502,17 +508,17 @@ def check_dashboard(page, width, requests, tasks, output):
     page.evaluate("load()")
     task_card(page, "T-8").click()
     page.get_by_role("button", name="确认完成").click()
-    expect(page.locator(".detail-meta .status")).to_have_text("已完成")
+    expect(page.locator(".detail-status .status")).to_have_text("已完成")
     assert ("/api/ui/tasks/T-8/complete", {"note": ""}) in requests
     page.keyboard.press("Escape")
     task_card(page, "T-5").click()
     page.get_by_role("button", name="批准执行").click()
-    expect(page.locator(".detail-meta .status")).to_have_text("排队中")
+    expect(page.locator(".detail-status .status")).to_have_text("排队中")
     assert ("/api/ui/tasks/T-5/approve", {}) in requests
-    page.get_by_role("button", name="取消", exact=True).click()
+    page.get_by_role("button", name="取消任务", exact=True).click()
     page.locator("#feedback-text").fill("范围调整")
     page.get_by_role("button", name="确认取消").click()
-    expect(page.locator(".detail-meta .status")).to_have_text("已取消")
+    expect(page.locator(".detail-status .status")).to_have_text("已取消")
     assert ("/api/ui/tasks/T-5/cancel", {"reason": "范围调整"}) in requests
     page.keyboard.press("Escape")
     # Only an eligible failed review offers a separate retry. It is the primary
@@ -529,8 +535,8 @@ def check_dashboard(page, width, requests, tasks, output):
     page.screenshot(path=str(output / f"after-retry-review-{width}.png"))
     retry.focus()
     page.keyboard.press("Enter")
-    expect(page.locator(".detail-meta .status")).to_have_text("排队中")
-    page.locator("#summary-detail-events").click()
+    expect(page.locator(".detail-status .status")).to_have_text("排队中")
+    page.locator("#tab-events").click()
     expect(page.locator(".timeline")).to_contain_text("单独重试阶段")
     assert tasks[0]["current_stage"] == "review"
     assert ("/api/ui/tasks/T-8/retry-review", {}) in requests
@@ -572,7 +578,7 @@ def check_detail_refresh(page, width, requests, tasks, output):
         task["last_progress_at"] = datetime.now(timezone.utc).isoformat()
         with page.expect_response(pattern):
             page.clock.run_for(milliseconds)
-        expect(page.locator(".detail-progress")).to_contain_text(message)
+        expect(page.locator(".detail-footer-context")).to_contain_text(message)
 
     # The five-second schedule really fetches and renders new data on each tick.
     initial = count()
@@ -588,7 +594,7 @@ def check_detail_refresh(page, width, requests, tasks, output):
     task["last_progress_message"] = "手动刷新"
     with page.expect_response(pattern):
         page.keyboard.press("Enter")
-    expect(page.locator(".detail-progress")).to_contain_text("手动刷新")
+    expect(page.locator(".detail-footer-context")).to_contain_text("手动刷新")
     expect_position(refresh)
     tick("手动刷新后的自动刷新")
     expect_position(refresh)
@@ -596,6 +602,7 @@ def check_detail_refresh(page, width, requests, tasks, output):
     # Links without IDs are also valid focus targets, including downloads.
     for selector in ('.markdown a[href^="https://example.com/build/"]',
                      '.artifacts a', '.attachment-list a'):
+        page.locator("#tab-attachments" if selector == ".attachment-list a" else "#tab-result").click()
         link = drawer.locator(selector).first
         link.focus()
         body.evaluate("e => e.scrollTop = 340")
@@ -644,7 +651,7 @@ def check_detail_refresh(page, width, requests, tasks, output):
     begin_request("newerDetail")
     finish_request("newerDetail", 1)
     finish_request("olderDetail")
-    expect(page.locator(".detail-progress")).to_contain_text("最新进度")
+    expect(page.locator(".detail-footer-context")).to_contain_text("最新进度")
     expect_position(link, 420)
 
     # A late response cannot replace a feedback form or its current input.
@@ -688,7 +695,7 @@ def check_detail_refresh(page, width, requests, tasks, output):
     body.evaluate("e => e.scrollTop = 180")
     task["status"] = "in_review"
     tick("等待验收")
-    expect(page.locator(".detail-meta .status")).to_have_text("待验收")
+    expect(page.locator(".detail-status .status")).to_have_text("待验收")
     expect(refresh).to_have_count(0)
     expect_position(close)
     expect(page.locator("#a-done")).to_be_visible()
@@ -701,7 +708,7 @@ def check_detail_refresh(page, width, requests, tasks, output):
     page.keyboard.press("Tab")
     expect(close).to_be_focused()
     page.locator("#a-done").click()
-    expect(page.locator(".detail-meta .status")).to_have_text("已完成")
+    expect(page.locator(".detail-status .status")).to_have_text("已完成")
     assert ("/api/ui/tasks/T-7/complete", {"note": ""}) in requests
     page.keyboard.press("Escape")
     expect(card).to_be_focused()
@@ -729,7 +736,7 @@ def check_detail_refresh(page, width, requests, tasks, output):
 
 
 def check_large_detail(page, tasks, width, output):
-    """26 files / 100 events: lazy sections, expansion and nested-dialog focus."""
+    """26 files / 100 events: lazy tabs, retained pagination and nested-dialog focus."""
     task = next(t for t in tasks if t["id"] == "T-7")
     task["status"] = "running"
     data = detail_fixture(dict(task, description=MARKDOWN * 12, result_summary=MARKDOWN * 12))
@@ -741,29 +748,31 @@ def check_large_detail(page, tasks, width, output):
     pattern = "**/api/ui/tasks/T-7"
     page.route(pattern, lambda route: route.fulfill(json=data))
     task_card(page, "T-7").click()
+    expect(page.locator("#detail-description .markdown strong").first).to_be_visible()
+    expect(page.locator("#detail-result .markdown")).to_have_count(1)
+    expect(page.locator(".attachment-list")).to_have_count(0)
+    assert page.locator(".timeline > li").count() == 0
+    page.locator("#tab-attachments").click()
     expect(page.locator("#detail-attachments h3")).to_have_text("附件（26）")
     expect(page.locator(".attachment-list > li")).to_have_count(6)
-    assert page.locator("#detail-description").get_attribute("open") is None
-    assert page.locator("#detail-result .markdown").count() == 0
-    assert page.locator(".timeline > li").count() == 0
     offset = page.locator("#detail-attachments h3").evaluate("e => e.getBoundingClientRect().top")
     assert offset < page.viewport_size["height"]
     page.locator("#attachments-more").click()
     expect(page.locator(".attachment-list > li")).to_have_count(12)
-    page.locator("#summary-detail-result").click()
-    expect(page.locator("#detail-result .markdown strong").first).to_be_visible()
-    page.locator("#summary-detail-events").click()
+    page.locator("#tab-result").click()
+    expect(page.locator("#detail-result .markdown strong").first).to_be_attached()
+    page.locator("#tab-events").click()
     expect(page.locator(".timeline > li")).to_have_count(20)
     page.locator("#events-more").click()
     expect(page.locator(".timeline > li")).to_have_count(40)
-    page.locator("#summary-detail-events").focus()
+    page.locator("#tab-events").focus()
     page.locator(".drawer-body").evaluate("e => e.scrollTop = 340")
     page.evaluate("showDetail('T-7')")
-    expect(page.locator("#summary-detail-events")).to_be_focused()
+    expect(page.locator("#tab-events")).to_be_focused()
     assert page.locator(".drawer-body").evaluate("e => e.scrollTop") == 340
     expect(page.locator(".timeline > li")).to_have_count(40)
+    page.locator("#tab-attachments").click()
     expect(page.locator(".attachment-list > li")).to_have_count(12)
-    assert page.locator("#detail-result").get_attribute("open") is not None
     preview = page.locator("#preview-large-0")
     preview.click()
     page.wait_for_function("document.querySelector('#preview-image').naturalWidth > 0")
@@ -773,18 +782,18 @@ def check_large_detail(page, tasks, width, output):
     data["task"]["last_progress_message"] = "预览打开期间更新"
     with page.expect_response(pattern):
         page.clock.run_for(5000)
-    expect(page.locator(".detail-progress")).to_contain_text("预览打开期间更新")
+    expect(page.locator(".detail-footer-context")).to_contain_text("预览打开期间更新")
     expect(page.locator("#preview-close")).to_be_focused()
     page.screenshot(path=str(output / f"after-lightbox-{width}.png"))
     page.locator("#preview-close").click()
     expect(preview).to_be_focused()
-    # Collapsed sections retain their state during subsequent polling.
-    page.locator("#summary-detail-events").click()
+    # Inactive tabs stay lazy and retain their loaded counts during polling.
+    page.locator("#tab-result").click()
     page.evaluate("showDetail('T-7')")
-    assert page.locator("#detail-events").get_attribute("open") is None
     assert page.locator(".timeline > li").count() == 0
-    page.locator("#summary-detail-events").click()
+    page.locator("#tab-events").click()
     expect(page.locator(".timeline > li")).to_have_count(40)
+    page.locator("#tab-attachments").click()
     while page.locator("#attachments-more").is_visible():
         page.locator("#attachments-more").click()
     expect(page.locator(".attachment-list > li")).to_have_count(26)
@@ -821,7 +830,7 @@ def check_large_detail(page, tasks, width, output):
     expect(page.locator("#detail-retry")).to_be_visible()
     page.unroute(pattern)
     page.locator("#detail-retry").click()
-    expect(page.locator(".detail-meta")).to_be_visible()
+    expect(page.locator(".detail-status")).to_be_visible()
     page.keyboard.press("Escape")
     return {"attachments": 26, "images": 22, "events_lazy_batch": 20, "attachment_viewport_y": offset, "checks": "passed"}
 
@@ -853,5 +862,6 @@ if __name__ == "__main__":
     parser.add_argument("--baseline", action="store_true")
     parser.add_argument("--baseline-css", type=Path)
     parser.add_argument("--output-dir", type=Path, help="Screenshots/checks outside git (use the task scratch directory)")
+    parser.add_argument("--widths", type=int, nargs="+", default=[1440, 390], help="Viewport widths to check")
     args = parser.parse_args()
-    run(args.baseline, args.baseline_css, args.output_dir)
+    run(args.baseline, args.baseline_css, args.output_dir, args.widths)

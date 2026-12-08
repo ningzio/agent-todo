@@ -7,7 +7,7 @@ const state = { workers: [], tasks: [], loadedAt: null, authenticated: false, di
   status: "all", search: "", column: "in_review", endedOpen: false, menuOpen: false,
   workerPanel: null, workerTrigger: null };
 let noticeTimer, detailTimer, returnFocus, detailRequest = 0;
-let previewReturnId, previewCleanup, workerResizeObserver;
+let previewReturnId, previewCleanup, workerResizeObserver, detailResizeObserver, currentDetailView;
 
 const ICONS = {
   logo: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="m14 18 3 3 5-7"/>',
@@ -31,6 +31,10 @@ const ICONS = {
   search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
   menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
   arrow: '<path d="M5 12h14m-5-5 5 5-5 5"/>',
+  dot: '<circle cx="12" cy="12" r="4" fill="currentColor" stroke="none"/>',
+  pending: '<circle cx="12" cy="12" r="3"/>',
+  lock: '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>',
+  more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
 };
 const icon = name => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ICONS.clock}</svg>`;
 const STATUS = { draft: "待提议", blocked: "阻塞", in_review: "待验收", queued: "排队中", running: "运行中", done: "已完成", failed: "失败", cancelled: "已取消" };
@@ -357,6 +361,7 @@ function clearDetailTimer() {
 }
 function closeModal(restoreFocus = true) {
   clearDetailTimer();
+  detailResizeObserver?.disconnect();
   closeImagePreview(false);
   detailRequest++;
   state.dialogOpen = false;
@@ -372,6 +377,7 @@ function modal(title, content, kicker = "") {
   $("#menu")?.setAttribute("aria-expanded", "false");
   $(".actions")?.classList.remove("menu-open");
   clearDetailTimer();
+  detailResizeObserver?.disconnect();
   closeImagePreview(false);
   detailRequest++;
   if (!$("#ov")) returnFocus = document.activeElement;
@@ -385,34 +391,53 @@ function modal(title, content, kicker = "") {
   $("#ov").onclick = e => { if (e.target.id === "ov") closeModal(); };
   $("#dialog-close").focus();
 }
-function renderTaskDetail(title, content, taskId, hydrate) {
-  const drawer = $(".drawer");
+function renderTaskDetail(title, content, taskId, hydrate, footer, header, more) {
+  let drawer = $(".drawer");
   if (drawer?.dataset.taskId !== taskId) {
-    modal(title, content, taskId);
-    $(".drawer").dataset.taskId = taskId;
-    hydrate?.();
-    return;
+    modal(title, "", taskId);
+    drawer = $(".drawer");
+    drawer.dataset.taskId = taskId;
   }
   clearDetailTimer();
   const body = $(".drawer-body", drawer);
   // Capture at render time: the user may have scrolled or moved focus during fetch.
   const { scrollTop, scrollLeft } = body;
   const focused = document.activeElement;
-  const restoreFocus = body.contains(focused);
+  const restoreFocus = drawer.contains(focused);
+  const selection = focused instanceof HTMLTextAreaElement ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] : null;
   const focusKey = el => el.id ? `id:${el.id}` : JSON.stringify([el.getAttribute("href"), el.dataset.open]);
-  const matchingTargets = () => [...body.querySelectorAll("button[id], summary[id], a[href]")].filter(el => focusKey(el) === focusKey(focused));
+  const matchingTargets = () => [...drawer.querySelectorAll('button[id], summary[id], a[href], textarea[id], input[id], [role="tabpanel"]')].filter(el => focusKey(el) === focusKey(focused));
   const focusIndex = restoreFocus ? matchingTargets().indexOf(focused) : -1;
+  const eventPanel = $("#detail-events", body), tabs = $(".detail-tabs-shell", body);
+  const readingEvents = eventPanel && !eventPanel.hidden && $(".detail-tabs-anchor", body).getBoundingClientRect().top < body.getBoundingClientRect().top - 40;
+  const eventAnchor = readingEvents ? [...eventPanel.querySelectorAll("li[data-event-key]")].find(el => el.getBoundingClientRect().bottom > tabs.getBoundingClientRect().bottom) : null;
+  const anchorKey = eventAnchor?.dataset.eventKey, anchorTop = eventAnchor?.getBoundingClientRect().top;
   $("#dialog-title", drawer).textContent = title;
+  drawer.classList.add("task-detail");
+  $(".drawer-kicker", drawer)?.remove();
+  $(".detail-status", drawer)?.remove();
+  $("#dialog-title", drawer).insertAdjacentHTML("afterend", header);
+  $(".detail-more", drawer)?.remove();
+  $("#dialog-close", drawer).insertAdjacentHTML("beforebegin", more);
+  $(".detail-footer", drawer)?.remove();
+  drawer.insertAdjacentHTML("beforeend", footer);
   body.innerHTML = content;
   body.removeAttribute("aria-busy");
   // Rehydrate expanded sections before restoring position or a link within them.
   hydrate?.();
   if (restoreFocus) {
     const target = matchingTargets()[focusIndex];
-    (target && !target.disabled && target.getClientRects().length ? target : $("#dialog-close", drawer)).focus({ preventScroll: true });
+    const next = target && !target.disabled && target.getClientRects().length ? target : $("#dialog-close", drawer);
+    next.focus({ preventScroll: true });
+    if (selection && next instanceof HTMLTextAreaElement) next.setSelectionRange(...selection);
   }
   body.scrollTop = scrollTop;
   body.scrollLeft = scrollLeft;
+  // A new-event notice must not move the event the user is currently reading.
+  if (eventAnchor) {
+    const anchor = [...body.querySelectorAll("li[data-event-key]")].find(el => el.dataset.eventKey === anchorKey);
+    if (anchor) body.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+  }
 }
 document.addEventListener("keydown", event => {
   if (!$("#ov")) return;
@@ -429,7 +454,7 @@ document.addEventListener("keydown", event => {
   }
   if (event.key === "Tab") {
     const scope = $("#lightbox") || $("#ov");
-    const elements = [...scope.querySelectorAll('button:not(:disabled), summary, a[href], input, textarea, select, [tabindex="0"]')].filter(el => el.getClientRects().length && !el.closest("[inert]"));
+    const elements = [...scope.querySelectorAll('button:not(:disabled), summary, a[href], input, textarea, select, [tabindex="0"]')].filter(el => el.tabIndex >= 0 && el.getClientRects().length && !el.closest("[inert]"));
     const first = elements[0], last = elements[elements.length - 1];
     if (event.shiftKey && (document.activeElement === first || !elements.includes(document.activeElement))) { event.preventDefault(); last?.focus(); }
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
@@ -593,24 +618,65 @@ function showImagePreview(attachments, index, attachmentUrl, trigger) {
   $("#preview-close").focus({ preventScroll: true });
 }
 
+const DETAIL_TABS = [["result", "结果"], ["attachments", "附件"], ["events", "事件"],
+  ["clarifications", "澄清"], ["related", "关联任务"], ["info", "任务信息"]];
+const WORKFLOW_STAGES = { simple: ["execute"], research: ["research"], dev_review: ["dev", "review"],
+  design_first: ["design", "design_review", "develop", "review"] };
+
+function stageChain(task) {
+  const stage = task.current_stage || task.stage;
+  const stages = WORKFLOW_STAGES[task.workflow_type]?.filter(s => !(task.workflow_type === "design_first" && !task.include_review && s === "review"));
+  const current = stages?.indexOf(stage) ?? -1;
+  if (current < 0) return `<p class="muted">${esc(task.workflow_type)} / ${esc(stage)} · 阶段信息暂不可用</p>`;
+  const path = [...stages, "end"], finalWaiting = task.status === "in_review" && !isDesignGate(task);
+  return `<ol class="stage-chain" style="--nodes:${path.length}" aria-label="工作流阶段">${path.map((name, index) => {
+    let tone = "", glyph = "pending", label = name === "end" ? "未结束" : "未开始";
+    if (index < current || task.status === "done" || (finalWaiting && index <= current)) {
+      tone = "complete"; glyph = "check"; label = "已完成";
+    }
+    if (index === current && task.status !== "done" && !finalWaiting) {
+      tone = "current"; glyph = "dot"; label = "进行中";
+      if (task.status === "queued") { glyph = "clock"; label = "排队中"; }
+      if (task.status === "draft") { tone = ""; glyph = "pending"; label = "待批准"; }
+      if (isDesignGate(task)) { tone += " gate"; glyph = "lock"; label = "待批准"; }
+      if (task.status === "blocked") { tone += " blocked"; glyph = "alert"; label = "待答复"; }
+      if (task.status === "failed") { tone += " failed"; glyph = "close"; label = "失败"; }
+      if (task.status === "cancelled") { tone = "cancelled"; glyph = "close"; label = "已取消"; }
+    }
+    if (name === "end" && finalWaiting) { tone = "current gate"; glyph = "clock"; label = "待验收"; }
+    if (name === "end" && task.status === "cancelled") { tone = "cancelled"; glyph = "close"; label = "已取消"; }
+    if (task.status === "cancelled" && index > current && name !== "end") label = "未执行";
+    const isCurrent = tone.includes("current") || (index === current && task.status === "cancelled") || (name === "end" && task.status === "done");
+    const title = { design: "设计", design_review: "评审", end: "结束" }[name] || STAGE[name];
+    return `<li class="stage-node ${tone}" data-stage="${name}"${isCurrent ? ' aria-current="step"' : ""}><span class="stage-symbol">${icon(glyph)}</span><span class="stage-name">${title}</span><span class="stage-state">${label}</span></li>`;
+  }).join("")}</ol>`;
+}
+const orderedEvents = events => [...events].sort((a, b) =>
+  (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0) || Number(b.id || 0) - Number(a.id || 0));
+const eventKey = e => String(e.id ?? JSON.stringify([e.created_at, e.actor, e.event_type, e.content]));
 function detailView(taskId) {
-  if ($(".drawer")?.dataset.taskId !== taskId) return { sections: {}, attachments: 6, events: 20 };
-  return {
-    sections: Object.fromEntries([...$("#ov").querySelectorAll("details[id]")].map(el => [el.id, el.open])),
-    attachments: Number($(".attachment-list")?.dataset.visible) || 6,
-    events: Number($("#detail-events")?.dataset.visible) || 20,
-  };
+  if (currentDetailView?.taskId !== taskId) {
+    currentDetailView = { taskId, active: "result", positions: {}, attachments: 6, events: 20, draft: "", tabLeft: 0 };
+  }
+  const view = currentDetailView;
+  view.tabLeft = $("#detail-tabs")?.scrollLeft || 0;
+  if ($("#clarification-answer")) view.draft = $("#clarification-answer").value;
+  return view;
 }
-function detailSections(parts, view) {
-  // Closed content never enters the DOM or the Markdown parser until requested.
-  return parts.map(part => {
-    const open = view.sections[part.id] ?? part.open;
-    return `<details class="detail-section" id="${part.id}"${part.id === "detail-events" ? ` data-visible="${view.events}"` : ""}${open ? " open" : ""}><summary id="summary-${part.id}"><h3>${part.title}</h3>${icon("chevron")}</summary><div class="detail-content"></div></details>`;
-  }).join("");
+function detailTabs(view, counts) {
+  return `<div class="detail-tabs-anchor" aria-hidden="true"></div><div class="detail-tabs-shell"><div id="detail-tabs" role="tablist" aria-label="任务详情分区">${DETAIL_TABS.map(([id, label]) => `<button type="button" class="detail-tab" role="tab" id="tab-${id}" data-tab="${id}" aria-controls="detail-${id}" aria-selected="${id === view.active}" tabindex="${id === view.active ? 0 : -1}">${label}${counts[id] !== undefined ? `<span class="tab-count${id === "clarifications" && counts[id] ? " attention" : ""}">${counts[id]}</span>` : ""}</button>`).join("")}</div><button type="button" id="detail-tabs-next" class="btn icon-btn" tabindex="-1" aria-label="向右滚动，查看更多分区">${icon("chevron")}</button></div>`;
 }
-function hydrateDetail(parts, view, task, attachments, events) {
+function eventRows(events) {
+  return events.map((e, index) => `<li data-event-key="${esc(eventKey(e))}" class="${e.event_type === "progress" ? "is-progress" : ""}"><time datetime="${esc(e.created_at)}">${esc(formatTime(e.created_at))}</time><div class="event-label"><strong>${esc(EVENT[e.event_type] || "任务更新")}</strong>${index === 0 ? '<span class="event-latest">最新</span>' : ""}<span class="muted"> ${esc(e.actor === "admin" ? "管理员" : e.actor === "system" ? "系统" : e.actor)}</span></div><div class="markdown">${md(e.content)}</div></li>`).join("");
+}
+function hydrateDetail(view, task, attachments, events, content, act) {
+  const body = $(".drawer-body"), tabs = $("#detail-tabs"), shell = $(".detail-tabs-shell");
+  const anchor = $(".detail-tabs-anchor", body);
   const attachmentUrl = a => `/api/ui/tasks/${encodeURIComponent(task.id)}/attachments/${encodeURIComponent(a.id)}`;
   const images = attachments.filter(a => /^image\//i.test(a.media_type));
+  const panels = [...body.querySelectorAll('[role="tabpanel"]')];
+  const tabTop = () => anchor.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop;
+  const heading = (title, note = "") => `<div class="detail-panel-heading"><h3>${title}</h3>${note ? `<p class="muted">${note}</p>` : ""}</div>`;
   function renderAttachments() {
     const list = $(".attachment-list");
     if (!list) return;
@@ -619,61 +685,141 @@ function hydrateDetail(parts, view, task, attachments, events) {
       const url = attachmentUrl(a);
       const info = `<span class="attachment-info"><span class="attachment-name">${esc(a.name)}</span><span class="muted attachment-meta">${esc(a.size_bytes)} 字节 · ${esc(a.media_type)}</span></span>`;
       return /^image\//i.test(a.media_type)
-        ? `<li class="attachment-image"><button type="button" id="preview-${esc(a.id)}" class="attachment-preview" aria-label="预览 ${esc(a.name)}"><img src="${esc(url)}?preview=1" loading="lazy" decoding="async" width="64" height="48" alt="">${info}<span class="attachment-download">预览</span></button><a class="attachment-save" download href="${esc(url)}" aria-label="下载 ${esc(a.name)}">${icon("download")}</a></li>`
+        ? `<li class="attachment-image"><button type="button" id="preview-${esc(a.id)}" class="attachment-preview" aria-label="预览 ${esc(a.name)}"><img src="${esc(url)}?preview=1" loading="lazy" decoding="async" width="110" height="75" alt="">${info}<span class="attachment-download">预览</span></button><a class="attachment-save" download href="${esc(url)}" aria-label="下载 ${esc(a.name)}">${icon("download")}</a></li>`
         : `<li><a class="attachment-link" download href="${esc(url)}">${icon("file")}${info}<span class="attachment-download">${icon("download")}下载</span></a></li>`;
     }).join("");
     attachments.slice(0, view.attachments).forEach(a => {
       const button = document.getElementById(`preview-${a.id}`);
-      if (button) {
-        button.onclick = () => showImagePreview(images, images.findIndex(image => image.id === a.id), attachmentUrl, button);
-        $("img", button).onerror = event => {
-          const fallback = document.createElement("span");
-          fallback.className = "thumbnail-error";
-          fallback.textContent = "无法加载";
-          event.target.replaceWith(fallback);
-        };
-      }
+      if (!button) return;
+      button.onclick = () => showImagePreview(images, images.findIndex(image => image.id === a.id), attachmentUrl, button);
+      $("img", button).onerror = event => {
+        const fallback = document.createElement("span");
+        fallback.className = "thumbnail-error"; fallback.textContent = "无法加载";
+        event.target.replaceWith(fallback);
+      };
     });
     const more = $("#attachments-more");
     more.hidden = view.attachments >= attachments.length;
     more.textContent = `显示更多附件（剩余 ${Math.max(0, attachments.length - view.attachments)}）`;
     more.onclick = () => {
-      const previous = view.attachments, body = $(".drawer-body"), top = body.scrollTop;
-      view.attachments += 6;
-      renderAttachments();
+      const previous = view.attachments, top = body.scrollTop;
+      view.attachments += 6; renderAttachments();
       list.children[previous]?.querySelector("button, a")?.focus({ preventScroll: true });
       body.scrollTop = top;
     };
   }
-  const eventRows = () => events.slice(0, view.events).map(e => `<li class="${e.event_type === "progress" ? "is-progress" : ""}"><time datetime="${esc(e.created_at)}">${esc(formatTime(e.created_at))}</time><div class="event-label"><strong>${esc(EVENT[e.event_type] || "任务更新")}</strong><span class="muted"> ${esc(e.actor === "admin" ? "管理员" : e.actor === "system" ? "系统" : e.actor)}</span></div><div class="markdown">${md(e.content)}</div></li>`).join("");
-  function renderEvents(container) {
-    $("#detail-events").dataset.visible = view.events;
-    container.innerHTML = events.length ? `<ol class="timeline" data-visible="${view.events}">${eventRows()}</ol><button id="events-more" class="btn"${view.events >= events.length ? " hidden" : ""}>显示更多事件（剩余 ${Math.max(0, events.length - view.events)}）</button>` : '<p class="muted">暂无事件</p>';
-    $("#events-more", container)?.addEventListener("click", () => {
-      const top = $(".drawer-body").scrollTop;
-      view.events += 20;
-      renderEvents(container);
-      const more = $("#events-more", container);
-      (more.hidden ? $("#summary-detail-events") : more).focus({ preventScroll: true });
-      $(".drawer-body").scrollTop = top;
+  function renderEvents() {
+    const panel = $("#detail-events"), snapshot = view.eventSnapshot;
+    const known = new Set(snapshot.map(eventKey));
+    const pending = events.filter(e => !known.has(eventKey(e))).length;
+    panel.dataset.visible = view.events;
+    panel.innerHTML = heading("事件", "最新在上 · 按时间倒序查看任务进展") +
+      (pending ? `<button id="events-new" class="btn events-new">有 ${pending} 条新事件 · 查看</button>` : "") +
+      (snapshot.length ? `<ol class="timeline">${eventRows(snapshot.slice(0, view.events))}</ol><button id="events-more" class="btn"${view.events >= snapshot.length ? " hidden" : ""}>加载更早事件（已显示 ${Math.min(view.events, snapshot.length)} / ${snapshot.length}）</button>` : '<p class="muted">暂无事件，记录后将按最新在上显示。</p>');
+    $("#events-new")?.addEventListener("click", () => {
+      view.eventSnapshot = events;
+      renderEvents(); body.scrollTop = tabTop();
+      panel.focus({ preventScroll: true });
+    });
+    $("#events-more")?.addEventListener("click", () => {
+      const top = body.scrollTop;
+      view.events += 20; renderEvents();
+      const more = $("#events-more");
+      (more.hidden ? panel : more).focus({ preventScroll: true });
+      body.scrollTop = top;
     });
   }
-  renderAttachments();
-  parts.forEach(part => {
-    const panel = document.getElementById(part.id), content = $(".detail-content", panel);
-    let rendered = false;
-    const fill = () => {
-      if (!panel.open || rendered) return;
-      rendered = true;
-      if (part.id === "detail-events") renderEvents(content);
-      else content.innerHTML = `<div class="markdown">${md(part.text)}</div>${part.extra || ""}`;
-    };
-    panel.ontoggle = fill;
-    fill();
+  function renderPanel() {
+    panels.forEach(panel => {
+      panel.hidden = panel.id !== `detail-${view.active}`;
+      if (panel.hidden) panel.innerHTML = "";
+    });
+    const panel = $(`#detail-${view.active}`);
+    if (view.active === "events") renderEvents();
+    else {
+      panel.innerHTML = content[view.active];
+      if (view.active === "attachments") renderAttachments();
+      if (view.active === "clarifications" && $("#clarification-answer")) {
+        const input = $("#clarification-answer");
+        input.value = view.draft;
+        input.oninput = () => { view.draft = input.value; input.setCustomValidity(""); };
+        $("#clarification-form").onsubmit = guard(async event => {
+          event.preventDefault();
+          const answer = input.value.trim();
+          if (!answer) { input.setCustomValidity("请填写答复。"); input.reportValidity(); return; }
+          $("#clarification-submit").disabled = true;
+          try { await act("clarify", { answer }); }
+          finally { if ($("#clarification-submit")) $("#clarification-submit").disabled = false; }
+        });
+      }
+    }
+    panel.querySelectorAll("[data-open]").forEach(el => el.onclick = guard(async event => { event.preventDefault(); await showDetail(el.dataset.open); }));
+    panel.querySelectorAll("[data-goto]").forEach(el => el.onclick = () => { selectTab(el.dataset.goto); $(`#tab-${view.active}`).focus({ preventScroll: true }); });
+  }
+  function fit() {
+    if (!tabs.isConnected) return;
+    // A short panel still fills the scroll viewport so sticky tabs never drop away.
+    panels.forEach(panel => { panel.style.minHeight = `${Math.max(0, body.clientHeight - shell.offsetHeight)}px`; });
+    const next = $("#detail-tabs-next");
+    next.hidden = tabs.scrollWidth <= tabs.clientWidth + 1;
+    next.disabled = tabs.scrollLeft >= tabs.scrollWidth - tabs.clientWidth - 1;
+    shell.classList.toggle("is-stuck", body.scrollTop >= tabTop() - 1);
+  }
+  function revealTab(button) {
+    const box = button.getBoundingClientRect(), clip = tabs.getBoundingClientRect();
+    if (box.left < clip.left) tabs.scrollLeft -= clip.left - box.left;
+    else if (box.right > clip.right) tabs.scrollLeft += box.right - clip.right;
+    fit();
+  }
+  function selectTab(id, focus = false) {
+    if (!DETAIL_TABS.some(([key]) => key === id)) return;
+    if (id !== view.active) {
+      view.positions[view.active] = body.scrollTop;
+      const target = view.positions[id] ?? Math.min(body.scrollTop, tabTop());
+      view.active = id;
+      if (id === "events") view.eventSnapshot = events;
+      renderPanel(); fit();
+      body.scrollTop = target;
+    }
+    tabs.querySelectorAll("[role=tab]").forEach(button => {
+      button.setAttribute("aria-selected", String(button.dataset.tab === id));
+      button.tabIndex = button.dataset.tab === id ? 0 : -1;
+    });
+    const button = $(`#tab-${id}`);
+    revealTab(button);
+    if (focus) button.focus({ preventScroll: true });
+  }
+  tabs.querySelectorAll("[role=tab]").forEach(button => button.onclick = () => selectTab(button.dataset.tab));
+  tabs.onkeydown = event => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    const index = DETAIL_TABS.findIndex(([id]) => id === view.active);
+    const next = { ArrowRight: (index + 1) % DETAIL_TABS.length, ArrowLeft: (index + DETAIL_TABS.length - 1) % DETAIL_TABS.length,
+      Home: 0, End: DETAIL_TABS.length - 1 }[event.key];
+    if (next !== undefined) { event.preventDefault(); selectTab(DETAIL_TABS[next][0], true); }
+  };
+  $("#detail-tabs-next").onclick = () => { tabs.scrollLeft += Math.max(100, tabs.clientWidth * .7); fit(); };
+  tabs.onscroll = fit;
+  body.onscroll = () => { if (tabs.isConnected) shell.classList.toggle("is-stuck", body.scrollTop >= tabTop() - 1); };
+  renderPanel();
+  tabs.scrollLeft = view.tabLeft;
+  detailResizeObserver?.disconnect();
+  let lastWidth = body.clientWidth;
+  detailResizeObserver = new ResizeObserver(() => {
+    if (!tabs.isConnected) return;
+    fit();
+    if (body.clientWidth !== lastWidth) {
+      lastWidth = body.clientWidth;
+      revealTab($(`#tab-${view.active}`));
+    }
   });
+  detailResizeObserver.observe(body);
+  fit();
+  const clarify = $("#a-clarify");
+  if (clarify) clarify.onclick = () => { selectTab("clarifications"); $("#clarification-answer")?.focus(); };
 }
 async function showDetail(id) {
   if ($(".drawer")?.dataset.taskId !== id) {
+    currentDetailView = null;
     const task = state.tasks.find(t => t.id === id);
     modal(task?.title || "任务详情", '<div class="detail-loading" role="status"><p>正在加载任务详情…</p><div class="skeleton-line"></div><div class="skeleton-line"></div><div class="skeleton-block"></div></div>', id);
     $(".drawer").dataset.taskId = id;
@@ -691,67 +837,68 @@ async function showDetail(id) {
     throw error;
   }
   if (request !== detailRequest || !state.authenticated) return;
-  const t = d.task, artifacts = t.artifacts || {};
-  const view = detailView(id), attachments = d.attachments || [], events = d.events || [];
-  const prUrl = safeUrl(artifacts.pr_url);
-  const parts = [
-    { id: "detail-result", title: "结果", text: t.result_summary, open: (t.result_summary || "").length < 1200,
-      extra: `<div class="artifacts">${t.repo ? `<div class="artifact"><span>仓库</span><code>${esc(t.repo)}</code></div>` : ""}${artifacts.branch_name ? `<div class="artifact"><span>分支</span><code>${esc(artifacts.branch_name)}</code></div>` : ""}${prUrl ? `<div class="artifact"><span>交付</span><a href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer">查看合并请求</a></div>` : ""}</div>` },
-    { id: "detail-description", title: "描述", text: t.description, open: (t.description || "").length < 1200 },
-    { id: "detail-criteria", title: "验收标准", text: t.acceptance_criteria, open: (t.acceptance_criteria || "").length < 1200 },
-    { id: "detail-events", title: `事件（${events.length}）`, open: false },
-  ];
-  const action = (id, label, symbol, style = "") => `<button id="a-${id}" class="btn ${style}"${id === "cancel" ? ' title="取消当前任务" aria-description="进入取消任务确认表单"' : ""}>${icon(symbol)}${label}</button>`;
+  const t = d.task, artifacts = t.artifacts || {}, view = detailView(id);
+  const attachments = d.attachments || [], events = orderedEvents(d.events || []);
+  const body = $(".drawer-body");
+  const tabAnchor = $(".detail-tabs-anchor");
+  const readingEvents = view.active === "events" && tabAnchor && tabAnchor.getBoundingClientRect().top < body.getBoundingClientRect().top - 40;
+  if (!view.eventSnapshot || !readingEvents) view.eventSnapshot = events;
+  const prUrl = safeUrl(artifacts.pr_url), designGate = isDesignGate(t);
+  const action = (key, label, symbol, style = "") => `<button id="a-${key}" class="btn ${style}"${key === "cancel" ? ' title="取消当前任务" aria-description="进入取消任务确认表单"' : ""}>${icon(symbol)}${label}</button>`;
   const actions = [];
-  const designGate = isDesignGate(t);
   const devRef = (t.session_refs || {})[t.workflow_type === "design_first" ? "develop" : "dev"] || {};
   const canRetryReview = ["dev_review", "design_first"].includes(t.workflow_type) && t.current_stage === "review"
     && ["failed", "blocked"].includes(t.status)
     && (devRef.branch_name || devRef.commit_sha || artifacts.branch_name || artifacts.commit_sha);
-  if (canRetryReview) actions.push(action("retry-review", "仅重试审查", "refresh", "btn-primary"));
   if (t.status === "draft") actions.push(action("approve", "批准执行", "check", "btn-primary"));
   if (t.status === "blocked") actions.push(action("clarify", "答复问题", "plus", canRetryReview ? "" : "btn-primary"));
-  if (designGate) actions.push(action("approve-design", "批准设计并开发", "check", "btn-primary"), action("design-rework", "打回设计", "refresh"));
-  else if (t.status === "in_review") actions.push(action("done", "确认完成", "check", "btn-primary"), action("rework", "打回重做", "refresh"));
+  if (designGate) actions.push(action("design-rework", "打回设计", "refresh"), action("approve-design", "批准设计并开发", "check", "btn-primary"));
+  else if (t.status === "in_review") actions.push(action("rework", "打回重做", "refresh"), action("done", "确认完成", "check", "btn-primary"));
   if (t.status === "failed") actions.push(action("rework", "重新执行", "refresh", canRetryReview ? "" : "btn-primary"));
-  if (!["done", "failed", "cancelled"].includes(t.status)) actions.push(action("cancel", "取消", "close", "btn-danger"));
+  if (canRetryReview) actions.push(action("retry-review", "仅重试审查", "refresh", "btn-primary"));
+  const menuCancel = designGate || t.status === "in_review";
+  if (!menuCancel && !["done", "failed", "cancelled"].includes(t.status)) actions.unshift(action("cancel", "取消任务", "close"));
   if (t.status === "running") actions.push(action("refresh", "刷新进度", "refresh"));
-  const pAge = ageSeconds(t.last_progress_at);
-  const sAge = ageSeconds(t.started_at);
+  const pAge = ageSeconds(t.last_progress_at), sAge = ageSeconds(t.started_at);
   const isStale = t.status === "running" && ((pAge !== null && pAge > 180) || (pAge === null && sAge !== null && sAge > 120));
   const progressText = t.last_progress_at
-    ? `${formatTime(t.last_progress_at)}（${relativeTime(t.last_progress_at)}）${t.last_progress_message ? " · " + t.last_progress_message : ""}`
-    : "暂无进度记录";
-  const related = (title, tasks) => tasks?.length ? `<section class="detail-section"><h3>${title}</h3>${tasks.map(p => `<div class="related"><a href="#" data-open="${esc(p.id)}">${esc(p.id)} ${esc(p.title)}</a>${p.status ? ` ${statusBadge(p.status)}` : ""}</div>`).join("")}</section>` : "";
+    ? `${formatTime(t.last_progress_at)}（${relativeTime(t.last_progress_at)}）${t.last_progress_message ? " · " + t.last_progress_message : ""}` : "暂无进度记录";
+  const related = (title, tasks = []) => `<section class="detail-section"><h3>${title} · ${tasks.length}</h3>${tasks.length ? tasks.map(p => `<div class="related"><a href="#" data-open="${esc(p.id)}">${esc(p.id)} ${esc(p.title)}</a>${p.status ? ` ${statusBadge(p.status)}` : ""}</div>`).join("") : `<p class="muted">暂无${title}</p>`}</section>`;
+  const refs = `<div class="artifacts">${t.repo ? `<div class="artifact"><span>仓库</span><code>${esc(t.repo)}</code></div>` : ""}${artifacts.branch_name ? `<div class="artifact"><span>分支</span><code>${esc(artifacts.branch_name)}</code></div>` : ""}${prUrl ? `<div class="artifact"><span>交付</span><a href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer">查看合并请求</a></div>` : ""}</div>`;
   const meta = `<dl class="detail-meta"><div><dt>任务状态</dt><dd>${statusBadge(t.status, taskStatusLabel(t))}<span class="enum">${esc(designGate ? "design_review" : t.status)}</span></dd></div>
-    <div><dt>工作流 / 当前阶段</dt><dd>${esc(WORKFLOW[t.workflow_type] || t.workflow_type)} / ${esc(STAGE[t.current_stage] || t.current_stage)}</dd></div>
+    <div><dt>工作流 / 当前阶段</dt><dd>${esc(WORKFLOW[t.workflow_type] || t.workflow_type)} / ${esc(STAGE[t.current_stage || t.stage] || t.current_stage || t.stage)}</dd></div>
     ${t.workflow_type === "design_first" ? `<div><dt>开发后独立审查</dt><dd>${t.include_review ? "已开启" : "未开启"}</dd></div>` : ""}
-    <div><dt>执行端 / worker</dt><dd>${esc(designGate ? "人工审批" : t.stage_executor || "尚未分配")} / ${esc(taskWorker(t))}</dd></div><div><dt>优先级 / 审查轮次</dt><dd>${esc(PRIORITY[t.priority] || t.priority)} · 审查 ${esc(t.review_round)}/${esc(t.max_review_rounds)} 轮</dd></div>
+    <div><dt>执行端 / worker</dt><dd>${esc(designGate ? "人工审批" : t.stage_executor || "尚未分配")} / ${esc(taskWorker(t))}</dd></div><div><dt>优先级 / 审查轮次</dt><dd>${esc(PRIORITY[t.priority] || t.priority)} · 审查 ${esc(t.review_round ?? 0)}/${esc(t.max_review_rounds ?? 0)} 轮</dd></div>
     <div class="detail-progress"><dt>最后进展</dt><dd class="${isStale ? "stale-progress" : ""}">${esc(progressText)}</dd></div></dl>`;
-  renderTaskDetail(t.title, `${actions.length ? `<div class="detail-actions" aria-label="任务操作">${actions.join("")}</div>` : ""}
-    <div class="detail-status" aria-label="当前任务状态">${statusBadge(t.status, taskStatusLabel(t))}<span>${esc(WORKFLOW[t.workflow_type] || t.workflow_type)} / ${esc(STAGE[t.current_stage] || t.current_stage)}</span></div>
-    ${designGate ? '<p class="muted">请查看设计稿与附件。批准后才开始开发；需要修改时请打回设计并填写反馈。</p>' : ""}
-    <div class="detail-layout"><div class="detail-primary"><section class="detail-section" id="detail-attachments"><h3>附件（${attachments.length}）</h3>${attachments.length ? '<ul class="attachment-list"></ul><button id="attachments-more" class="btn" type="button"></button>' : '<p class="muted">暂无附件</p>'}</section>
-    ${t.blocking_question ? `<aside class="question"><h3>待答复的问题</h3><div class="markdown">${md(t.blocking_question)}</div></aside>` : ""}
-    ${detailSections(parts.slice(0, 3), view)}
-    ${related("后续提议", d.proposals)}${related("子任务", d.children)}</div><aside class="detail-secondary" aria-label="任务信息与事件">${meta}
-    ${detailSections(parts.slice(3), view)}</aside></div>`, t.id, () => hydrateDetail(parts, view, t, attachments, events));
-  $("#ov").querySelectorAll("[data-open]").forEach(el => el.onclick = guard(async event => { event.preventDefault(); await showDetail(el.dataset.open); }));
+  const question = t.status === "blocked" && t.blocking_question;
+  const clarifications = events.filter(e => ["clarification_requested", "clarification_answered"].includes(e.event_type));
+  const content = {
+    result: `<div class="detail-panel-heading"><h3>阶段结果</h3><p class="muted">完整报告与交付引用</p></div>${designGate ? '<p class="detail-notice">设计正在等待审批。请查看结果与附件，批准后才会进入开发。</p>' : ""}<div class="markdown">${t.result_summary ? md(t.result_summary) : '<p class="muted">尚未提交结果，执行器提交后将在此显示。</p>'}</div>${refs}<button type="button" class="btn detail-attachment-shortcut" data-goto="attachments">查看附件（${attachments.length}）</button>`,
+    attachments: `<div class="detail-panel-heading"><h3>附件（${attachments.length}）</h3><p class="muted">图片可放大查看，每个文件均可独立下载。</p></div>${attachments.length ? '<ul class="attachment-list"></ul><button id="attachments-more" class="btn" type="button"></button>' : '<p class="muted">暂无附件，上传后可在此查看和下载。</p>'}`,
+    clarifications: `<div class="detail-panel-heading"><h3>澄清</h3><p class="muted">${question ? "1 个问题待答复" : "目前无需答复"}</p></div>${question ? `<aside class="question"><h3>待答复的问题</h3><div class="markdown">${md(question)}</div><form id="clarification-form" class="form-stack"><label class="field" for="clarification-answer">你的答复<textarea id="clarification-answer" rows="5" required placeholder="填写决定或补充说明…"></textarea></label><div><button class="btn btn-primary" id="clarification-submit" type="submit">提交答复</button></div></form></aside>` : '<p class="muted">执行器提出问题时，这里会显示待答复内容。</p>'}${clarifications.length ? `<section class="detail-section"><h3>澄清记录</h3><ol class="timeline clarification-history">${eventRows(clarifications)}</ol></section>` : '<p class="muted">暂无澄清记录</p>'}`,
+    related: `<div class="detail-panel-heading"><h3>关联任务</h3><p class="muted">集中查看子任务与后续提议。</p></div>${related("子任务", d.children)}${related("后续提议", d.proposals)}`,
+    info: `<div class="detail-panel-heading"><h3>任务信息</h3></div>${meta}${refs}`,
+  };
+  const counts = { attachments: attachments.length, events: events.length, clarifications: question ? 1 : 0,
+    related: (d.children?.length || 0) + (d.proposals?.length || 0) };
   const act = async (path, body) => {
     $(".detail-actions")?.querySelectorAll("button").forEach(el => { el.disabled = true; });
     try {
       await api(`/api/ui/tasks/${encodeURIComponent(id)}/${path}`, { method: "POST", body });
-      closeModal(false); await load();
-      focusTask(id);
-      await showDetail(id);
-      notify("任务已更新。");
+      closeModal(false); await load(); focusTask(id); await showDetail(id); notify("任务已更新。");
     } finally { $(".detail-actions")?.querySelectorAll("button").forEach(el => { el.disabled = false; }); }
   };
+  const footer = `<footer class="detail-footer"><p class="detail-footer-context${isStale ? " stale-progress" : ""}">${esc(designGate ? "用户批准后才会进入开发" : question ? "当前阶段等待你的答复" : t.last_progress_message || "最近进展 · " + (t.last_progress_at ? formatTime(t.last_progress_at) : "暂无记录"))}</p><div class="detail-actions" aria-label="任务操作">${actions.join("")}</div></footer>`;
+  const header = `<div class="detail-status" aria-label="当前任务状态"><span class="drawer-kicker">${esc(t.id)}</span>${statusBadge(t.status, taskStatusLabel(t))}<span>${esc(WORKFLOW[t.workflow_type] || t.workflow_type)}</span></div>`;
+  const more = menuCancel ? `<details class="detail-more"><summary id="detail-more-toggle" class="btn icon-btn" aria-label="更多任务操作">${icon("more")}</summary><div class="detail-more-menu">${action("cancel", "取消任务", "close", "btn-danger")}</div></details>` : "";
+  renderTaskDetail(t.title, `<section id="detail-description" class="detail-description"><h3>描述</h3><div class="markdown">${md(t.description)}</div><div id="detail-criteria"><h4>验收标准</h4><div class="markdown">${md(t.acceptance_criteria)}</div></div></section>
+    <section class="detail-workflow"><div class="detail-workflow-heading"><h3>阶段进度</h3><span class="muted">${esc(WORKFLOW[t.workflow_type] || t.workflow_type)}</span></div>${stageChain(t)}<p class="workflow-note">${designGate ? "请先阅读结果与附件；批准设计后才会进入开发。" : question ? "当前阶段等待答复，请在「澄清」中补充说明。" : t.status === "failed" ? "当前阶段执行失败，可查看结果与事件了解详情。" : ""}${t.workflow_type === "design_first" ? (t.include_review ? "已开启开发后独立审查。" : "未开启开发后独立审查。") : ""}</p></section>
+    ${detailTabs(view, counts)}${DETAIL_TABS.map(([key]) => `<section id="detail-${key}" class="detail-panel" role="tabpanel" aria-labelledby="tab-${key}" tabindex="0"${key === view.active ? "" : " hidden"}></section>`).join("")}`,
+    t.id, () => hydrateDetail(view, t, attachments, events, content, act), footer, header, more);
   const on = (key, fn) => { const el = $(`#a-${key}`); if (el) el.onclick = guard(fn); };
   on("approve", () => act("approve", {}));
   on("approve-design", () => act("approve-design", {}));
   on("design-rework", () => showFeedback("打回设计", "写明设计稿需要修改的内容。修改后将再次等待设计审批。", "提交设计反馈", "feedback", act, "design-rework", id, t.title));
-  on("clarify", () => showFeedback("答复问题", "说明你的决定，执行器将据此继续任务。", "提交答复", "answer", act, "clarify", id, t.title, t.blocking_question));
   on("done", () => act("complete", { note: "" }));
   on("rework", () => showFeedback("打回重做", "写明需要修改的内容与预期结果。", "提交反馈", "feedback", act, "rework", id, t.title));
   on("retry-review", () => act("retry-review", {}));
@@ -759,9 +906,7 @@ async function showDetail(id) {
   on("refresh", () => showDetail(id));
   if (t.status === "running") {
     const activeReq = detailRequest;
-    detailTimer = setTimeout(() => {
-      if (state.dialogOpen && detailRequest === activeReq) guard(showDetail)(id);
-    }, 5000);
+    detailTimer = setTimeout(() => { if (state.dialogOpen && detailRequest === activeReq) guard(showDetail)(id); }, 5000);
   }
 }
 function showFeedback(title, hint, label, key, act, path, taskId, taskTitle, question) {
