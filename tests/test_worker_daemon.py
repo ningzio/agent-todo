@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import re
 import subprocess
 from pathlib import Path
 
@@ -71,6 +72,74 @@ def _make_repo(tmp_path: Path) -> Path:
     _git(repo, "remote", "add", "origin", str(origin))
     _git(repo, "push", "-u", "origin", "main")
     return repo
+
+
+async def test_daemon_reads_referenced_mac_report_through_agent_mcp(tmp_path, settings):
+    """A new worker sees only a task reference; the source scratch is unavailable."""
+    async with open_hub(settings) as (app, hub, client):
+        engine = app.state.engine
+        source = engine.create_task(TaskCreate(
+            title="Mac research", workflow_type=WorkflowType.RESEARCH,
+        ))
+        assert engine.claim("mac", ["antigravity"])["id"] == source["id"]
+        conclusions = "Google 主力\n三表\n白名单硬拦截"
+        report = "调研过程：保留完整背景与证据。\n" * 2000 + "\n结论\n" + conclusions
+        engine.submit_stage_result(source["id"], report)
+        engine.complete_task(source["id"], "调研已验收")
+        consumer = engine.create_task(TaskCreate(
+            title="参考任务验收", description=f"依据见 {source['id']}",
+        ))
+        source_before = app.state.db.get_task(source["id"])
+        pages = []
+
+        class ReferenceReader:
+            name = "codex"
+
+            async def run(self, task, handle, prompt, *, is_resume, session_ref, on_progress=None):
+                assert "agent_todo.get_task_detail" in prompt
+                assert "result.next_offset as result_offset" in prompt
+                context = await _mcp_call(client, settings.agent_mcp_token, "get_my_task", {
+                    "task_id": task["id"],
+                })
+                referenced_id = re.fullmatch(r"依据见 (T-\d+)", context["structuredContent"]["description"])[1]
+                # No source report or source scratch is passed to the executor.
+                assert not list(handle.workdir.iterdir())
+                offset, chunks = 0, []
+                while offset is not None:
+                    response = await _mcp_call(client, settings.agent_mcp_token, "get_task_detail", {
+                        "task_id": referenced_id, "result_offset": offset, "events_limit": 0,
+                    })
+                    assert not response.get("isError"), response
+                    page = response["structuredContent"]["result"]
+                    pages.append(page["offset"])
+                    chunks.append(page["text"])
+                    offset = page["next_offset"]
+                full = "".join(chunks)
+                assert full == report
+                # Derive the answer from the retrieved report, never the task brief.
+                answer = full.split("\n结论\n", 1)[1]
+                response = await _mcp_call(client, settings.agent_mcp_token, "submit_stage_result", {
+                    "task_id": task["id"], "summary": answer,
+                })
+                assert not response.get("isError"), response
+                return ExecutionResult(exit_code=0, summary="executor finished")
+
+        config = WorkerConfig(
+            worker_id="osaka", hub_url="http://hub.test", worker_token=settings.worker_token,
+            agent_mcp_token=settings.agent_mcp_token, capabilities=["codex"],
+            scratch_root=str(tmp_path / "osaka-scratch"), worktree_root=str(tmp_path / "worktrees"),
+        )
+        daemon = WorkerDaemon(
+            config, hub, WorktreeManager(config.repos, config.worktree_root, config.scratch_root),
+            {"codex": ReferenceReader()},
+        )
+        assert await daemon.poll_once() is True
+        await asyncio.gather(*list(daemon._running.values()))
+        result = app.state.db.get_task(consumer["id"])
+        assert result["status"] == "in_review"
+        assert result["result_summary"] == conclusions
+        assert len(pages) > 1
+        assert app.state.db.get_task(source["id"]) == source_before
 
 
 @pytest.mark.parametrize("include_review", [False, True])

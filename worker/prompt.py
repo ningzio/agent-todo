@@ -6,6 +6,12 @@ from typing import Any
 
 from .worktree import WorktreeHandle, is_strictly_readonly
 
+REFERENCE_GUIDANCE = (
+    "When the brief references other task IDs, first read their details and results with "
+    "`agent_todo.get_task_detail(task_id=\"T-…\")`; follow result.next_offset as result_offset "
+    "until null for the full result, and use `agent_todo.search_tasks` to discover related tasks."
+)
+
 
 def build_prompt(
     task: dict[str, Any], handle: WorktreeHandle, *, is_resume: bool
@@ -31,6 +37,7 @@ def build_prompt(
             f"Resume AgentTodo task {tid} (stage: {stage}).\n"
             f"First call MCP tool `agent_todo.get_my_task(task_id=\"{tid}\")` to read "
             "the latest clarification answer or review feedback.\n"
+            f"{REFERENCE_GUIDANCE}\n"
             "Then address the feedback/requirements and finish by calling "
             "`agent_todo.submit_stage_result` (review requires verdict approved/changes_requested). "
             "Put reports/verification notes in summary; save screenshots/logs in output_dir, "
@@ -79,7 +86,7 @@ def build_prompt(
         "Instructions (use the `agent_todo` MCP tools):",
         f"1. Call `get_my_task(task_id=\"{tid}\")` to inspect full task context and any prior history. "
         "Read the complete spec, acceptance criteria and clarification/review feedback before editing; "
-        "do not rely on the launch excerpt alone.",
+        f"do not rely on the launch excerpt alone. {REFERENCE_GUIDANCE}",
         "2. Report brief milestones via `report_progress` only when meaningful. "
         "Describe concrete completed progress; avoid routine pings.",
         "3. For missing info/decisions, unclear acceptance, secret/redaction/security boundaries, "

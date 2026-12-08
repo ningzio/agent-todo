@@ -276,6 +276,31 @@ class Database:
             rows = self._conn.execute(sql, args).fetchall()
         return [_decode_task(r) for r in rows]  # type: ignore[misc]
 
+    def search_tasks(
+        self,
+        keyword: str | None = None,
+        status: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Compact title-substring search; %, _ and backslash are literal text."""
+        sql = (
+            "SELECT id, title, status, workflow_type, current_stage AS stage, repo, updated_at "
+            "FROM tasks WHERE 1=1"
+        )
+        args: list[Any] = []
+        if keyword:
+            escaped = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            sql += " AND title LIKE ? ESCAPE '\\'"
+            args.append(f"%{escaped}%")
+        if status:
+            sql += " AND status=?"
+            args.append(status)
+        sql += " ORDER BY CAST(SUBSTR(id, 3) AS INTEGER) DESC LIMIT ? OFFSET ?"
+        args.extend((limit, offset))
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(sql, args).fetchall()]
+
     def children_of(self, parent_id: str) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
@@ -360,6 +385,32 @@ class Database:
                 ),
             )
 
+    def get_event(self, task_id: str, event_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM task_events WHERE task_id=? AND id=?", (task_id, event_id)
+            ).fetchone()
+        return self._decode_event(row) if row else None
+
+    def latest_decision_event(self, task_id: str, *, review: bool = False) -> dict[str, Any] | None:
+        """Find decisions independently of the recent-event window."""
+        if review:
+            predicate = "event_type='stage_completed' AND json_extract(payload_json, '$.verdict') IS NOT NULL"
+        else:
+            predicate = "event_type IN ('completed', 'rework_requested', 'design_approved', 'design_rework_requested')"
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT * FROM task_events WHERE task_id=? AND ({predicate}) ORDER BY id DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+        return self._decode_event(row) if row else None
+
+    @staticmethod
+    def _decode_event(row: sqlite3.Row) -> dict[str, Any]:
+        event = dict(row)
+        event["payload"] = json.loads(event.pop("payload_json") or "{}")
+        return event
+
     def last_event_id(self, task_id: str) -> int:
         with self._lock:
             row = self._conn.execute(
@@ -375,12 +426,7 @@ class Database:
                 "ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
                 (task_id, limit),
             ).fetchall()
-        out = []
-        for r in rows:
-            d = dict(r)
-            d["payload"] = json.loads(d.pop("payload_json") or "{}")
-            out.append(d)
-        return out
+        return [self._decode_event(r) for r in rows]
 
     # ------------------------------------------------------------- workers
 

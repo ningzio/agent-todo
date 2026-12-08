@@ -39,6 +39,8 @@ def test_first_prompt_includes_protocol_and_matching_stage_contract(
     assert re.findall(r"^\d+\.", prompt, re.MULTILINE) == [f"{n}." for n in range(1, 7)]
     for requirement in (
         'get_my_task(task_id="T-1")', "report_progress", "only when meaningful",
+        "When the brief references other task IDs", "agent_todo.get_task_detail", "agent_todo.search_tasks",
+        "result.next_offset as result_offset", "until null for the full result",
         "secret/redaction/security", "unauthorized destructive", "baseline conflicts",
         "request_clarification", "STOP immediately", "Never bypass boundaries or guess",
         "submit_stage_result.summary", "output_files", "upload_attachment",
@@ -67,6 +69,9 @@ def test_resume_retains_output_path_and_delivery_and_stop_rules(tmp_path):
     prompt = build_prompt({"id": "T-1", "current_stage": "dev"}, handle, is_resume=True)
     assert str(output_dir) in prompt
     assert "get_my_task" in prompt and "output_files" in prompt
+    assert "When the brief references other task IDs" in prompt
+    assert "agent_todo.get_task_detail" in prompt and "agent_todo.search_tasks" in prompt
+    assert "result.next_offset as result_offset" in prompt
     assert "reports/verification notes in summary" in prompt and "attachments" in prompt
     assert "request_clarification" in prompt and "STOP immediately" in prompt
     assert "baseline conflicts" in prompt and "never bypass boundaries or guess" in prompt
