@@ -24,6 +24,7 @@ from shared.models import (
     WorkerCleanupBegin,
     WorkerCleanupFinish,
 )
+from shared.version import VersionInfo, get_runtime_version, versions_differ
 
 from .auth import (
     COOKIE_NAME,
@@ -98,6 +99,7 @@ async def _background_loop(app: FastAPI) -> None:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
+    hub_version = get_runtime_version()
     db = Database(settings.db_path)
     provider = create_email_provider(settings)
     notifier = NotificationDispatcher(db, settings, provider)
@@ -142,7 +144,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/health")
     def health() -> dict[str, Any]:
-        return {"ok": True}
+        return {"ok": True, "version": hub_version.model_dump()}
 
     @app.get("/")
     async def index(request: Request) -> Response:
@@ -239,7 +241,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/ui/overview", dependencies=admin)
     def ui_overview() -> dict[str, Any]:
         return {
-            "workers": db.list_workers(),
+            "hub_version": hub_version.model_dump(),
+            "workers": [
+                {**w, "version_mismatch": versions_differ(
+                    VersionInfo.model_validate(w["version"]) if w["version"] is not None else None,
+                    hub_version,
+                )}
+                for w in db.list_workers()
+            ],
             "tasks": [
                 {**summarize(t), "worker_id": t["locked_by_worker_id"]
                  or t["session_refs"].get(t["current_stage"], {}).get("worker_id")}

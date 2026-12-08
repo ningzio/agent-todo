@@ -167,8 +167,12 @@ class Database:
                 "max_concurrency INTEGER NOT NULL DEFAULT 1,"
                 "running_count INTEGER NOT NULL DEFAULT 0,"
                 "status TEXT NOT NULL DEFAULT 'online',"
-                "last_heartbeat_at TEXT, metadata_json TEXT NOT NULL DEFAULT '{}')"
+                "last_heartbeat_at TEXT, metadata_json TEXT NOT NULL DEFAULT '{}',"
+                "version_json TEXT)"
             )
+            worker_cols = {row["name"] for row in c.execute("PRAGMA table_info(workers)")}
+            if "version_json" not in worker_cols:
+                c.execute("ALTER TABLE workers ADD COLUMN version_json TEXT")
             c.execute(f"CREATE TABLE IF NOT EXISTS tasks (\n    {cols}\n)")
             existing_cols = {
                 row["name"]
@@ -503,20 +507,21 @@ class Database:
         running_task_ids: list[str],
         metadata: dict[str, Any],
         lease_seconds: int,
+        version: dict[str, Any] | None = None,
     ) -> None:
         now = now_dt()
         lease = iso(now + timedelta(seconds=lease_seconds))
         with self.transaction() as c:
             c.execute(
                 "INSERT INTO workers(id, name, capabilities_json, max_concurrency, "
-                "running_count, status, last_heartbeat_at, metadata_json) "
-                "VALUES (?,?,?,?,?,'online',?,?) "
+                "running_count, status, last_heartbeat_at, metadata_json, version_json) "
+                "VALUES (?,?,?,?,?,'online',?,?,?) "
                 "ON CONFLICT(id) DO UPDATE SET name=excluded.name, "
                 "capabilities_json=excluded.capabilities_json, "
                 "max_concurrency=excluded.max_concurrency, "
                 "running_count=excluded.running_count, status='online', "
                 "last_heartbeat_at=excluded.last_heartbeat_at, "
-                "metadata_json=excluded.metadata_json",
+                "metadata_json=excluded.metadata_json, version_json=excluded.version_json",
                 (
                     worker_id,
                     name or worker_id,
@@ -525,6 +530,7 @@ class Database:
                     len(running_task_ids),
                     iso(now),
                     json.dumps(metadata),
+                    json.dumps(version) if version is not None else None,
                 ),
             )
             for tid in running_task_ids:
@@ -545,6 +551,7 @@ class Database:
             d = dict(r)
             d["capabilities"] = json.loads(d.pop("capabilities_json"))
             d["metadata"] = json.loads(d.pop("metadata_json"))
+            d["version"] = json.loads(d.pop("version_json") or "null")
             d["online"] = bool(d["last_heartbeat_at"] and d["last_heartbeat_at"] >= cutoff)
             out.append(d)
         return out

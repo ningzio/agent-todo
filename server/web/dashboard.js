@@ -5,7 +5,7 @@ const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;
 const root = $("#app");
 const state = { workers: [], tasks: [], loadedAt: null, authenticated: false, dialogOpen: false,
   status: "all", search: "", column: "in_review", endedOpen: false, menuOpen: false,
-  workerPanel: null, workerTrigger: null };
+  workerPanel: null, workerTrigger: null, hubVersion: null };
 let noticeTimer, detailTimer, returnFocus, detailRequest = 0;
 let previewReturnId, previewCleanup, workerResizeObserver, detailResizeObserver, currentDetailView;
 
@@ -159,11 +159,19 @@ function renderLoadError(message) {
 }
 const workerOnline = worker => worker.online && Date.now() - new Date(worker.last_heartbeat_at).getTime() < 60000;
 const workerDot = w => `<span class="dot ${workerOnline(w) ? "online" : "offline"}" aria-hidden="true"></span>`;
+function versionText(version, legacy = false) {
+  if (!version) return legacy ? "未知（旧版本）" : "未知";
+  const known = value => value && value.toLowerCase() !== "unknown";
+  const parts = [known(version.sha) ? version.sha : null, known(version.package_version) ? `v${version.package_version}` : null];
+  return parts.filter(Boolean).join(" · ") || "未知";
+}
+const upgradeBadge = worker => worker.version_mismatch === true ? '<span class="version-upgrade">待升级</span>' : "";
 function workerBar() {
-  const labels = state.workers.map(w => `${w.id}，${workerOnline(w) ? "在线" : "离线"}`).join("；");
+  const labels = state.workers.map(w => `${w.id}，${workerOnline(w) ? "在线" : "离线"}，版本 ${versionText(w.version, true)}${w.version_mismatch === true ? "，待升级" : ""}`).join("；");
+  const upgrades = state.workers.filter(w => w.version_mismatch === true).length;
   return `<div class="worker-status" role="group" aria-label="执行节点">
-    <div class="worker-indicators">${state.workers.map(w => `<button id="worker-${esc(encodeURIComponent(w.id))}" class="btn btn-quiet worker-indicator" data-worker="${esc(w.id)}" aria-label="${esc(w.id)}，${workerOnline(w) ? "在线" : "离线"}，查看节点详情" aria-expanded="false" aria-controls="worker-popover"><span class="worker-name">${esc(w.id)}</span>${workerDot(w)}</button>`).join("")}</div>
-    <button id="worker-group" class="btn btn-quiet worker-group" aria-label="${esc(labels || "暂无执行节点")}，查看节点详情" aria-expanded="false" aria-controls="worker-popover"><span class="worker-dots">${state.workers.slice(0, 3).map(workerDot).join("") || '<span class="dot offline" aria-hidden="true"></span>'}</span>${state.workers.length > 3 ? `<span>+${state.workers.length - 3}</span>` : ""}</button>
+    <div class="worker-indicators">${state.workers.map(w => `<button id="worker-${esc(encodeURIComponent(w.id))}" class="btn btn-quiet worker-indicator" data-worker="${esc(w.id)}" aria-label="${esc(w.id)}，${workerOnline(w) ? "在线" : "离线"}，版本 ${esc(versionText(w.version, true))}${w.version_mismatch === true ? "，待升级" : ""}，查看节点详情" aria-expanded="false" aria-controls="worker-popover"><span class="worker-name">${esc(w.id)}</span>${workerDot(w)}<span class="worker-version">${esc(versionText(w.version, true))}</span>${upgradeBadge(w)}</button>`).join("")}</div>
+    <button id="worker-group" class="btn btn-quiet worker-group" aria-label="${esc(labels || "暂无执行节点")}，查看节点详情" aria-expanded="false" aria-controls="worker-popover"><span class="worker-dots">${state.workers.slice(0, 3).map(workerDot).join("") || '<span class="dot offline" aria-hidden="true"></span>'}</span>${state.workers.length > 3 ? `<span>+${state.workers.length - 3}</span>` : ""}${upgrades ? `<span class="version-upgrade">待升级 ${upgrades}</span>` : ""}</button>
     <section id="worker-popover" class="worker-panel worker-popover" aria-label="执行节点详情" hidden></section></div>`;
 }
 function renderWorkerPanel() {
@@ -178,7 +186,9 @@ function renderWorkerPanel() {
   });
   const workers = state.workerPanel === true || !open ? state.workers : selected;
   panel.innerHTML = `<header class="worker-popover-heading"><h2>执行节点</h2><button id="worker-close" class="btn btn-quiet icon-btn" aria-label="关闭节点详情">${icon("close")}</button></header>
+    <p class="worker-hub-version">Hub 版本 ${esc(versionText(state.hubVersion))}</p>
     ${workers.length ? workers.map(w => `<article class="worker-detail"><h3>${esc(w.id)}<span class="worker-detail-status">${workerDot(w)}${workerOnline(w) ? "在线" : "离线"}</span></h3><dl>
+      <div><dt>版本</dt><dd class="worker-version-detail">${esc(versionText(w.version, true))}${upgradeBadge(w)}</dd></div>
       <div data-heartbeat="${esc(w.last_heartbeat_at)}"><dt>心跳</dt><dd><time datetime="${esc(w.last_heartbeat_at)}" title="${esc(formatTime(w.last_heartbeat_at))}">${esc(relativeTime(w.last_heartbeat_at))}</time></dd></div>
       <div><dt>能力</dt><dd>${esc((w.capabilities || []).join(" · ") || "暂无能力信息")}</dd></div>
       <div><dt>并发</dt><dd>${esc(w.running_count)}/${esc(w.max_concurrency)}</dd></div></dl></article>`).join("") : '<p class="muted">暂无执行节点，等待节点连接。</p>'}`;
@@ -322,7 +332,7 @@ function renderBoard() {
     <main class="workspace" data-background><div class="board-intro"><h1 id="board-title" tabindex="-1">任务流</h1><div class="intro-actions"><button id="new" class="btn btn-primary" aria-label="新建任务">${icon("plus")}<span>新建任务</span></button></div></div>
     <section class="board-toolbar" aria-label="任务筛选"><div class="filter-tabs" role="group" aria-label="快捷筛选">${filters.map(([id, label, count]) => `<button id="filter-${id}" data-filter="${id}" aria-pressed="${state.status === id}"${id === "attention" ? ' title="阻塞和待验收的任务"' : ""}>${label}<span class="filter-count">${count}</span></button>`).join("")}</div>
       <div class="board-filters"><label class="search-field">${icon("search")}<input type="search" id="board-search" placeholder="搜索任务" aria-label="搜索任务" value="${esc(state.search)}"></label><select id="status-filter" aria-label="筛选任务状态">${[["all", "全部状态"], ["attention", "待我处理"], ...Object.entries(STATUS)].map(([value, label]) => `<option value="${value}"${state.status === value ? " selected" : ""}>${label}</option>`).join("")}</select></div></section>
-    <div id="board-content"></div><footer class="board-footer"><span id="board-count" role="status"></span><span>${state.workers.filter(workerOnline).length} 个执行节点在线</span><span class="sync-note">最近同步 ${esc(formatTime(state.loadedAt))}</span></footer></main><div id="modal"></div>`;
+    <div id="board-content"></div><footer class="board-footer"><span id="board-count" role="status"></span><span>${state.workers.filter(workerOnline).length} 个执行节点在线</span><span class="hub-version">Hub ${esc(versionText(state.hubVersion))}</span><span class="sync-note">最近同步 ${esc(formatTime(state.loadedAt))}</span></footer></main><div id="modal"></div>`;
   renderBoardTasks();
   bindWorkerBar();
   $("#new").onclick = showCreate;
@@ -1118,7 +1128,7 @@ async function load() {
     if (!state.authenticated && error.message !== "登录已过期") renderLoadError(error.message);
     throw error;
   }
-  state.workers = data.workers; state.tasks = data.tasks; state.loadedAt = new Date(); state.authenticated = true;
+  state.workers = data.workers; state.tasks = data.tasks; state.hubVersion = data.hub_version ?? null; state.loadedAt = new Date(); state.authenticated = true;
   if (!state.dialogOpen) renderBoard();
 }
 guard(load)();

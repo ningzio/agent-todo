@@ -18,6 +18,7 @@ from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
+HUB_VERSION = {"sha": "abcdef123456", "package_version": "0.1.0"}
 LONG = "a9f3e1c7" * 15
 MARKDOWN = f"### 交付记录\n\n**已完成修复**，提交 `{LONG}`。\n\n- 检查移动端布局\n- 验证安全渲染\n\n[查看构建](https://example.com/build/{LONG})\n\n```python\nprint('{LONG}')\n```"
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9AAAAABJRU5ErkJggg==")
@@ -50,6 +51,9 @@ def fixtures():
                    ("linux-build", ["codex"], True, 0, 42),
                    ("review-node", ["antigravity"], False, 0, 960),
                ]]
+    workers[0].update(version=HUB_VERSION.copy(), version_mismatch=False)
+    workers[1].update(version={"sha": "123456abcdef", "package_version": "0.1.0"}, version_mismatch=True)
+    workers[2].update(version=None, version_mismatch=None)
     return tasks, workers
 
 
@@ -173,7 +177,7 @@ def run(baseline=False, baseline_css=None, output_dir=None, widths=(1440, 390)):
                     if not logged_in:
                         return route.fulfill(status=401, json={"detail": "unauthorized"})
                     if path == "/api/ui/overview":
-                        return route.fulfill(json={"tasks": tasks, "workers": workers})
+                        return route.fulfill(json={"tasks": tasks, "workers": workers, "hub_version": HUB_VERSION})
                     if path == "/api/ui/outbox":
                         return route.fulfill(json={"outbox": [dict(subject="任务 T-8 等待验收", status="sent",
                             recipient="muse@example.com", created_at="2026-12-06T10:30:00+00:00", error=None)]})
@@ -214,6 +218,8 @@ def run(baseline=False, baseline_css=None, output_dir=None, widths=(1440, 390)):
             page.evaluate("document.fonts.ready")
             read_recovery = check_read_recovery(page, width, output) if not baseline else None
             check_board_flow(page, width, tasks)
+            if not baseline:
+                check_worker_versions(page, width, output)
             page.screenshot(path=str(output / f"{prefix}-board-{width}.png"), full_page=True)
             before_metrics = page.evaluate("""() => ({viewport: innerWidth, document: document.documentElement.scrollWidth,
                 maxCardHeight: Math.max(...[...document.querySelectorAll('.card')].map(e => e.offsetHeight)),
@@ -251,6 +257,50 @@ def run(baseline=False, baseline_css=None, output_dir=None, widths=(1440, 390)):
         browser.close()
     (output / f"{prefix}-checks.json").write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n")
     print(json.dumps({"screenshots": str(output), "checks": results}, ensure_ascii=False, indent=2))
+
+
+def check_worker_versions(page, width, output):
+    """Version comparison is supplied by the Hub; unknown reports stay unflagged."""
+    expect(page.locator("#notice")).not_to_be_visible(timeout=7000)
+    expect(page.locator(".hub-version")).to_have_text("Hub abcdef123456 · v0.1.0")
+    group = page.locator("#worker-group")
+    if group.is_visible():
+        expect(group).to_contain_text("待升级 1")
+        group.click()
+    else:
+        expect(page.locator('[data-worker="linux-build"]')).to_contain_text("待升级")
+        page.locator('[data-worker="linux-build"]').click()
+        page.evaluate("state.workerPanel = true; renderWorkerPanel()")
+    panel = page.locator("#worker-popover")
+    expect(panel).to_be_visible()
+    expect(panel.locator(".worker-hub-version")).to_contain_text("abcdef123456 · v0.1.0")
+    details = panel.locator(".worker-detail")
+    expect(details).to_have_count(3)
+    expect(details.nth(0)).to_contain_text("abcdef123456 · v0.1.0")
+    expect(details.nth(0).locator(".version-upgrade")).to_have_count(0)
+    expect(details.nth(1)).to_contain_text("123456abcdef · v0.1.0")
+    expect(details.nth(1).locator(".version-upgrade")).to_have_text("待升级")
+    expect(details.nth(2)).to_contain_text("未知（旧版本）")
+    expect(details.nth(2).locator(".version-upgrade")).to_have_count(0)
+    assert panel.evaluate("e => e.scrollWidth <= e.clientWidth + 1")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.screenshot(path=str(output / f"after-worker-versions-{width}.png"))
+    page.keyboard.press("Escape")
+    expect(panel).not_to_be_visible()
+    # An older Hub omits the new fields; rendering remains usable and unflagged.
+    saved = page.evaluate("""() => ({workers: state.workers, hub: state.hubVersion})""")
+    page.evaluate("""() => {
+        state.hubVersion = null;
+        state.workers = state.workers.map(({version, version_mismatch, ...worker}) => worker);
+        renderBoard(); state.workerPanel = true; renderWorkerPanel();
+    }""")
+    expect(page.locator(".hub-version")).to_have_text("Hub 未知")
+    expect(page.locator("#worker-popover .worker-version-detail")).to_have_text(["未知（旧版本）"] * 3)
+    expect(page.locator(".version-upgrade")).to_have_count(0)
+    page.evaluate("""saved => {
+        state.workers = saved.workers; state.hubVersion = saved.hub;
+        state.workerPanel = null; renderBoard();
+    }""", saved)
 
 
 def check_read_recovery(page, width, output):

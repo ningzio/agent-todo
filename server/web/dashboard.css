@@ -117,7 +117,7 @@ body:has(.workspace) { background: #f7f6f3; }
 .dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: 0 0 auto; }
 .worker-status { position: relative; flex: 1; min-width: 44px; max-width: 720px; margin-left: auto; }
 .worker-indicators { display: flex; gap: var(--space-2); }
-.worker-indicator { flex: 0 0 auto; max-width: 180px; padding-inline: var(--space-2); font-weight: 400; }
+.worker-indicator { flex: 0 0 auto; max-width: 300px; padding-inline: var(--space-2); font-weight: 400; }
 .worker-indicator:first-child { margin-left: auto; }
 .worker-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .worker-group { display: none; min-width: 44px; margin-left: auto; }
@@ -137,6 +137,11 @@ body:has(.workspace) { background: #f7f6f3; }
 .worker-detail dl > div { display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: var(--space-3); padding-block: 3px; }
 .worker-detail dt { color: var(--muted); }
 .worker-detail dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.worker-version { color: var(--muted); font-size: var(--text-xs); white-space: nowrap; }
+.version-upgrade { display: inline-block; flex: 0 0 auto; padding: 1px 5px; border: 1px solid var(--control-border); border-radius: var(--radius-xs); color: var(--amber); background: var(--amber-bg); font-size: var(--text-xs); font-weight: 500; white-space: nowrap; }
+.worker-hub-version { margin-bottom: var(--space-3); color: var(--muted); overflow-wrap: anywhere; }
+.worker-version-detail .version-upgrade { margin-left: var(--space-2); }
+.hub-version { overflow-wrap: anywhere; }
 .board-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-4); padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius); background: #f0efeb; margin-bottom: var(--space-6); }
 .filter-tabs { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1); min-width: 0; }
 .filter-tabs button { display: flex; align-items: center; justify-content: center; gap: var(--space-2); min-height: 36px; padding: 6px 10px; border: 1px solid transparent; border-radius: var(--radius-sm); color: var(--muted); background: transparent; font-size: var(--text-xs); white-space: nowrap; transition: background-color 120ms ease, border-color 120ms ease; }

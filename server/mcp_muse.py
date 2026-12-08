@@ -205,7 +205,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
     @mcp.tool()
     def list_workers() -> list[dict[str, Any]]:
-        """Workers (machines) with capabilities, load and whether they are online."""
+        """Workers with capabilities, load, online status and reported running version."""
         return [
             {
                 "id": w["id"],
@@ -214,6 +214,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
                 "max_concurrency": w["max_concurrency"],
                 "online": w["online"],
                 "last_heartbeat_at": w["last_heartbeat_at"],
+                "version": w["version"],
             }
             for w in db.list_workers()
         ]
