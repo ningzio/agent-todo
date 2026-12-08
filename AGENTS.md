@@ -71,3 +71,29 @@ Guidance for coding agents working in `agent-todo`.
 
 - **Tests**: Use temporary SQLite files (`tmp_path`) and `Settings(run_background_loop=False)`. For async ASGI tests exercising the FastMCP lifespan, enter `app.router.lifespan_context(app)` in the test's own async context (not an async generator fixture) to avoid `anyio` cancel-scope task-mismatch errors on teardown.
 - **Public repository**: This repository is public (`ningzio/agent-todo`). Never commit `.env`, `data/`, `.venv/`, real tokens, API keys, or private server IPs.
+
+## Operational lessons (learned the hard way)
+
+- **Upstream session cap**: Codex sessions served through the relay die at
+  105 model turns with `session_turn_limit_exceeded` — that is the
+  provider's per-session cap, not an AgentTodo limit (the `max_turns`
+  task field is unrelated). Resuming an exhausted thread fails again
+  within seconds; hand the work to a fresh session/task instead of
+  reworking the dead one (T-70 → T-94).
+- **Capability pinning deadlock**: a task's claim requirements are
+  `required_capabilities ∪ {stage_executor}`. The research workflow's
+  executor is antigravity, so pinning `server-ops` on a research task
+  makes it unclaimable by every worker — it sits queued forever with no
+  error (T-80/T-84). Never pin `server-ops` on research tasks; reserve
+  the pin for codex-executor work.
+- **Cross-task references**: briefs may cite other tasks (e.g. "依据见
+  T-92"), but a task's deliverables live in its Hub record and in the
+  *originating* worker's scratch dir — an executor on another machine
+  cannot read that scratch (T-96 blocked until the text was relayed by
+  hand; agent-side cross-task read tools are T-98).
+- **Baseline rule**: when claiming a task, first merge the latest
+  `origin/main` into the task branch and resolve conflicts there; never
+  cherry-pick commits from unmerged branches.
+- **Worktree cleanup is manual**: the cleanup tooling (T-18) only removes
+  terminal-task artifacts older than 14 days and must be dry-run first.
+  Nothing auto-deletes worktrees; do not improvise deletions.
