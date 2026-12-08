@@ -17,6 +17,8 @@ const ICONS = {
   refresh: '<path d="M20 7v5h-5M4 17v-5h5"/><path d="M6 6a8 8 0 0 1 13 2M18 18A8 8 0 0 1 5 16"/>',
   logout: '<path d="M9 4H4v16h5M14 8l4 4-4 4M8 12h13"/>',
   close: '<path d="m6 6 12 12M6 18 18 6"/>',
+  maximize: '<path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/>',
+  minimize: '<path d="M3 8h5V3m8 0v5h5M8 21v-5H3m18 0h-5v5"/>',
   check: '<path d="m5 12 4 4L19 6"/>',
   alert: '<path d="m12 3 10 18H2Z"/><path d="M12 9v4m0 3v1"/>',
   review: '<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>',
@@ -391,6 +393,43 @@ function modal(title, content, kicker = "") {
   $("#ov").onclick = e => { if (e.target.id === "ov") closeModal(); };
   $("#dialog-close").focus();
 }
+function syncDetailFullscreen() {
+  const button = $("#detail-fullscreen");
+  if (!button) return;
+  const drawer = button.closest(".drawer"), active = document.fullscreenElement === drawer;
+  const supported = document.fullscreenEnabled && typeof drawer.requestFullscreen === "function" && typeof document.exitFullscreen === "function";
+  const label = !supported ? "当前浏览器不支持全屏" : active ? "退出全屏" : "进入全屏";
+  button.disabled = !supported || drawer.dataset.fullscreenPending === "true";
+  button.setAttribute("aria-label", label);
+  button.setAttribute("aria-pressed", String(active));
+  button.title = label;
+  button.innerHTML = icon(active ? "minimize" : "maximize");
+}
+function setupDetailFullscreen(drawer) {
+  if ($("#detail-fullscreen", drawer)) return;
+  const close = $("#dialog-close", drawer), controls = document.createElement("div");
+  const restoreFocus = document.activeElement === close;
+  controls.className = "detail-controls";
+  close.before(controls);
+  controls.innerHTML = `<button type="button" class="btn icon-btn" id="detail-fullscreen" aria-label="进入全屏" aria-pressed="false">${icon("maximize")}</button>`;
+  controls.append(close);
+  if (restoreFocus) close.focus({ preventScroll: true });
+  $("#detail-fullscreen", drawer).onclick = async () => {
+    drawer.dataset.fullscreenPending = "true";
+    syncDetailFullscreen();
+    try {
+      if (document.fullscreenElement === drawer) await document.exitFullscreen();
+      else await drawer.requestFullscreen();
+    } catch {
+      notify("无法切换全屏，请重试。");
+    } finally {
+      delete drawer.dataset.fullscreenPending;
+      syncDetailFullscreen();
+    }
+  };
+  syncDetailFullscreen();
+}
+document.addEventListener("fullscreenchange", syncDetailFullscreen);
 function renderTaskDetail(title, content, taskId, hydrate, footer, header, more) {
   let drawer = $(".drawer");
   if (drawer?.dataset.taskId !== taskId) {
@@ -398,6 +437,7 @@ function renderTaskDetail(title, content, taskId, hydrate, footer, header, more)
     drawer = $(".drawer");
     drawer.dataset.taskId = taskId;
   }
+  setupDetailFullscreen(drawer);
   clearDetailTimer();
   const body = $(".drawer-body", drawer);
   // Capture at render time: the user may have scrolled or moved focus during fetch.
@@ -418,7 +458,7 @@ function renderTaskDetail(title, content, taskId, hydrate, footer, header, more)
   $(".detail-status", drawer)?.remove();
   $("#dialog-title", drawer).insertAdjacentHTML("afterend", header);
   $(".detail-more", drawer)?.remove();
-  $("#dialog-close", drawer).insertAdjacentHTML("beforebegin", more);
+  $("#detail-fullscreen", drawer).insertAdjacentHTML("beforebegin", more);
   $(".detail-footer", drawer)?.remove();
   drawer.insertAdjacentHTML("beforeend", footer);
   body.innerHTML = content;
@@ -448,6 +488,8 @@ document.addEventListener("keydown", event => {
     return;
   }
   if (event.key === "Escape") {
+    // Let the browser leave fullscreen without also dismissing the task panel.
+    if (document.fullscreenElement === $(".drawer")) return;
     event.preventDefault();
     if ($("#lightbox")) closeImagePreview(); else closeModal();
     return;
@@ -476,7 +518,8 @@ function showImagePreview(attachments, index, attachmentUrl, trigger) {
   closeImagePreview(false);
   previewReturnId = trigger.id;
   const drawer = $(".drawer");
-  const host = document.createElement("div");
+  // A modal dialog can appear above the fullscreen panel in the top layer.
+  const host = document.createElement(document.fullscreenElement === drawer ? "dialog" : "div");
   host.id = "lightbox";
   host.className = "lightbox";
   host.setAttribute("role", "dialog");
@@ -491,6 +534,10 @@ function showImagePreview(attachments, index, attachmentUrl, trigger) {
   $("#modal").append(host);
   drawer.inert = true;
   drawer.setAttribute("aria-modal", "false");
+  if (host.tagName === "DIALOG") {
+    host.showModal();
+    host.oncancel = event => { event.preventDefault(); closeImagePreview(); };
+  }
   $("#preview-close").onclick = () => closeImagePreview();
   const viewport = $(".lightbox-viewport", host), image = $("#preview-image", host), status = $("#preview-status", host);
   const zoomIn = $("#preview-zoom-in", host), zoomOut = $("#preview-zoom-out", host), reset = $("#preview-reset", host);
@@ -823,6 +870,7 @@ async function showDetail(id) {
     const task = state.tasks.find(t => t.id === id);
     modal(task?.title || "任务详情", '<div class="detail-loading" role="status"><p>正在加载任务详情…</p><div class="skeleton-line"></div><div class="skeleton-line"></div><div class="skeleton-block"></div></div>', id);
     $(".drawer").dataset.taskId = id;
+    setupDetailFullscreen($(".drawer"));
     $(".drawer-body").setAttribute("aria-busy", "true");
   }
   const request = ++detailRequest;

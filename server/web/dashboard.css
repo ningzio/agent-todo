@@ -248,6 +248,10 @@ body:has(.workspace) { background: #f7f6f3; }
 .drawer-kicker { color: var(--muted); font-size: var(--text-xs); font-weight: 550; margin-bottom: var(--space-1); }
 .drawer-body { padding: 24px 28px; overflow-y: auto; scrollbar-gutter: stable; flex: 1; min-height: 0; overscroll-behavior: contain; scroll-padding-block: 88px var(--space-6); }
 .task-detail { --stage-green: #2d7151; --stage-green-bg: #eef7f1; --stage-amber: #96501e; --stage-amber-bg: #fff4e9; --stage-purple: #75509d; --stage-purple-bg: #f4effa; }
+.drawer:fullscreen { width: 100%; height: 100%; max-width: none; border: 0; }
+.detail-controls { display: flex; align-items: center; gap: var(--space-2); margin-left: auto; flex-shrink: 0; }
+#detail-fullscreen[aria-pressed="true"] { background: var(--surface-hover); border-color: var(--control-border); }
+#detail-fullscreen:disabled { cursor: default; }
 .task-detail .drawer-body { padding: 0; scroll-padding-block: 66px var(--space-6); }
 .task-detail .drawer-header { padding-bottom: 16px; }
 .task-detail .detail-status { padding: 0; margin-top: 8px; gap: 10px; }
@@ -349,6 +353,7 @@ body:has(.workspace) { background: #f7f6f3; }
 .attachment-meta { font-size: var(--text-xs); }
 .attachment-download { display: flex; align-items: center; gap: var(--space-1); color: var(--muted); font-size: var(--text-xs); white-space: nowrap; }
 .lightbox { position: fixed; inset: 0; z-index: 40; display: flex; flex-direction: column; min-width: 0; overflow: hidden; background: var(--surface); padding: max(var(--space-4), env(safe-area-inset-top)) max(var(--space-4), env(safe-area-inset-right)) max(var(--space-4), env(safe-area-inset-bottom)) max(var(--space-4), env(safe-area-inset-left)); }
+.lightbox:modal { width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; border: 0; color: var(--text); }
 .lightbox-header { display: flex; align-items: center; gap: var(--space-3); padding-bottom: var(--space-4); border-bottom: 1px solid var(--border); }
 .lightbox-heading { flex: 1; min-width: 0; }
 .lightbox-header h2 { max-height: 4.8em; overflow-y: auto; overflow-wrap: anywhere; font-size: var(--text-base); font-weight: 600; }
