@@ -23,6 +23,7 @@ AGENT_TOOLS = {
     "get_my_task", "report_progress", "request_clarification",
     "submit_stage_result", "propose_followup_task", "create_subtask", "upload_attachment",
     "get_attachment",
+    "get_task_detail", "get_task_event", "search_tasks",
 }
 
 

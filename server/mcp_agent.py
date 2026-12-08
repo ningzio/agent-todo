@@ -1,26 +1,36 @@
-"""Executor MCP (for Codex / Antigravity): report progress, ask, submit, propose."""
+"""Executor MCP: inspect related tasks, report progress, ask, submit, propose."""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
+from pydantic import Field
 
-from shared.models import AttachmentUpload, Priority, TaskCreate, WorkflowType
+from shared.models import AttachmentUpload, Priority, TaskCreate, TaskStatus, WorkflowType
 
 from .db import Database
 from .engine import TaskEngine, summarize
+from .task_queries import DEFAULT_TEXT_LENGTH, MAX_EVENTS, MAX_SEARCH_RESULTS, MAX_TEXT_LENGTH, TaskQueries
 
 INSTRUCTIONS = (
     "AgentTodo executor. You are working on exactly one task (its id is in your "
     "prompt). Call get_my_task first. Report progress sparingly. If you are blocked "
     "by missing information call request_clarification and stop. When finished call "
-    "submit_stage_result. You may only *propose* follow-up work (it becomes a draft)."
+    "submit_stage_result. Use get_task_detail to read referenced tasks and search_tasks "
+    "to find related tasks; these tools are read-only. Continue result.next_offset "
+    "until null to read a complete result. You may only *propose* follow-up work (it becomes a draft)."
+)
+
+READ_ONLY = ToolAnnotations(
+    readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
 )
 
 
 def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
+    queries = TaskQueries(db)
     mcp = FastMCP(
         "AgentTodo-Agent",
         instructions=INSTRUCTIONS,
@@ -37,6 +47,57 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         """Task spec, acceptance criteria, branch name, stage, and prior
         clarifications / review feedback."""
         return engine.my_task_context(task_id)
+
+    @mcp.tool(annotations=READ_ONLY)
+    def get_task_detail(
+        task_id: str,
+        result_offset: Annotated[int, Field(ge=0)] = 0,
+        result_length: Annotated[int, Field(ge=1, le=MAX_TEXT_LENGTH)] = DEFAULT_TEXT_LENGTH,
+        events_limit: Annotated[int, Field(ge=0, le=MAX_EVENTS)] = 10,
+    ) -> dict[str, Any]:
+        """Read any task's spec, status, workflow/stage, result, acceptance and attachment list.
+
+        result.text is the latest stored result, in Unicode character pages (default
+        12000, max 20000). Continue result.next_offset as result_offset until null;
+        truncated/total_chars are explicit. Restart if result.sha256 changes.
+        Events are only the most recent 0..50, oldest first, with 500-character
+        previews and no payloads. get_task_event reads their full content and the
+        acceptance/review notes, even outside this window. Attachments include
+        name/size_bytes, never bytes; existing get_attachment reads Hub uploads.
+        Worker-local output_files are not uploaded. This tool never changes tasks.
+        """
+        return queries.get_task_detail(task_id, result_offset, result_length, events_limit)
+
+    @mcp.tool(annotations=READ_ONLY)
+    def get_task_event(
+        task_id: str,
+        event_id: Annotated[int, Field(ge=1)],
+        offset: Annotated[int, Field(ge=0)] = 0,
+        length: Annotated[int, Field(ge=1, le=MAX_TEXT_LENGTH)] = DEFAULT_TEXT_LENGTH,
+    ) -> dict[str, Any]:
+        """Read full event content, including earlier stage reports or acceptance notes.
+
+        Use an event id from get_task_detail. content.next_offset continues Unicode
+        character pages (default 12000, max 20000); restart if sha256 changes.
+        Includes verdict but omits payloads. The event must belong to task_id.
+        Read-only; never changes tasks.
+        """
+        return queries.get_task_event(task_id, event_id, offset, length)
+
+    @mcp.tool(annotations=READ_ONLY)
+    def search_tasks(
+        keyword: str | None = None,
+        status: TaskStatus | None = None,
+        limit: Annotated[int, Field(ge=1, le=MAX_SEARCH_RESULTS)] = 20,
+        offset: Annotated[int, Field(ge=0)] = 0,
+    ) -> dict[str, Any]:
+        """Find any tasks by literal title substring and/or status (combined with AND).
+
+        No filters lists all tasks, newest task number first. Pages contain 1..100
+        compact task records, without report previews; next_offset/has_more mark
+        remaining matches. Use get_task_detail to read results. Read-only.
+        """
+        return queries.search_tasks(keyword, status, limit, offset)
 
     @mcp.tool()
     def get_attachment(

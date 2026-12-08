@@ -1,0 +1,132 @@
+"""Read-only, bounded task views for executors consulting other tasks."""
+
+from __future__ import annotations
+
+import hashlib
+from typing import Any
+
+from shared.models import TaskStatus
+
+from .db import Database
+from .engine import EngineError
+
+DEFAULT_TEXT_LENGTH = 12000
+MAX_TEXT_LENGTH = 20000
+EVENT_PREVIEW_LENGTH = 500
+MAX_EVENTS = 50
+MAX_SEARCH_RESULTS = 100
+
+
+def text_page(text: str | None, offset: int, length: int) -> dict[str, Any]:
+    """Offsets count Unicode code points, not UTF-8 bytes."""
+    if offset < 0 or not 1 <= length <= MAX_TEXT_LENGTH:
+        raise EngineError(f"offset must be nonnegative; length must be 1..{MAX_TEXT_LENGTH} characters")
+    total = len(text or "")
+    if offset > total:
+        raise EngineError(f"offset {offset} exceeds text length {total}")
+    chunk = text[offset:offset + length] if text is not None else None
+    end = offset + len(chunk or "")
+    return {
+        "text": chunk,
+        "offset": offset,
+        "length": length,
+        "returned_chars": len(chunk or ""),
+        "total_chars": total,
+        "next_offset": end if end < total else None,
+        "truncated": offset > 0 or end < total,
+        "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest() if text is not None else None,
+    }
+
+
+def event_preview(event: dict[str, Any] | None) -> dict[str, Any] | None:
+    if event is None:
+        return None
+    content = event["content"] or ""
+    return {
+        **{key: event[key] for key in ("id", "task_id", "actor", "event_type", "created_at")},
+        "verdict": event["payload"].get("verdict"),
+        "content_preview": content[:EVENT_PREVIEW_LENGTH],
+        "content_total_chars": len(content),
+        "content_truncated": len(content) > EVENT_PREVIEW_LENGTH,
+    }
+
+
+class TaskQueries:
+    def __init__(self, db: Database):
+        self.db = db
+
+    def _get(self, task_id: str) -> dict[str, Any]:
+        task = self.db.get_task(task_id)
+        if task is None:
+            raise EngineError(f"task {task_id} not found")
+        return task
+
+    def get_task_detail(
+        self,
+        task_id: str,
+        result_offset: int = 0,
+        result_length: int = DEFAULT_TEXT_LENGTH,
+        events_limit: int = 10,
+    ) -> dict[str, Any]:
+        if not 0 <= events_limit <= MAX_EVENTS:
+            raise EngineError(f"events_limit must be 0..{MAX_EVENTS}")
+        task = self._get(task_id)
+        events = self.db.list_events(task_id, events_limit + 1)
+        return {
+            "task": {key: task[key] for key in (
+                "id", "title", "description", "acceptance_criteria", "status", "workflow_type",
+                "include_review", "current_stage", "repo", "context_refs", "created_at", "updated_at", "finished_at",
+            )},
+            "result": text_page(task["result_summary"], result_offset, result_length),
+            "acceptance": {
+                "accepted": task["status"] == TaskStatus.DONE.value,
+                "latest_decision": event_preview(self.db.latest_decision_event(task_id)),
+                "latest_review": event_preview(self.db.latest_decision_event(task_id, review=True)),
+            },
+            "events": [event_preview(e) for e in events[-events_limit:]] if events_limit else [],
+            "events_window": {
+                "limit": events_limit,
+                "has_older": len(events) > events_limit,
+                "order": "oldest_first",
+                "content_preview_chars": EVENT_PREVIEW_LENGTH,
+                "payloads_included": False,
+                "read_content_tool": "get_task_event",
+            },
+            "attachments": self.db.list_attachments(task_id),
+            "attachment_content": {
+                "tool": "get_attachment",
+                "max_chunk_bytes": 1048576,
+                "scope": "Hub uploads only; worker-local output_files are not uploaded attachments",
+            },
+        }
+
+    def get_task_event(
+        self, task_id: str, event_id: int, offset: int = 0, length: int = DEFAULT_TEXT_LENGTH
+    ) -> dict[str, Any]:
+        self._get(task_id)
+        event = self.db.get_event(task_id, event_id)
+        if event is None:
+            raise EngineError(f"event {event_id} not found for task {task_id}")
+        return {
+            "event": {key: event[key] for key in ("id", "task_id", "actor", "event_type", "created_at")},
+            "verdict": event["payload"].get("verdict"),
+            "content": text_page(event["content"], offset, length),
+            "payloads_included": False,
+        }
+
+    def search_tasks(
+        self, keyword: str | None = None, status: str | None = None, limit: int = 20, offset: int = 0
+    ) -> dict[str, Any]:
+        if status is not None:
+            TaskStatus(status)  # Reject invalid filters instead of silently returning no tasks.
+        if offset < 0 or not 1 <= limit <= MAX_SEARCH_RESULTS:
+            raise EngineError(f"offset must be nonnegative; limit must be 1..{MAX_SEARCH_RESULTS}")
+        tasks = self.db.search_tasks(keyword, status, limit + 1, offset)
+        has_more = len(tasks) > limit
+        return {
+            "tasks": tasks[:limit],
+            "offset": offset,
+            "limit": limit,
+            "has_more": has_more,
+            "next_offset": offset + limit if has_more else None,
+        }
