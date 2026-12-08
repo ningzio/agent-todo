@@ -1043,13 +1043,41 @@ class TaskEngine:
 
     # --------------------------------------------------------------- reads
 
-    def task_detail(self, task_id: str, events_limit: int = 20) -> dict[str, Any]:
+    def task_detail(
+        self,
+        task_id: str,
+        events_limit: int = 20,
+        *,
+        events_before_id: int | None = None,
+        events_cursor: int | None = None,
+        events_offset: int = 0,
+    ) -> dict[str, Any]:
+        if not 0 <= events_limit <= 100:
+            raise EngineError("events_limit must be 0..100")
+        if (events_before_id is not None and events_cursor is not None
+                and events_before_id != events_cursor):
+            raise EngineError("events_before_id and events_cursor must match when both are provided")
+        cursor = events_before_id if events_before_id is not None else events_cursor
+        if cursor is not None and cursor < 1:
+            raise EngineError("events cursor must be positive")
+        if events_offset < 0:
+            raise EngineError("events_offset must be nonnegative")
         task = self._get(task_id)
+        page = self.db.event_page(task_id, events_limit, before_id=cursor, offset=events_offset)
         return {
             "task": task,
             "attachments": self.list_attachments(task_id),
             "cleanup_reservation": self.db.cleanup_reservation(task_id),
-            "events": self.db.list_events(task_id, events_limit),
+            **page,
+            "events_window": {
+                "limit": events_limit,
+                "total": page["events_total"],
+                "has_more": page["has_more"],
+                "next_cursor": page["next_cursor"],
+                "cursor": cursor,
+                "offset": events_offset,
+                "order": "oldest_first",
+            },
             "children": [summarize(c) for c in self.db.children_of(task_id)],
             "proposals": [summarize(p) for p in self.db.proposals_from(task_id)],
         }

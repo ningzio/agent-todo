@@ -67,11 +67,23 @@ class TaskQueries:
         result_offset: int = 0,
         result_length: int = DEFAULT_TEXT_LENGTH,
         events_limit: int = 10,
+        *,
+        events_before_id: int | None = None,
+        events_cursor: int | None = None,
+        events_offset: int = 0,
     ) -> dict[str, Any]:
         if not 0 <= events_limit <= MAX_EVENTS:
             raise EngineError(f"events_limit must be 0..{MAX_EVENTS}")
+        if (events_before_id is not None and events_cursor is not None
+                and events_before_id != events_cursor):
+            raise EngineError("events_before_id and events_cursor must match when both are provided")
+        cursor = events_before_id if events_before_id is not None else events_cursor
+        if cursor is not None and cursor < 1:
+            raise EngineError("events cursor must be positive")
+        if events_offset < 0:
+            raise EngineError("events_offset must be nonnegative")
         task = self._get(task_id)
-        events = self.db.list_events(task_id, events_limit + 1)
+        page = self.db.event_page(task_id, events_limit, before_id=cursor, offset=events_offset)
         return {
             "task": {key: task[key] for key in (
                 "id", "title", "description", "acceptance_criteria", "status", "workflow_type",
@@ -83,10 +95,16 @@ class TaskQueries:
                 "latest_decision": event_preview(self.db.latest_decision_event(task_id)),
                 "latest_review": event_preview(self.db.latest_decision_event(task_id, review=True)),
             },
-            "events": [event_preview(e) for e in events[-events_limit:]] if events_limit else [],
+            **page,
+            "events": [event_preview(e) for e in page["events"]],
             "events_window": {
                 "limit": events_limit,
-                "has_older": len(events) > events_limit,
+                "total": page["events_total"],
+                "has_older": page["has_more"],
+                "has_more": page["has_more"],
+                "next_cursor": page["next_cursor"],
+                "cursor": cursor,
+                "offset": events_offset,
                 "order": "oldest_first",
                 "content_preview_chars": EVENT_PREVIEW_LENGTH,
                 "payloads_included": False,

@@ -762,15 +762,15 @@ def check_large_detail(page, tasks, width, output):
     page.locator("#tab-result").click()
     expect(page.locator("#detail-result .markdown strong").first).to_be_attached()
     page.locator("#tab-events").click()
-    expect(page.locator(".timeline > li")).to_have_count(20)
-    page.locator("#events-more").click()
-    expect(page.locator(".timeline > li")).to_have_count(40)
+    expect(page.locator(".timeline > li")).to_have_count(100)
+    expect(page.locator("#events-more")).to_have_count(0)
+    expect(page.locator("#tab-events .tab-count")).to_have_text("100")
     page.locator("#tab-events").focus()
     page.locator(".drawer-body").evaluate("e => e.scrollTop = 340")
     page.evaluate("showDetail('T-7')")
     expect(page.locator("#tab-events")).to_be_focused()
     assert page.locator(".drawer-body").evaluate("e => e.scrollTop") == 340
-    expect(page.locator(".timeline > li")).to_have_count(40)
+    expect(page.locator(".timeline > li")).to_have_count(100)
     page.locator("#tab-attachments").click()
     expect(page.locator(".attachment-list > li")).to_have_count(12)
     preview = page.locator("#preview-large-0")
@@ -792,7 +792,7 @@ def check_large_detail(page, tasks, width, output):
     page.evaluate("showDetail('T-7')")
     assert page.locator(".timeline > li").count() == 0
     page.locator("#tab-events").click()
-    expect(page.locator(".timeline > li")).to_have_count(40)
+    expect(page.locator(".timeline > li")).to_have_count(100)
     page.locator("#tab-attachments").click()
     while page.locator("#attachments-more").is_visible():
         page.locator("#attachments-more").click()
@@ -832,7 +832,7 @@ def check_large_detail(page, tasks, width, output):
     page.locator("#detail-retry").click()
     expect(page.locator(".detail-status")).to_be_visible()
     page.keyboard.press("Escape")
-    return {"attachments": 26, "images": 22, "events_lazy_batch": 20, "attachment_viewport_y": offset, "checks": "passed"}
+    return {"attachments": 26, "images": 22, "events_first_page": 100, "attachment_viewport_y": offset, "checks": "passed"}
 
 
 def check_forms(page, requests):
