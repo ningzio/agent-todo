@@ -1,12 +1,15 @@
 """Approved task-detail layout and interaction regression with synthetic API data.
 
 Run: uv run --with playwright python tests/browser_task_detail.py --output-dir <scratch>
+Native browser ESC (Linux with Xvfb and xdotool):
+  xvfb-run -a uv run --with playwright python tests/browser_task_detail.py --native-escape --output-dir <scratch>
 No live Hub, credentials, task data or external network resources are used.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -114,7 +117,139 @@ def check_stages(page):
     return checks + 1
 
 
-def check_page(page, data, output, width):
+def check_fullscreen(page, output, width, native_escape):
+    button = page.locator("#detail-fullscreen")
+    drawer = page.locator(".drawer")
+    expect(button).to_be_enabled()
+    expect(button).to_have_attribute("aria-label", "进入全屏")
+    expect(button).to_have_attribute("aria-pressed", "false")
+    assert button.evaluate("e => e.nextElementSibling.id") == "dialog-close"
+    enter_icon = button.inner_html()
+    normal_box = drawer.bounding_box()
+    page.evaluate("window.fullscreenPanel = document.querySelector('.drawer')")
+    button.click()
+    page.wait_for_function("document.fullscreenElement === window.fullscreenPanel")
+    expect(button).to_be_enabled()
+    expect(button).to_have_attribute("aria-label", "退出全屏")
+    expect(button).to_have_attribute("aria-pressed", "true")
+    assert button.inner_html() != enter_icon
+    bounds = drawer.bounding_box()
+    assert bounds["x"] == bounds["y"] == 0
+    assert bounds["width"] == width and bounds["height"] == page.viewport_size["height"]
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.screenshot(path=str(output / f"detail-fullscreen-{width}.png"))
+
+    # The original body remains the only scroll container; tabs and stage chain work.
+    expect(page.locator('[data-stage="develop"] .stage-state')).to_have_text("进行中")
+    header_top = page.locator(".drawer-header").bounding_box()["y"]
+    set_scroll(page, anchor_top(page) + 180)
+    assert sticky(page)
+    select_tab(page, "events")
+    set_scroll(page, anchor_top(page) + 180)
+    position = scroll_top(page)
+    assert sticky(page) and position > 0
+    assert page.locator(".drawer-header").bounding_box()["y"] == header_top
+    assert drawer.evaluate("e => e.scrollTop") == 0
+    footer = page.locator(".detail-footer").bounding_box()
+    assert footer["y"] + footer["height"] <= bounds["height"] + 1
+    page.screenshot(path=str(output / f"detail-fullscreen-sticky-{width}.png"))
+    # Refresh must retain the fullscreen root, button focus, tab and reading position.
+    button.focus()
+    page.evaluate("showDetail('T-8')")
+    assert page.evaluate("document.fullscreenElement === window.fullscreenPanel")
+    expect(button).to_be_focused()
+    expect(button).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("#tab-events")).to_have_attribute("aria-selected", "true")
+    assert abs(scroll_top(page) - position) < 1 and sticky(page)
+
+    # The attachment viewer must be visible and interactive above the fullscreen root.
+    select_tab(page, "attachments")
+    preview = page.locator("#preview-fixture-shot")
+    preview.click()
+    expect(page.locator("#preview-image")).to_be_visible()
+    expect(page.locator("#preview-zoom-in")).to_be_enabled()
+    expect(page.locator("#lightbox:modal")).to_have_count(1)
+    image_width = page.locator("#preview-image").bounding_box()["width"]
+    page.locator("#preview-zoom-in").click()
+    expect(page.locator("#preview-reset")).to_be_enabled()
+    assert page.locator("#preview-image").bounding_box()["width"] > image_width
+    page.evaluate("showDetail('T-8')")
+    expect(page.locator("#lightbox:modal")).to_have_count(1)
+    page.screenshot(path=str(output / f"detail-fullscreen-lightbox-{width}.png"))
+    page.locator("#preview-close").click()
+    expect(preview).to_be_focused()
+    assert page.evaluate("document.fullscreenElement === window.fullscreenPanel")
+
+    position = scroll_top(page)
+    button.click()
+    page.wait_for_function("!document.fullscreenElement")
+    expect(button).to_have_attribute("aria-label", "进入全屏")
+    expect(button).to_have_attribute("aria-pressed", "false")
+    assert button.inner_html() == enter_icon
+    assert drawer.bounding_box() == normal_box
+    assert abs(scroll_top(page) - position) < 1
+
+    button.click()
+    page.wait_for_function("document.fullscreenElement")
+    if native_escape:
+        # CDP / page.keyboard ESC reaches the page but never the browser UI.
+        page.bring_to_front()
+        subprocess.run(["xdotool", "key", "--clearmodifiers", "Escape"], check=True)
+    else:
+        page.keyboard.press("Escape")
+        expect(drawer).to_be_visible()
+        assert page.evaluate("document.fullscreenElement === window.fullscreenPanel")
+        # Independently exercise fullscreenchange without clicking the toggle.
+        page.evaluate("document.exitFullscreen()")
+    page.wait_for_function("!document.fullscreenElement")
+    expect(button).to_have_attribute("aria-label", "进入全屏")
+    expect(button).to_have_attribute("aria-pressed", "false")
+    expect(drawer).to_be_visible()
+    page.screenshot(path=str(output / f"detail-fullscreen-exit-{width}.png"))
+
+    # A rejected browser request leaves the toggle usable and does not leak a rejection.
+    drawer.evaluate("e => e.requestFullscreen = () => Promise.reject(new TypeError('Synthetic denial'))")
+    button.click()
+    expect(page.locator("#notice")).to_have_text("无法切换全屏，请重试。")
+    expect(button).to_be_enabled()
+    expect(button).to_have_attribute("aria-pressed", "false")
+    drawer.evaluate("e => delete e.requestFullscreen")
+
+    # Closing in fullscreen releases the browser state; reopening starts unpressed.
+    button.click()
+    page.wait_for_function("document.fullscreenElement")
+    page.locator("#dialog-close").click()
+    page.wait_for_function("!document.fullscreenElement")
+    expect(drawer).to_have_count(0)
+    for unavailable in ("disabled", "missing"):
+        page.evaluate("""mode => {
+            if (mode === 'disabled') Object.defineProperty(document, 'fullscreenEnabled', {value:false, configurable:true});
+            else {
+                window.savedFullscreenRequest = Object.getOwnPropertyDescriptor(Element.prototype, 'requestFullscreen');
+                Object.defineProperty(Element.prototype, 'requestFullscreen', {value:undefined, configurable:true});
+            }
+        }""", unavailable)
+        page.evaluate("showDetail('T-8')")
+        expect(button).to_be_disabled()
+        expect(button).to_have_attribute("aria-label", "当前浏览器不支持全屏")
+        expect(button).to_have_attribute("title", "当前浏览器不支持全屏")
+        expect(button).to_have_attribute("aria-pressed", "false")
+        page.locator("#dialog-close").click()
+        page.evaluate("""mode => {
+            if (mode === 'disabled') delete document.fullscreenEnabled;
+            else Object.defineProperty(Element.prototype, 'requestFullscreen', window.savedFullscreenRequest);
+        }""", unavailable)
+    page.evaluate("showDetail('T-8')")
+    expect(button).to_be_enabled()
+    select_tab(page, "result")
+    set_scroll(page, 0)
+    return dict(toggle="entered/exited actual Fullscreen API on drawer root; icon, label and pressed state match",
+                escape="native X11 Escape" if native_escape else "page Escape guard + external API exit (use --native-escape for browser ESC)",
+                layout="sticky tabs, stage chain, body scroll, footer, refresh/focus and fullscreen lightbox passed",
+                fallback="disabled API, missing requestFullscreen, rejected request and close/reopen passed")
+
+
+def check_page(page, data, output, width, native_escape):
     task = data["task"]
     body = page.locator(".drawer-body")
     page.evaluate("showDetail('T-8')")
@@ -139,6 +274,7 @@ def check_page(page, data, output, width):
     assert layout["documentWidth"] <= width and layout["drawerScroll"] <= layout["drawerWidth"] + 1
     assert layout["drawerWidth"] <= 970
     page.screenshot(path=str(output / f"detail-overview-{width}.png"))
+    fullscreen = check_fullscreen(page, output, width, native_escape)
 
     # The tab strip remains at the body viewport top, below the fixed header.
     top = anchor_top(page)
@@ -232,6 +368,10 @@ def check_page(page, data, output, width):
     expect(page.locator('[data-stage="design_review"] .stage-state')).to_have_text("待批准")
     expect(page.locator('[data-stage="develop"] .stage-state')).to_have_text("未开始")
     expect(page.locator("#a-approve-design")).to_be_visible()
+    assert page.locator(".detail-controls").evaluate("e => [...e.children].map(c => c.id || c.className)") == [
+        "detail-more", "detail-fullscreen", "dialog-close"]
+    controls = page.locator(".detail-controls > *").evaluate_all("els => els.map(e => e.getBoundingClientRect().top)")
+    assert max(controls) - min(controls) < 1
     expect(page.locator("#a-done")).to_have_count(0)
     select_tab(page, "result")
     set_scroll(page, 0)
@@ -261,17 +401,17 @@ def check_page(page, data, output, width):
             for button in page.locator(".detail-footer button:visible").all():
                 box = button.bounding_box()
                 assert box["height"] >= 44 and box["width"] >= 44
-    return dict(width=width, layout=layout, stage_contracts=stage_checks, checks="passed",
+    return dict(width=width, layout=layout, fullscreen=fullscreen, stage_contracts=stage_checks, checks="passed",
                 event_order="created_at DESC then id DESC; full collection before 20/40 pagination",
                 reading_anchor="preserved within 1px on new events", draft_focus_selection="preserved",
                 breakpoints=[320, 390, 700, 768, 1024, 1440])
 
 
-def run(output):
+def run(output, native_escape=False):
     output.mkdir(parents=True, exist_ok=True)
     results = []
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        browser = p.chromium.launch(headless=not native_escape)
         for width in (1440, 390, 320):
             print(f"Checking task detail at {width}px", flush=True)
             context = browser.new_context(viewport=dict(width=width, height=1000 if width > 700 else 844),
@@ -298,7 +438,7 @@ def run(output):
                                     created_at="2026-12-08T20:00:00+08:00")]
             # Return oldest first to catch reversing only the already-sliced first page.
             page.route("**/api/ui/tasks/T-8", lambda route: route.fulfill(json=data))
-            results.append(check_page(page, data, output, width))
+            results.append(check_page(page, data, output, width, native_escape))
             assert not errors, errors
             results[-1]["console_errors"] = errors
             context.close()
@@ -310,4 +450,6 @@ def run(output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
-    run(parser.parse_args().output_dir)
+    parser.add_argument("--native-escape", action="store_true", help="Run headed Chromium and send real browser ESC via X11/xdotool")
+    args = parser.parse_args()
+    run(args.output_dir, args.native_escape)
