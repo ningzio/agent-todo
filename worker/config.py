@@ -96,6 +96,14 @@ class WorkerConfig(BaseModel):
     def _expand_root(cls, v: str) -> str:
         return str(Path(v).expanduser())
 
+    @field_validator("cue_webhook_token")
+    @classmethod
+    def _normalize_optional_token(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        return cleaned or None
+
     @field_validator("cue_webhook_ca_bundle")
     @classmethod
     def _expand_optional_path(cls, v: str | None) -> str | None:
