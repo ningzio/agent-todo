@@ -199,6 +199,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def worker_finalize(task_id: str, req: WorkerFinalizeRequest) -> dict[str, Any]:
         return {"task": engine.finalize_from_worker(task_id, req)}
 
+    @app.get(
+        "/api/workers/tasks/{task_id}/state",
+        dependencies=[Depends(require_worker_token)],
+    )
+    def worker_task_state(task_id: str) -> dict[str, Any]:
+        return engine.worker_task_state(task_id)
+
     @app.get("/api/workers/cleanup/candidates", dependencies=[Depends(require_worker_token)])
     def worker_cleanup_candidates() -> dict[str, Any]:
         return engine.cleanup.candidates()

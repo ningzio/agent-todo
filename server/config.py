@@ -14,6 +14,9 @@ class Settings(BaseSettings):
     admin_token: str = "change-me-admin"
     muse_mcp_token: str = "change-me-muse"
     agent_mcp_token: str = "change-me-agent"
+    # Optional named multi-token map ("cue=tok1,other=tok2") for per-executor
+    # audit actors (executor:<name>) and independent revocation.
+    agent_mcp_tokens: str = ""
     worker_token: str = "change-me-worker"
 
     db_path: str = "./data/agent_todo.db"
@@ -43,3 +46,17 @@ class Settings(BaseSettings):
     digest_interval_minutes: int = 120
     background_interval_seconds: float = 5.0
     run_background_loop: bool = True
+
+    def parsed_agent_mcp_tokens(self) -> dict[str, str]:
+        """Parse ``AGENT_MCP_TOKENS`` (``name=token,name2=token2``) into a dict."""
+        result: dict[str, str] = {}
+        for item in (self.agent_mcp_tokens or "").split(","):
+            entry = item.strip()
+            if not entry or "=" not in entry:
+                continue
+            name, token = entry.split("=", 1)
+            name = name.strip()
+            token = token.strip()
+            if name and token:
+                result[name] = token
+        return result

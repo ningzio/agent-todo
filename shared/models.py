@@ -158,6 +158,7 @@ class WorkerFinalizeRequest(BaseModel):
     session_ref: dict[str, Any] | None = None
     artifacts: dict[str, Any] | None = None
     summary: str | None = None
+    allow_fallback_advance: bool = True
 
 
 class WorkerProgressRequest(BaseModel):

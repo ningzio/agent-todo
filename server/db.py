@@ -71,6 +71,8 @@ TASK_COLUMNS: dict[str, str] = {
     "finished_at": "TEXT",
     "last_progress_at": "TEXT",
     "last_progress_message": "TEXT",
+    "agent_seen_at": "TEXT",
+    "last_agent_activity_at": "TEXT",
 }
 
 
@@ -410,6 +412,17 @@ class Database:
         event = dict(row)
         event["payload"] = json.loads(event.pop("payload_json") or "{}")
         return event
+
+    def has_attempt_event(
+        self, task_id: str, event_type: str, attempt_id: str
+    ) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM task_events WHERE task_id=? AND event_type=? "
+                "AND json_extract(payload_json, '$.attempt_id')=? LIMIT 1",
+                (task_id, event_type, attempt_id),
+            ).fetchone()
+        return row is not None
 
     def last_event_id(self, task_id: str) -> int:
         with self._lock:

@@ -50,6 +50,9 @@ class ExecutionResult:
     summary: str = ""
     session_ref: dict[str, Any] = field(default_factory=dict)
     artifacts: dict[str, Any] = field(default_factory=dict)
+    allow_fallback_advance: bool = True
+    settled_remotely: bool = False
+    skip_finalize: bool = False
 
 
 class ExecutorAdapter(Protocol):

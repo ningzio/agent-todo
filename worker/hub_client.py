@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+
+
+@dataclass
+class HeartbeatResult:
+    abort_task_ids: list[str] = field(default_factory=list)
+    settled_task_ids: list[str] = field(default_factory=list)
+    task_states: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 class HubClient:
@@ -34,7 +42,7 @@ class HubClient:
         max_concurrency: int,
         running_task_ids: list[str],
         metadata: dict[str, Any] | None = None,
-    ) -> list[str]:
+    ) -> HeartbeatResult:
         resp = await self._client.post(
             "/api/workers/heartbeat",
             headers=self.headers,
@@ -48,7 +56,20 @@ class HubClient:
             },
         )
         resp.raise_for_status()
-        return list(resp.json().get("abort_task_ids", []))
+        data = resp.json()
+        return HeartbeatResult(
+            abort_task_ids=list(data.get("abort_task_ids", [])),
+            settled_task_ids=list(data.get("settled_task_ids", [])),
+            task_states=dict(data.get("task_states", {})),
+        )
+
+    async def get_task_state(self, task_id: str) -> dict[str, Any]:
+        resp = await self._client.get(
+            f"/api/workers/tasks/{task_id}/state",
+            headers=self.headers,
+        )
+        resp.raise_for_status()
+        return resp.json()
 
     async def claim(
         self, worker_id: str, capabilities: list[str]
@@ -96,6 +117,7 @@ class HubClient:
         session_ref: dict[str, Any] | None = None,
         artifacts: dict[str, Any] | None = None,
         summary: str | None = None,
+        allow_fallback_advance: bool = True,
     ) -> dict[str, Any]:
         resp = await self._client.post(
             f"/api/workers/tasks/{task_id}/finalize",
@@ -108,6 +130,7 @@ class HubClient:
                 "session_ref": session_ref,
                 "artifacts": artifacts,
                 "summary": summary,
+                "allow_fallback_advance": allow_fallback_advance,
             },
         )
         resp.raise_for_status()

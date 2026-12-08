@@ -1,0 +1,1318 @@
+"""Tests for Cue Trigger-and-Monitor executor and Hub 4-fix regressions (T-135)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import signal
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+import httpx
+import pytest
+from pydantic import ValidationError
+
+from server.config import Settings
+from server.engine import EngineError
+from server.main import create_app
+from shared.models import (
+    TaskCreate,
+    WorkerFinalizeRequest,
+    WorkerHeartbeatRequest,
+    WorkflowType,
+)
+from worker.adapters.cue_webhook import (
+    MAX_WEBHOOK_BODY_BYTES,
+    CueWebhookAdapter,
+    build_cloudevents_payload,
+)
+from worker.config import WorkerConfig, load_worker_config
+from worker.hub_client import HubClient
+from worker.main import WorkerDaemon, build_adapters
+from worker.worktree import WorktreeManager
+
+FAKE_HOOK_TOKEN = "fake-cue-hook-secret-do-not-leak-987654"
+FAKE_CUE_MCP_TOKEN = "fake-cue-agent-mcp-token-123456"
+
+
+@asynccontextmanager
+async def open_hub(settings: Settings):
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://hub.test"
+        ) as async_client:
+            hub = HubClient(
+                "http://hub.test", settings.worker_token, client=async_client
+            )
+            yield app, hub, async_client
+
+
+async def _mcp_call(
+    client: httpx.AsyncClient, token: str, tool: str, args: dict[str, Any]
+) -> dict[str, Any]:
+    r = await client.post(
+        "/mcp/agent",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        },
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": args},
+        },
+    )
+    assert r.status_code == 200, r.text
+    return r.json()["result"]
+
+
+@dataclass
+class RecordedRequest:
+    method: str
+    path: str
+    headers: dict[str, str]
+    raw_body: bytes
+    json_body: dict[str, Any] | None
+
+
+class FakeCueWebhookServer:
+    """Minimal real loopback HTTP/1.1 server simulating a local Cue Webhook Trigger."""
+
+    def __init__(
+        self,
+        handler: Callable[[RecordedRequest], Awaitable[tuple[int, str]]],
+    ) -> None:
+        self._handler = handler
+        self.requests: list[RecordedRequest] = []
+        self._server: asyncio.Server | None = None
+        self.port: int = 0
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/hooks/agenttodo"
+
+    def spawn(self, coro: Awaitable[Any]) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    async def __aenter__(self) -> "FakeCueWebhookServer":
+        self._server = await asyncio.start_server(
+            self._handle_conn, "127.0.0.1", 0
+        )
+        sock = self._server.sockets[0]
+        self.port = sock.getsockname()[1]
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        for t in list(self._bg_tasks):
+            if not t.done():
+                t.cancel()
+        if self._bg_tasks:
+            await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+
+    async def _handle_conn(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            lines = head.decode("utf-8", errors="replace").split("\r\n")
+            req_line = lines[0].split(" ")
+            method, path = req_line[0], req_line[1]
+            headers: dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            content_len = int(headers.get("content-length", "0"))
+            raw_body = await reader.readexactly(content_len) if content_len > 0 else b""
+            try:
+                parsed = json.loads(raw_body.decode("utf-8")) if raw_body else None
+            except ValueError:
+                parsed = None
+            rec = RecordedRequest(method, path, headers, raw_body, parsed)
+            self.requests.append(rec)
+
+            status, body_text = await self._handler(rec)
+            reason = {
+                200: "OK",
+                202: "Accepted",
+                401: "Unauthorized",
+                503: "Service Unavailable",
+            }.get(status, "Status")
+            body_bytes = body_text.encode("utf-8")
+            response = (
+                f"HTTP/1.1 {status} {reason}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(body_bytes)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("utf-8") + body_bytes
+            writer.write(response)
+            await writer.drain()
+        except asyncio.IncompleteReadError:
+            pass
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+
+def _make_cue_daemon(
+    tmp_path: Path,
+    hub: HubClient,
+    webhook_url: str,
+    *,
+    worker_id: str = "cue-vm-01",
+    worker_token: str = "work-tok",
+    webhook_token: str | None = FAKE_HOOK_TOKEN,
+    ack_timeout_sec: float = 5.0,
+    idle_timeout_sec: float = 5.0,
+    state_poll_interval_sec: float = 0.05,
+    dispatch_timeout_sec: float = 5.0,
+    dispatch_max_retries: int = 2,
+    heartbeat_interval_sec: float = 0.2,
+    poll_interval_sec: float = 0.05,
+    inflight_path: Path | None = None,
+    retry_base_delay_sec: float = 0.01,
+    read_timeout_ack_window_sec: float = 0.3,
+) -> tuple[WorkerDaemon, CueWebhookAdapter, WorkerConfig]:
+    journal_file = inflight_path or (tmp_path / "cue-inflight.json")
+    cfg = WorkerConfig(
+        worker_id=worker_id,
+        hub_url="http://hub.test",
+        worker_token=worker_token,
+        # Cue-only node intentionally omits agent_mcp_token!
+        capabilities=["cue"],
+        max_concurrency=1,
+        poll_interval_sec=poll_interval_sec,
+        heartbeat_interval_sec=heartbeat_interval_sec,
+        progress_interval_sec=0.01,
+        worktree_root=str(tmp_path / "wt"),
+        scratch_root=str(tmp_path / "sc"),
+        cue_webhook_url=webhook_url,
+        cue_webhook_token=webhook_token,
+        cue_dispatch_timeout_sec=dispatch_timeout_sec,
+        cue_dispatch_max_retries=dispatch_max_retries,
+        cue_ack_timeout_sec=ack_timeout_sec,
+        cue_idle_timeout_sec=idle_timeout_sec,
+        cue_state_poll_interval_sec=state_poll_interval_sec,
+        cue_worktree_mode="disabled",
+        cue_inflight_state_path=str(journal_file),
+    )
+    adapter = CueWebhookAdapter(
+        hub=hub,
+        worker_id=cfg.worker_id,
+        webhook_url=cfg.cue_webhook_url,  # type: ignore[arg-type]
+        webhook_token=cfg.cue_webhook_token,
+        ca_bundle=cfg.cue_webhook_ca_bundle,
+        verify_tls=cfg.cue_webhook_verify_tls,
+        dispatch_timeout_sec=cfg.cue_dispatch_timeout_sec,
+        dispatch_max_retries=cfg.cue_dispatch_max_retries,
+        ack_timeout_sec=cfg.cue_ack_timeout_sec,
+        idle_timeout_sec=cfg.cue_idle_timeout_sec,
+        state_poll_interval_sec=cfg.cue_state_poll_interval_sec,
+        inflight_state_path=cfg.cue_inflight_state_path,
+        retry_base_delay_sec=retry_base_delay_sec,
+        read_timeout_ack_window_sec=read_timeout_ack_window_sec,
+    )
+    wt = WorktreeManager({}, cfg.worktree_root, cfg.scratch_root)
+    daemon = WorkerDaemon(cfg, hub, wt, {"cue": adapter})
+    return daemon, adapter, cfg
+
+
+# =============================================================================
+# 1. Config & Payload Unit Tests (12 options, loopback guard, size limit)
+# =============================================================================
+
+
+def test_cue_worker_config_12_options_defaults_and_validation(tmp_path, monkeypatch):
+    # Cue-only node works WITHOUT agent_mcp_token and expands env + paths.
+    monkeypatch.setenv("TEST_WORKER_TOK", "wt-val")
+    monkeypatch.setenv("TEST_CUE_HOOK_TOK", "hk-val")
+    toml_file = tmp_path / "cue.toml"
+    toml_file.write_text(
+        """
+worker_id = "cue-vm-01"
+hub_url = "https://hub.example.test/"
+worker_token = "${TEST_WORKER_TOK}"
+capabilities = ["cue"]
+cue_webhook_url = "http://127.0.0.1:8787/hook"
+cue_webhook_token = "${TEST_CUE_HOOK_TOK}"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_worker_config(toml_file)
+    assert cfg.agent_mcp_token is None
+    assert cfg.cue_webhook_url == "http://127.0.0.1:8787/hook"
+    assert cfg.cue_webhook_token == "hk-val"
+    assert cfg.cue_webhook_ca_bundle is None
+    assert cfg.cue_webhook_verify_tls is True
+    assert cfg.cue_dispatch_timeout_sec == 15.0
+    assert cfg.cue_dispatch_max_retries == 2
+    assert cfg.cue_ack_timeout_sec == 120.0
+    assert cfg.cue_idle_timeout_sec == 600.0
+    assert cfg.cue_state_poll_interval_sec == 5.0
+    assert cfg.cue_worktree_mode == "disabled"
+    assert cfg.cue_inflight_state_path == str(
+        Path("~/.agent-todo/cue-inflight.json").expanduser()
+    )
+
+    adapters = build_adapters(cfg)
+    assert "cue" in adapters and isinstance(adapters["cue"], CueWebhookAdapter)
+
+    # Non-loopback URLs and embedded credentials are rejected.
+    for bad_url in (
+        "https://public.example.com/hook",
+        "http://10.0.0.2:8080/hook",
+        "http://user:pass@127.0.0.1:8080/hook",
+        "ftp://127.0.0.1/hook",
+    ):
+        with pytest.raises(ValidationError):
+            WorkerConfig(
+                worker_id="cue-vm-01",
+                hub_url="http://hub.test",
+                worker_token="wt",
+                capabilities=["cue"],
+                cue_webhook_url=bad_url,
+            )
+
+    # localhost and ::1 are accepted.
+    for good_url in ("https://localhost:8443/hook", "http://[::1]:8787/hook"):
+        ok_cfg = WorkerConfig(
+            worker_id="cue-vm-01",
+            hub_url="http://hub.test",
+            worker_token="wt",
+            capabilities=["cue"],
+            cue_webhook_url=good_url,
+        )
+        assert ok_cfg.cue_webhook_url == good_url
+
+    # Missing cue_webhook_url when capabilities includes "cue" is rejected.
+    with pytest.raises(ValidationError, match="cue_webhook_url"):
+        WorkerConfig(
+            worker_id="cue-vm-01",
+            hub_url="http://hub.test",
+            worker_token="wt",
+            capabilities=["cue"],
+        )
+
+    # Missing agent_mcp_token when capabilities includes codex/antigravity is rejected.
+    with pytest.raises(ValidationError, match="agent_mcp_token"):
+        WorkerConfig(
+            worker_id="mac",
+            hub_url="http://hub.test",
+            worker_token="wt",
+            capabilities=["codex"],
+        )
+
+
+def test_cloudevents_payload_enforces_size_limit_and_omits_secrets():
+    huge_desc = "A" * (MAX_WEBHOOK_BODY_BYTES + 200_000)
+    task = {
+        "id": "T-500",
+        "title": "Big payload",
+        "description": huge_desc,
+        "acceptance_criteria": "Must fit",
+        "workflow_type": "simple",
+        "permission_mode": "workspace-write",
+        "retry_count": 0,
+        "repo": None,
+    }
+    payload, raw = build_cloudevents_payload(
+        task,
+        stage="execute",
+        claim_id="cid-1",
+        dispatch_id="agenttodo:T-500:execute:cid-1",
+    )
+    assert len(raw) <= MAX_WEBHOOK_BODY_BYTES
+    assert payload["specversion"] == "1.0"
+    assert payload["id"] == "agenttodo:T-500:execute:cid-1"
+    assert payload["source"] == "agenttodo"
+    assert payload["type"] == "task.claimed"
+    assert payload["data"]["task_id"] == "T-500"
+    assert payload["data"]["attempt"] == 1
+    assert "get_my_task" in payload["data"]["description"]
+
+
+# =============================================================================
+# 2. Targeted Regression Tests for the 4 Hub Issues Confirmed in T-124
+# =============================================================================
+
+
+def test_regression_1_finalize_fallback_advance_fuse(stack):
+    """Issue ①: finalize(exit_code=0) must never advance running tasks when
+    allow_fallback_advance=False or stage_executor=='cue'."""
+    e = stack.engine
+
+    # Case A: explicit allow_fallback_advance=False on a generic task
+    t1 = e.create_task(TaskCreate(title="generic no fallback", max_retries=0))
+    claimed1 = e.claim("w1", ["codex"])
+    c1 = claimed1["session_refs"]["execute"]["claim_id"]
+    after1 = e.finalize_from_worker(
+        t1["id"],
+        WorkerFinalizeRequest(
+            worker_id="w1",
+            stage="execute",
+            stage_attempt_id=c1,
+            exit_code=0,
+            summary="empty exit",
+            allow_fallback_advance=False,
+        ),
+    )
+    assert after1["status"] == "failed"
+    assert after1["needs_human"] is True
+    assert after1["status"] != "in_review"
+
+    # Case B: stage_executor=='cue' defense-in-depth even if caller omits allow_fallback_advance
+    t2 = e.create_task(
+        TaskCreate(title="cue no fallback", stage_executor="cue", max_retries=1)
+    )
+    claimed2 = e.claim("cue-vm-01", ["cue"])
+    c2 = claimed2["session_refs"]["execute"]["claim_id"]
+    after2 = e.finalize_from_worker(
+        t2["id"],
+        WorkerFinalizeRequest(
+            worker_id="cue-vm-01",
+            stage="execute",
+            stage_attempt_id=c2,
+            exit_code=0,
+            allow_fallback_advance=True,  # Hub fuse still blocks cue fallback!
+        ),
+    )
+    assert after2["status"] == "queued"
+    assert after2["retry_count"] == 1
+    assert after2["status"] != "in_review"
+    e.cancel_task(t2["id"], "done testing case B")
+
+    # Case C: once Cue already submitted via MCP, finalize(exit_code=0, allow_fallback_advance=False)
+    # records session_ref cleanly without overwriting status or summary.
+    t3 = e.create_task(TaskCreate(title="cue already settled", stage_executor="cue"))
+    claimed3 = e.claim("cue-vm-01", ["cue"])
+    assert claimed3["id"] == t3["id"]
+    c3 = claimed3["session_refs"]["execute"]["claim_id"]
+    e.submit_stage_result(t3["id"], "real cue output", attempt_id=c3)
+    after3 = e.finalize_from_worker(
+        t3["id"],
+        WorkerFinalizeRequest(
+            worker_id="cue-vm-01",
+            stage="execute",
+            stage_attempt_id=c3,
+            exit_code=0,
+            session_ref={"executor": "cue", "dispatch_id": f"agenttodo:{t3['id']}:execute:{c3}"},
+            allow_fallback_advance=False,
+        ),
+    )
+    assert after3["status"] == "in_review"
+    assert after3["result_summary"] == "real cue output"
+    assert after3["session_refs"]["execute"]["dispatch_id"].endswith(c3)
+
+
+def test_regression_2_heartbeat_distinguishes_settled_vs_abort(stack):
+    """Issue ②: heartbeat classifies MCP-settled states (in_review/blocked/done/
+    advanced stage) into settled_task_ids instead of abort_task_ids."""
+    e = stack.engine
+
+    # in_review -> settled
+    t_rev = e.create_task(TaskCreate(title="rev", stage_executor="cue"))
+    e.claim("cue-vm-01", ["cue"])
+    e.submit_stage_result(t_rev["id"], "done")
+    hb = e.heartbeat(
+        WorkerHeartbeatRequest(
+            worker_id="cue-vm-01", capabilities=["cue"], running_task_ids=[t_rev["id"]]
+        )
+    )
+    assert hb["settled_task_ids"] == [t_rev["id"]]
+    assert hb["abort_task_ids"] == []
+
+    # done -> settled
+    e.complete_task(t_rev["id"], "ok")
+    hb_done = e.heartbeat(
+        WorkerHeartbeatRequest(
+            worker_id="cue-vm-01", capabilities=["cue"], running_task_ids=[t_rev["id"]]
+        )
+    )
+    assert hb_done["settled_task_ids"] == [t_rev["id"]]
+    assert hb_done["abort_task_ids"] == []
+
+    # blocked -> settled
+    t_blk = e.create_task(TaskCreate(title="blk", stage_executor="cue"))
+    e.claim("cue-vm-01", ["cue"])
+    e.request_clarification(t_blk["id"], "need info")
+    hb_blk = e.heartbeat(
+        WorkerHeartbeatRequest(
+            worker_id="cue-vm-01", capabilities=["cue"], running_task_ids=[t_blk["id"]]
+        )
+    )
+    assert hb_blk["settled_task_ids"] == [t_blk["id"]]
+    assert hb_blk["abort_task_ids"] == []
+
+    # Multi-stage dev_review: dev completed -> review queued AND even claimed by reviewer -> settled for dev worker!
+    t_multi = e.create_task(
+        TaskCreate(title="multi", workflow_type=WorkflowType.DEV_REVIEW, stage_executor="cue")
+    )
+    e.claim("cue-vm-01", ["cue"])
+    e.submit_stage_result(t_multi["id"], "dev complete")
+    hb_q = e.heartbeat(
+        WorkerHeartbeatRequest(
+            worker_id="cue-vm-01", capabilities=["cue"], running_task_ids=[t_multi["id"]]
+        )
+    )
+    assert hb_q["settled_task_ids"] == [t_multi["id"]]
+    assert hb_q["abort_task_ids"] == []
+
+    e.claim("mac-reviewer", ["antigravity"])
+    hb_claimed_next = e.heartbeat(
+        WorkerHeartbeatRequest(
+            worker_id="cue-vm-01", capabilities=["cue"], running_task_ids=[t_multi["id"]]
+        )
+    )
+    assert hb_claimed_next["settled_task_ids"] == [t_multi["id"]]
+    assert hb_claimed_next["abort_task_ids"] == []
+
+    # cancelled -> abort
+    t_can = e.create_task(TaskCreate(title="can", stage_executor="cue"))
+    e.claim("cue-vm-01", ["cue"])
+    e.cancel_task(t_can["id"], "stop")
+    hb_can = e.heartbeat(
+        WorkerHeartbeatRequest(
+            worker_id="cue-vm-01", capabilities=["cue"], running_task_ids=[t_can["id"]]
+        )
+    )
+    assert hb_can["abort_task_ids"] == [t_can["id"]]
+    assert hb_can["settled_task_ids"] == []
+
+    # lease expired & requeued on same stage -> abort
+    t_exp = e.create_task(TaskCreate(title="exp", stage_executor="cue", max_retries=2))
+    e.claim("cue-vm-01", ["cue"])
+    stack.db.update_task(t_exp["id"], lease_expires_at="2000-01-01T00:00:00+00:00")
+    assert e.reclaim_expired_leases() == 1
+    hb_exp = e.heartbeat(
+        WorkerHeartbeatRequest(
+            worker_id="cue-vm-01", capabilities=["cue"], running_task_ids=[t_exp["id"]]
+        )
+    )
+    assert hb_exp["abort_task_ids"] == [t_exp["id"]]
+    assert hb_exp["settled_task_ids"] == []
+
+
+def test_regression_4_claim_id_and_attempt_id_fencing_on_cue_path(stack):
+    """Issue ④: claim_id/attempt_id fencing covers cue and all workflows
+    (not only design_first), including MCP idempotency & stale write rejection."""
+    e = stack.engine
+    t = e.create_task(TaskCreate(title="fenced cue", stage_executor="cue", max_retries=2))
+
+    # Attempt 1
+    c1_task = e.claim("cue-vm-01", ["cue"])
+    c1 = c1_task["session_refs"]["execute"]["claim_id"]
+    assert c1
+
+    # Timeout -> re-queued -> Attempt 2 with distinct claim_id
+    e.finalize_from_worker(
+        t["id"],
+        WorkerFinalizeRequest(
+            worker_id="cue-vm-01",
+            stage="execute",
+            stage_attempt_id=c1,
+            exit_code=124,
+            allow_fallback_advance=False,
+        ),
+    )
+    c2_task = e.claim("cue-vm-01", ["cue"])
+    c2 = c2_task["session_refs"]["execute"]["claim_id"]
+    assert c2 and c2 != c1
+
+    # Stale worker finalize with missing or old claim_id C1 is ignored
+    for bad_attempt in (None, c1):
+        res = e.finalize_from_worker(
+            t["id"],
+            WorkerFinalizeRequest(
+                worker_id="cue-vm-01",
+                stage="execute",
+                stage_attempt_id=bad_attempt,
+                exit_code=1,
+                summary="stale failure",
+                allow_fallback_advance=False,
+            ),
+        )
+        assert res["status"] == "running"
+        assert res["session_refs"]["execute"]["claim_id"] == c2
+        assert stack.db.list_events(t["id"])[-1]["payload"]["ignored"] is True
+
+    # Stale MCP report_progress / request_clarification / submit_stage_result with C1 are rejected
+    with pytest.raises(EngineError, match="stale attempt_id"):
+        e.report_progress(t["id"], "late progress from attempt 1", attempt_id=c1)
+    with pytest.raises(EngineError, match="stale attempt_id"):
+        e.request_clarification(t["id"], "late question", attempt_id=c1)
+    with pytest.raises(EngineError, match="stale attempt_id"):
+        e.submit_stage_result(t["id"], "stale result from attempt 1", attempt_id=c1)
+    assert stack.db.get_task(t["id"])["status"] == "running"
+
+    # Attempt 2 submits successfully with C2
+    done2 = e.submit_stage_result(t["id"], "fresh attempt 2 result", attempt_id=c2)
+    assert done2["status"] == "in_review"
+    assert done2["result_summary"] == "fresh attempt 2 result"
+    events_before = len(stack.db.list_events(t["id"]))
+
+    # Duplicate submit_stage_result with the SAME attempt_id C2 is idempotent (no error, no dup event)
+    dup = e.submit_stage_result(t["id"], "fresh attempt 2 result", attempt_id=c2)
+    assert dup["status"] == "in_review"
+    assert dup["result_summary"] == "fresh attempt 2 result"
+    assert len(stack.db.list_events(t["id"])) == events_before
+
+    # Late report_progress after task left running is silently ignored
+    assert e.report_progress(t["id"], "late noise") is None
+    assert len(stack.db.list_events(t["id"])) == events_before
+
+
+# =============================================================================
+# 3. Six End-to-End Fake Cue Endpoint Scenarios
+# =============================================================================
+
+
+async def test_e2e_scenario_1_normal_flow_trigger_mcp_progress_submit_settle(
+    tmp_path, settings, caplog
+):
+    """Scenario 1: Normal flow (trigger -> MCP get_my_task + report_progress +
+    submit_stage_result -> clean worker wrap-up, zero overwrite, named actor audit)."""
+    s = settings.model_copy(update={"agent_mcp_tokens": f"cue={FAKE_CUE_MCP_TOKEN}"})
+    caplog.set_level(logging.INFO)
+
+    async with open_hub(s) as (app, hub, client):
+        async def handle_hook(rec: RecordedRequest) -> tuple[int, str]:
+            assert rec.method == "POST"
+            assert rec.headers.get("authorization") == f"Bearer {FAKE_HOOK_TOKEN}"
+            assert rec.headers.get("content-type") == "application/json"
+            assert rec.json_body is not None
+            assert len(rec.raw_body) < 2 * 1024 * 1024
+            assert FAKE_HOOK_TOKEN.encode() not in rec.raw_body
+            assert s.worker_token.encode() not in rec.raw_body
+            assert FAKE_CUE_MCP_TOKEN.encode() not in rec.raw_body
+
+            ce = rec.json_body
+            assert ce["specversion"] == "1.0"
+            assert ce["source"] == "agenttodo"
+            assert ce["type"] == "task.claimed"
+            assert rec.headers.get("x-idempotency-key") == ce["id"]
+            data = ce["data"]
+            assert data["attempt"] == 1
+            tid = data["task_id"]
+            attempt_id = data["attempt_id"]
+
+            async def run_cue_agent():
+                await asyncio.sleep(0.05)
+                ctx = await _mcp_call(
+                    client, FAKE_CUE_MCP_TOKEN, "get_my_task", {"task_id": tid}
+                )
+                assert not ctx.get("isError")
+                assert ctx["structuredContent"]["attempt_id"] == attempt_id
+                p = await _mcp_call(
+                    client,
+                    FAKE_CUE_MCP_TOKEN,
+                    "report_progress",
+                    {"task_id": tid, "message": "Cue started working", "attempt_id": attempt_id},
+                )
+                assert not p.get("isError")
+                await asyncio.sleep(0.05)
+                sub = await _mcp_call(
+                    client,
+                    FAKE_CUE_MCP_TOKEN,
+                    "submit_stage_result",
+                    {
+                        "task_id": tid,
+                        "summary": "Cue final deliverable",
+                        "attempt_id": attempt_id,
+                    },
+                )
+                assert not sub.get("isError")
+
+            fake_cue.spawn(run_cue_agent())
+            return 202, json.dumps({"accepted": True})
+
+        async with FakeCueWebhookServer(handle_hook) as fake_cue:
+            daemon, adapter, cfg = _make_cue_daemon(tmp_path, hub, fake_cue.url)
+            task = app.state.engine.create_task(
+                TaskCreate(
+                    title="Cue E2E normal",
+                    description="Run via fake Cue webhook",
+                    stage_executor="cue",
+                )
+            )
+            assert await daemon.poll_once() is True
+            await asyncio.gather(*list(daemon._running.values()))
+            await adapter.close()
+
+            assert len(fake_cue.requests) == 1
+            final = app.state.db.get_task(task["id"])
+            assert final["status"] == "in_review"
+            assert final["result_summary"] == "Cue final deliverable"
+            assert final["session_refs"]["execute"]["executor"] == "cue"
+            assert final["session_refs"]["execute"]["dispatch_id"].startswith(
+                f"agenttodo:{task['id']}:execute:"
+            )
+            # Journal emptied cleanly
+            assert adapter.journal.load() == {}
+            # Named actor recorded cleanly; no spurious abort warning; no secret in logs
+            events = app.state.db.list_events(task["id"], 20)
+            assert any(
+                ev["event_type"] == "stage_completed" and ev["actor"] == "executor:cue"
+                for ev in events
+            )
+            assert any(
+                ev["event_type"] == "finalized" and "state already 'in_review'" in ev["content"]
+                for ev in events
+            )
+            assert not any("aborting task" in r.message for r in caplog.records)
+            assert not any(FAKE_HOOK_TOKEN in r.getMessage() for r in caplog.records)
+
+
+async def test_e2e_scenario_2_duplicate_dispatch_preserves_same_id(
+    tmp_path, settings
+):
+    """Scenario 2: Retryable webhook error (503 -> 202) retries with the EXACT
+    same CloudEvents id and X-Idempotency-Key; ReadTimeout does NOT blind-retry."""
+    async with open_hub(settings) as (app, hub, client):
+        seen_ids: list[str] = []
+        seen_idem_keys: list[str] = []
+
+        async def handle_flaky(rec: RecordedRequest) -> tuple[int, str]:
+            assert rec.json_body is not None
+            seen_ids.append(rec.json_body["id"])
+            seen_idem_keys.append(rec.headers["x-idempotency-key"])
+            if len(seen_ids) == 1:
+                return 503, json.dumps({"error": "temporary overload"})
+            tid = rec.json_body["data"]["task_id"]
+            attempt_id = rec.json_body["data"]["attempt_id"]
+
+            async def complete():
+                await asyncio.sleep(0.03)
+                # Duplicate submit with same attempt_id also succeeds idempotently
+                for _ in range(2):
+                    r = await _mcp_call(
+                        client,
+                        settings.agent_mcp_token,
+                        "submit_stage_result",
+                        {"task_id": tid, "summary": "dedup ok", "attempt_id": attempt_id},
+                    )
+                    assert not r.get("isError")
+
+            fake_cue.spawn(complete())
+            return 202, json.dumps({"accepted": True})
+
+        async with FakeCueWebhookServer(handle_flaky) as fake_cue:
+            daemon, adapter, _ = _make_cue_daemon(tmp_path, hub, fake_cue.url)
+            task = app.state.engine.create_task(
+                TaskCreate(title="Retry same id", stage_executor="cue")
+            )
+            assert await daemon.poll_once() is True
+            await asyncio.gather(*list(daemon._running.values()))
+            await adapter.close()
+
+            assert len(seen_ids) == 2
+            assert seen_ids[0] == seen_ids[1]
+            assert seen_idem_keys[0] == seen_idem_keys[1] == seen_ids[0]
+            final = app.state.db.get_task(task["id"])
+            assert final["status"] == "in_review"
+            assert final["result_summary"] == "dedup ok"
+
+        # ReadTimeout sub-check: request arrives, Cue doesn't answer HTTP in time
+        # but DOES call MCP -> worker must NOT send a duplicate POST!
+        async def handle_slow_response(rec: RecordedRequest) -> tuple[int, str]:
+            assert rec.json_body is not None
+            tid = rec.json_body["data"]["task_id"]
+            attempt_id = rec.json_body["data"]["attempt_id"]
+
+            async def finish_via_mcp():
+                await asyncio.sleep(0.15)
+                await _mcp_call(
+                    client,
+                    settings.agent_mcp_token,
+                    "submit_stage_result",
+                    {"task_id": tid, "summary": "recovered from read timeout", "attempt_id": attempt_id},
+                )
+
+            slow_cue.spawn(finish_via_mcp())
+            await asyncio.sleep(0.4)  # exceeds dispatch_timeout_sec=0.1
+            return 202, "{}"
+
+        async with FakeCueWebhookServer(handle_slow_response) as slow_cue:
+            daemon2, adapter2, _ = _make_cue_daemon(
+                tmp_path,
+                hub,
+                slow_cue.url,
+                dispatch_timeout_sec=0.1,
+                read_timeout_ack_window_sec=1.0,
+                inflight_path=tmp_path / "slow-inflight.json",
+            )
+            t2 = app.state.engine.create_task(
+                TaskCreate(title="ReadTimeout observe", stage_executor="cue")
+            )
+            assert await daemon2.poll_once() is True
+            await asyncio.gather(*list(daemon2._running.values()))
+            await adapter2.close()
+
+            assert len(slow_cue.requests) == 1  # NO blind duplicate POST!
+            assert app.state.db.get_task(t2["id"])["status"] == "in_review"
+            assert app.state.db.get_task(t2["id"])["result_summary"] == "recovered from read timeout"
+
+
+async def test_e2e_scenario_3_webhook_accepted_but_never_writes_back_timeouts(
+    tmp_path, settings
+):
+    """Scenario 3: Webhook returns 200/202 but Cue never writes back ->
+    ack_timeout and idle_timeout reclaim with exit_code=124, NEVER in_review."""
+    async with open_hub(settings) as (app, hub, client):
+        # 3a: Silent 200 OK (handshake mode / dead agent) -> ack_timeout reclaims
+        async def handle_silent(rec: RecordedRequest) -> tuple[int, str]:
+            return 200, json.dumps({"handshake": "ok"})
+
+        async with FakeCueWebhookServer(handle_silent) as silent_cue:
+            daemon, adapter, _ = _make_cue_daemon(
+                tmp_path,
+                hub,
+                silent_cue.url,
+                ack_timeout_sec=0.15,
+                idle_timeout_sec=5.0,
+                state_poll_interval_sec=0.03,
+            )
+            t = app.state.engine.create_task(
+                TaskCreate(title="Silent webhook", stage_executor="cue", max_retries=1)
+            )
+            # Attempt 1 -> ack_timeout -> re-queued
+            assert await daemon.poll_once() is True
+            await asyncio.gather(*list(daemon._running.values()))
+            mid = app.state.db.get_task(t["id"])
+            assert mid["status"] == "queued"
+            assert mid["retry_count"] == 1
+            assert mid["status"] != "in_review"
+
+            # Attempt 2 -> ack_timeout -> failed + needs_human + Muse outbox
+            assert await daemon.poll_once() is True
+            await asyncio.gather(*list(daemon._running.values()))
+            await adapter.close()
+
+            final = app.state.db.get_task(t["id"])
+            assert final["status"] == "failed"
+            assert final["needs_human"] is True
+            assert "ack_timeout" in (final["result_summary"] or "")
+            assert adapter.journal.load() == {}
+            assert len(silent_cue.requests) == 2
+            assert silent_cue.requests[0].json_body["data"]["attempt"] == 1
+            assert silent_cue.requests[1].json_body["data"]["attempt"] == 2
+            assert silent_cue.requests[0].json_body["id"] != silent_cue.requests[1].json_body["id"]
+            assert any(r["trigger_event"] == "failed" for r in app.state.db.list_outbox())
+
+        # 3b: Cue calls report_progress once, then hangs -> idle_timeout reclaims
+        async def handle_stall_after_progress(rec: RecordedRequest) -> tuple[int, str]:
+            tid = rec.json_body["data"]["task_id"]
+            attempt_id = rec.json_body["data"]["attempt_id"]
+
+            async def report_once_then_hang():
+                await asyncio.sleep(0.02)
+                await _mcp_call(
+                    client,
+                    settings.agent_mcp_token,
+                    "report_progress",
+                    {"task_id": tid, "message": "started then stalled", "attempt_id": attempt_id},
+                )
+
+            stall_cue.spawn(report_once_then_hang())
+            return 202, json.dumps({"accepted": True})
+
+        async with FakeCueWebhookServer(handle_stall_after_progress) as stall_cue:
+            daemon2, adapter2, _ = _make_cue_daemon(
+                tmp_path,
+                hub,
+                stall_cue.url,
+                ack_timeout_sec=1.0,
+                idle_timeout_sec=0.18,
+                state_poll_interval_sec=0.03,
+                inflight_path=tmp_path / "stall-inflight.json",
+            )
+            t2 = app.state.engine.create_task(
+                TaskCreate(title="Stall after progress", stage_executor="cue", max_retries=0)
+            )
+            assert await daemon2.poll_once() is True
+            await asyncio.gather(*list(daemon2._running.values()))
+            await adapter2.close()
+
+            final2 = app.state.db.get_task(t2["id"])
+            assert final2["status"] == "failed"
+            assert final2["needs_human"] is True
+            assert "idle_timeout" in (final2["result_summary"] or "")
+            assert adapter2.journal.load() == {}
+
+
+async def test_e2e_scenario_4_worker_restart_while_waiting_no_retrigger(
+    tmp_path, settings
+):
+    """Scenario 4: Worker shuts down and restarts while Cue is still running ->
+    no finalize(1), journal recovers monitor without re-POSTing webhook, Cue finishes."""
+    async with open_hub(settings) as (app, hub, client):
+        dispatched = asyncio.Event()
+        allow_submit = asyncio.Event()
+        captured: dict[str, str] = {}
+
+        async def handle_long_cue(rec: RecordedRequest) -> tuple[int, str]:
+            assert rec.json_body is not None
+            tid = rec.json_body["data"]["task_id"]
+            attempt_id = rec.json_body["data"]["attempt_id"]
+            captured["task_id"] = tid
+            captured["attempt_id"] = attempt_id
+            dispatched.set()
+
+            async def delayed_submit():
+                await allow_submit.wait()
+                r = await _mcp_call(
+                    client,
+                    settings.agent_mcp_token,
+                    "submit_stage_result",
+                    {
+                        "task_id": tid,
+                        "summary": "completed across worker restart",
+                        "attempt_id": attempt_id,
+                    },
+                )
+                assert not r.get("isError")
+
+            fake_cue.spawn(delayed_submit())
+            return 202, json.dumps({"accepted": True})
+
+        journal_file = tmp_path / "shared-cue-inflight.json"
+        async with FakeCueWebhookServer(handle_long_cue) as fake_cue:
+            task = app.state.engine.create_task(
+                TaskCreate(title="Survive restart", stage_executor="cue")
+            )
+
+            # Worker instance 1 claims, dispatches, then gracefully shuts down
+            daemon1, adapter1, _ = _make_cue_daemon(
+                tmp_path,
+                hub,
+                fake_cue.url,
+                ack_timeout_sec=10.0,
+                inflight_path=journal_file,
+                heartbeat_interval_sec=0.1,
+                poll_interval_sec=0.05,
+            )
+            stop1 = asyncio.Event()
+            runner1 = asyncio.create_task(daemon1.run_forever(stop1))
+            await asyncio.wait_for(dispatched.wait(), timeout=2.0)
+            await asyncio.sleep(0.05)
+
+            stop1.set()
+            await asyncio.wait_for(runner1, timeout=2.0)
+
+            # Hub task MUST still be running (NOT finalized with exit_code=1!)
+            mid = app.state.db.get_task(task["id"])
+            assert mid["status"] == "running"
+            assert mid["retry_count"] == 0
+            assert mid["locked_by_worker_id"] == "cue-vm-01"
+            assert task["id"] in adapter1.journal.load()
+
+            # Worker instance 2 boots with the same worker_id and journal path
+            daemon2, adapter2, _ = _make_cue_daemon(
+                tmp_path,
+                hub,
+                fake_cue.url,
+                ack_timeout_sec=10.0,
+                inflight_path=journal_file,
+                heartbeat_interval_sec=0.1,
+                poll_interval_sec=0.05,
+            )
+            recovered = await daemon2.recover_inflight_tasks()
+            assert recovered == [task["id"]]
+            assert task["id"] in daemon2._running
+            # Heartbeat renews lease while recovered monitor is running
+            await daemon2.heartbeat_once()
+
+            # Release Cue submission and wait for recovered monitor to settle
+            allow_submit.set()
+            await asyncio.gather(*list(daemon2._running.values()))
+            await adapter2.close()
+
+            # Webhook was ONLY called once across the entire restart!
+            assert len(fake_cue.requests) == 1
+            final = app.state.db.get_task(task["id"])
+            assert final["status"] == "in_review"
+            assert final["result_summary"] == "completed across worker restart"
+            assert adapter2.journal.load() == {}
+
+
+async def test_e2e_scenario_5_sigterm_while_waiting_does_not_kill_cue_task(
+    tmp_path, settings
+):
+    """Scenario 5 (Issue ③): Real OS SIGTERM while Cue task is in-flight detaches
+    cleanly without calling finalize(1), preserving running state and journal;
+    sync codex tasks still finalize on shutdown (no regression)."""
+    async with open_hub(settings) as (app, hub, _client):
+        dispatched = asyncio.Event()
+
+        async def handle_hold(rec: RecordedRequest) -> tuple[int, str]:
+            dispatched.set()
+            return 202, json.dumps({"accepted": True})
+
+        journal_file = tmp_path / "sigterm-inflight.json"
+        async with FakeCueWebhookServer(handle_hold) as fake_cue:
+            task = app.state.engine.create_task(
+                TaskCreate(title="SIGTERM safety", stage_executor="cue")
+            )
+            daemon, adapter, _ = _make_cue_daemon(
+                tmp_path,
+                hub,
+                fake_cue.url,
+                ack_timeout_sec=30.0,
+                inflight_path=journal_file,
+                heartbeat_interval_sec=0.2,
+                poll_interval_sec=0.05,
+            )
+            stop_event = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            loop.add_signal_handler(signal.SIGTERM, stop_event.set)
+            try:
+                runner = asyncio.create_task(daemon.run_forever(stop_event))
+                await asyncio.wait_for(dispatched.wait(), timeout=2.0)
+                await asyncio.sleep(0.05)
+                # Deliver a real SIGTERM signal to this process
+                os.kill(os.getpid(), signal.SIGTERM)
+                await asyncio.wait_for(runner, timeout=2.0)
+            finally:
+                loop.remove_signal_handler(signal.SIGTERM)
+
+            cur = app.state.db.get_task(task["id"])
+            assert cur["status"] == "running"
+            assert cur["retry_count"] == 0
+            assert cur["locked_by_worker_id"] == "cue-vm-01"
+            assert task["id"] in adapter.journal.load()
+            events = app.state.db.list_events(task["id"], 20)
+            assert not any(ev["event_type"] == "finalized" for ev in events)
+
+        # Contrast: sync codex task on graceful shutdown STILL finalizes (exit_code=1, no regression)
+        codex_started = asyncio.Event()
+
+        class BlockingCodex:
+            name = "codex"
+
+            async def run(self, task, handle, prompt, *, is_resume, session_ref, on_progress=None):
+                codex_started.set()
+                await asyncio.sleep(30)
+
+            async def close(self):
+                pass
+
+        sync_cfg = WorkerConfig(
+            worker_id="codex-sync",
+            hub_url="http://hub.test",
+            worker_token=settings.worker_token,
+            agent_mcp_token=settings.agent_mcp_token,
+            capabilities=["codex"],
+            poll_interval_sec=0.05,
+            heartbeat_interval_sec=0.2,
+            worktree_root=str(tmp_path / "wt2"),
+            scratch_root=str(tmp_path / "sc2"),
+        )
+        sync_daemon = WorkerDaemon(
+            sync_cfg,
+            hub,
+            WorktreeManager({}, sync_cfg.worktree_root, sync_cfg.scratch_root),
+            {"codex": BlockingCodex()},
+        )
+        t_sync = app.state.engine.create_task(
+            TaskCreate(title="Sync codex shutdown", max_retries=0)
+        )
+        stop_sync = asyncio.Event()
+        sync_runner = asyncio.create_task(sync_daemon.run_forever(stop_sync))
+        await asyncio.wait_for(codex_started.wait(), timeout=2.0)
+        stop_sync.set()
+        await asyncio.wait_for(sync_runner, timeout=2.0)
+        sync_after = app.state.db.get_task(t_sync["id"])
+        assert sync_after["status"] == "failed"
+        assert "worker shutting down" in (sync_after["result_summary"] or "")
+
+
+async def test_e2e_scenario_6_mcp_advance_vs_heartbeat_race(
+    tmp_path, settings, caplog
+):
+    """Scenario 6: Cue advances task via MCP right as heartbeat fires (even with
+    very slow state_poll_interval_sec) -> heartbeat settled_task_ids wakes monitor
+    immediately with zero abort warnings and zero summary overwrite."""
+    caplog.set_level(logging.INFO)
+    async with open_hub(settings) as (app, hub, client):
+        dispatched = asyncio.Event()
+        cue_submitted = asyncio.Event()
+
+        async def handle_fast_submit(rec: RecordedRequest) -> tuple[int, str]:
+            assert rec.json_body is not None
+            tid = rec.json_body["data"]["task_id"]
+            attempt_id = rec.json_body["data"]["attempt_id"]
+            dispatched.set()
+
+            async def submit_shortly():
+                await asyncio.sleep(0.04)
+                r = await _mcp_call(
+                    client,
+                    settings.agent_mcp_token,
+                    "submit_stage_result",
+                    {
+                        "task_id": tid,
+                        "summary": "raced cleanly with heartbeat",
+                        "attempt_id": attempt_id,
+                    },
+                )
+                assert not r.get("isError")
+                cue_submitted.set()
+
+            fake_cue.spawn(submit_shortly())
+            return 202, json.dumps({"accepted": True})
+
+        async with FakeCueWebhookServer(handle_fast_submit) as fake_cue:
+            # Set state_poll_interval_sec=60.0 so ONLY heartbeat settled_task_ids
+            # can wake the monitor promptly!
+            daemon, adapter, _ = _make_cue_daemon(
+                tmp_path,
+                hub,
+                fake_cue.url,
+                ack_timeout_sec=60.0,
+                state_poll_interval_sec=60.0,
+                heartbeat_interval_sec=0.05,
+            )
+            task = app.state.engine.create_task(
+                TaskCreate(title="MCP heartbeat race", stage_executor="cue")
+            )
+            assert await daemon.poll_once() is True
+            await asyncio.wait_for(dispatched.wait(), timeout=2.0)
+            await asyncio.wait_for(cue_submitted.wait(), timeout=2.0)
+
+            # Fire heartbeat right after MCP submission; monitor must wake immediately!
+            await daemon.heartbeat_once()
+            await asyncio.wait_for(
+                asyncio.gather(*list(daemon._running.values())), timeout=1.5
+            )
+            await adapter.close()
+
+            final = app.state.db.get_task(task["id"])
+            assert final["status"] == "in_review"
+            assert final["result_summary"] == "raced cleanly with heartbeat"
+            assert adapter.journal.load() == {}
+            assert not any("aborting task" in r.message for r in caplog.records)
+
+        # Multi-stage dev_review race: Cue submits dev -> reviewer claims review
+        # BEFORE Cue worker's heartbeat -> Cue worker still settles cleanly and
+        # does NOT disturb the running review stage!
+        dispatched2 = asyncio.Event()
+        dev_submitted = asyncio.Event()
+
+        async def handle_dev_submit(rec: RecordedRequest) -> tuple[int, str]:
+            tid = rec.json_body["data"]["task_id"]
+            attempt_id = rec.json_body["data"]["attempt_id"]
+            dispatched2.set()
+
+            async def submit_dev():
+                await asyncio.sleep(0.03)
+                r = await _mcp_call(
+                    client,
+                    settings.agent_mcp_token,
+                    "submit_stage_result",
+                    {"task_id": tid, "summary": "cue dev ready", "attempt_id": attempt_id},
+                )
+                assert not r.get("isError")
+                dev_submitted.set()
+
+            fake_cue2.spawn(submit_dev())
+            return 202, "{}"
+
+        async with FakeCueWebhookServer(handle_dev_submit) as fake_cue2:
+            daemon2, adapter2, _ = _make_cue_daemon(
+                tmp_path,
+                hub,
+                fake_cue2.url,
+                ack_timeout_sec=60.0,
+                state_poll_interval_sec=60.0,
+                inflight_path=tmp_path / "race2-inflight.json",
+            )
+            t_dev = app.state.engine.create_task(
+                TaskCreate(
+                    title="Cue dev + agy review race",
+                    workflow_type=WorkflowType.DEV_REVIEW,
+                    stage_executor="cue",
+                )
+            )
+            assert await daemon2.poll_once() is True
+            await asyncio.wait_for(dispatched2.wait(), timeout=2.0)
+            await asyncio.wait_for(dev_submitted.wait(), timeout=2.0)
+
+            # Reviewer immediately claims review BEFORE Cue worker heartbeats!
+            rev_claimed = app.state.engine.claim("mac-reviewer", ["antigravity"])
+            assert rev_claimed is not None
+            assert rev_claimed["id"] == t_dev["id"]
+            assert rev_claimed["current_stage"] == "review"
+
+            await daemon2.heartbeat_once()
+            await asyncio.wait_for(
+                asyncio.gather(*list(daemon2._running.values())), timeout=1.5
+            )
+            await adapter2.close()
+
+            still_review = app.state.db.get_task(t_dev["id"])
+            assert still_review["status"] == "running"
+            assert still_review["current_stage"] == "review"
+            assert still_review["locked_by_worker_id"] == "mac-reviewer"
+            assert adapter2.journal.load() == {}
+            assert not any("aborting task" in r.message for r in caplog.records)
+
+
+# =============================================================================
+# 4. Clarification, Remote Cancel, and Secret Redaction Tests
+# =============================================================================
+
+
+async def test_cue_clarification_remote_cancel_and_token_redaction(
+    tmp_path, settings, caplog
+):
+    """Covers blocked->answer->retrigger, remote cancel via heartbeat abort,
+    and ensures cue_webhook_token is never leaked on 401/error paths."""
+    caplog.set_level(logging.DEBUG)
+    async with open_hub(settings) as (app, hub, client):
+        # A: Clarification -> blocked -> answer -> re-triggered with new claim_id
+        call_count = 0
+
+        async def handle_clarify(rec: RecordedRequest) -> tuple[int, str]:
+            nonlocal call_count
+            call_count += 1
+            tid = rec.json_body["data"]["task_id"]
+            attempt_id = rec.json_body["data"]["attempt_id"]
+            n = call_count
+
+            async def act():
+                await asyncio.sleep(0.03)
+                if n == 1:
+                    await _mcp_call(
+                        client,
+                        settings.agent_mcp_token,
+                        "request_clarification",
+                        {"task_id": tid, "question": "which region?", "attempt_id": attempt_id},
+                    )
+                else:
+                    await _mcp_call(
+                        client,
+                        settings.agent_mcp_token,
+                        "submit_stage_result",
+                        {"task_id": tid, "summary": "resolved with answer", "attempt_id": attempt_id},
+                    )
+
+            clarify_cue.spawn(act())
+            return 202, "{}"
+
+        async with FakeCueWebhookServer(handle_clarify) as clarify_cue:
+            daemon, adapter, _ = _make_cue_daemon(tmp_path, hub, clarify_cue.url)
+            t = app.state.engine.create_task(
+                TaskCreate(title="Clarify flow", stage_executor="cue")
+            )
+            assert await daemon.poll_once() is True
+            await asyncio.gather(*list(daemon._running.values()))
+            assert app.state.db.get_task(t["id"])["status"] == "blocked"
+            assert adapter.journal.load() == {}
+
+            app.state.engine.answer_clarification(t["id"], "us-west")
+            assert await daemon.poll_once() is True
+            await asyncio.gather(*list(daemon._running.values()))
+            await adapter.close()
+
+            assert app.state.db.get_task(t["id"])["status"] == "in_review"
+            assert app.state.db.get_task(t["id"])["result_summary"] == "resolved with answer"
+            assert len(clarify_cue.requests) == 2
+            assert (
+                clarify_cue.requests[0].json_body["id"]
+                != clarify_cue.requests[1].json_body["id"]
+            )
+
+        # B: Remote cancel via heartbeat abort_task_ids + late MCP blocked
+        dispatched_c = asyncio.Event()
+
+        async def handle_cancel_wait(rec: RecordedRequest) -> tuple[int, str]:
+            dispatched_c.set()
+            return 202, "{}"
+
+        async with FakeCueWebhookServer(handle_cancel_wait) as cancel_cue:
+            daemon_c, adapter_c, _ = _make_cue_daemon(
+                tmp_path,
+                hub,
+                cancel_cue.url,
+                state_poll_interval_sec=60.0,
+                inflight_path=tmp_path / "cancel-inflight.json",
+            )
+            tc = app.state.engine.create_task(
+                TaskCreate(title="Cancel cue", stage_executor="cue")
+            )
+            assert await daemon_c.poll_once() is True
+            await asyncio.wait_for(dispatched_c.wait(), timeout=2.0)
+
+            app.state.engine.cancel_task(tc["id"], "no longer needed")
+            await daemon_c.heartbeat_once()
+            await asyncio.gather(*list(daemon_c._running.values()), return_exceptions=True)
+            await adapter_c.close()
+
+            assert app.state.db.get_task(tc["id"])["status"] == "cancelled"
+            assert adapter_c.journal.load() == {}
+            # Late MCP report_progress ignored; submit rejected
+            late_p = await _mcp_call(
+                client,
+                settings.agent_mcp_token,
+                "report_progress",
+                {"task_id": tc["id"], "message": "late cue msg"},
+            )
+            assert late_p["content"][0]["text"] == "ignored"
+            late_sub = await _mcp_call(
+                client,
+                settings.agent_mcp_token,
+                "submit_stage_result",
+                {"task_id": tc["id"], "summary": "too late"},
+            )
+            assert late_sub.get("isError") is True
+
+        # C: 401 response echoing the secret token -> redacted everywhere (no retry!)
+        async def handle_leaky_401(rec: RecordedRequest) -> tuple[int, str]:
+            return 401, json.dumps({"error": f"bad Authorization: Bearer {FAKE_HOOK_TOKEN}"})
+
+        async with FakeCueWebhookServer(handle_leaky_401) as leaky_cue:
+            daemon_e, adapter_e, _ = _make_cue_daemon(
+                tmp_path,
+                hub,
+                leaky_cue.url,
+                dispatch_max_retries=2,
+                inflight_path=tmp_path / "autherr-inflight.json",
+            )
+            te = app.state.engine.create_task(
+                TaskCreate(title="Auth error redaction", stage_executor="cue", max_retries=0)
+            )
+            assert await daemon_e.poll_once() is True
+            await asyncio.gather(*list(daemon_e._running.values()))
+            await adapter_e.close()
+
+            # 401 must NOT retry
+            assert len(leaky_cue.requests) == 1
+            failed = app.state.db.get_task(te["id"])
+            assert failed["status"] == "failed"
+            assert FAKE_HOOK_TOKEN not in (failed["result_summary"] or "")
+            assert "[REDACTED]" in (failed["result_summary"] or "")
+            for ev in app.state.db.list_events(te["id"], 20):
+                assert FAKE_HOOK_TOKEN not in (ev["content"] or "")
+                assert FAKE_HOOK_TOKEN not in json.dumps(ev["payload"])
+            for row in app.state.db.list_outbox():
+                assert FAKE_HOOK_TOKEN not in row["body"]
+                assert FAKE_HOOK_TOKEN not in row["subject"]
+            for rec in caplog.records:
+                assert FAKE_HOOK_TOKEN not in rec.getMessage()
