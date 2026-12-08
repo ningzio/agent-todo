@@ -229,7 +229,8 @@ class CueWebhookAdapter:
         self.hub = hub
         self.worker_id = worker_id
         self.webhook_url = validate_loopback_webhook_url(webhook_url)
-        self._webhook_token = webhook_token or None
+        cleaned_token = (webhook_token or "").strip()
+        self._webhook_token = cleaned_token or None
         self.ca_bundle = ca_bundle
         self.verify_tls = verify_tls
         self.dispatch_timeout_sec = float(dispatch_timeout_sec)

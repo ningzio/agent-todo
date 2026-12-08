@@ -1316,3 +1316,259 @@ async def test_cue_clarification_remote_cancel_and_token_redaction(
                 assert FAKE_HOOK_TOKEN not in row["subject"]
             for rec in caplog.records:
                 assert FAKE_HOOK_TOKEN not in rec.getMessage()
+
+
+# =============================================================================
+# 5. Optional cue_webhook_token Config & Dispatch Tests (T-150)
+# =============================================================================
+
+
+def test_cue_webhook_token_optional_config_and_blank_normalization(tmp_path, monkeypatch):
+    """cue_webhook_token is optional: omitted, empty, or whitespace-only values
+    normalize to None; unset ${ENV_VAR} references still fail fast on load."""
+    monkeypatch.setenv("TEST_WORKER_TOK", "wt-val")
+    monkeypatch.delenv("CUE_WEBHOOK_TOKEN", raising=False)
+
+    # 1. Omitted cue_webhook_token in TOML loads and builds CueWebhookAdapter cleanly.
+    omitted_toml = tmp_path / "cue-no-token.toml"
+    omitted_toml.write_text(
+        """
+worker_id = "cue-vm-no-tok"
+hub_url = "https://hub.example.test/"
+worker_token = "${TEST_WORKER_TOK}"
+capabilities = ["cue"]
+cue_webhook_url = "http://127.0.0.1:8787/hooks/agenttodo"
+""",
+        encoding="utf-8",
+    )
+    cfg_omitted = load_worker_config(omitted_toml)
+    assert cfg_omitted.cue_webhook_token is None
+    adapters = build_adapters(cfg_omitted)
+    assert isinstance(adapters["cue"], CueWebhookAdapter)
+    assert adapters["cue"]._webhook_token is None
+
+    # 2. Empty and whitespace-only strings normalize to None in both WorkerConfig and adapter.
+    for blank in ("", "   ", "\t\n "):
+        cfg_blank = WorkerConfig(
+            worker_id="cue-vm-blank",
+            hub_url="http://hub.test",
+            worker_token="wt",
+            capabilities=["cue"],
+            cue_webhook_url="http://127.0.0.1:8787/hooks/agenttodo",
+            cue_webhook_token=blank,
+        )
+        assert cfg_blank.cue_webhook_token is None
+        direct_adapter = CueWebhookAdapter(
+            hub=HubClient("http://hub.test", "wt"),
+            worker_id="cue-vm-blank",
+            webhook_url="http://127.0.0.1:8787/hooks/agenttodo",
+            webhook_token=blank,
+        )
+        assert direct_adapter._webhook_token is None
+
+    # 3. Empty env var with ${CUE_WEBHOOK_TOKEN} expands to "" -> normalized to None.
+    monkeypatch.setenv("TEST_EMPTY_HOOK_TOK", "   ")
+    empty_env_toml = tmp_path / "cue-empty-env.toml"
+    empty_env_toml.write_text(
+        """
+worker_id = "cue-vm-empty-env"
+hub_url = "https://hub.example.test/"
+worker_token = "${TEST_WORKER_TOK}"
+capabilities = ["cue"]
+cue_webhook_url = "http://127.0.0.1:8787/hooks/agenttodo"
+cue_webhook_token = "${TEST_EMPTY_HOOK_TOK}"
+""",
+        encoding="utf-8",
+    )
+    assert load_worker_config(empty_env_toml).cue_webhook_token is None
+
+    # 4. Non-empty token trims surrounding whitespace.
+    cfg_trimmed = WorkerConfig(
+        worker_id="cue-vm-trim",
+        hub_url="http://hub.test",
+        worker_token="wt",
+        capabilities=["cue"],
+        cue_webhook_url="http://127.0.0.1:8787/hooks/agenttodo",
+        cue_webhook_token="  tok-trimmed  ",
+    )
+    assert cfg_trimmed.cue_webhook_token == "tok-trimmed"
+
+    # 5. Unset ${ENV_VAR} referenced in TOML fails fast during config load.
+    unset_toml = tmp_path / "cue-unset-env.toml"
+    unset_toml.write_text(
+        """
+worker_id = "cue-vm-unset"
+hub_url = "https://hub.example.test/"
+worker_token = "${TEST_WORKER_TOK}"
+capabilities = ["cue"]
+cue_webhook_url = "http://127.0.0.1:8787/hooks/agenttodo"
+cue_webhook_token = "${CUE_WEBHOOK_TOKEN}"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="CUE_WEBHOOK_TOKEN"):
+        load_worker_config(unset_toml)
+
+
+@pytest.mark.parametrize("token_value", [None, "", "   "])
+async def test_cue_webhook_dispatch_without_token_omits_authorization_header(
+    tmp_path, settings, token_value
+):
+    """When cue_webhook_token is omitted/empty/whitespace, worker dispatches
+    without any Authorization header while keeping CloudEvents fields,
+    X-Idempotency-Key retry dedup, and MCP settlement intact."""
+    async with open_hub(settings) as (app, hub, client):
+        seen_ids: list[str] = []
+
+        async def handle_no_auth(rec: RecordedRequest) -> tuple[int, str]:
+            assert rec.method == "POST"
+            assert "authorization" not in rec.headers
+            assert rec.headers.get("content-type") == "application/json"
+            assert rec.json_body is not None
+            ce = rec.json_body
+            assert ce["specversion"] == "1.0"
+            assert ce["source"] == "agenttodo"
+            assert ce["type"] == "task.claimed"
+            assert rec.headers.get("x-idempotency-key") == ce["id"]
+            seen_ids.append(ce["id"])
+
+            if len(seen_ids) == 1:
+                return 503, json.dumps({"error": "retry once"})
+
+            tid = ce["data"]["task_id"]
+            attempt_id = ce["data"]["attempt_id"]
+
+            async def complete_via_mcp():
+                await asyncio.sleep(0.03)
+                ctx = await _mcp_call(
+                    client, settings.agent_mcp_token, "get_my_task", {"task_id": tid}
+                )
+                assert not ctx.get("isError")
+                sub = await _mcp_call(
+                    client,
+                    settings.agent_mcp_token,
+                    "submit_stage_result",
+                    {
+                        "task_id": tid,
+                        "summary": "dispatched without auth token",
+                        "attempt_id": attempt_id,
+                    },
+                )
+                assert not sub.get("isError")
+
+            fake_cue.spawn(complete_via_mcp())
+            return 202, json.dumps({"accepted": True})
+
+        async with FakeCueWebhookServer(handle_no_auth) as fake_cue:
+            daemon, adapter, cfg = _make_cue_daemon(
+                tmp_path,
+                hub,
+                fake_cue.url,
+                webhook_token=token_value,
+                inflight_path=tmp_path / f"no-tok-{repr(token_value)}.json",
+            )
+            assert cfg.cue_webhook_token is None
+            assert adapter._webhook_token is None
+
+            task = app.state.engine.create_task(
+                TaskCreate(
+                    title="Cue dispatch without token",
+                    description="Verify no Authorization header",
+                    stage_executor="cue",
+                )
+            )
+            assert await daemon.poll_once() is True
+            await asyncio.gather(*list(daemon._running.values()))
+            await adapter.close()
+
+            assert len(fake_cue.requests) == 2
+            assert seen_ids[0] == seen_ids[1]
+            assert all("authorization" not in r.headers for r in fake_cue.requests)
+            final = app.state.db.get_task(task["id"])
+            assert final["status"] == "in_review"
+            assert final["result_summary"] == "dispatched without auth token"
+            assert adapter.journal.load() == {}
+
+
+async def test_cue_webhook_dispatch_with_token_sends_bearer_header(
+    tmp_path, settings, monkeypatch, caplog
+):
+    """When cue_webhook_token is configured via TOML/env, worker sends
+    Authorization: Bearer <token> and completes normal dispatch/settlement."""
+    caplog.set_level(logging.INFO)
+    monkeypatch.setenv("TEST_WT_AUTH", settings.worker_token)
+    monkeypatch.setenv("TEST_CUE_HOOK_AUTH", FAKE_HOOK_TOKEN)
+
+    async with open_hub(settings) as (app, hub, client):
+        async def handle_with_auth(rec: RecordedRequest) -> tuple[int, str]:
+            assert rec.method == "POST"
+            assert rec.headers.get("authorization") == f"Bearer {FAKE_HOOK_TOKEN}"
+            assert rec.headers.get("content-type") == "application/json"
+            assert rec.json_body is not None
+            assert FAKE_HOOK_TOKEN.encode() not in rec.raw_body
+            ce = rec.json_body
+            assert ce["specversion"] == "1.0"
+            assert ce["source"] == "agenttodo"
+            assert ce["type"] == "task.claimed"
+            assert rec.headers.get("x-idempotency-key") == ce["id"]
+
+            tid = ce["data"]["task_id"]
+            attempt_id = ce["data"]["attempt_id"]
+
+            async def complete_via_mcp():
+                await asyncio.sleep(0.03)
+                sub = await _mcp_call(
+                    client,
+                    settings.agent_mcp_token,
+                    "submit_stage_result",
+                    {
+                        "task_id": tid,
+                        "summary": "dispatched with bearer token",
+                        "attempt_id": attempt_id,
+                    },
+                )
+                assert not sub.get("isError")
+
+            fake_cue.spawn(complete_via_mcp())
+            return 202, json.dumps({"accepted": True})
+
+        async with FakeCueWebhookServer(handle_with_auth) as fake_cue:
+            toml_file = tmp_path / "cue-with-token.toml"
+            toml_file.write_text(
+                f"""
+worker_id = "cue-vm-auth"
+hub_url = "http://hub.test"
+worker_token = "${{TEST_WT_AUTH}}"
+capabilities = ["cue"]
+cue_webhook_url = "{fake_cue.url}"
+cue_webhook_token = "${{TEST_CUE_HOOK_AUTH}}"
+cue_ack_timeout_sec = 5.0
+cue_idle_timeout_sec = 5.0
+cue_state_poll_interval_sec = 0.05
+cue_inflight_state_path = "{tmp_path / 'auth-inflight.json'}"
+""",
+                encoding="utf-8",
+            )
+            cfg = load_worker_config(toml_file)
+            assert cfg.cue_webhook_token == FAKE_HOOK_TOKEN
+            adapters = build_adapters(cfg, hub=hub)
+            wt = WorktreeManager({}, cfg.worktree_root, cfg.scratch_root)
+            daemon = WorkerDaemon(cfg, hub, wt, adapters)
+
+            task = app.state.engine.create_task(
+                TaskCreate(
+                    title="Cue dispatch with token",
+                    description="Verify Bearer Authorization header",
+                    stage_executor="cue",
+                )
+            )
+            assert await daemon.poll_once() is True
+            await asyncio.gather(*list(daemon._running.values()))
+            await adapters["cue"].close()
+
+            assert len(fake_cue.requests) == 1
+            assert fake_cue.requests[0].headers.get("authorization") == f"Bearer {FAKE_HOOK_TOKEN}"
+            final = app.state.db.get_task(task["id"])
+            assert final["status"] == "in_review"
+            assert final["result_summary"] == "dispatched with bearer token"
+            assert not any(FAKE_HOOK_TOKEN in r.getMessage() for r in caplog.records)
