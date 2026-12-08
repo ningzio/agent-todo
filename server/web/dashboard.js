@@ -7,11 +7,12 @@ const state = { workers: [], tasks: [], loadedAt: null, authenticated: false, di
   status: "all", search: "", column: "in_review", endedOpen: false, menuOpen: false,
   workerPanel: null, workerTrigger: null };
 let noticeTimer, detailTimer, returnFocus, detailRequest = 0;
-let previewReturnId, workerResizeObserver;
+let previewReturnId, previewCleanup, workerResizeObserver;
 
 const ICONS = {
   logo: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="m14 18 3 3 5-7"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  minus: '<path d="M5 12h14"/>',
   inbox: '<path d="m4 4-2 10v6h20v-6L20 4Z"/><path d="M2 14h6l2 3h4l2-3h6"/>',
   refresh: '<path d="M20 7v5h-5M4 17v-5h5"/><path d="M6 6a8 8 0 0 1 13 2M18 18A8 8 0 0 1 5 16"/>',
   logout: '<path d="M9 4H4v16h5M14 8l4 4-4 4M8 12h13"/>',
@@ -415,6 +416,12 @@ function renderTaskDetail(title, content, taskId, hydrate) {
 }
 document.addEventListener("keydown", event => {
   if (!$("#ov")) return;
+  const lightbox = $("#lightbox");
+  if (lightbox && !event.altKey && !event.ctrlKey && !event.metaKey && ["ArrowLeft", "ArrowRight"].includes(event.key)) {
+    event.preventDefault();
+    $(event.key === "ArrowLeft" ? "#preview-prev" : "#preview-next", lightbox).click();
+    return;
+  }
   if (event.key === "Escape") {
     event.preventDefault();
     if ($("#lightbox")) closeImagePreview(); else closeModal();
@@ -432,13 +439,15 @@ document.addEventListener("keydown", event => {
 function closeImagePreview(restoreFocus = true) {
   const lightbox = $("#lightbox");
   if (!lightbox) return;
+  previewCleanup?.();
+  previewCleanup = null;
   lightbox.remove();
   const drawer = $(".drawer");
   if (drawer) { drawer.inert = false; drawer.setAttribute("aria-modal", "true"); }
   if (restoreFocus) (document.getElementById(previewReturnId) || $("#dialog-close"))?.focus({ preventScroll: true });
   previewReturnId = null;
 }
-function showImagePreview(attachment, url, trigger) {
+function showImagePreview(attachments, index, attachmentUrl, trigger) {
   closeImagePreview(false);
   previewReturnId = trigger.id;
   const drawer = $(".drawer");
@@ -448,17 +457,139 @@ function showImagePreview(attachment, url, trigger) {
   host.setAttribute("role", "dialog");
   host.setAttribute("aria-modal", "true");
   host.setAttribute("aria-labelledby", "lightbox-title");
-  host.innerHTML = `<header class="lightbox-header"><h2 id="lightbox-title">${esc(attachment.name)}</h2><a class="btn" download href="${esc(url)}">${icon("download")}下载</a><button id="preview-close" class="btn icon-btn" aria-label="关闭图片预览">${icon("close")}</button></header>
-    <div class="lightbox-stage"><p id="preview-status" role="status">正在加载图片…</p><img id="preview-image" alt="${esc(attachment.name)}"></div>`;
+  host.innerHTML = `<header class="lightbox-header"><div class="lightbox-heading"><h2 id="lightbox-title"></h2><p id="preview-counter" class="muted" aria-live="polite"></p></div><a id="preview-download" class="btn" download>${icon("download")}下载</a><button id="preview-close" class="btn icon-btn" aria-label="关闭图片预览" title="关闭图片预览（Esc）">${icon("close")}</button></header>
+    <div class="lightbox-stage"><div class="lightbox-viewport"><p id="preview-status" role="status">正在加载图片…</p><img id="preview-image" alt="" role="button" tabindex="0" draggable="false" hidden></div>
+      <button id="preview-prev" class="btn icon-btn lightbox-nav" aria-label="上一张图片" title="上一张图片（←）"${attachments.length < 2 ? " hidden disabled" : ""}>${icon("chevron")}</button>
+      <button id="preview-next" class="btn icon-btn lightbox-nav" aria-label="下一张图片" title="下一张图片（→）"${attachments.length < 2 ? " hidden disabled" : ""}>${icon("chevron")}</button></div>
+    <footer class="lightbox-footer"><div class="lightbox-tools" role="group" aria-label="图片缩放"><button id="preview-zoom-out" class="btn icon-btn" aria-label="缩小图片" title="缩小图片">${icon("minus")}</button><button id="preview-reset" class="btn" title="还原缩放与位置">适应窗口</button><button id="preview-zoom-in" class="btn icon-btn" aria-label="放大图片" title="放大图片">${icon("plus")}</button><span id="preview-scale" class="muted" aria-label="缩放比例"></span></div>
+      <p class="lightbox-hint muted"><span class="lightbox-mouse-hint">点击图片放大 / 还原 · 滚轮缩放 · 放大后拖动</span><span class="lightbox-touch-hint">点击图片放大 / 还原 · 双指缩放 · 放大后拖动</span></p></footer>`;
   $("#modal").append(host);
   drawer.inert = true;
   drawer.setAttribute("aria-modal", "false");
   $("#preview-close").onclick = () => closeImagePreview();
-  host.onclick = event => { if (event.target === host || event.target.classList.contains("lightbox-stage")) closeImagePreview(); };
-  const image = $("#preview-image");
-  image.onload = () => { $("#preview-status", host).hidden = true; };
-  image.onerror = () => { image.hidden = true; $("#preview-status", host).textContent = "图片暂时无法预览，请下载查看。"; };
-  image.src = `${url}?preview=1`;
+  const viewport = $(".lightbox-viewport", host), image = $("#preview-image", host), status = $("#preview-status", host);
+  const zoomIn = $("#preview-zoom-in", host), zoomOut = $("#preview-zoom-out", host), reset = $("#preview-reset", host);
+  const pointers = new Map();
+  let zoom = 1, fit = 1, x = 0, y = 0, ready = false, suppressClick = false;
+  const maxZoom = () => Math.max(8, 1 / fit);
+  const clamp = (value, limit) => Math.max(-limit, Math.min(limit, value));
+  function draw() {
+    x = clamp(x, Math.max(0, (image.naturalWidth * fit * zoom - viewport.clientWidth) / 2));
+    y = clamp(y, Math.max(0, (image.naturalHeight * fit * zoom - viewport.clientHeight) / 2));
+    image.style.transform = `translate(${x}px, ${y}px) scale(${zoom})`;
+    image.setAttribute("aria-label", `${zoom > 1 ? "还原" : "放大"} ${image.alt}`);
+    viewport.classList.toggle("is-zoomed", zoom > 1);
+    viewport.classList.toggle("is-dragging", zoom > 1 && pointers.size > 0);
+    zoomOut.disabled = !ready || zoom <= 1;
+    zoomIn.disabled = !ready || zoom >= maxZoom();
+    reset.disabled = !ready || zoom === 1;
+    $("#preview-scale", host).textContent = ready ? `${Math.round(fit * zoom * 100)}%` : "";
+  }
+  function fitImage() {
+    if (!ready || viewport.clientWidth <= 0 || viewport.clientHeight <= 0 || !image.naturalWidth || !image.naturalHeight) return;
+    fit = Math.min(1, viewport.clientWidth / image.naturalWidth, viewport.clientHeight / image.naturalHeight);
+    image.style.width = `${image.naturalWidth * fit}px`;
+    image.style.height = `${image.naturalHeight * fit}px`;
+    zoom = 1; x = y = 0;
+    draw();
+  }
+  // Keep the point beneath the cursor (or pinch midpoint) fixed as scale changes.
+  function scaleAt(value, from, to = from) {
+    if (!ready) return;
+    const bounds = viewport.getBoundingClientRect();
+    const center = { x: bounds.left + bounds.width / 2, y: bounds.top + bounds.height / 2 };
+    from ||= center; to ||= from;
+    const next = Math.max(1, Math.min(maxZoom(), value)), ratio = next / zoom;
+    x = to.x - center.x - (from.x - center.x - x) * ratio;
+    y = to.y - center.y - (from.y - center.y - y) * ratio;
+    zoom = next;
+    draw();
+  }
+  const toggleZoom = () => zoom > 1 ? fitImage() : scaleAt(Math.max(2, 1 / fit));
+  zoomIn.onclick = () => scaleAt(zoom * 1.5);
+  zoomOut.onclick = () => scaleAt(zoom / 1.5);
+  reset.onclick = fitImage;
+  image.onkeydown = event => {
+    if (["Enter", " "].includes(event.key)) { event.preventDefault(); toggleZoom(); }
+  };
+  host.onclick = event => {
+    if (viewport.contains(event.target) && suppressClick) { suppressClick = false; return; }
+    if (event.target === image) toggleZoom();
+    else if (event.target === host || event.target === viewport || event.target.classList.contains("lightbox-stage")) closeImagePreview();
+  };
+  viewport.addEventListener("wheel", event => {
+    event.preventDefault();
+    const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? viewport.clientHeight : 1);
+    scaleAt(zoom * Math.exp(-clamp(delta, 100) * .01), { x: event.clientX, y: event.clientY });
+  }, { passive: false });
+  // Two captured pointers are enough for pinch + pan; no gesture library needed.
+  viewport.onpointerdown = event => {
+    if (!ready || event.button !== 0) return;
+    if (!pointers.size) suppressClick = false;
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY, startX: event.clientX, startY: event.clientY });
+    event.target.setPointerCapture(event.pointerId);
+    if (pointers.size > 1) suppressClick = true;
+    draw();
+  };
+  viewport.onpointermove = event => {
+    const previous = pointers.get(event.pointerId);
+    if (!previous) return;
+    const before = [...pointers.values()].slice(0, 2);
+    pointers.set(event.pointerId, { ...previous, x: event.clientX, y: event.clientY });
+    if (Math.hypot(event.clientX - previous.startX, event.clientY - previous.startY) > 4) suppressClick = true;
+    const after = [...pointers.values()].slice(0, 2);
+    if (after.length === 2) {
+      const midpoint = points => ({ x: (points[0].x + points[1].x) / 2, y: (points[0].y + points[1].y) / 2 });
+      const distance = points => Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y);
+      scaleAt(zoom * distance(after) / Math.max(1, distance(before)), midpoint(before), midpoint(after));
+    } else if (zoom > 1) {
+      x += event.clientX - previous.x; y += event.clientY - previous.y;
+      draw();
+    }
+  };
+  const endPointer = event => {
+    if (event.type === "pointercancel") suppressClick = true;
+    pointers.delete(event.pointerId);
+    draw();
+  };
+  viewport.onpointerup = viewport.onpointercancel = viewport.onlostpointercapture = endPointer;
+  function loadImage(next) {
+    index = (next + attachments.length) % attachments.length;
+    const attachment = attachments[index], url = attachmentUrl(attachment);
+    pointers.clear();
+    suppressClick = false;
+    ready = false; zoom = 1; x = y = 0;
+    image.hidden = true;
+    image.alt = attachment.name;
+    $("#lightbox-title", host).textContent = attachment.name;
+    $("#preview-counter", host).textContent = `${index + 1} / ${attachments.length}`;
+    $("#preview-download", host).href = url;
+    status.hidden = false;
+    status.textContent = "正在加载图片…";
+    viewport.setAttribute("aria-busy", "true");
+    draw();
+    image.src = `${url}?preview=1`;
+  }
+  image.onload = () => {
+    ready = true;
+    image.hidden = false;
+    status.hidden = true;
+    viewport.removeAttribute("aria-busy");
+    fitImage();
+  };
+  image.onerror = () => {
+    ready = false;
+    image.hidden = true;
+    viewport.removeAttribute("aria-busy");
+    status.textContent = "图片暂时无法预览，请下载查看。";
+    draw();
+  };
+  $("#preview-prev", host).onclick = () => loadImage(index - 1);
+  $("#preview-next", host).onclick = () => loadImage(index + 1);
+  const resizeObserver = new ResizeObserver(fitImage);
+  resizeObserver.observe(viewport);
+  previewCleanup = () => { resizeObserver.disconnect(); image.onload = image.onerror = null; pointers.clear(); };
+  loadImage(index);
   $("#preview-close").focus({ preventScroll: true });
 }
 
@@ -479,6 +610,7 @@ function detailSections(parts, view) {
 }
 function hydrateDetail(parts, view, task, attachments, events) {
   const attachmentUrl = a => `/api/ui/tasks/${encodeURIComponent(task.id)}/attachments/${encodeURIComponent(a.id)}`;
+  const images = attachments.filter(a => /^image\//i.test(a.media_type));
   function renderAttachments() {
     const list = $(".attachment-list");
     if (!list) return;
@@ -493,7 +625,7 @@ function hydrateDetail(parts, view, task, attachments, events) {
     attachments.slice(0, view.attachments).forEach(a => {
       const button = document.getElementById(`preview-${a.id}`);
       if (button) {
-        button.onclick = () => showImagePreview(a, attachmentUrl(a), button);
+        button.onclick = () => showImagePreview(images, images.findIndex(image => image.id === a.id), attachmentUrl, button);
         $("img", button).onerror = event => {
           const fallback = document.createElement("span");
           fallback.className = "thumbnail-error";
