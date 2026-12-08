@@ -7,6 +7,8 @@ from typing import Any
 
 import httpx
 
+from shared.version import get_runtime_version
+
 
 @dataclass
 class HeartbeatResult:
@@ -24,6 +26,7 @@ class HubClient:
     ) -> None:
         self.hub_url = hub_url.rstrip("/")
         self.headers = {"Authorization": f"Bearer {worker_token}"}
+        self.version = get_runtime_version()
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(
             base_url=self.hub_url, timeout=30.0
@@ -53,6 +56,7 @@ class HubClient:
                 "max_concurrency": max_concurrency,
                 "running_task_ids": running_task_ids,
                 "metadata": metadata or {},
+                "version": self.version.model_dump(),
             },
         )
         resp.raise_for_status()

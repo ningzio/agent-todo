@@ -48,11 +48,20 @@ brew services list
 
 ```bash
 cp .env.example .env            # fill real tokens, MUSE_EMAIL, and RESEND_API_KEY
-cd deploy && docker compose up -d --build
+cd deploy
+AGENT_TODO_GIT_SHA=$(git rev-parse HEAD) docker compose up -d --build
 ```
 
 The server binds `127.0.0.1:8080` so a reverse proxy (Caddy/Nginx) can front it and a
 same-host worker (`deploy/osaka-worker.service`) can connect directly over loopback.
+
+The build stamps the commit into `/app/VERSION` for images without git. Hub and
+worker processes snapshot their running version once at startup (source checkout,
+then working-directory checkout, then a plain SHA in `VERSION` at either location;
+otherwise `unknown`), alongside the installed `agent-todo` package version. Restart
+after updating code. `/health` returns the Hub version; the dashboard's node menu
+shows worker versions and marks comparable mismatches as 待升级. Missing reports
+from older workers appear as 未知（旧版本） without assuming a version mismatch.
 
 ## Endpoints
 

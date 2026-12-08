@@ -3,6 +3,8 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
+      args:
+        VCS_REF: ${AGENT_TODO_GIT_SHA:-unknown}
     container_name: agent-todo-server
     restart: unless-stopped
     env_file:

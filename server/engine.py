@@ -375,6 +375,7 @@ class TaskEngine:
             req.running_task_ids,
             req.metadata,
             self.settings.lease_seconds,
+            version=req.version.model_dump() if req.version is not None else None,
         )
         cancel: list[str] = []
         settled: list[str] = []

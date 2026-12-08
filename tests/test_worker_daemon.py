@@ -16,6 +16,7 @@ from worker.config import WorkerConfig
 from worker.hub_client import HubClient
 from worker.main import WorkerDaemon
 from worker.worktree import WorktreeManager
+from shared.version import VersionInfo
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -56,6 +57,54 @@ async def _mcp_call(client: httpx.AsyncClient, token: str, tool: str, args: dict
     )
     assert r.status_code == 200, r.text
     return r.json()["result"]
+
+
+async def test_daemon_reports_startup_version_on_first_and_every_heartbeat(tmp_path, settings, monkeypatch):
+    reported = VersionInfo(sha="123456abcdef", package_version="0.1.0")
+    monkeypatch.setattr("worker.hub_client.get_runtime_version", lambda: reported)
+    async with open_hub(settings) as (app, hub, client):
+        config = WorkerConfig(
+            worker_id="version-test", hub_url="http://hub.test", worker_token=settings.worker_token,
+            agent_mcp_token=settings.agent_mcp_token, capabilities=["codex"],
+            scratch_root=str(tmp_path / "scratch"), worktree_root=str(tmp_path / "worktrees"),
+        )
+        daemon = WorkerDaemon(config, hub, WorktreeManager(config.repos, config.worktree_root, config.scratch_root), {})
+        monkeypatch.setattr("worker.hub_client.get_runtime_version", lambda: VersionInfo(sha="abcdef123456"))
+        for _ in range(2):
+            await daemon.heartbeat_once()
+            assert app.state.db.list_workers()[0]["version"] == reported.model_dump()
+            # Remove only the stored value to prove the next heartbeat sends it again.
+            with app.state.db.transaction() as connection:
+                connection.execute("UPDATE workers SET version_json=NULL WHERE id='version-test'")
+
+
+async def test_new_worker_heartbeat_is_compatible_with_old_hub(monkeypatch):
+    from fastapi import FastAPI
+    from pydantic import BaseModel
+
+    class LegacyHeartbeat(BaseModel):
+        worker_id: str
+        capabilities: list[str]
+        running_task_ids: list[str]
+
+    app = FastAPI()
+    seen = []
+
+    # Use a real legacy-shaped Pydantic request (default extra=ignore).
+    async def legacy_heartbeat(req: LegacyHeartbeat):
+        seen.append(req.model_dump())
+        return {"ok": True, "abort_task_ids": []}
+
+    # With postponed annotations, FastAPI needs the local model resolved explicitly.
+    legacy_heartbeat.__annotations__["req"] = LegacyHeartbeat
+    app.post("/api/workers/heartbeat")(legacy_heartbeat)
+    monkeypatch.setattr("worker.hub_client.get_runtime_version", lambda: VersionInfo(sha="abcdef123456"))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://old-hub.test") as client:
+        hub = HubClient("http://old-hub.test", "test-token", client=client)
+        result = await hub.heartbeat(worker_id="new", name="New worker", capabilities=["codex"],
+                                     max_concurrency=1, running_task_ids=[])
+    assert result.abort_task_ids == []
+    assert seen == [{"worker_id": "new", "capabilities": ["codex"], "running_task_ids": []}]
 
 
 def _make_repo(tmp_path: Path) -> Path:

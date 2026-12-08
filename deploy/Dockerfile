@@ -12,7 +12,9 @@ COPY shared/ shared/
 COPY server/ server/
 COPY worker/ worker/
 
-RUN uv sync --frozen --no-dev --no-editable && mkdir -p /app/data
+ARG VCS_REF=unknown
+RUN printf '%s\n' "$VCS_REF" > /app/VERSION \
+    && uv sync --frozen --no-dev --no-editable && mkdir -p /app/data
 
 EXPOSE 8080
 

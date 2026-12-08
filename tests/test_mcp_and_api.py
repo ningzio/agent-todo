@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from server.auth import COOKIE_NAME
 from server.main import create_app
 from shared.models import TaskCreate, WorkerFinalizeRequest, WorkflowType
+from shared.version import VersionInfo
 
 MCP_HEADERS = {
     "Content-Type": "application/json",
@@ -356,6 +357,52 @@ def test_worker_api_requires_worker_token(client):
     assert ok.status_code == 200 and ok.json()["abort_task_ids"] == []
 
 
+def test_worker_version_registration_updates_legacy_and_list_interfaces(settings, monkeypatch):
+    hub = VersionInfo(sha="abcdef123456", package_version="0.1.0")
+    monkeypatch.setattr("server.main.get_runtime_version", lambda: hub)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        # /health is public and remains a snapshot after the code on disk changes.
+        monkeypatch.setattr("server.main.get_runtime_version", lambda: VersionInfo(sha="123456abcdef"))
+        assert client.get("/health").json() == {"ok": True, "version": hub.model_dump()}
+        reported = {"sha": "123456abcdef", "package_version": "0.1.0"}
+        for worker_id, fields in (
+            ("current", {"version": hub.model_dump()}),
+            ("outdated", {"version": reported}),
+            ("package-only", {"version": {"package_version": "0.0.1"}}),
+            ("unknown", {"version": {}}),
+            ("legacy", {}),
+        ):
+            response = client.post("/api/workers/heartbeat", headers=WORKER, json={
+                "worker_id": worker_id, **fields,
+            })
+            assert response.status_code == 200, response.text
+        overview = client.get("/api/ui/overview", headers={"Authorization": "Bearer adm"}).json()
+        workers = {w["id"]: w for w in overview["workers"]}
+        assert overview["hub_version"] == hub.model_dump()
+        assert workers["current"]["version_mismatch"] is False
+        assert workers["outdated"]["version"] == reported
+        assert workers["outdated"]["version_mismatch"] is True
+        assert workers["package-only"]["version_mismatch"] is True
+        assert workers["legacy"]["version"] is None
+        assert workers["legacy"]["version_mismatch"] is None
+        assert workers["unknown"]["version_mismatch"] is None
+        muse = call(client, "/mcp/muse", "muse-tok", "list_workers", {})
+        assert {w["id"]: w["version"] for w in muse} == {w["id"]: w["version"] for w in overview["workers"]}
+
+        # A subsequent heartbeat updates the persisted snapshot for this node.
+        assert client.post("/api/workers/heartbeat", headers=WORKER, json={
+            "worker_id": "outdated", "version": hub.model_dump(),
+        }).status_code == 200
+        current = next(w for w in app.state.db.list_workers() if w["id"] == "outdated")
+        assert current["version"] == hub.model_dump()
+        # Downgrading to an old worker cannot leave stale version information.
+        assert client.post("/api/workers/heartbeat", headers=WORKER, json={
+            "worker_id": "outdated",
+        }).status_code == 200
+        assert next(w for w in app.state.db.list_workers() if w["id"] == "outdated")["version"] is None
+
+
 def test_worker_claim_returns_null_when_empty(client):
     r = client.post("/api/workers/claim", headers=WORKER,
                     json={"worker_id": "w", "capabilities": ["codex"]})
@@ -597,6 +644,8 @@ def test_invalid_transition_via_dashboard_is_400(client):
 
 
 def test_health_and_index(client):
-    assert client.get("/health").json() == {"ok": True}
+    health = client.get("/health").json()
+    assert health["ok"] is True
+    assert set(health["version"]) == {"sha", "package_version"}
     r = client.get("/")
     assert r.status_code == 200 and "AgentTodo" in r.text
