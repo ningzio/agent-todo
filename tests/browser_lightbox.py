@@ -64,6 +64,7 @@ def install_fixtures(page):
     page.route("**/*", handler)
     page.goto("http://dashboard.test/")
     task_card(page, "T-8").click()
+    page.locator("#tab-attachments").click()
     expect(page.locator(".attachment-list > li")).to_have_count(6)
     return images
 
@@ -268,6 +269,7 @@ def check_failure_and_single(page, output, label, images):
     page.keyboard.press("Escape")
     page.keyboard.press("Escape")
     task_card(page, "T-5").click()
+    page.locator("#tab-attachments").click()
     page.locator("#preview-image-0").click()
     loaded(page)
     expect(page.locator("#preview-prev")).not_to_be_visible()
@@ -288,6 +290,7 @@ def check_pinch_backdrop_close(page, context, output, label, images):
         pending = []
         page.route(pattern, lambda route: pending.append(route) if state == "loading" else route.fulfill(status=500))
         page.evaluate("showDetail('T-8')")
+        page.locator("#tab-attachments").click()
         page.locator("#preview-image-0").tap()
         loaded(page)
         viewport = page.locator(".lightbox-viewport")
