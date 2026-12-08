@@ -236,7 +236,7 @@ def _make_cue_daemon(
 
 
 # =============================================================================
-# 1. Config & Payload Unit Tests (12 options, loopback guard, size limit)
+# 1. Config & Payload Tests (12 options, webhook URL validation, size limit)
 # =============================================================================
 
 
@@ -275,12 +275,11 @@ cue_webhook_token = "${TEST_CUE_HOOK_TOK}"
     adapters = build_adapters(cfg)
     assert "cue" in adapters and isinstance(adapters["cue"], CueWebhookAdapter)
 
-    # Non-loopback URLs and embedded credentials are rejected.
+    # Invalid schemes, missing hosts, and embedded credentials are rejected.
     for bad_url in (
-        "https://public.example.com/hook",
-        "http://10.0.0.2:8080/hook",
         "http://user:pass@127.0.0.1:8080/hook",
         "ftp://127.0.0.1/hook",
+        "http:///hook",
     ):
         with pytest.raises(ValidationError):
             WorkerConfig(
@@ -290,17 +289,6 @@ cue_webhook_token = "${TEST_CUE_HOOK_TOK}"
                 capabilities=["cue"],
                 cue_webhook_url=bad_url,
             )
-
-    # localhost and ::1 are accepted.
-    for good_url in ("https://localhost:8443/hook", "http://[::1]:8787/hook"):
-        ok_cfg = WorkerConfig(
-            worker_id="cue-vm-01",
-            hub_url="http://hub.test",
-            worker_token="wt",
-            capabilities=["cue"],
-            cue_webhook_url=good_url,
-        )
-        assert ok_cfg.cue_webhook_url == good_url
 
     # Missing cue_webhook_url when capabilities includes "cue" is rejected.
     with pytest.raises(ValidationError, match="cue_webhook_url"):
@@ -319,6 +307,64 @@ cue_webhook_token = "${TEST_CUE_HOOK_TOK}"
             worker_token="wt",
             capabilities=["codex"],
         )
+
+
+@pytest.mark.parametrize(
+    "webhook_url",
+    [
+        "https://localhost:8443/hook",
+        "http://[::1]:8787/hook",
+        "https://public.example.com/hook",
+        "http://10.0.0.2:8080/hook",
+        "http://192.168.1.10:9000/hook",
+        "https://cue.internal/hook",
+        "http://cue-worker:9000/hook",
+        "http://[2001:db8::10]:9000/hook",
+    ],
+)
+async def test_cue_webhook_accepts_and_dispatches_to_any_host(webhook_url):
+    cfg = WorkerConfig(
+        worker_id="cue-vm-01",
+        hub_url="http://hub.test",
+        worker_token="wt",
+        capabilities=["cue"],
+        cue_webhook_url=f"  {webhook_url}  ",
+    )
+    assert cfg.cue_webhook_url == webhook_url
+
+    requests: list[httpx.Request] = []
+
+    def handle_hook(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(202, json={"accepted": True})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle_hook)) as client:
+        hub = HubClient(cfg.hub_url, cfg.worker_token, client=client)
+        adapter = CueWebhookAdapter(
+            hub=hub,
+            worker_id=cfg.worker_id,
+            webhook_url=f"  {webhook_url}  ",
+            http_client=client,
+        )
+        assert adapter.webhook_url == webhook_url
+        dispatch_id = "agenttodo:T-500:execute:cid-1"
+        payload, raw = build_cloudevents_payload(
+            {"id": "T-500", "title": "Dispatch to any host"},
+            stage="execute",
+            claim_id="cid-1",
+            dispatch_id=dispatch_id,
+        )
+        outcome, status, _ = await adapter._dispatch_webhook(raw, dispatch_id)
+
+    assert (outcome, status) == ("accepted", 202)
+    assert len(requests) == 1
+    request = requests[0]
+    assert request.method == "POST"
+    assert str(request.url) == webhook_url
+    assert request.headers["content-type"] == "application/json"
+    assert request.headers["x-idempotency-key"] == dispatch_id
+    assert "authorization" not in request.headers
+    assert json.loads(request.content) == payload
 
 
 def test_cloudevents_payload_enforces_size_limit_and_omits_secrets():

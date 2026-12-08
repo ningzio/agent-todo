@@ -1,11 +1,11 @@
 # Cue 接入配置指南（Trigger-and-Monitor 模式）
 
-本文档说明如何将 AgentTodo Worker 以独立节点方式部署到 Cue 虚拟机中，通过内网环回 Webhook Trigger 唤起 Cue，并由 Cue 经 `/mcp/agent` 回写进度与结果。
+本文档说明如何将 AgentTodo Worker 以独立节点方式部署，通过配置的 Webhook Trigger 唤起 Cue，并由 Cue 经 `/mcp/agent` 回写进度与结果。
 
 ## 架构概览
 
 1. **领取与隔离**：Cue VM 内运行独立 Worker（例如 `worker_id = "cue-vm-01"`、`capabilities = ["cue"]`），仅领取 `stage_executor = "cue"` 的任务，不与 `codex` / `antigravity` 节点混领。
-2. **内网 Webhook 触发**：Worker 领取任务后，向本地环回地址（`127.0.0.1` / `localhost` / `::1`）的 Cue Webhook Trigger 发送 CloudEvents 1.0 JSON `POST` 请求（必带 `X-Idempotency-Key`；仅在配置了 `cue_webhook_token` 时附带 `Authorization: Bearer`）。
+2. **Webhook 触发**：Worker 领取任务后，向 `cue_webhook_url` 指定的 Cue Webhook Trigger 发送 CloudEvents 1.0 JSON `POST` 请求，支持回环地址、内网 IP、局域网主机名和公网域名（必带 `X-Idempotency-Key`；仅在配置了 `cue_webhook_token` 时附带 `Authorization: Bearer`）。
 3. **驻留监控与续租（Trigger-and-Monitor）**：Webhook 返回 `2xx` 后 Worker 不退出，而是驻留监控 Hub 任务状态并持续心跳续租，直到 Cue 通过 `/mcp/agent` 将任务推进至 `in_review` / `blocked` / `done` 或下一阶段。Worker 永不对 Cue 任务执行 `finalize(exit_code=0)` 兜底推进。
 4. **优雅停机与重启恢复**：收到 `SIGTERM` / `SIGINT` 时，Worker 保留 Hub 上的 `running` 状态与本地 `cue-inflight.json` 日志，绝不误杀在途 Cue 任务；重启后自动校验 Hub 状态并恢复监控，不重发 Webhook。
 
@@ -18,9 +18,9 @@
 | 配置项 | 类型 | 默认值 | 含义与校验规则 |
 | :--- | :--- | :--- | :--- |
 | `agent_mcp_token`（修改） | `str \| None` | `None` | 原为必填，现改为可选。仅当 `capabilities` 包含 `codex` 或 `antigravity` 时强校验非空。**纯 Cue 节点不配置此项**（该凭据只交给 Cue 平台，不交给 Worker 进程）。 |
-| `cue_webhook_url` | `str \| None` | `None` | Cue 内网 Webhook Trigger 地址。当 `capabilities` 包含 `"cue"` 时必填。强校验协议必须为 `http` / `https`、主机必须为环回地址（`127.0.0.1` / `localhost` / `::1`），且禁止在 URL 中嵌入用户名或密码。 |
+| `cue_webhook_url` | `str \| None` | `None` | Cue Webhook Trigger 地址。当 `capabilities` 包含 `"cue"` 时必填。协议必须为 `http` / `https`，必须包含主机，且禁止在 URL 中嵌入用户名或密码。主机不限于回环地址，可使用内网 IP、局域网主机名或公网域名，例如 `http://192.168.1.10:9000/hook`、`https://cue.internal/hook`。 |
 | `cue_webhook_token` | `str \| None` | `None` | **可选**的 Webhook Trigger Bearer 鉴权凭据。未配置、为空串（`""`）或仅空白字符时，Worker 发 Webhook 请求**不带** `Authorization` 头；配置为非空值时经 `${CUE_WEBHOOK_TOKEN}` 注入并以 `Authorization: Bearer <token>` 发送，绝不写入日志、任务文本或异常摘要。**无认证场景请直接在 `worker.toml` 中省略或注释该项**（不要保留未定义环境变量的 `${CUE_WEBHOOK_TOKEN}`，否则启动时环境变量展开会报错）。 |
-| `cue_webhook_ca_bundle` | `str \| None` | `None` | 可选的自定义 CA 证书路径（支持 `~` 展开）。若本地环回 Webhook 使用自签名 HTTPS 证书，优先通过此项指定受信任 CA，而不是关闭 TLS 校验。 |
+| `cue_webhook_ca_bundle` | `str \| None` | `None` | 可选的自定义 CA 证书路径（支持 `~` 展开）。若 Webhook 使用自签名 HTTPS 证书，优先通过此项指定受信任 CA，而不是关闭 TLS 校验。 |
 | `cue_webhook_verify_tls` | `bool` | `true` | 是否校验 Webhook HTTPS 证书。默认开启；仅当环回 HTTPS 确无 CA 证书且已确认本机安全时才可显式设为 `false`。 |
 | `cue_dispatch_timeout_sec` | `float` | `15.0` | 单次 `POST` 派发请求的 HTTP 超时时间（秒，必须 `> 0`）。 |
 | `cue_dispatch_max_retries` | `int` | `2` | 派发失败时的最大重试次数（`>= 0`）。仅对连接错误（`ConnectError` / `ConnectTimeout` / `PoolTimeout`）与 HTTP `429`/`502`/`503`/`504` 指数退避重试，并**保持同一 CloudEvents `id` 与 `X-Idempotency-Key`**；对 `400`/`401`/`403`/`404` 不重试；对 `ReadTimeout` 不盲目重发，转入短观测窗口等待 Hub MCP 活动。 |
@@ -39,7 +39,7 @@ Cue 接入涉及最多三份独立凭据（其中 `CUE_WEBHOOK_TOKEN` 为可选�
 | 凭据 | 权限范围 | 存放位置 | 严禁出现的区域 |
 | :--- | :--- | :--- | :--- |
 | `WORKER_TOKEN` | 仅控制面 `/api/workers/*`（心跳、领单、状态查询、进度、收尾） | Cue VM 内 Worker 专用环境文件（如 `/etc/agent-todo/worker.env`，权限 `0600`，仅 Worker 运行用户可读），由 `worker.toml` 通过 `${WORKER_TOKEN}` 展开 | 绝不提供给 Cue Agent、不放进 Webhook Payload、不写入代码仓库或日志 |
-| `CUE_WEBHOOK_TOKEN`（可选） | 仅本地环回 Cue Webhook Trigger 鉴权；Cue Trigger 无需认证时省略 | Worker 专用环境文件（`${CUE_WEBHOOK_TOKEN}`，以 `Authorization: Bearer` 头发出）与 Cue Trigger 侧安全配置 | 绝不拼入 URL Query、JSON Body、任务描述、异常摘要或控制台日志 |
+| `CUE_WEBHOOK_TOKEN`（可选） | 仅 Cue Webhook Trigger 鉴权；Cue Trigger 无需认证时省略 | Worker 专用环境文件（`${CUE_WEBHOOK_TOKEN}`，以 `Authorization: Bearer` 头发出）与 Cue Trigger 侧安全配置 | 绝不拼入 URL Query、JSON Body、任务描述、异常摘要或控制台日志 |
 | `AGENT_MCP_TOKEN`（或 `AGENT_MCP_TOKENS` 中的 `cue` 专用 token） | 仅数据面 `/mcp/agent`（供 Cue 自行读取任务、报进度、提澄清、上传附件、提交结果） | 仅存放在 **Cue 平台的加密 MCP 配置**中，以 `Authorization: Bearer` 请求头访问 Hub `/mcp/agent` | 绝不写入 Cue Worker 的 `worker.toml` / `worker.env`，绝不经 Webhook 透传；**绝不向 Cue 暴露 `MUSE_MCP_TOKEN`** |
 
 ### Hub 侧推荐：命名多 Token 审计（`AGENT_MCP_TOKENS`）
@@ -91,7 +91,7 @@ cue_inflight_state_path = "~/.agent-todo/cue-inflight.json"
 [repos]
 ```
 
-> **无 Token 启动说明**：当 Cue 内网 Webhook Trigger 未配置 Bearer 鉴权时，在 `worker.toml` 中**省略或注释** `cue_webhook_token`（或显式设为 `cue_webhook_token = ""` / 环境文件中设 `CUE_WEBHOOK_TOKEN=`）即可无 Token 启动，Worker 发请求时不会附带 `Authorization` 请求头。注意：TOML 中的 `${VAR}` 占位符采用严格展开策略，若保留了 `cue_webhook_token = "${CUE_WEBHOOK_TOKEN}"` 但环境中未定义 `CUE_WEBHOOK_TOKEN`，Worker 会在启动加载配置时报错退出。
+> **无 Token 启动说明**：当 Cue Webhook Trigger 未配置 Bearer 鉴权时，在 `worker.toml` 中**省略或注释** `cue_webhook_token`（或显式设为 `cue_webhook_token = ""` / 环境文件中设 `CUE_WEBHOOK_TOKEN=`）即可无 Token 启动，Worker 发请求时不会附带 `Authorization` 请求头。注意：TOML 中的 `${VAR}` 占位符采用严格展开策略，若保留了 `cue_webhook_token = "${CUE_WEBHOOK_TOKEN}"` 但环境中未定义 `CUE_WEBHOOK_TOKEN`，Worker 会在启动加载配置时报错退出。
 
 > **运维提示**：使用 `systemd` 托管时建议配置 `Restart=always` 与 `RestartSec=5`（远小于默认 `90s` 租约）。优雅重启发送 `SIGTERM` 时，Worker 会保留在途任务状态与 `cue-inflight.json`，重启后自动接管续租和监控，不重复触发 Webhook。
 
