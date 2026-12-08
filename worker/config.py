@@ -12,23 +12,18 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 _ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
-def validate_loopback_webhook_url(url: str) -> str:
-    """Ensure cue_webhook_url targets loopback only and embeds no credentials."""
+def validate_cue_webhook_url(url: str) -> str:
+    """Ensure cue_webhook_url uses HTTP(S), has a host, and embeds no credentials."""
     cleaned = url.strip()
     parsed = urlparse(cleaned)
     if parsed.scheme not in {"http", "https"}:
         raise ValueError("cue_webhook_url must use http or https scheme")
     if parsed.username or parsed.password:
         raise ValueError("cue_webhook_url must not contain embedded credentials")
-    host = (parsed.hostname or "").lower()
-    if host not in _LOOPBACK_HOSTS:
-        raise ValueError(
-            f"cue_webhook_url host {host!r} is not loopback "
-            "(allowed: 127.0.0.1, localhost, ::1)"
-        )
+    if not parsed.hostname:
+        raise ValueError("cue_webhook_url must contain a host")
     return cleaned
 
 
@@ -120,7 +115,7 @@ class WorkerConfig(BaseModel):
         cleaned = v.strip()
         if not cleaned:
             return None
-        return validate_loopback_webhook_url(cleaned)
+        return validate_cue_webhook_url(cleaned)
 
     @field_validator("repos")
     @classmethod

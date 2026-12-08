@@ -1,6 +1,6 @@
 """Cue Trigger-and-Monitor executor adapter.
 
-Dispatches claimed tasks over loopback HTTP(S) to a Cue Webhook Trigger using a
+Dispatches claimed tasks over HTTP(S) to a Cue Webhook Trigger using a
 CloudEvents-style JSON envelope, then stays resident to monitor task state and
 keep the Hub lease alive until Cue advances/settles the task via Agent MCP.
 """
@@ -22,7 +22,7 @@ from uuid import uuid4
 
 import httpx
 
-from ..config import validate_loopback_webhook_url
+from ..config import validate_cue_webhook_url
 from ..hub_client import HubClient
 from ..worktree import WorktreeHandle
 from .base import ExecutionResult, ProgressCallback
@@ -201,7 +201,7 @@ class CueInflightJournal:
 
 
 class CueWebhookAdapter:
-    """Trigger-and-Monitor executor adapter for Cue local Webhook Triggers."""
+    """Trigger-and-Monitor executor adapter for Cue Webhook Triggers."""
 
     name = "cue"
     external_execution = True
@@ -228,7 +228,7 @@ class CueWebhookAdapter:
     ) -> None:
         self.hub = hub
         self.worker_id = worker_id
-        self.webhook_url = validate_loopback_webhook_url(webhook_url)
+        self.webhook_url = validate_cue_webhook_url(webhook_url)
         cleaned_token = (webhook_token or "").strip()
         self._webhook_token = cleaned_token or None
         self.ca_bundle = ca_bundle
@@ -279,7 +279,7 @@ class CueWebhookAdapter:
     async def _dispatch_webhook(
         self, payload_bytes: bytes, dispatch_id: str
     ) -> tuple[str, int | None, str]:
-        """POST CloudEvents payload to the loopback Cue trigger.
+        """POST CloudEvents payload to the configured Cue trigger.
 
         Returns ``(outcome, status_code, sanitized_detail)`` where outcome is
         one of ``"accepted"``, ``"read_timeout"``, ``"config_error"``, ``"failed"``.
