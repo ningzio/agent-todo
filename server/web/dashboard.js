@@ -393,43 +393,45 @@ function modal(title, content, kicker = "") {
   $("#ov").onclick = e => { if (e.target.id === "ov") closeModal(); };
   $("#dialog-close").focus();
 }
-function syncDetailFullscreen() {
-  const button = $("#detail-fullscreen");
+function syncDetailExpanded() {
+  const button = $("#detail-expand");
   if (!button) return;
-  const drawer = button.closest(".drawer"), active = document.fullscreenElement === drawer;
-  const supported = document.fullscreenEnabled && typeof drawer.requestFullscreen === "function" && typeof document.exitFullscreen === "function";
-  const label = !supported ? "当前浏览器不支持全屏" : active ? "退出全屏" : "进入全屏";
-  button.disabled = !supported || drawer.dataset.fullscreenPending === "true";
+  const active = button.closest(".drawer").classList.contains("is-expanded");
+  const label = active ? "收起详情" : "展开详情";
   button.setAttribute("aria-label", label);
   button.setAttribute("aria-pressed", String(active));
   button.title = label;
   button.innerHTML = icon(active ? "minimize" : "maximize");
 }
-function setupDetailFullscreen(drawer) {
-  if ($("#detail-fullscreen", drawer)) return;
+function toggleDetailExpanded(drawer) {
+  const body = $(".drawer-body", drawer), anchor = $(".detail-tabs-anchor", body);
+  const tabTop = () => anchor.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop;
+  const top = body.scrollTop, before = anchor ? tabTop() : 0;
+  drawer.classList.toggle("is-expanded");
+  syncDetailExpanded();
+  // Width changes reflow the description. Keep a scrolled tab below the header.
+  if (anchor) {
+    const after = tabTop();
+    body.scrollTop = top >= before ? after + top - before : Math.min(top, after);
+    if (currentDetailView) {
+      for (const [id, position] of Object.entries(currentDetailView.positions)) {
+        currentDetailView.positions[id] = position >= before ? after + position - before : Math.min(position, after);
+      }
+    }
+  }
+}
+function setupDetailExpansion(drawer) {
+  if ($("#detail-expand", drawer)) return;
   const close = $("#dialog-close", drawer), controls = document.createElement("div");
   const restoreFocus = document.activeElement === close;
   controls.className = "detail-controls";
   close.before(controls);
-  controls.innerHTML = `<button type="button" class="btn icon-btn" id="detail-fullscreen" aria-label="进入全屏" aria-pressed="false">${icon("maximize")}</button>`;
+  controls.innerHTML = `<button type="button" class="btn icon-btn" id="detail-expand" aria-label="展开详情" aria-pressed="false">${icon("maximize")}</button>`;
   controls.append(close);
   if (restoreFocus) close.focus({ preventScroll: true });
-  $("#detail-fullscreen", drawer).onclick = async () => {
-    drawer.dataset.fullscreenPending = "true";
-    syncDetailFullscreen();
-    try {
-      if (document.fullscreenElement === drawer) await document.exitFullscreen();
-      else await drawer.requestFullscreen();
-    } catch {
-      notify("无法切换全屏，请重试。");
-    } finally {
-      delete drawer.dataset.fullscreenPending;
-      syncDetailFullscreen();
-    }
-  };
-  syncDetailFullscreen();
+  $("#detail-expand", drawer).onclick = () => toggleDetailExpanded(drawer);
+  syncDetailExpanded();
 }
-document.addEventListener("fullscreenchange", syncDetailFullscreen);
 function renderTaskDetail(title, content, taskId, hydrate, footer, header, more) {
   let drawer = $(".drawer");
   if (drawer?.dataset.taskId !== taskId) {
@@ -437,7 +439,7 @@ function renderTaskDetail(title, content, taskId, hydrate, footer, header, more)
     drawer = $(".drawer");
     drawer.dataset.taskId = taskId;
   }
-  setupDetailFullscreen(drawer);
+  setupDetailExpansion(drawer);
   clearDetailTimer();
   const body = $(".drawer-body", drawer);
   // Capture at render time: the user may have scrolled or moved focus during fetch.
@@ -458,7 +460,7 @@ function renderTaskDetail(title, content, taskId, hydrate, footer, header, more)
   $(".detail-status", drawer)?.remove();
   $("#dialog-title", drawer).insertAdjacentHTML("afterend", header);
   $(".detail-more", drawer)?.remove();
-  $("#detail-fullscreen", drawer).insertAdjacentHTML("beforebegin", more);
+  $("#detail-expand", drawer).insertAdjacentHTML("beforebegin", more);
   $(".detail-footer", drawer)?.remove();
   drawer.insertAdjacentHTML("beforeend", footer);
   body.innerHTML = content;
@@ -488,10 +490,10 @@ document.addEventListener("keydown", event => {
     return;
   }
   if (event.key === "Escape") {
-    // Let the browser leave fullscreen without also dismissing the task panel.
-    if (document.fullscreenElement === $(".drawer")) return;
     event.preventDefault();
-    if ($("#lightbox")) closeImagePreview(); else closeModal();
+    if ($("#lightbox")) closeImagePreview();
+    else if ($(".drawer.is-expanded")) toggleDetailExpanded($(".drawer"));
+    else closeModal();
     return;
   }
   if (event.key === "Tab") {
@@ -518,8 +520,7 @@ function showImagePreview(attachments, index, attachmentUrl, trigger) {
   closeImagePreview(false);
   previewReturnId = trigger.id;
   const drawer = $(".drawer");
-  // A modal dialog can appear above the fullscreen panel in the top layer.
-  const host = document.createElement(document.fullscreenElement === drawer ? "dialog" : "div");
+  const host = document.createElement("div");
   host.id = "lightbox";
   host.className = "lightbox";
   host.setAttribute("role", "dialog");
@@ -534,10 +535,6 @@ function showImagePreview(attachments, index, attachmentUrl, trigger) {
   $("#modal").append(host);
   drawer.inert = true;
   drawer.setAttribute("aria-modal", "false");
-  if (host.tagName === "DIALOG") {
-    host.showModal();
-    host.oncancel = event => { event.preventDefault(); closeImagePreview(); };
-  }
   $("#preview-close").onclick = () => closeImagePreview();
   const viewport = $(".lightbox-viewport", host), image = $("#preview-image", host), status = $("#preview-status", host);
   const zoomIn = $("#preview-zoom-in", host), zoomOut = $("#preview-zoom-out", host), reset = $("#preview-reset", host);
@@ -870,7 +867,7 @@ async function showDetail(id) {
     const task = state.tasks.find(t => t.id === id);
     modal(task?.title || "任务详情", '<div class="detail-loading" role="status"><p>正在加载任务详情…</p><div class="skeleton-line"></div><div class="skeleton-line"></div><div class="skeleton-block"></div></div>', id);
     $(".drawer").dataset.taskId = id;
-    setupDetailFullscreen($(".drawer"));
+    setupDetailExpansion($(".drawer"));
     $(".drawer-body").setAttribute("aria-busy", "true");
   }
   const request = ++detailRequest;
@@ -939,8 +936,8 @@ async function showDetail(id) {
   const footer = `<footer class="detail-footer"><p class="detail-footer-context${isStale ? " stale-progress" : ""}">${esc(designGate ? "用户批准后才会进入开发" : question ? "当前阶段等待你的答复" : t.last_progress_message || "最近进展 · " + (t.last_progress_at ? formatTime(t.last_progress_at) : "暂无记录"))}</p><div class="detail-actions" aria-label="任务操作">${actions.join("")}</div></footer>`;
   const header = `<div class="detail-status" aria-label="当前任务状态"><span class="drawer-kicker">${esc(t.id)}</span>${statusBadge(t.status, taskStatusLabel(t))}<span>${esc(WORKFLOW[t.workflow_type] || t.workflow_type)}</span></div>`;
   const more = menuCancel ? `<details class="detail-more"><summary id="detail-more-toggle" class="btn icon-btn" aria-label="更多任务操作">${icon("more")}</summary><div class="detail-more-menu">${action("cancel", "取消任务", "close", "btn-danger")}</div></details>` : "";
-  renderTaskDetail(t.title, `<section id="detail-description" class="detail-description"><h3>描述</h3><div class="markdown">${md(t.description)}</div><div id="detail-criteria"><h4>验收标准</h4><div class="markdown">${md(t.acceptance_criteria)}</div></div></section>
-    <section class="detail-workflow"><div class="detail-workflow-heading"><h3>阶段进度</h3><span class="muted">${esc(WORKFLOW[t.workflow_type] || t.workflow_type)}</span></div>${stageChain(t)}<p class="workflow-note">${designGate ? "请先阅读结果与附件；批准设计后才会进入开发。" : question ? "当前阶段等待答复，请在「澄清」中补充说明。" : t.status === "failed" ? "当前阶段执行失败，可查看结果与事件了解详情。" : ""}${t.workflow_type === "design_first" ? (t.include_review ? "已开启开发后独立审查。" : "未开启开发后独立审查。") : ""}</p></section>
+  renderTaskDetail(t.title, `<section class="detail-workflow"><div class="detail-workflow-heading"><h3>阶段进度</h3><span class="muted">${esc(WORKFLOW[t.workflow_type] || t.workflow_type)}</span></div>${stageChain(t)}<p class="workflow-note">${designGate ? "请先阅读结果与附件；批准设计后才会进入开发。" : question ? "当前阶段等待答复，请在「澄清」中补充说明。" : t.status === "failed" ? "当前阶段执行失败，可查看结果与事件了解详情。" : ""}${t.workflow_type === "design_first" ? (t.include_review ? "已开启开发后独立审查。" : "未开启开发后独立审查。") : ""}</p></section>
+    <section id="detail-description" class="detail-description"><h3>描述</h3><div class="markdown">${md(t.description)}</div><div id="detail-criteria"><h4>验收标准</h4><div class="markdown">${md(t.acceptance_criteria)}</div></div></section>
     ${detailTabs(view, counts)}${DETAIL_TABS.map(([key]) => `<section id="detail-${key}" class="detail-panel" role="tabpanel" aria-labelledby="tab-${key}" tabindex="0"${key === view.active ? "" : " hidden"}></section>`).join("")}`,
     t.id, () => hydrateDetail(view, t, attachments, events, content, act), footer, header, more);
   const on = (key, fn) => { const el = $(`#a-${key}`); if (el) el.onclick = guard(fn); };
