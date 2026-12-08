@@ -417,7 +417,7 @@ function renderTaskDetail(title, content, taskId, hydrate) {
 document.addEventListener("keydown", event => {
   if (!$("#ov")) return;
   const lightbox = $("#lightbox");
-  if (lightbox && ["ArrowLeft", "ArrowRight"].includes(event.key)) {
+  if (lightbox && !event.altKey && !event.ctrlKey && !event.metaKey && ["ArrowLeft", "ArrowRight"].includes(event.key)) {
     event.preventDefault();
     $(event.key === "ArrowLeft" ? "#preview-prev" : "#preview-next", lightbox).click();
     return;
@@ -486,7 +486,7 @@ function showImagePreview(attachments, index, attachmentUrl, trigger) {
     $("#preview-scale", host).textContent = ready ? `${Math.round(fit * zoom * 100)}%` : "";
   }
   function fitImage() {
-    if (!ready) return;
+    if (!ready || viewport.clientWidth <= 0 || viewport.clientHeight <= 0 || !image.naturalWidth || !image.naturalHeight) return;
     fit = Math.min(1, viewport.clientWidth / image.naturalWidth, viewport.clientHeight / image.naturalHeight);
     image.style.width = `${image.naturalWidth * fit}px`;
     image.style.height = `${image.naturalHeight * fit}px`;
@@ -557,6 +557,7 @@ function showImagePreview(attachments, index, attachmentUrl, trigger) {
     index = (next + attachments.length) % attachments.length;
     const attachment = attachments[index], url = attachmentUrl(attachment);
     pointers.clear();
+    suppressClick = false;
     ready = false; zoom = 1; x = y = 0;
     image.hidden = true;
     image.alt = attachment.name;

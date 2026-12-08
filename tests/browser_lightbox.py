@@ -90,6 +90,11 @@ def check_common(page, output, label):
     page.locator("#preview-image-0 .attachment-name").click()
     loaded(page)
     expect(page.locator("#preview-counter")).to_have_text("1 / 3")
+    # Browser navigation shortcuts must remain unhandled; plain arrows still switch.
+    assert page.evaluate("""() => ['altKey', 'ctrlKey', 'metaKey'].every(modifier =>
+        ['ArrowLeft', 'ArrowRight'].every(key => document.dispatchEvent(
+            new KeyboardEvent('keydown', {key, [modifier]: true, bubbles: true, cancelable: true}))))""")
+    expect(page.locator("#preview-counter")).to_have_text("1 / 3")
     expect(lightbox).to_have_attribute("aria-modal", "true")
     bounds = lightbox.bounding_box()
     assert bounds["x"] == bounds["y"] == 0
@@ -175,6 +180,14 @@ def check_desktop(page, output):
     assert image_size(page)["width"] > fitted["width"] * 1.4
     page.locator("#preview-zoom-out").click()
     assert_size(page, fitted)
+    # Collapsing the image viewport must preserve a finite scale and recover on resize.
+    viewport = page.locator(".lightbox-viewport")
+    original_scale = page.locator("#preview-scale").inner_text()
+    viewport.evaluate("e => { e.style.width = '0px'; e.style.height = '0px'; }")
+    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    expect(page.locator("#preview-scale")).to_have_text(original_scale)
+    viewport.evaluate("e => { e.style.width = ''; e.style.height = ''; }")
+    page.wait_for_function("w => Math.abs(document.querySelector('#preview-image').getBoundingClientRect().width - w) < 2", arg=fitted["width"])
     # Tab and Shift+Tab stay in the active dialog, including the zoom controls.
     page.locator("#preview-download").focus()
     page.keyboard.press("Shift+Tab")
@@ -265,6 +278,44 @@ def check_failure_and_single(page, output, label, images):
     expect(page.locator("#preview-image-0")).to_be_focused()
 
 
+def check_pinch_backdrop_close(page, context, output, label, images):
+    """A pinch must not swallow the next image's first backdrop tap, even before load."""
+    cdp = context.new_cdp_session(page)
+    original_id = images[1]["id"]
+    for state in ("loading", "error"):
+        images[1]["id"] = f"pinch-{state}"
+        pattern = f"**/attachments/pinch-{state}?preview=1"
+        pending = []
+        page.route(pattern, lambda route: pending.append(route) if state == "loading" else route.fulfill(status=500))
+        page.evaluate("showDetail('T-8')")
+        page.locator("#preview-image-0").tap()
+        loaded(page)
+        viewport = page.locator(".lightbox-viewport")
+        bounds = viewport.bounding_box()
+        cx, cy = bounds["x"] + bounds["width"] / 2, bounds["y"] + bounds["height"] / 2
+        initial = image_size(page)
+        touch(cdp, "touchStart", [(0, cx - 25, cy), (1, cx + 25, cy)])
+        touch(cdp, "touchMove", [(0, cx - 70, cy), (1, cx + 70, cy)])
+        touch(cdp, "touchEnd", [])
+        assert image_size(page)["width"] > initial["width"] * 2
+        page.locator("#preview-next").tap()
+        expect(page.locator("#lightbox-title")).to_have_text("手机设计稿.svg")
+        expect(page.locator("#preview-status")).to_have_text(
+            "正在加载图片…" if state == "loading" else "图片暂时无法预览，请下载查看。")
+        expect(page.locator("#preview-image")).not_to_be_visible()
+        expect(page.locator("#preview-zoom-in")).to_be_disabled()
+        page.screenshot(path=str(output / f"{label}-pinch-{state}-backdrop.png"))
+        viewport.tap(position={"x": 2, "y": 2})
+        expect(page.locator("#lightbox")).to_have_count(0)
+        expect(page.locator(".drawer")).to_be_visible()
+        expect(page.locator("#preview-image-0")).to_be_focused()
+        for route in pending:
+            route.fulfill(status=500)
+        page.unroute(pattern)
+    images[1]["id"] = original_id
+    cdp.detach()
+
+
 def run(output):
     output.mkdir(parents=True, exist_ok=True)
     results = []
@@ -282,6 +333,7 @@ def run(output):
             check_common(page, output, label)
             if mobile:
                 check_mobile(page, context, output, label)
+                check_pinch_backdrop_close(page, context, output, label, images)
             else:
                 check_desktop(page, output)
             check_failure_and_single(page, output, label, images)
