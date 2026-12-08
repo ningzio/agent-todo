@@ -55,19 +55,32 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         result_offset: Annotated[int, Field(ge=0)] = 0,
         result_length: Annotated[int, Field(ge=1, le=MAX_TEXT_LENGTH)] = DEFAULT_TEXT_LENGTH,
         events_limit: Annotated[int, Field(ge=0, le=MAX_EVENTS)] = 10,
+        events_before_id: Annotated[int | None, Field(ge=1)] = None,
+        events_cursor: Annotated[int | None, Field(ge=1)] = None,
+        events_offset: Annotated[int, Field(ge=0)] = 0,
     ) -> dict[str, Any]:
         """Read any task's spec, status, workflow/stage, result, acceptance and attachment list.
 
         result.text is the latest stored result, in Unicode character pages (default
         12000, max 20000). Continue result.next_offset as result_offset until null;
         truncated/total_chars are explicit. Restart if result.sha256 changes.
-        Events are only the most recent 0..50, oldest first, with 500-character
-        previews and no payloads. get_task_event reads their full content and the
-        acceptance/review notes, even outside this window. Attachments include
+        Events page from newest to older via events_before_id=next_cursor (or
+        events_cursor), taking precedence over events_offset. Each page contains
+        0..50 events, oldest first, with 500-character previews and no payloads;
+        events_total and has_more describe the full history. get_task_event reads
+        full content and acceptance/review notes, even outside this window. Attachments include
         name/size_bytes, never bytes; existing get_attachment reads Hub uploads.
         Worker-local output_files are not uploaded. This tool never changes tasks.
         """
-        return queries.get_task_detail(task_id, result_offset, result_length, events_limit)
+        return queries.get_task_detail(
+            task_id,
+            result_offset,
+            result_length,
+            events_limit,
+            events_before_id=events_before_id,
+            events_cursor=events_cursor,
+            events_offset=events_offset,
+        )
 
     @mcp.tool(annotations=READ_ONLY)
     def get_task_event(

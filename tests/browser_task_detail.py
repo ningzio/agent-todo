@@ -317,19 +317,18 @@ def check_page(page, data, output, width):
     header_top = page.locator(".drawer-header").bounding_box()["y"]
     select_tab(page, "events")
     assert sticky(page) and abs(scroll_top(page) - top) < 1, (sticky(page), scroll_top(page), top, anchor_top(page), page.evaluate("currentDetailView.positions"))
-    assert event_ids(page) == [45, 44, *range(43, 25, -1)]
+    assert event_ids(page) == list(range(45, 0, -1))
     assert page.locator("#detail-events .markdown li").evaluate_all("els => els.length > 0 && els.every(e => getComputedStyle(e).borderLeftWidth === '0px')")
     expect(page.locator("#detail-events .event-latest")).to_have_text("最新")
-    expect(page.locator("#events-more")).to_contain_text("加载更早事件")
-    page.locator("#events-more").click()
-    assert len(event_ids(page)) == 40 and event_ids(page)[-1] == 6
+    expect(page.locator("#events-more")).to_have_count(0)
+    assert len(event_ids(page)) == 45 and event_ids(page)[-1] == 1
     set_scroll(page, top + 160)
     events_position = scroll_top(page)
     select_tab(page, "info")
     assert sticky(page)
     select_tab(page, "events")
     assert abs(scroll_top(page) - events_position) < 1
-    assert len(event_ids(page)) == 40
+    assert len(event_ids(page)) == 45
 
     # Polling while reading leaves the same event at the same screen position.
     set_scroll(page, top + 260)
@@ -338,7 +337,7 @@ def check_page(page, data, output, width):
     data["events"].append(dict(id=46, actor="codex", event_type="progress", content="新增进度 · 合成验证记录",
                                created_at="2026-12-08T12:01:00+00:00"))
     page.evaluate("showDetail('T-8')")
-    assert event_ids(page)[0] == 45 and len(event_ids(page)) == 40
+    assert event_ids(page)[0] == 45 and len(event_ids(page)) == 45
     expect(page.locator("#events-new")).to_have_text("有 1 条新事件 · 查看")
     assert abs(first.bounding_box()["y"] - before_y) < 1
     page.locator("#events-new").click()
@@ -436,7 +435,7 @@ def check_page(page, data, output, width):
                 box = button.bounding_box()
                 assert box["height"] >= 44 and box["width"] >= 44
     return dict(width=width, layout=layout, expansion=expansion, stage_contracts=stage_checks, checks="passed",
-                event_order="created_at DESC then id DESC; full collection before 20/40 pagination",
+                event_order="id DESC; first page count comes from events_total",
                 reading_anchor="preserved within 1px on new events", draft_focus_selection="preserved",
                 breakpoints=[320, 390, 700, 768, 1024, 1440])
 

@@ -696,11 +696,21 @@ function stageChain(task) {
   }).join("")}</ol>`;
 }
 const orderedEvents = events => [...events].sort((a, b) =>
-  (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0) || Number(b.id || 0) - Number(a.id || 0));
+  Number(b.id || 0) - Number(a.id || 0) ||
+  (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0));
 const eventKey = e => String(e.id ?? JSON.stringify([e.created_at, e.actor, e.event_type, e.content]));
+const mergeEvents = (...pages) => {
+  const byKey = new Map();
+  pages.flat().forEach(event => byKey.set(eventKey(event), event));
+  return orderedEvents([...byKey.values()]);
+};
 function detailView(taskId) {
   if (currentDetailView?.taskId !== taskId) {
-    currentDetailView = { taskId, active: "result", positions: {}, attachments: 6, events: 20, draft: "", tabLeft: 0 };
+    currentDetailView = {
+      taskId, active: "result", positions: {}, attachments: 6, draft: "", tabLeft: 0,
+      eventSnapshot: null, eventsTotal: 0, eventsHasMore: false, eventsNextCursor: null,
+      eventsLoading: false, eventsError: "", eventsRetryAt: 0, latestEvents: [],
+    };
   }
   const view = currentDetailView;
   view.tabLeft = $("#detail-tabs")?.scrollLeft || 0;
@@ -710,10 +720,10 @@ function detailView(taskId) {
 function detailTabs(view, counts) {
   return `<div class="detail-tabs-anchor" aria-hidden="true"></div><div class="detail-tabs-shell"><div id="detail-tabs" role="tablist" aria-label="任务详情分区">${DETAIL_TABS.map(([id, label]) => `<button type="button" class="detail-tab" role="tab" id="tab-${id}" data-tab="${id}" aria-controls="detail-${id}" aria-selected="${id === view.active}" tabindex="${id === view.active ? 0 : -1}">${label}${counts[id] !== undefined ? `<span class="tab-count${id === "clarifications" && counts[id] ? " attention" : ""}">${counts[id]}</span>` : ""}</button>`).join("")}</div><button type="button" id="detail-tabs-next" class="btn icon-btn" tabindex="-1" aria-label="向右滚动，查看更多分区">${icon("chevron")}</button></div>`;
 }
-function eventRows(events) {
-  return events.map((e, index) => `<li data-event-key="${esc(eventKey(e))}" class="${e.event_type === "progress" ? "is-progress" : ""}"><time datetime="${esc(e.created_at)}">${esc(formatTime(e.created_at))}</time><div class="event-label"><strong>${esc(EVENT[e.event_type] || "任务更新")}</strong>${index === 0 ? '<span class="event-latest">最新</span>' : ""}<span class="muted"> ${esc(e.actor === "admin" ? "管理员" : e.actor === "system" ? "系统" : e.actor)}</span></div><div class="markdown">${md(e.content)}</div></li>`).join("");
+function eventRows(events, latest = true) {
+  return events.map((e, index) => `<li data-event-key="${esc(eventKey(e))}" class="${e.event_type === "progress" ? "is-progress" : ""}"><time datetime="${esc(e.created_at)}">${esc(formatTime(e.created_at))}</time><div class="event-label"><strong>${esc(EVENT[e.event_type] || "任务更新")}</strong>${latest && index === 0 ? '<span class="event-latest">最新</span>' : ""}<span class="muted"> ${esc(e.actor === "admin" ? "管理员" : e.actor === "system" ? "系统" : e.actor)}</span></div><div class="markdown">${md(e.content)}</div></li>`).join("");
 }
-function hydrateDetail(view, task, attachments, events, content, act) {
+function hydrateDetail(view, task, attachments, content, act) {
   const body = $(".drawer-body"), tabs = $("#detail-tabs"), shell = $(".detail-tabs-shell");
   const anchor = $(".detail-tabs-anchor", body);
   const attachmentUrl = a => `/api/ui/tasks/${encodeURIComponent(task.id)}/attachments/${encodeURIComponent(a.id)}`;
@@ -753,26 +763,78 @@ function hydrateDetail(view, task, attachments, events, content, act) {
     };
   }
   function renderEvents() {
+    if (!tabs.isConnected || view.active !== "events") return;
     const panel = $("#detail-events"), snapshot = view.eventSnapshot;
+    const top = body.scrollTop;
+    const anchor = [...panel.querySelectorAll(".timeline > li")].find(el =>
+      el.getBoundingClientRect().bottom > shell.getBoundingClientRect().bottom);
+    const anchorKey = anchor?.dataset.eventKey, anchorTop = anchor?.getBoundingClientRect().top;
     const known = new Set(snapshot.map(eventKey));
-    const pending = events.filter(e => !known.has(eventKey(e))).length;
-    panel.dataset.visible = view.events;
-    panel.innerHTML = heading("事件", "最新在上 · 按时间倒序查看任务进展") +
-      (pending ? `<button id="events-new" class="btn events-new">有 ${pending} 条新事件 · 查看</button>` : "") +
-      (snapshot.length ? `<ol class="timeline">${eventRows(snapshot.slice(0, view.events))}</ol><button id="events-more" class="btn"${view.events >= snapshot.length ? " hidden" : ""}>加载更早事件（已显示 ${Math.min(view.events, snapshot.length)} / ${snapshot.length}）</button>` : '<p class="muted">暂无事件，记录后将按最新在上显示。</p>');
+    const pending = view.latestEvents.filter(e => !known.has(eventKey(e))).length;
+    if (!$(".timeline", panel)) {
+      panel.innerHTML = heading("事件", "最新在上 · 按记录倒序查看任务进展") +
+        '<div class="events-updates"></div><ol class="timeline"></ol><p class="events-empty muted">暂无事件，记录后将按最新在上显示。</p><p id="events-status" class="events-status muted" role="status"></p><button type="button" id="events-retry" class="btn" hidden>重试</button>';
+    }
+    const list = $(".timeline", panel), rows = [...list.children];
+    // Older pages extend the existing DOM; loading never replaces a row being read.
+    if (rows.length <= snapshot.length && rows.every((row, i) => row.dataset.eventKey === eventKey(snapshot[i]))) {
+      list.insertAdjacentHTML("beforeend", eventRows(snapshot.slice(rows.length), rows.length === 0));
+    } else list.innerHTML = eventRows(snapshot);
+    const updates = $(".events-updates", panel);
+    updates.innerHTML = pending ? `<button id="events-new" class="btn events-new">有 ${pending} 条新事件 · 查看</button>` : "";
     $("#events-new")?.addEventListener("click", () => {
-      view.eventSnapshot = events;
+      view.eventSnapshot = mergeEvents(view.eventSnapshot, view.latestEvents);
       renderEvents(); body.scrollTop = tabTop();
       panel.focus({ preventScroll: true });
     });
-    $("#events-more")?.addEventListener("click", () => {
-      const top = body.scrollTop;
-      view.events += 20; renderEvents();
-      const more = $("#events-more");
-      (more.hidden ? panel : more).focus({ preventScroll: true });
-      body.scrollTop = top;
-    });
+    $(".events-empty", panel).hidden = snapshot.length > 0;
+    const status = $("#events-status", panel);
+    status.textContent = view.eventsLoading ? "正在加载更早事件…" : view.eventsError ||
+      (view.eventsHasMore ? "继续下滑，自动加载更早事件" : snapshot.length ? `已显示 ${snapshot.length} / ${view.eventsTotal} 条事件 · 已到最早记录` : "");
+    const retry = $("#events-retry", panel);
+    retry.hidden = !view.eventsError;
+    retry.onclick = () => { void loadMoreEvents(); };
+    panel.dataset.visible = snapshot.length;
+    panel.setAttribute("aria-busy", String(view.eventsLoading));
+    $("#tab-events .tab-count").textContent = view.eventsTotal;
+    body.scrollTop = top;
+    if (anchorKey) {
+      const nextAnchor = [...list.children].find(el => el.dataset.eventKey === anchorKey);
+      if (nextAnchor) body.scrollTop += nextAnchor.getBoundingClientRect().top - anchorTop;
+    }
+    requestAnimationFrame(() => checkMoreEvents());
   }
+  function checkMoreEvents(retry = false) {
+    if (!tabs.isConnected || view.active !== "events" || view.eventsLoading || !view.eventsHasMore ||
+        view.eventsNextCursor == null || (view.eventsError && (!retry || Date.now() < view.eventsRetryAt))) return;
+    const status = $("#events-status");
+    if (status && status.getBoundingClientRect().top <= body.getBoundingClientRect().bottom + 360) {
+      void loadMoreEvents();
+    }
+  }
+  async function loadMoreEvents() {
+    if (view.eventsLoading || !view.eventsHasMore || view.eventsNextCursor == null) return;
+    view.eventsLoading = true;
+    view.eventsError = "";
+    renderEvents();
+    const cursor = view.eventsNextCursor;
+    try {
+      const page = await api(`/api/ui/tasks/${encodeURIComponent(task.id)}?events_limit=100&events_before_id=${encodeURIComponent(cursor)}`);
+      if (currentDetailView !== view || $(".drawer")?.dataset.taskId !== task.id) return;
+      view.eventSnapshot = mergeEvents(view.eventSnapshot, page.events || []);
+      view.eventsTotal = Math.max(view.eventsTotal, Number(page.events_total ?? view.eventsTotal));
+      view.eventsHasMore = Boolean(page.has_more);
+      view.eventsNextCursor = page.next_cursor ?? null;
+    } catch {
+      view.eventsError = "加载更早事件失败，请继续滚动或重试。";
+      // Programmatic scroll restoration must not cause an immediate retry loop.
+      view.eventsRetryAt = Date.now() + 1500;
+    } finally {
+      view.eventsLoading = false;
+      if (currentDetailView === view && $(".drawer")?.dataset.taskId === task.id) view.renderEvents?.();
+    }
+  }
+  view.renderEvents = renderEvents;
   function renderPanel() {
     panels.forEach(panel => {
       panel.hidden = panel.id !== `detail-${view.active}`;
@@ -821,7 +883,6 @@ function hydrateDetail(view, task, attachments, events, content, act) {
       view.positions[view.active] = body.scrollTop;
       const target = view.positions[id] ?? Math.min(body.scrollTop, tabTop());
       view.active = id;
-      if (id === "events") view.eventSnapshot = events;
       renderPanel(); fit();
       body.scrollTop = target;
     }
@@ -843,7 +904,12 @@ function hydrateDetail(view, task, attachments, events, content, act) {
   };
   $("#detail-tabs-next").onclick = () => { tabs.scrollLeft += Math.max(100, tabs.clientWidth * .7); fit(); };
   tabs.onscroll = fit;
-  body.onscroll = () => { if (tabs.isConnected) shell.classList.toggle("is-stuck", body.scrollTop >= tabTop() - 1); };
+  body.onscroll = () => {
+    if (tabs.isConnected) {
+      shell.classList.toggle("is-stuck", body.scrollTop >= tabTop() - 1);
+      checkMoreEvents(true);
+    }
+  };
   renderPanel();
   tabs.scrollLeft = view.tabLeft;
   detailResizeObserver?.disconnect();
@@ -851,6 +917,7 @@ function hydrateDetail(view, task, attachments, events, content, act) {
   detailResizeObserver = new ResizeObserver(() => {
     if (!tabs.isConnected) return;
     fit();
+    checkMoreEvents();
     if (body.clientWidth !== lastWidth) {
       lastWidth = body.clientWidth;
       revealTab($(`#tab-${view.active}`));
@@ -883,11 +950,35 @@ async function showDetail(id) {
   }
   if (request !== detailRequest || !state.authenticated) return;
   const t = d.task, artifacts = t.artifacts || {}, view = detailView(id);
-  const attachments = d.attachments || [], events = orderedEvents(d.events || []);
+  const attachments = d.attachments || [];
+  let events = orderedEvents(d.events || []);
+  const eventsTotal = Number(d.events_total ?? d.events_window?.total ?? events.length);
+  const eventsHasMore = Boolean(d.has_more ?? d.events_window?.has_more ?? d.events_window?.has_older);
+  const eventsNextCursor = d.next_cursor ?? d.events_window?.next_cursor ??
+    (eventsHasMore && events.length ? events[events.length - 1].id : null);
+  // A busy task can add more than a page between polls. Catch up to the known
+  // head before merging, while leaving the independent older-page cursor alone.
+  const knownHead = view.latestEvents[0]?.id;
+  let headCursor = eventsNextCursor;
+  while (knownHead && headCursor != null && events[events.length - 1]?.id > knownHead) {
+    const page = await api(`/api/ui/tasks/${encodeURIComponent(id)}?events_limit=100&events_before_id=${encodeURIComponent(headCursor)}`);
+    if (request !== detailRequest || !state.authenticated || currentDetailView !== view) return;
+    events = mergeEvents(events, page.events || []);
+    const next = page.next_cursor;
+    if (!page.has_more || next == null || next >= headCursor) break;
+    headCursor = next;
+  }
   const body = $(".drawer-body");
   const tabAnchor = $(".detail-tabs-anchor");
   const readingEvents = view.active === "events" && tabAnchor && tabAnchor.getBoundingClientRect().top < body.getBoundingClientRect().top - 40;
-  if (!view.eventSnapshot || !readingEvents) view.eventSnapshot = events;
+  if (!view.eventSnapshot?.length) {
+    view.eventSnapshot = events;
+    view.eventsHasMore = eventsHasMore;
+    view.eventsNextCursor = eventsNextCursor;
+  }
+  view.latestEvents = mergeEvents(view.latestEvents, events);
+  if (!readingEvents) view.eventSnapshot = mergeEvents(view.eventSnapshot, view.latestEvents);
+  view.eventsTotal = Math.max(view.eventsTotal, eventsTotal);
   const prUrl = safeUrl(artifacts.pr_url), designGate = isDesignGate(t);
   const action = (key, label, symbol, style = "") => `<button id="a-${key}" class="btn ${style}"${key === "cancel" ? ' title="取消当前任务" aria-description="进入取消任务确认表单"' : ""}>${icon(symbol)}${label}</button>`;
   const actions = [];
@@ -924,7 +1015,7 @@ async function showDetail(id) {
     related: `<div class="detail-panel-heading"><h3>关联任务</h3><p class="muted">集中查看子任务与后续提议。</p></div>${related("子任务", d.children)}${related("后续提议", d.proposals)}`,
     info: `<div class="detail-panel-heading"><h3>任务信息</h3></div>${meta}${refs}`,
   };
-  const counts = { attachments: attachments.length, events: events.length, clarifications: question ? 1 : 0,
+  const counts = { attachments: attachments.length, events: view.eventsTotal, clarifications: question ? 1 : 0,
     related: (d.children?.length || 0) + (d.proposals?.length || 0) };
   const act = async (path, body) => {
     $(".detail-actions")?.querySelectorAll("button").forEach(el => { el.disabled = true; });
@@ -939,7 +1030,7 @@ async function showDetail(id) {
   renderTaskDetail(t.title, `<section class="detail-workflow"><div class="detail-workflow-heading"><h3>阶段进度</h3><span class="muted">${esc(WORKFLOW[t.workflow_type] || t.workflow_type)}</span></div>${stageChain(t)}<p class="workflow-note">${designGate ? "请先阅读结果与附件；批准设计后才会进入开发。" : question ? "当前阶段等待答复，请在「澄清」中补充说明。" : t.status === "failed" ? "当前阶段执行失败，可查看结果与事件了解详情。" : ""}${t.workflow_type === "design_first" ? (t.include_review ? "已开启开发后独立审查。" : "未开启开发后独立审查。") : ""}</p></section>
     <section id="detail-description" class="detail-description"><h3>描述</h3><div class="markdown">${md(t.description)}</div><div id="detail-criteria"><h4>验收标准</h4><div class="markdown">${md(t.acceptance_criteria)}</div></div></section>
     ${detailTabs(view, counts)}${DETAIL_TABS.map(([key]) => `<section id="detail-${key}" class="detail-panel" role="tabpanel" aria-labelledby="tab-${key}" tabindex="0"${key === view.active ? "" : " hidden"}></section>`).join("")}`,
-    t.id, () => hydrateDetail(view, t, attachments, events, content, act), footer, header, more);
+    t.id, () => hydrateDetail(view, t, attachments, content, act), footer, header, more);
   const on = (key, fn) => { const el = $(`#a-${key}`); if (el) el.onclick = guard(fn); };
   on("approve", () => act("approve", {}));
   on("approve-design", () => act("approve-design", {}));
