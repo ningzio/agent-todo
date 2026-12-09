@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
 
     admin_token: str = "change-me-admin"
     muse_mcp_token: str = "change-me-muse"
@@ -18,6 +18,29 @@ class Settings(BaseSettings):
     # audit actors (executor:<name>) and independent revocation.
     agent_mcp_tokens: str = ""
     worker_token: str = "change-me-worker"
+
+    # Local Dot adviser skeleton only. OAuth and network webhook delivery are
+    # deliberately not available in this phase; no credential enables them.
+    dot_enabled: bool = False
+    dot_mcp_token: str = Field(default="", repr=False)
+    dot_principal_id: str = "dot"
+    dot_worker_id: str = "dot"
+    dot_idle_lease_seconds: int = Field(default=600, gt=0)
+    dot_max_runtime_seconds: int = Field(default=1800, gt=0)
+    dot_subscription_seconds: int = Field(default=3600, gt=0)
+
+    @model_validator(mode="after")
+    def independent_dot_credential(self):
+        if self.dot_enabled:
+            others = {self.admin_token, self.muse_mcp_token,
+                      self.agent_mcp_token, self.worker_token,
+                      *self.parsed_agent_mcp_tokens().values()}
+            if (not self.dot_mcp_token.strip() or self.dot_mcp_token != self.dot_mcp_token.strip()
+                    or self.dot_mcp_token in others):
+                raise ValueError("Dot requires a nonempty independent credential")
+            if not self.dot_principal_id.strip() or not self.dot_worker_id.strip():
+                raise ValueError("Dot requires a principal and worker ID")
+        return self
 
     workflow_config_path: str | None = None
 

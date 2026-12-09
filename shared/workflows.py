@@ -42,6 +42,8 @@ class StageDef(RoleProfile):
 
     @model_validator(mode="after")
     def valid_gate(self):
+        if self.default_executor == "dot" and self.default_permission != "readonly":
+            raise ValueError("dot is a readonly adviser; write stages cannot be assigned to dot")
         if self.human_gate != (self.default_executor == "human"):
             raise ValueError("human gates require executor human; agent stages require a worker executor")
         if self.human_gate and self.default_permission != "readonly":

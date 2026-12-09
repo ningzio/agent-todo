@@ -52,12 +52,16 @@ def event_preview(event: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 class TaskQueries:
-    def __init__(self, db: Database):
+    def __init__(self, db: Database, *, allowed_repos: list[str] | None = None):
         self.db = db
+        self.allowed_repos = allowed_repos
 
     def _get(self, task_id: str) -> dict[str, Any]:
         task = self.db.get_task(task_id)
-        if task is None:
+        if task is None or (self.allowed_repos is not None
+                            and (task["repo"] or "_none") not in self.allowed_repos):
+            if self.allowed_repos is not None:
+                raise EngineError("not_found")
             raise EngineError(f"task {task_id} not found")
         return task
 
@@ -87,7 +91,7 @@ class TaskQueries:
         return {
             "task": {key: task[key] for key in (
                 "id", "title", "description", "acceptance_criteria", "status", "workflow_type",
-                "include_review", "current_stage", "repo", "context_refs", "created_at", "updated_at", "finished_at",
+                "include_review", "current_stage", "repo", "context_refs", "created_at", "updated_at", "finished_at", "review_entry_id",
             )},
             "result": text_page(task["result_summary"], result_offset, result_length),
             "acceptance": {
@@ -139,7 +143,8 @@ class TaskQueries:
             TaskStatus(status)  # Reject invalid filters instead of silently returning no tasks.
         if offset < 0 or not 1 <= limit <= MAX_SEARCH_RESULTS:
             raise EngineError(f"offset must be nonnegative; limit must be 1..{MAX_SEARCH_RESULTS}")
-        tasks = self.db.search_tasks(keyword, status, limit + 1, offset)
+        tasks = self.db.search_tasks(keyword, status, limit + 1, offset,
+                                     allowed_repos=self.allowed_repos)
         has_more = len(tasks) > limit
         return {
             "tasks": tasks[:limit],

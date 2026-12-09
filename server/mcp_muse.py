@@ -265,6 +265,9 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
                 "running_by_executor": w["running_by_executor"],
                 "online": w["online"],
                 "last_heartbeat_at": w["last_heartbeat_at"],
+                "node_kind": w["node_kind"],
+                "capability_profile": w["capability_profile"],
+                "liveness_until": w["liveness_until"],
                 "version": w["version"],
             }
             for w in db.list_workers()
