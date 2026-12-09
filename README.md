@@ -76,6 +76,21 @@ from older workers appear as 未知（旧版本） without assuming a version mi
 | `/api/workers/cleanup/candidates`, `/api/workers/tasks/<id>/cleanup/{begin,finish}` | `Bearer WORKER_TOKEN` | Worker cleanup eligibility, reservation and audit |
 | `/health` | none | Liveness |
 
+## Listing tasks as the orchestrator
+
+On `/mcp/muse`, `list_tasks(status=None, parent_id=None, repo=None, limit=30,
+offset=0)` lists tasks by descending task number. Filters combine with AND.
+The MCP response preserves the task array at `structuredContent.result` and
+the existing per-task text blocks. Additive sibling fields `total` and
+`by_status` count **all tasks matching those filters**, before pagination;
+`by_status` includes zero counts for known statuses.
+
+`limit` defaults to 30 and is capped at 100. Follow `next_offset` while
+`has_more` is true; offsets at or past the total return an empty array while
+retaining the full count. `limit=0` returns counts only, with an empty array
+and `next_offset=null`; choose a positive limit to retrieve tasks. Negative
+limits and offsets return tool errors.
+
 ## Reading related tasks as an executor
 
 When a brief references another task (for example, `依据见 T-92`), call

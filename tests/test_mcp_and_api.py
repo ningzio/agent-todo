@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 
 import pytest
 from fastapi.testclient import TestClient
@@ -51,6 +52,8 @@ def call(client, path, token, tool, args):
     result = r.json()["result"]
     assert not result.get("isError"), result
     sc = result.get("structuredContent")
+    if tool == "list_tasks":
+        return sc["result"]  # Its legacy array now has additive sibling metadata.
     return sc.get("result", sc) if isinstance(sc, dict) and set(sc) == {"result"} else sc
 
 
@@ -84,6 +87,102 @@ def test_tools_lists_are_role_separated(client):
     agent = rpc(client, "/mcp/agent", "agent-tok", "tools/list").json()["result"]["tools"]
     assert {t["name"] for t in muse} == MUSE_TOOLS
     assert {t["name"] for t in agent} == AGENT_TOOLS
+
+
+def task_list_result(client, **args):
+    result = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "list_tasks", "arguments": args,
+    }).json()["result"]
+    assert not result.get("isError"), result
+    return result
+
+
+def test_muse_task_list_total_pagination_and_legacy_content(client):
+    engine = client.app.state.engine
+    tasks = [engine.create_task(TaskCreate(title=f"task {i}")) for i in range(65)]
+    expected_ids = [t["id"] for t in reversed(tasks)]
+    first_result = task_list_result(client)
+    first = first_result["structuredContent"]
+    assert first["total"] == 65
+    assert len(first["result"]) == first["limit"] == 30
+    assert first["offset"] == 0 and first["has_more"] is True
+    assert first["next_offset"] == 30
+    assert sum(first["by_status"].values()) == 65
+    assert first["by_status"]["queued"] == 65
+    # Old clients can still read structuredContent.result or the per-task blocks.
+    assert [json.loads(block["text"]) for block in first_result["content"]] == first["result"]
+    assert [t["id"] for t in first["result"]] == expected_ids[:30]
+    assert call(client, "/mcp/muse", "muse-tok", "list_tasks", {}) == first["result"]
+
+    second = task_list_result(client, offset=first["next_offset"])["structuredContent"]
+    third = task_list_result(client, offset=second["next_offset"])["structuredContent"]
+    assert second["total"] == third["total"] == 65
+    assert second["next_offset"] == 60 and second["has_more"] is True
+    assert third["next_offset"] is None and third["has_more"] is False
+    assert [t["id"] for page in (first, second, third) for t in page["result"]] == expected_ids
+
+    for offset in (65, 1000):
+        empty = task_list_result(client, offset=offset)["structuredContent"]
+        assert empty["result"] == [] and empty["total"] == 65
+        assert empty["has_more"] is False and empty["next_offset"] is None
+    zero = task_list_result(client, limit=0)["structuredContent"]
+    assert zero["result"] == [] and zero["total"] == 65
+    assert zero["by_status"] == first["by_status"]
+    assert zero["has_more"] is True and zero["next_offset"] is None
+
+
+def test_muse_task_list_counts_follow_all_filters_before_pagination(client):
+    engine = client.app.state.engine
+    parent = engine.create_task(TaskCreate(title="parent", repo="alpha", allow_subtasks=True))
+    children = [engine.create_task(TaskCreate(
+        title=f"child {i}", parent_id=parent["id"], repo=repo, draft=draft,
+    )) for i, (repo, draft) in enumerate((("alpha", False), ("alpha", True), ("beta", True)))]
+    unrelated = engine.create_task(TaskCreate(title="unrelated", repo="alpha", draft=True))
+    cases = [
+        ({"parent_id": parent["id"]}, children, {"draft": 2, "queued": 1}),
+        ({"repo": "alpha"}, [parent, *children[:2], unrelated], {"draft": 2, "queued": 2}),
+        ({"parent_id": parent["id"], "repo": "alpha"}, children[:2], {"draft": 1, "queued": 1}),
+        ({"parent_id": parent["id"], "repo": "alpha", "status": "draft"}, [children[1]], {"draft": 1}),
+        ({"parent_id": parent["id"], "repo": "missing"}, [], {}),
+    ]
+    for filters, matching, counts in cases:
+        total = len(matching)
+        for offset in (0, 1, 100):
+            page = task_list_result(client, **filters, limit=1, offset=offset)["structuredContent"]
+            assert page["total"] == total
+            assert {status: count for status, count in page["by_status"].items() if count} == counts
+            assert sum(page["by_status"].values()) == total
+            assert len(page["result"]) == min(1, max(0, total - offset))
+            assert page["has_more"] == (offset + len(page["result"]) < total)
+            assert page["next_offset"] == (offset + 1 if page["has_more"] else None)
+            for task in page["result"]:
+                assert all(task[key] == value for key, value in filters.items())
+                assert task["id"] in {t["id"] for t in matching}
+
+
+def test_muse_task_list_empty_and_limit_cap(client):
+    empty = task_list_result(client)["structuredContent"]
+    assert empty["result"] == [] and empty["total"] == 0
+    assert not any(empty["by_status"].values())
+    assert empty["has_more"] is False and empty["next_offset"] is None
+    engine = client.app.state.engine
+    for i in range(102):
+        engine.create_task(TaskCreate(title=f"task {i}"))
+    capped = task_list_result(client, limit=1000)["structuredContent"]
+    assert len(capped["result"]) == capped["limit"] == 100
+    assert capped["total"] == 102 and capped["next_offset"] == 100
+    overview = client.get("/api/ui/overview", headers={"Authorization": "Bearer adm"}).json()
+    assert isinstance(overview["tasks"], list) and len(overview["tasks"]) == 102
+    # The DB helper used by the dashboard retains its list return type.
+    assert isinstance(client.app.state.db.list_tasks(), list)
+
+
+@pytest.mark.parametrize("args", [{"limit": -1}, {"offset": -1}])
+def test_muse_task_list_rejects_negative_pagination(client, args):
+    result = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "list_tasks", "arguments": args,
+    }).json()["result"]
+    assert result["isError"] is True
 
 
 def test_muse_retry_review_rejects_non_dev_review_and_incomplete_dev(client):

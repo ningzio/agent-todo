@@ -300,29 +300,64 @@ class Database:
             )
         return self.get_task(task_id)  # type: ignore[return-value]
 
+    @staticmethod
+    def _task_filters(
+        status: str | None, parent_id: str | None, repo: str | None
+    ) -> tuple[str, list[Any]]:
+        clauses = ["1=1"]
+        args: list[Any] = []
+        for column, value in (("status", status), ("parent_id", parent_id), ("repo", repo)):
+            if value:
+                clauses.append(f"{column}=?")
+                args.append(value)
+        return " AND ".join(clauses), args
+
     def list_tasks(
         self,
         status: str | None = None,
         parent_id: str | None = None,
         repo: str | None = None,
         limit: int = 100,
+        offset: int = 0,
     ) -> list[dict[str, Any]]:
-        sql = "SELECT * FROM tasks WHERE 1=1"
-        args: list[Any] = []
-        if status:
-            sql += " AND status=?"
-            args.append(status)
-        if parent_id:
-            sql += " AND parent_id=?"
-            args.append(parent_id)
-        if repo:
-            sql += " AND repo=?"
-            args.append(repo)
-        sql += " ORDER BY CAST(SUBSTR(id, 3) AS INTEGER) DESC LIMIT ?"
-        args.append(limit)
+        if limit < 0 or offset < 0:
+            raise ValueError("task limit and offset must be nonnegative")
+        where, args = self._task_filters(status, parent_id, repo)
+        sql = f"SELECT * FROM tasks WHERE {where}"
+        sql += " ORDER BY CAST(SUBSTR(id, 3) AS INTEGER) DESC LIMIT ? OFFSET ?"
         with self._lock:
-            rows = self._conn.execute(sql, args).fetchall()
+            rows = self._conn.execute(sql, [*args, limit, offset]).fetchall()
         return [_decode_task(r) for r in rows]  # type: ignore[misc]
+
+    def task_page(
+        self,
+        status: str | None = None,
+        parent_id: str | None = None,
+        repo: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Count all matches with the same filters as the page, before pagination."""
+        where, args = self._task_filters(status, parent_id, repo)
+        with self._lock:
+            tasks = self.list_tasks(status, parent_id, repo, limit, offset)
+            counts = self._conn.execute(
+                f"SELECT status, COUNT(*) AS total FROM tasks WHERE {where} GROUP BY status",
+                args,
+            ).fetchall()
+        by_status = {status.value: 0 for status in TaskStatus}
+        by_status.update({row["status"]: row["total"] for row in counts})
+        total = sum(by_status.values())
+        has_more = offset + len(tasks) < total
+        return {
+            "tasks": tasks,
+            "total": total,
+            "by_status": by_status,
+            "limit": limit,
+            "offset": offset,
+            "has_more": has_more,
+            "next_offset": offset + len(tasks) if has_more and tasks else None,
+        }
 
     def search_tasks(
         self,

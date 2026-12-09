@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Any
+import json
+from typing import Annotated, Any
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import CallToolResult, TextContent
+from pydantic import BaseModel, Field
 
 from shared.models import NotifyPolicy, Priority, StageRouteOverride, TaskCreate
 
@@ -21,6 +24,16 @@ INSTRUCTIONS = (
     "You are woken by email when a task is blocked, failed or ready for review. "
     "Write clear acceptance_criteria: executors use it to know when they are done."
 )
+
+
+class TaskListPage(BaseModel):
+    result: list[dict[str, Any]]
+    total: int
+    by_status: dict[str, int]
+    limit: int
+    offset: int
+    has_more: bool
+    next_offset: int | None
 
 
 def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
@@ -117,13 +130,24 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         status: str | None = None,
         parent_id: str | None = None,
         repo: str | None = None,
-        limit: int = 30,
-    ) -> list[dict[str, Any]]:
-        """List tasks (compact). status: draft|queued|running|blocked|in_review|done|failed|cancelled."""
-        return [
-            summarize(t)
-            for t in db.list_tasks(status, parent_id, repo, min(limit, 100))
-        ]
+        limit: Annotated[int, Field(ge=0)] = 30,
+        offset: Annotated[int, Field(ge=0)] = 0,
+    ) -> Annotated[CallToolResult, TaskListPage]:
+        """List compact tasks, newest task number first. Filters combine with AND.
+
+        structuredContent.result is the legacy task array; total and by_status
+        count all matches to the same filters, before pagination. limit defaults
+        to 30 and is capped at 100; follow next_offset until null. limit=0 returns
+        counts only (next_offset=null); use a positive limit to retrieve tasks.
+        status: draft|queued|running|blocked|in_review|done|failed|cancelled.
+        """
+        page = db.task_page(status, parent_id, repo, min(limit, 100), offset)
+        tasks = [summarize(t) for t in page.pop("tasks")]
+        # Preserve both MCP's legacy result array and one text block per task.
+        return CallToolResult(
+            content=[TextContent(type="text", text=json.dumps(t, ensure_ascii=False, indent=2)) for t in tasks],
+            structuredContent={"result": tasks, **page},
+        )
 
     @mcp.tool()
     def get_task_detail(
