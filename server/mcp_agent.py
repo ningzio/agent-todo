@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -58,6 +58,7 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         events_before_id: Annotated[int | None, Field(ge=1)] = None,
         events_cursor: Annotated[int | None, Field(ge=1)] = None,
         events_offset: Annotated[int, Field(ge=0)] = 0,
+        events_order: Literal["asc", "desc"] = "desc",
     ) -> dict[str, Any]:
         """Read any task's spec, status, workflow/stage, result, acceptance and attachment list.
 
@@ -66,7 +67,8 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         truncated/total_chars are explicit. Restart if result.sha256 changes.
         Events page from newest to older via events_before_id=next_cursor (or
         events_cursor), taking precedence over events_offset. Each page contains
-        0..50 events, oldest first, with 500-character previews and no payloads;
+        0..50 events, newest first by default (events_order=desc; asc restores
+        the legacy order), with 500-character previews and no payloads;
         events_total and has_more describe the full history. get_task_event reads
         full content and acceptance/review notes, even outside this window. Attachments include
         name/size_bytes, never bytes; existing get_attachment reads Hub uploads.
@@ -80,6 +82,7 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
             events_before_id=events_before_id,
             events_cursor=events_cursor,
             events_offset=events_offset,
+            events_order=events_order,
         )
 
     @mcp.tool(annotations=READ_ONLY)

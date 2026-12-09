@@ -578,25 +578,32 @@ class Database:
         return [self._decode_event(r) for r in reversed(rows)]
 
     def event_page(
-        self, task_id: str, limit: int, *, before_id: int | None = None, offset: int = 0
+        self, task_id: str, limit: int, *, before_id: int | None = None,
+        offset: int = 0, order: str = "asc",
     ) -> dict[str, Any]:
-        """Page newest-first by ID, retaining the legacy oldest-first order within a page.
+        """Select newest pages by ID, with configurable order within each page.
 
         An exclusive ID cursor takes precedence over offset so new events cannot
-        shift subsequent pages. Count and page share the connection's read lock.
+        shift subsequent pages. The cursor is the oldest returned ID in either
+        order. Count and page share the connection's read lock.
         """
         if limit < 0:
             raise ValueError("event limit must be nonnegative")
+        if order not in ("asc", "desc"):
+            raise ValueError("event order must be asc or desc")
         with self._lock:
             total = self.count_events(task_id)
             page = self.list_events(task_id, limit + 1, before_id=before_id, offset=offset)
         has_more = len(page) > limit
         events = page[-limit:] if limit else []
+        next_cursor = events[0]["id"] if has_more and events else None
+        if order == "desc":
+            events.reverse()
         return {
             "events": events,
             "events_total": total,
             "has_more": has_more,
-            "next_cursor": events[0]["id"] if has_more and events else None,
+            "next_cursor": next_cursor,
         }
 
     # ------------------------------------------------------------- workers

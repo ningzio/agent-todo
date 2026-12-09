@@ -189,7 +189,7 @@ def test_retry_blocked_review_keeps_round_and_supports_legacy_artifacts(stack, m
     assert result["session_refs"]["dev"][metadata_key] == artifacts[metadata_key]
     assert result["artifacts"] == artifacts
     assert result["result_summary"] == "edge case fixed"
-    assert e.task_detail(tid)["events"][:-1] == before["events"]
+    assert e.task_detail(tid)["events"][1:] == before["events"]
     assert claim(e, "another-mac")["current_stage"] == "review"
 
 
@@ -548,8 +548,8 @@ def test_report_progress_and_worker_progress_guardrails(stack):
     detail = e.task_detail(t["id"])
     assert detail["task"]["last_progress_at"] == res["last_progress_at"]
     assert detail["task"]["last_progress_message"] == "running: ls -la"
-    assert detail["events"][-1]["actor"] == "worker:mac"
-    assert detail["events"][-1]["payload"]["kind"] == "command"
+    assert detail["events"][0]["actor"] == "worker:mac"
+    assert detail["events"][0]["payload"]["kind"] == "command"
 
     with pytest.raises(EngineError, match="locked by mac"):
         e.report_progress_from_worker(

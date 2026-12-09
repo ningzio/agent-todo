@@ -71,6 +71,7 @@ class TaskQueries:
         events_before_id: int | None = None,
         events_cursor: int | None = None,
         events_offset: int = 0,
+        events_order: str = "desc",
     ) -> dict[str, Any]:
         if not 0 <= events_limit <= MAX_EVENTS:
             raise EngineError(f"events_limit must be 0..{MAX_EVENTS}")
@@ -82,8 +83,12 @@ class TaskQueries:
             raise EngineError("events cursor must be positive")
         if events_offset < 0:
             raise EngineError("events_offset must be nonnegative")
+        if events_order not in ("asc", "desc"):
+            raise EngineError("events_order must be asc or desc")
         task = self._get(task_id)
-        page = self.db.event_page(task_id, events_limit, before_id=cursor, offset=events_offset)
+        page = self.db.event_page(
+            task_id, events_limit, before_id=cursor, offset=events_offset, order=events_order
+        )
         return {
             "task": {key: task[key] for key in (
                 "id", "title", "description", "acceptance_criteria", "status", "workflow_type",
@@ -105,7 +110,7 @@ class TaskQueries:
                 "next_cursor": page["next_cursor"],
                 "cursor": cursor,
                 "offset": events_offset,
-                "order": "oldest_first",
+                "order": "newest_first" if events_order == "desc" else "oldest_first",
                 "content_preview_chars": EVENT_PREVIEW_LENGTH,
                 "payloads_included": False,
                 "read_content_tool": "get_task_event",

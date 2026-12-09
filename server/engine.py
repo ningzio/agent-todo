@@ -1275,6 +1275,7 @@ class TaskEngine:
         events_before_id: int | None = None,
         events_cursor: int | None = None,
         events_offset: int = 0,
+        events_order: str = "desc",
     ) -> dict[str, Any]:
         if not 0 <= events_limit <= 100:
             raise EngineError("events_limit must be 0..100")
@@ -1286,8 +1287,12 @@ class TaskEngine:
             raise EngineError("events cursor must be positive")
         if events_offset < 0:
             raise EngineError("events_offset must be nonnegative")
+        if events_order not in ("asc", "desc"):
+            raise EngineError("events_order must be asc or desc")
         task = self._get(task_id)
-        page = self.db.event_page(task_id, events_limit, before_id=cursor, offset=events_offset)
+        page = self.db.event_page(
+            task_id, events_limit, before_id=cursor, offset=events_offset, order=events_order
+        )
         return {
             "task": task,
             "attachments": self.list_attachments(task_id),
@@ -1300,7 +1305,7 @@ class TaskEngine:
                 "next_cursor": page["next_cursor"],
                 "cursor": cursor,
                 "offset": events_offset,
-                "order": "oldest_first",
+                "order": "newest_first" if events_order == "desc" else "oldest_first",
             },
             "children": [summarize(c) for c in self.db.children_of(task_id)],
             "proposals": [summarize(p) for p in self.db.proposals_from(task_id)],

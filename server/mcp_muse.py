@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -156,13 +156,15 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         events_before_id: int | None = None,
         events_cursor: int | None = None,
         events_offset: int = 0,
+        events_order: Literal["asc", "desc"] = "desc",
     ) -> dict[str, Any]:
         """Full task: spec, artifacts (branch/PR), blocking question,
         last_progress_at / last_progress_message, recent events (including
         periodic progress events), subtasks and follow-up draft proposals.
         events_total is the full count; when has_more, pass next_cursor as
         events_before_id (or events_cursor) to read older events. ID cursors
-        take precedence over events_offset; each page stays oldest first.
+        take precedence over events_offset. events_order defaults to desc
+        (newest first); asc keeps the legacy order within the same recent page.
         """
         return engine.task_detail(
             task_id,
@@ -170,6 +172,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
             events_before_id=events_before_id,
             events_cursor=events_cursor,
             events_offset=events_offset,
+            events_order=events_order,
         )
 
     @mcp.tool()

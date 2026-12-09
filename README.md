@@ -108,8 +108,15 @@ if the hash changes. `truncated` is true whenever the page omits any characters,
 including earlier characters on the final page. A missing result has `text=null`, distinct from empty text.
 Out-of-range offsets and invalid page sizes return errors.
 
-`events_limit` defaults to 10 (0 to 50 allowed). `events_window.has_older` marks
-omitted older events; previews are limited to 500 characters with explicit
+`events_limit` defaults to 10 (0 to 50 allowed). `events_total` counts the full
+history, including when a page is empty. Pages select the most recent events
+first; `events_order` defaults to `desc` (newest event ID first). Use `asc` for
+the legacy oldest-first order **within the same recent page**.
+`events_window.order` identifies the returned order. Pass `next_cursor` as
+`events_before_id` (or its alias `events_cursor`) to read older pages; this
+exclusive ID cursor takes precedence over `events_offset` and always refers
+to the oldest ID in the returned page, regardless of order. `has_more` and
+`events_window.has_older` mark omitted older events. Previews are limited to 500 characters with explicit
 `content_truncated` and `content_total_chars`. Event payloads are omitted.
 `acceptance.latest_decision` and `acceptance.latest_review` are selected
 independently of that window, so progress messages cannot hide an old decision.
@@ -117,6 +124,11 @@ independently of that window, so progress messages cannot hide an old decision.
 content of a previewed event, including earlier stage reports or long acceptance
 notes, using the same character pagination and hash metadata. Final acceptance
 is indicated by `acceptance.accepted`; a review verdict alone is not acceptance.
+
+The Muse `get_task_detail` and dashboard `/api/ui/tasks/<id>` support the same
+event ordering, counts and cursors, with default limits of 20 and 100
+respectively (0 to 100 allowed). Only the detail response's order changes;
+executor task-context history and internal event reads retain their existing order.
 
 Use `search_tasks(keyword="research", status="done", limit=20, offset=0)` to
 discover related task IDs. Both filters are optional and combine with AND;

@@ -79,7 +79,7 @@ def test_cross_task_result_and_old_decisions_are_lossless_and_read_only(query_cl
     assert "".join(chunks) == report
     assert page["truncated"] is True  # Final page is still only a slice of the full report.
     assert len(detail["events"]) == 2 and detail["events_window"]["has_older"] is True
-    assert detail["events"][0]["id"] < detail["events"][1]["id"]
+    assert detail["events"][0]["id"] > detail["events"][1]["id"]
     assert detail["events_window"]["payloads_included"] is False
     assert all("payload" not in event for event in detail["events"])
     assert detail["acceptance"]["accepted"] is True
@@ -163,17 +163,25 @@ def test_empty_results_exact_boundary_and_unaccepted_review(query_client):
     assert "exceeds text length" in error(client, "get_task_detail", task_id=reviewed["id"], result_offset=11)
 
 
-def test_task_query_events_expose_total_and_id_cursor(query_client):
+@pytest.mark.parametrize("events_order", [None, "asc", "desc"])
+def test_task_query_events_expose_total_and_id_cursor(query_client, events_order):
     client = query_client
     engine, db = client.app.state.engine, client.app.state.db
     task = engine.create_task(TaskCreate(title="query event pagination"))
     for i in range(120):
         db.add_event(task["id"], "system", "progress", f"event {i + 1}")
 
-    first = query(client, "get_task_detail", task_id=task["id"], events_limit=50)
+    params = {"events_order": events_order} if events_order is not None else {}
+    descending = events_order != "asc"
+    first = query(client, "get_task_detail", task_id=task["id"], events_limit=50, **params)
     assert first["events_total"] == 121
     assert first["has_more"] is True
     assert len(first["events"]) == 50
+    assert [e["id"] for e in first["events"]] == sorted(range(72, 122), reverse=descending)
+    assert first["next_cursor"] == 72
+    assert first["events_window"]["order"] == ("newest_first" if descending else "oldest_first")
+    offset_page = query(client, "get_task_detail", task_id=task["id"], events_limit=50,
+                        events_offset=50, **params)
     db.add_event(task["id"], "system", "progress", "new event between pages")
     second = query(
         client,
@@ -181,6 +189,8 @@ def test_task_query_events_expose_total_and_id_cursor(query_client):
         task_id=task["id"],
         events_limit=50,
         events_before_id=first["next_cursor"],
+        events_offset=1000,
+        **params,
     )
     third = query(
         client,
@@ -188,12 +198,53 @@ def test_task_query_events_expose_total_and_id_cursor(query_client):
         task_id=task["id"],
         events_limit=50,
         events_cursor=second["next_cursor"],
+        **params,
     )
     ids = [event["id"] for page in (first, second, third) for event in page["events"]]
     assert len(ids) == 121 and len(set(ids)) == 121
     assert sorted(ids) == list(range(1, len(ids) + 1))
+    assert second["events"] == offset_page["events"]
+    ordered_ids = [event["id"] for page in (first, second, third)
+                   for event in (page["events"] if descending else reversed(page["events"]))]
+    assert ordered_ids == list(range(121, 0, -1))
     assert third["events_total"] == 122
     assert third["has_more"] is False and third["next_cursor"] is None
+
+
+@pytest.mark.parametrize("endpoint,token,default_limit", [
+    ("/mcp/agent", "agent-tok", 10), ("/mcp/muse", "muse-tok", 20),
+])
+def test_detail_default_order_and_counts_on_empty_pages(query_client, endpoint, token, default_limit):
+    client = query_client
+    engine, db = client.app.state.engine, client.app.state.db
+    task = engine.create_task(TaskCreate(title="ordering defaults"))
+    for i in range(25):
+        db.add_event(task["id"], "system", "progress", f"recent event {i}")
+    before = db._conn.total_changes
+
+    def detail(**params):
+        return call(client, endpoint, token, "get_task_detail", {"task_id": task["id"], **params})
+
+    default = detail()
+    asc = detail(events_order="asc")
+    assert default["events_total"] == asc["events_total"] == 26
+    assert len(default["events"]) == default_limit
+    assert default["events"][0]["id"] == db.last_event_id(task["id"])
+    assert asc["events"] == list(reversed(default["events"]))
+    assert default["next_cursor"] == asc["next_cursor"]
+    for order in ("asc", "desc"):
+        for params in ({"events_limit": 0}, {"events_offset": 26},
+                       {"events_offset": 1000}, {"events_before_id": 1}):
+            page = detail(events_order=order, **params)
+            assert page["events"] == [] and page["events_total"] == 26
+            assert page["events_window"]["total"] == 26
+            assert page["next_cursor"] is None
+            assert page["has_more"] == (params == {"events_limit": 0})
+    assert db._conn.total_changes == before
+    result = rpc(client, endpoint, token, "tools/call", {
+        "name": "get_task_detail", "arguments": {"task_id": task["id"], "events_order": "typo"},
+    }).json()["result"]
+    assert result["isError"] is True
 
 
 @pytest.mark.parametrize("tool,args", [
@@ -206,6 +257,7 @@ def test_task_query_events_expose_total_and_id_cursor(query_client):
     ("get_task_detail", {"result_length": 20001}),
     ("get_task_detail", {"events_limit": -1}),
     ("get_task_detail", {"events_limit": 51}),
+    ("get_task_detail", {"events_order": "typo"}),
     ("get_task_event", {"event_id": 1, "offset": -1}),
     ("get_task_event", {"event_id": 1, "length": 0}),
     ("get_task_event", {"event_id": 1, "length": 20001}),

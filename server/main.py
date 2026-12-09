@@ -341,6 +341,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         events_before_id: int | None = None,
         events_cursor: int | None = None,
         events_offset: int = 0,
+        events_order: str = "desc",
     ) -> dict[str, Any]:
         return engine.task_detail(
             task_id,
@@ -348,6 +349,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             events_before_id=events_before_id,
             events_cursor=events_cursor,
             events_offset=events_offset,
+            events_order=events_order,
         )
 
     @app.get("/api/ui/tasks/{task_id}/attachments/{attachment_id}", dependencies=admin)

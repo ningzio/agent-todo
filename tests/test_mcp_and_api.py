@@ -240,9 +240,9 @@ def test_retry_review_action_records_event_and_returns_review_to_queue(client, a
     detail = client.get(
         f"/api/ui/tasks/{task['id']}", headers={"Authorization": "Bearer adm"}
     ).json()
-    assert detail["events"][-1]["event_type"] == "stage_retried"
-    assert detail["events"][-1]["actor"] == actor
-    assert detail["events"][-1]["payload"]["review_round"] == 0
+    assert detail["events"][0]["event_type"] == "stage_retried"
+    assert detail["events"][0]["actor"] == actor
+    assert detail["events"][0]["payload"]["review_round"] == 0
     # A normal Mac worker claim sees review and needs only the review executor.
     claimed = client.post("/api/workers/claim", headers=WORKER, json={
         "worker_id": "mac", "capabilities": ["antigravity"],
@@ -666,7 +666,8 @@ def test_dashboard_task_actions(client):
     assert client.get("/api/ui/outbox").json()["outbox"]
 
 
-def test_dashboard_task_events_report_total_and_page_by_id_cursor(client):
+@pytest.mark.parametrize("events_order", [None, "asc", "desc"])
+def test_dashboard_task_events_report_total_and_page_by_id_cursor(client, events_order):
     engine, db = client.app.state.engine, client.app.state.db
     task = engine.create_task(TaskCreate(title="event pagination"))
     other = engine.create_task(TaskCreate(title="unrelated events"))
@@ -676,16 +677,20 @@ def test_dashboard_task_events_report_total_and_page_by_id_cursor(client):
             db.add_event(other["id"], "system", "progress", "interleaved")
 
     expected_ids = [event["id"] for event in db.list_events(task["id"], 1000)]
+    params = {"events_order": events_order} if events_order is not None else {}
+    descending = events_order != "asc"
 
     auth = {"Authorization": "Bearer adm"}
-    first = client.get(f"/api/ui/tasks/{task['id']}", headers=auth).json()
+    first = client.get(f"/api/ui/tasks/{task['id']}", params=params, headers=auth).json()
     assert first["events_total"] == 212
     assert len(first["events"]) == 100
     assert first["has_more"] is True
-    assert first["next_cursor"] == first["events"][0]["id"]
+    assert first["next_cursor"] == min(event["id"] for event in first["events"])
+    assert first["events_window"]["order"] == ("newest_first" if descending else "oldest_first")
+    assert [e["id"] for e in first["events"]] == sorted(expected_ids[-100:], reverse=descending)
 
     offset_page = client.get(
-        f"/api/ui/tasks/{task['id']}?events_offset=100", headers=auth
+        f"/api/ui/tasks/{task['id']}", params={**params, "events_offset": 100}, headers=auth
     ).json()
     # New records must not shift the exclusive ID cursor into a duplicate page.
     db.add_event(task["id"], "system", "progress", "arrived while reading")
@@ -693,7 +698,8 @@ def test_dashboard_task_events_report_total_and_page_by_id_cursor(client):
     pages = [first]
     while pages[-1]["has_more"]:
         page = client.get(
-            f"/api/ui/tasks/{task['id']}?events_before_id={pages[-1]['next_cursor']}&events_offset=900",
+            f"/api/ui/tasks/{task['id']}",
+            params={**params, "events_before_id": pages[-1]["next_cursor"], "events_offset": 900},
             headers=auth,
         ).json()
         pages.append(page)
@@ -702,21 +708,26 @@ def test_dashboard_task_events_report_total_and_page_by_id_cursor(client):
     assert len(ids) == 212
     assert len(set(ids)) == 212
     assert sorted(ids) == expected_ids
-    assert [event["id"] for page in pages for event in reversed(page["events"])] == list(reversed(expected_ids))
+    ordered_ids = [event["id"] for page in pages
+                   for event in (page["events"] if descending else reversed(page["events"]))]
+    assert ordered_ids == list(reversed(expected_ids))
     assert pages[-1]["events_total"] == 213
     assert pages[-1]["has_more"] is False
     assert pages[-1]["next_cursor"] is None
 
     assert [event["id"] for event in offset_page["events"]] == [event["id"] for event in pages[1]["events"]]
-    latest = client.get(f"/api/ui/tasks/{task['id']}", headers=auth).json()
-    assert latest["events_total"] == 213 and latest["events"][-1]["content"] == "arrived while reading"
+    latest = client.get(f"/api/ui/tasks/{task['id']}", params=params, headers=auth).json()
+    assert latest["events_total"] == 213
+    assert latest["events"][0 if descending else -1]["content"] == "arrived while reading"
     muse_page = call(client, "/mcp/muse", "muse-tok", "get_task_detail", {
         "task_id": task["id"], "events_limit": 100, "events_cursor": first["next_cursor"],
+        **params,
     })
     assert muse_page["events"] == pages[1]["events"] and muse_page["events_total"] == 213
 
 
-def test_dashboard_event_page_boundaries_and_validation(client):
+@pytest.mark.parametrize("events_order", ["asc", "desc"])
+def test_dashboard_event_page_boundaries_and_validation(client, events_order):
     engine = client.app.state.engine
     task = engine.create_task(TaskCreate(title="boundaries"))
     url = f"/api/ui/tasks/{task['id']}"
@@ -724,15 +735,15 @@ def test_dashboard_event_page_boundaries_and_validation(client):
     assert client.get(url).status_code == 401
     for params in ({"events_limit": -1}, {"events_limit": 101},
                    {"events_before_id": 0}, {"events_cursor": -1}, {"events_offset": -1},
-                   {"events_before_id": 2, "events_cursor": 3}):
+                   {"events_before_id": 2, "events_cursor": 3}, {"events_order": "typo"}):
         assert client.get(url, params=params, headers=auth).status_code == 400
-    zero = client.get(url, params={"events_limit": 0}, headers=auth).json()
+    zero = client.get(url, params={"events_order": events_order, "events_limit": 0}, headers=auth).json()
     assert zero["events"] == [] and zero["events_total"] == 1 and zero["has_more"] is True
-    for params in ({"events_offset": 1}, {"events_before_id": 1}):
-        empty = client.get(url, params=params, headers=auth).json()
+    for params in ({"events_offset": 1}, {"events_offset": 1000}, {"events_before_id": 1}):
+        empty = client.get(url, params={"events_order": events_order, **params}, headers=auth).json()
         assert empty["events"] == [] and empty["events_total"] == 1
         assert empty["has_more"] is False and empty["next_cursor"] is None
-    one = client.get(url, params={"events_limit": 1}, headers=auth).json()
+    one = client.get(url, params={"events_order": events_order, "events_limit": 1}, headers=auth).json()
     assert len(one["events"]) == 1 and one["has_more"] is False and one["next_cursor"] is None
 
 
