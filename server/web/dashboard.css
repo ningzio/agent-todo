@@ -721,6 +721,10 @@ html[data-theme="dark"] body { background: var(--hub-canvas); color: var(--hub-i
 .worker-detail-grid span { color: var(--hub-muted); font-size: 10px; }.worker-detail-grid strong { font-size: 11px; font-weight: 500; }
 .worker-task-list { margin-top: 2px; }.worker-task-list h3 { margin: 8px 0; color: var(--hub-muted); font-size: 11px; font-weight: 550; }
 .worker-task-list > p { padding: 9px 0; font-size: 11px; }
+.worker-management { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--hub-line); }
+.worker-management p { font-size: 11px; }
+.worker-management .btn-danger, #worker-deregister-form .btn-danger { color: var(--red); border-color: var(--danger-border); }
+.worker-management .btn-danger:is(:hover, :active), #worker-deregister-form .btn-danger:is(:hover, :active) { background: var(--red-bg); border-color: var(--red); }
 .worker-task-link { width: 100%; min-height: 48px; display: flex; align-items: center; gap: 10px; padding: 7px; border: 1px solid var(--hub-line); border-radius: 4px; color: var(--hub-ink); background: var(--hub-surface); text-align: left; }
 .worker-task-link + .worker-task-link { margin-top: 5px; }.worker-task-link:hover { background: var(--hub-hover); }
 .worker-task-link strong { flex: 1; overflow: hidden; font-size: 11px; font-weight: 550; text-overflow: ellipsis; white-space: nowrap; }

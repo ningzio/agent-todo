@@ -102,6 +102,7 @@ class EventType(StrEnum):
     NOTIFICATION_SUPPRESSED = "notification_suppressed"
     ATTACHMENT_ADDED = "attachment_added"
     ARTIFACT_CLEANUP = "artifact_cleanup"
+    WORKER_DEREGISTERED = "worker_deregistered"
 
 
 # ---------------------------------------------------------------- requests

@@ -289,7 +289,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
                 "liveness_until": w["liveness_until"],
                 "version": w["version"],
             }
-            for w in db.list_workers()
+            for w in db.list_workers(engine.settings.lease_seconds)
         ]
 
     return mcp

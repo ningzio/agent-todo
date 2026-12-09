@@ -250,6 +250,7 @@ async function api(path, options = {}) {
       body: options.body ? JSON.stringify(options.body) : undefined, credentials: "same-origin" });
   } catch { throw new Error("网络连接失败，请检查连接后重试。"); }
   if (response.status === 401) { renderLogin(state.authenticated ? "登录已过期，请重新输入管理令牌。" : ""); throw new Error("登录已过期"); }
+  if (!response.ok && options.errorMessages?.[response.status]) throw new Error(options.errorMessages[response.status]);
   if (!response.ok) throw new Error(response.status === 400 || response.status === 422
     ? "操作未完成。请检查填写内容；若任务状态已更新，请返回任务后重试。" : "服务暂时不可用，请稍后刷新重试。");
   return response.json();
@@ -295,7 +296,7 @@ function renderLoadError(message) {
   });
   $("#startup-retry").focus();
 }
-const workerOnline = worker => Boolean(worker?.online && Date.now() - new Date(worker.last_heartbeat_at).getTime() < 60000);
+const workerOnline = worker => Boolean(worker?.online);
 const workerDot = w => `<span class="dot ${workerOnline(w) ? "online" : "offline"}" aria-hidden="true"></span>`;
 function workerExecutorOccupancy(worker) {
   const limits = worker?.executor_concurrency || {};
@@ -600,7 +601,8 @@ function renderWorkersPage() {
     <div class="worker-table-toolbar"><span>节点按名称排列</span><label><input id="upgrade-filter" type="checkbox"${state.upgradesOnly ? " checked" : ""}>只看待升级</label></div><div class="worker-table-wrap"><table class="worker-table"><colgroup><col style="width:23%"><col style="width:12%"><col style="width:21%"><col style="width:13%"><col style="width:28%"><col style="width:3%"></colgroup><thead><tr><th>Worker</th><th>状态 / 心跳</th><th>运行版本</th><th>并发占用</th><th>能力标签</th><th></th></tr></thead><tbody>${rows || `<tr><td colspan="6" class="empty-inline">${state.upgradesOnly && state.workers.length ? "没有待升级的节点" : "暂无执行节点"}</td></tr>`}</tbody></table></div>
     <div class="worker-lower"><section class="worker-current"><header><div><p class="eyebrow">当前执行节点</p><h2>${selected ? esc(selected.name || selected.id) : "执行节点详情"}</h2></div><span class="worker-state">${selected ? `${workerDot(selected)}${workerOnline(selected) ? "在线" : "离线"}` : "等待节点连接"}</span></header>
       ${selected ? `<div class="worker-detail-grid"><div><span>最近心跳</span><strong title="${esc(formatTime(selected.last_heartbeat_at))}">${esc(relativeTime(selected.last_heartbeat_at))}</strong></div><div><span>领取条件</span><strong>任务执行者与能力标签匹配</strong></div><div><span>并发</span><strong>${esc(selected.running_count || 0)} 个任务执行中，${Math.max(0, Number(selected.max_concurrency || 0) - Number(selected.running_count || 0))} 个槽位空闲</strong></div>${workerExecutorOccupancy(selected) ? `<div><span>Agent 占用</span><strong>${esc(workerExecutorOccupancy(selected))}</strong></div>` : ""}</div>
-      <section class="worker-task-list"><h3>当前执行 · ${currentTasks.length}</h3>${currentTasks.length ? currentTasks.map(task => `<button class="worker-task-link" data-open="${esc(task.id)}"><span class="task-id">${esc(task.id)}</span><strong>${esc(task.title)}</strong>${statusBadge(task.status, taskStatusLabel(task))}</button>`).join("") : '<p class="muted">当前没有运行中的任务。</p>'}</section>` : '<p class="muted">暂无执行节点，等待节点连接。</p>'}</section>${alignment}</div>
+      <section class="worker-task-list"><h3>当前执行 · ${currentTasks.length}</h3>${currentTasks.length ? currentTasks.map(task => `<button class="worker-task-link" data-open="${esc(task.id)}"><span class="task-id">${esc(task.id)}</span><strong>${esc(task.title)}</strong>${statusBadge(task.status, taskStatusLabel(task))}</button>`).join("") : '<p class="muted">当前没有运行中的任务。</p>'}</section>
+      <div class="worker-management"><p class="muted">注销仅用于已下线的 worker。</p><button id="worker-deregister" class="btn btn-danger" data-worker-id="${esc(selected.id)}">注销</button></div>` : '<p class="muted">暂无执行节点，等待节点连接。</p>'}</section>${alignment}</div>
     <footer class="page-footer"><span>${state.workers.length} 个 Worker</span><span>最近同步 ${esc(formatTime(state.loadedAt))}</span></footer></section>`;
 }
 function renderListPage() {
@@ -718,6 +720,7 @@ function renderBoard({ revealMatches = false } = {}) {
   const refresh = guard(async () => { state.menuOpen = false; const buttons = [$("#refresh"), $("#worker-refresh")].filter(Boolean); buttons.forEach(button => { button.disabled = true; }); try { await load(); } finally { buttons.forEach(button => { if (button.isConnected) button.disabled = false; }); } });
   $("#refresh").onclick = refresh;
   if ($("#worker-refresh")) $("#worker-refresh").onclick = refresh;
+  $("#worker-deregister")?.addEventListener("click", event => showWorkerDeregister(event.currentTarget.dataset.workerId));
   $("#upgrade-filter")?.addEventListener("change", event => { state.upgradesOnly = event.target.checked; renderBoard(); });
   $("#out").onclick = guard(async () => { await api("/api/auth/logout", { method: "POST" }); renderLogin(); });
   $("#theme-toggle").onclick = () => { state.theme = state.theme === "dark" ? "light" : "dark"; state.menuOpen = false; try { localStorage.setItem("agenthub-theme", state.theme); } catch {} renderBoard(); };
@@ -1319,6 +1322,40 @@ async function showDetail(id, { background = false } = {}) {
       if (state.dialogOpen && detailRequest === activeReq && !liveRefreshBlocked()) guard(showDetail)(id, { background: true });
     }, 5000);
   }
+}
+function showWorkerDeregister(workerId) {
+  modal("注销 Worker", `<form id="worker-deregister-form" class="form-stack">
+    <p>确认注销 <strong>${esc(workerId)}</strong>？</p>
+    <p class="muted">注销仅用于已下线的 worker。注销会删除注册记录并保留任务历史；仍在线的 worker 会在下一次心跳时重新出现。</p>
+    <p class="muted">若仍有运行中的任务，系统会拒绝注销。请先停止该 worker 并等待任务结束。</p>
+    <p id="worker-deregister-error" class="form-error" role="alert" hidden></p>
+    <div class="form-footer"><button type="button" class="btn" id="worker-deregister-cancel">取消</button><button type="submit" class="btn btn-danger" id="worker-deregister-go">确认注销</button></div>
+    </form>`, workerId);
+  $("#worker-deregister-cancel").onclick = () => closeModal();
+  $("#worker-deregister-form").onsubmit = guard(async event => {
+    event.preventDefault();
+    const button = $("#worker-deregister-go"), error = $("#worker-deregister-error");
+    if (button.disabled) return;
+    button.disabled = true; button.textContent = "正在注销…"; error.hidden = true;
+    try {
+      await api(`/api/ui/workers/${encodeURIComponent(workerId)}`, { method: "DELETE", errorMessages: {
+        409: "该 Worker 仍有运行中的任务，无法注销。请等待任务结束后重试。",
+        404: "该 Worker 已不存在，请取消并刷新列表。",
+      } });
+      state.workers = state.workers.filter(worker => worker.id !== workerId);
+      closeModal(false);
+      renderBoard();
+      $("#board-title")?.focus({ preventScroll: true });
+      notify("Worker 已注销。");
+      live.pendingSnapshot = true;
+      scheduleLiveRefresh();
+    } catch (failure) {
+      error.textContent = failure.message; error.hidden = false;
+    } finally {
+      button.disabled = false; button.textContent = "确认注销";
+    }
+  });
+  $("#worker-deregister-cancel").focus();
 }
 function showFeedback(title, hint, label, key, act, path, taskId, taskTitle, question) {
   modal(title, `<form id="feedback-form" class="form-stack"><div><p>${esc(taskTitle)}</p><p class="muted">${hint}</p></div>${question ? `<aside class="question"><h3>待答复的问题</h3><div class="markdown">${md(question)}</div></aside>` : ""}<label class="field" for="feedback-text">${key === "reason" ? "取消原因（选填）" : "补充说明"}<textarea id="feedback-text" rows="6" ${key !== "reason" ? "required" : ""}></textarea></label>
