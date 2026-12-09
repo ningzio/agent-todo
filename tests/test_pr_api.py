@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import json
+from datetime import timedelta
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
+from server.db import iso, now_dt
 from server.main import create_app
 from shared.models import TaskCreate
 
@@ -130,3 +134,31 @@ def test_review_notification_exposes_structured_pr_and_merge_next_step(client):
     body = client.app.state.db.list_outbox()[0]["body"]
     assert "PR: pending" in body and "set_task_pr" in body and "merge the PR" in body
     assert client.app.state.db.get_task(task["id"])["status"] == "in_review"
+
+
+@pytest.mark.parametrize("github_available", [False, True])
+def test_review_keeps_pr_email_and_dot_review_identity(client, monkeypatch, github_available):
+    engine = client.app.state.engine
+    engine.dot.grant("dot", "agent-todo", True)
+    engine.dot.subscribe("dot", "dot", "agent-todo", "task.review_ready",
+                         iso(now_dt() + timedelta(hours=1)))
+    if github_available:
+        original = httpx.Client
+        monkeypatch.setattr("server.github.httpx.Client", lambda **kw: original(
+            **kw, transport=httpx.MockTransport(lambda req: httpx.Response(200, json=[pull()])),
+        ))
+        client.app.state.settings.github_token = SecretStr("test-pat")
+
+    task = ready(client)
+    expected_state = "open" if github_available else "pending"
+    assert task["pr_state"] == expected_state and task["review_entry_id"]
+    mail = client.app.state.db.list_outbox()
+    assert len(mail) == 1
+    assert (task["pr_url"] if github_available else "PR: pending") in mail[0]["body"]
+    dot_events = engine.dot.rows("SELECT * FROM dot_event_outbox WHERE task_id=?", (task["id"],))
+    assert len(dot_events) == 1 and dot_events[0]["event_name"] == "task.review_ready"
+    assert json.loads(dot_events[0]["payload_json"])["data"]["review_entry_id"] == task["review_entry_id"]
+    for path, token in (("/mcp/muse", "muse-tok"), ("/mcp/agent", "agent-tok")):
+        detail = call(client, path, token, "get_task_detail", {"task_id": task["id"]})["task"]
+        assert detail["pr_state"] == expected_state
+        assert detail["review_entry_id"] == task["review_entry_id"]
