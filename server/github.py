@@ -1,0 +1,119 @@
+"""Bounded GitHub PR requests. Errors deliberately exclude response/exception text.
+
+Only this client receives the Hub's PAT; workers never need GitHub API credentials.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+from shared.models import PRState
+
+from .config import Settings
+
+
+class GitHubError(ValueError):
+    """A safe, credential-free failure reason suitable for task events."""
+
+
+@dataclass(frozen=True)
+class PullRequest:
+    number: int
+    url: str
+    state: PRState
+    base: str
+
+
+def code_branch(task: dict[str, Any]) -> str | None:
+    branch = task["artifacts"].get("branch_name")
+    return branch if task.get("repo") and isinstance(branch, str) and branch.strip() else None
+
+
+def target_base(task: dict[str, Any]) -> str:
+    return task.get("integration_branch") or task.get("pr_base") or task.get("base_branch") or "main"
+
+
+class GitHubClient:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.settings.github_token.get_secret_value())
+
+    def repository(self, repo: str) -> str:
+        slug = self.settings.github_repos.get(repo, repo if "/" in repo else "")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", slug):
+            raise GitHubError("GitHub repository mapping missing or invalid; configure GITHUB_REPOS")
+        return slug
+
+    @staticmethod
+    def pr_url(repository: str, number: int) -> str:
+        return f"https://github.com/{repository}/pull/{number}"
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+        try:
+            with httpx.Client(
+                base_url="https://api.github.com", timeout=5.0, follow_redirects=False,
+                headers={"Authorization": f"Bearer {self.settings.github_token.get_secret_value()}",
+                         "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
+            ) as client:
+                response = client.request(method, path, **kwargs)
+            if not response.is_success:
+                raise GitHubError(f"GitHub API HTTP {response.status_code}")
+            return response.json()
+        except httpx.HTTPError:
+            raise GitHubError("GitHub API request failed (network or timeout)") from None
+        except (ValueError, TypeError) as exc:
+            if isinstance(exc, GitHubError):
+                raise
+            raise GitHubError("GitHub API returned invalid JSON") from None
+
+    def _pull(self, data: Any, repo: str, head: str, base: str, number: int | None = None) -> PullRequest:
+        try:
+            n = data["number"]
+            if type(n) is not int or n <= 0 or (number is not None and n != number):
+                raise ValueError
+            if (data["head"]["ref"] != head or data["base"]["ref"] != base
+                    or data["base"]["repo"]["full_name"].lower() != repo.lower()
+                    or data["head"]["repo"]["full_name"].lower() != repo.lower()):
+                raise ValueError
+            if data["state"] not in {"open", "closed"}:
+                raise ValueError
+            state = PRState.MERGED if data.get("merged_at") or data.get("merged") is True else PRState(data["state"])
+            return PullRequest(n, self.pr_url(repo, n), state, base)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise GitHubError("GitHub PR response does not match task repository/head/base/number") from None
+
+    def find(self, repo: str, head: str, base: str) -> PullRequest | None:
+        data = self._request("GET", f"/repos/{repo}/pulls", params={
+            "head": f"{repo.split('/')[0]}:{head}", "base": base, "state": "all",
+            "sort": "created", "direction": "desc", "per_page": 1,
+        })
+        if not isinstance(data, list):
+            raise GitHubError("GitHub PR list response is invalid")
+        return self._pull(data[0], repo, head, base) if data else None
+
+    def ensure(self, repo: str, head: str, base: str, title: str, body: str) -> PullRequest:
+        # Recover manual creation and the POST-succeeded/Hub-commit-lost window.
+        existing = self.find(repo, head, base)
+        if existing:
+            return existing
+        try:
+            data = self._request("POST", f"/repos/{repo}/pulls", json={
+                "head": head, "base": base, "title": title, "body": body,
+            })
+        except GitHubError:
+            # Also handles two Hub requests racing to create the same PR.
+            existing = self.find(repo, head, base)
+            if existing:
+                return existing
+            raise
+        return self._pull(data, repo, head, base)
+
+    def get(self, repo: str, number: int, head: str, base: str) -> PullRequest:
+        return self._pull(self._request("GET", f"/repos/{repo}/pulls/{number}"), repo, head, base, number)

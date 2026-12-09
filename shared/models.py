@@ -21,6 +21,14 @@ class TaskStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
+class PRState(StrEnum):
+    NONE = "none"
+    PENDING = "pending"
+    OPEN = "open"
+    MERGED = "merged"
+    CLOSED = "closed"
+
+
 SETTLED_STATUSES = {
     TaskStatus.IN_REVIEW,
     TaskStatus.DONE,
@@ -81,6 +89,12 @@ class EventType(StrEnum):
     RETRY = "retry"
     FINALIZED = "finalized"
     FINALIZE_PUSH_FAILED = "finalize_push_failed"
+    PR_PENDING = "pr_pending"
+    PR_CREATED = "pr_created"
+    PR_UPDATED = "pr_updated"
+    PR_MERGED = "pr_merged"
+    PR_CLOSED = "pr_closed"
+    PR_SYNC_FAILED = "pr_sync_failed"
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -147,6 +161,8 @@ class TaskCreate(BaseModel):
     acceptance_criteria: str = ""
     repo: str | None = None
     base_branch: str | None = None
+    integration_branch: str | None = Field(default=None, min_length=1)
+    pr_base: str | None = Field(default=None, min_length=1)
     context_refs: list[str] = Field(default_factory=list)
     workflow_type: str = WorkflowType.SIMPLE  # validated against the configured catalog
     include_review: bool = False  # optional cross-review after design_first develop

@@ -23,6 +23,8 @@ def settings(tmp_path):
         muse_email="muse@test.dev",
         email_domain="todo.test",
         run_background_loop=False,
+        github_token="",
+        github_repos={"agent-todo": "ningzio/agent-todo"},
         _env_file=None,
     )
 

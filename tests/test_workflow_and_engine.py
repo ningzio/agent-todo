@@ -41,6 +41,10 @@ def test_dev_review_happy_path(stack):
     outbox = stack.db.list_outbox()
     assert len(outbox) == 1 and "IN_REVIEW" in outbox[0]["subject"]
 
+    with pytest.raises(EngineError, match="pr_state=merged"):
+        e.complete_task(t["id"], "ok")
+    stack.settings.github_repos["r"] = "example/r"
+    e.set_task_pr(t["id"], 1, "merged")
     e.complete_task(t["id"], "ok")
     assert stack.db.get_task(t["id"])["status"] == "done"
 

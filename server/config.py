@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -43,6 +43,11 @@ class Settings(BaseSettings):
         return self
 
     workflow_config_path: str | None = None
+
+    github_token: SecretStr = SecretStr("")
+    # Worker repo aliases are not necessarily GitHub repository slugs.
+    github_repos: dict[str, str] = Field(default_factory=lambda: {"agent-todo": "ningzio/agent-todo"})
+    hub_public_url: str = "https://todo.ningzio.com"
 
     db_path: str = "./data/agent_todo.db"
     attachment_root: str = "~/.agent-todo/attachments"
