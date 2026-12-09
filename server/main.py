@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import Counter
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ from shared.models import (
     CleanupRequest,
     TaskCreate,
     TaskPRUpdate,
+    TaskStatus,
     WorkerClaimRequest,
     WorkerFinalizeRequest,
     WorkerHeartbeatRequest,
@@ -304,8 +306,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def ui_overview() -> dict[str, Any]:
         # Read before the snapshot: later commits will be replayed by the stream.
         event_cursor = db.event_head()
+        # Until list_tasks exposes pagination + totals (T-248), return the full
+        # compact snapshot so old active tasks and historical search cannot be
+        # lost at the former 300-row boundary. Counts share this same snapshot.
+        tasks = db.list_tasks(limit=-1)
+        by_status = {status.value: 0 for status in TaskStatus}
+        by_status.update(Counter(t["status"] for t in tasks))
         return {
             "event_cursor": event_cursor,
+            "total": len(tasks),
+            "by_status": by_status,
             "hub_version": hub_version.model_dump(),
             "workers": [
                 {**w, "version_mismatch": versions_differ(
@@ -315,9 +325,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 for w in db.list_workers()
             ],
             "tasks": [
-                {**summarize(t), "worker_id": t["locked_by_worker_id"]
+                {**summarize(t), "finished_at": t["finished_at"],
+                 "worker_id": t["locked_by_worker_id"]
                  or t["session_refs"].get(t["current_stage"], {}).get("worker_id")}
-                for t in db.list_tasks(limit=300)
+                for t in tasks
             ],
         }
 
