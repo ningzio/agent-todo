@@ -172,10 +172,10 @@ def check_navigation(page, url, tid, output, width):
     expect(page.locator('.workers-page')).to_be_visible()
     check_closed(page)
 
-    # Navigating out of a running task must cancel its five-second detail poll.
+    # SSE suppresses the fallback timer; navigation must cancel either mode.
     navigate(page, 'list')
     open_detail()
-    assert page.evaluate('detailTimer !== null')
+    assert page.evaluate('live.connected ? detailTimer === null : detailTimer !== null')
     page.clock.install()
     navigate(page, 'workers')
     count = len(detail_requests)

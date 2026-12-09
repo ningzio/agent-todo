@@ -151,11 +151,11 @@ def check_events(page, app, url, output, width):
     assert len(pending) == 1 and event_ids(page) == expected[:100]
     page.screenshot(path=str(output / f"events-loading-{width}.png"))
 
-    # Poll a new head while an older page is in flight. Keep its independent cursor
-    # and the currently visible row; neither the poll nor append may jump the reader.
+    # Receive a live head while an older page is in flight. Keep its independent
+    # cursor and visible row; neither the refresh nor append may jump the reader.
     anchor = reading_anchor(page)
-    app.state.db.add_event(task_id, "codex", "progress", "分页期间新到的进展")
-    page.evaluate("id => showDetail(id)", task_id)
+    live_id = app.state.db.add_event(task_id, "codex", "progress", "分页期间新到的进展")
+    page.wait_for_function("id => live.cursor >= id && !live.refreshing && !live.refreshTimer && !live.pendingDetail", arg=live_id)
     expect(page.locator("#detail-events")).to_contain_text("共 213 条")
     expect(page.locator("#events-new")).to_contain_text("有 1 条新事件")
     assert event_ids(page) == expected[:100]
@@ -198,8 +198,8 @@ def check_events(page, app, url, output, width):
     bottom(page)
     anchor = reading_anchor(page)
     for i in range(120):
-        app.state.db.add_event(task_id, "codex", "progress", f"批量新进展 {i + 1}")
-    page.evaluate("id => showDetail(id)", task_id)
+        live_id = app.state.db.add_event(task_id, "codex", "progress", f"批量新进展 {i + 1}")
+    page.wait_for_function("id => live.cursor >= id && !live.refreshing && !live.refreshTimer && !live.pendingDetail", arg=live_id)
     expect(page.locator("#detail-events")).to_contain_text("共 333 条")
     expect(page.locator("#events-new")).to_contain_text("有 120 条新事件")
     assert_anchor(page, anchor)
