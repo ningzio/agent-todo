@@ -57,6 +57,7 @@ TASK_COLUMNS: dict[str, str] = {
     "lease_expires_at": "TEXT",
     "session_refs_json": "TEXT NOT NULL DEFAULT '{}'",
     "result_summary": "TEXT",
+    "review_entry_id": "TEXT",
     "artifacts_json": "TEXT NOT NULL DEFAULT '{}'",
     "blocking_question": "TEXT",
     "needs_human": "INTEGER NOT NULL DEFAULT 0",
@@ -210,6 +211,13 @@ class Database:
             for col in ("executor_concurrency_json", "running_by_executor_json"):
                 if col not in worker_cols:
                     c.execute(f"ALTER TABLE workers ADD COLUMN {col} TEXT NOT NULL DEFAULT '{{}}'")
+            for col, definition in {
+                "node_kind": "TEXT NOT NULL DEFAULT 'pull_worker'",
+                "liveness_until": "TEXT",
+                "capability_profile": "TEXT",
+            }.items():
+                if col not in worker_cols:
+                    c.execute(f"ALTER TABLE workers ADD COLUMN {col} {definition}")
             c.execute(f"CREATE TABLE IF NOT EXISTS tasks (\n    {cols}\n)")
             existing_cols = {
                 row["name"]
@@ -225,6 +233,8 @@ class Database:
                           (json.dumps(legacy_plan(task), ensure_ascii=False), task["id"]))
             c.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id)")
+            from .dot.store import init_schema
+            init_schema(c)
             c.execute(
                 "CREATE TABLE IF NOT EXISTS task_events ("
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,"
@@ -330,6 +340,7 @@ class Database:
         status: str | None = None,
         limit: int = 20,
         offset: int = 0,
+        *, allowed_repos: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Compact title-substring search; %, _ and backslash are literal text."""
         sql = (
@@ -337,6 +348,12 @@ class Database:
             "FROM tasks WHERE 1=1"
         )
         args: list[Any] = []
+        if allowed_repos is not None:
+            if not allowed_repos:
+                return []
+            marks = ",".join("?" for _ in allowed_repos)
+            sql += f" AND COALESCE(repo, '_none') IN ({marks})"
+            args.extend(allowed_repos)
         if keyword:
             escaped = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             sql += " AND title LIKE ? ESCAPE '\\'"
@@ -629,7 +646,11 @@ class Database:
             d["version"] = json.loads(d.pop("version_json") or "null")
             d["executor_concurrency"] = json.loads(d.pop("executor_concurrency_json"))
             d["running_by_executor"] = json.loads(d.pop("running_by_executor_json"))
-            d["online"] = bool(d["last_heartbeat_at"] and d["last_heartbeat_at"] >= cutoff)
+            d["online"] = (
+                bool(d["liveness_until"] and d["liveness_until"] > now_iso())
+                if d["node_kind"] == "push_mcp" else
+                bool(d["last_heartbeat_at"] and d["last_heartbeat_at"] >= cutoff)
+            )
             out.append(d)
         return out
 
@@ -693,10 +714,14 @@ class Database:
                     # Affinity: leave it for its home worker while that worker is
                     # alive; any other worker may take it once the home is gone.
                     w = c.execute(
-                        "SELECT last_heartbeat_at FROM workers WHERE id=?", (pref,)
+                        "SELECT last_heartbeat_at, node_kind, liveness_until FROM workers WHERE id=?", (pref,)
                     ).fetchone()
                     cutoff = iso(now_dt() - timedelta(seconds=lease_seconds))
-                    if w and w["last_heartbeat_at"] and w["last_heartbeat_at"] >= cutoff:
+                    if w and (
+                        bool(w["liveness_until"] and w["liveness_until"] > now_iso())
+                        if w["node_kind"] == "push_mcp" else
+                        bool(w["last_heartbeat_at"] and w["last_heartbeat_at"] >= cutoff)
+                    ):
                         continue
                 candidates.append(t)
             if not candidates:

@@ -1,0 +1,236 @@
+"""Local Dot MCP skeleton, adapted from T-226's verified JSON-RPC envelope.
+
+The legacy initialize/events framing is self-contained in the Hub. Subscriptions
+use an explicit ``local`` mode, with no URL/secret or network sender. This is not
+a production OAuth/webhook implementation. Read tools have no side effects;
+the four collaboration tools are fenced to the authenticated node's own attempt.
+"""
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+from typing import Literal
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from server.auth import tokens_equal
+from server.db import iso, now_dt
+from server.engine import EngineError
+from server.task_queries import TaskQueries
+from shared.workflows import pending_human_gate, next_task_stage
+from shared.version import get_runtime_version
+
+from .store import EVENTS
+
+
+class Arguments(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class TaskArgs(Arguments):
+    task_id: str = Field(min_length=1)
+
+
+class DetailArgs(TaskArgs):
+    result_offset: int = Field(default=0, ge=0)
+    result_length: int = Field(default=12000, ge=1, le=20000)
+    events_limit: int = Field(default=10, ge=0, le=50)
+    events_before_id: int | None = Field(default=None, ge=1)
+
+
+class EventArgs(TaskArgs):
+    event_id: int = Field(ge=1)
+    offset: int = Field(default=0, ge=0)
+    length: int = Field(default=12000, ge=1, le=20000)
+
+
+class SearchArgs(Arguments):
+    keyword: str | None = None
+    status: Literal["draft", "queued", "running", "blocked", "in_review", "done", "failed", "cancelled"] | None = None
+    limit: int = Field(default=20, ge=1, le=100)
+    offset: int = Field(default=0, ge=0)
+
+
+class ReviewArgs(TaskArgs):
+    review_entry_id: str = Field(min_length=1)
+    result_offset: int = Field(default=0, ge=0)
+    result_length: int = Field(default=12000, ge=1, le=20000)
+
+
+class FetchArgs(TaskArgs):
+    dispatch_id: str = Field(min_length=1)
+
+
+class AttemptArgs(TaskArgs):
+    attempt_id: str = Field(min_length=1)
+
+
+class ProgressArgs(AttemptArgs):
+    message: str = Field(min_length=1, max_length=2000)
+
+
+class ClarifyArgs(AttemptArgs):
+    question: str = Field(min_length=1)
+
+
+class SubmitArgs(AttemptArgs):
+    summary: str = Field(min_length=1)
+    verdict: Literal["approved", "changes_requested"] | None = None
+
+
+class ProjectArgs(Arguments):
+    project_key: str = Field(min_length=1)
+
+
+class LocalMode(Arguments):
+    mode: Literal["local"]
+
+
+class SubscribeArgs(Arguments):
+    name: Literal["task.assigned", "task.resumed", "task.review_ready"]
+    arguments: ProjectArgs
+    delivery: LocalMode
+
+
+class UnsubscribeArgs(Arguments):
+    id: str = Field(min_length=1)
+
+
+# R0 reads and the minimum W1 collaboration subset from T-243 §3.2.
+# No attachment content, task-graph, code, shell, or generic admin tools.
+TOOLS = {
+    "get_task_detail": (DetailArgs, True, "Read an explicitly authorized project's task; never claims it."),
+    "get_task_event": (EventArgs, True, "Read task history content without internal event payloads."),
+    "search_tasks": (SearchArgs, True, "Search only explicitly authorized projects."),
+    "get_review_context": (ReviewArgs, True, "Read a current final-review visit; stale visits are rejected."),
+    "list_assigned_tasks": (Arguments, True, "Recover this principal's active dispatch IDs without claiming."),
+    "fetch_assigned_task": (FetchArgs, False, "Claim an explicit dispatch, or replay its task context."),
+    "report_progress": (ProgressArgs, False, "Report progress on your own current attempt."),
+    "request_clarification": (ClarifyArgs, False, "Block your own attempt and notify Muse; stop afterward."),
+    "submit_stage_result": (SubmitArgs, False, "Submit only your own report/verdict; no workspace artifacts."),
+}
+
+
+def rpc_result(request_id, result: dict) -> JSONResponse:
+    return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": result})
+
+
+def rpc_error(request_id, code: int, message: str) -> JSONResponse:
+    return JSONResponse({"jsonrpc": "2.0", "id": request_id,
+                         "error": {"code": code, "message": message}})
+
+
+def create_dot_router(engine) -> APIRouter:
+    router = APIRouter()
+    settings, store = engine.settings, engine.dot
+
+    def queries() -> TaskQueries:
+        # Read grants at every call so revocation takes effect immediately.
+        return TaskQueries(engine.db, allowed_repos=store.projects(settings.dot_principal_id))
+
+    def call_tool(name: str, args: Arguments) -> dict:
+        principal = settings.dot_principal_id
+        values = args.model_dump()
+        with engine.db.transaction():
+            q = queries()
+            if name == "get_task_detail":
+                return q.get_task_detail(**values)
+            if name == "get_task_event":
+                return q.get_task_event(**values)
+            if name == "search_tasks":
+                return q.search_tasks(**values)
+            if name == "get_review_context":
+                task = q._get(args.task_id)
+                if (task["status"] != "in_review" or task["review_entry_id"] != args.review_entry_id
+                        or pending_human_gate(task) or next_task_stage(task) is not None):
+                    raise EngineError("stale_review")
+                return q.get_task_detail(args.task_id, args.result_offset, args.result_length)
+            if name == "list_assigned_tasks":
+                tasks = store.rows("SELECT task_id,stage,dispatch_id,status FROM dot_dispatches "
+                                   "WHERE principal_id=? AND worker_id=? AND status IN ('assigned','wake_accepted','claimed') "
+                                   "ORDER BY assigned_at LIMIT 100", (principal, settings.dot_worker_id))
+                return {"tasks": [t for t in tasks if (engine._get(t["task_id"])["repo"] or "_none") in store.projects(principal)]}
+            if name == "fetch_assigned_task":
+                return engine.claim_for_push_node(args.task_id, args.dispatch_id, principal)
+            if name == "submit_stage_result":
+                return engine.submit_dot_result(args.task_id, args.attempt_id, principal, args.summary, args.verdict)
+            if name == "request_clarification":
+                return engine.clarify_from_dot(args.task_id, args.attempt_id, principal, args.question)
+            if name == "report_progress":
+                engine.touch_activity_lease(args.task_id, args.attempt_id, principal)
+                ts = engine.report_progress(args.task_id, args.message, actor=f"dot:{principal}", attempt_id=args.attempt_id)
+                return {"ok": True, "recorded_at": ts}
+        raise EngineError("forbidden")
+
+    @router.post("/mcp/dot", include_in_schema=False)
+    @router.post("/mcp/dot/", include_in_schema=False)
+    async def mcp(request: Request):
+        if not settings.dot_enabled:
+            return JSONResponse({"error": "not_found"}, status_code=404)
+        auth = request.headers.get("authorization", "")
+        supplied = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        if not supplied or not tokens_equal(supplied, settings.dot_mcp_token):
+            return JSONResponse({"error": "unauthorized"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
+        try:
+            message = await request.json()
+        except (ValueError, UnicodeDecodeError):
+            return rpc_error(None, -32700, "Parse error")
+        if (not isinstance(message, dict) or message.get("jsonrpc") != "2.0"
+                or not isinstance(message.get("method"), str)
+                or not isinstance(message.get("params", {}), dict)
+                or isinstance(message.get("id"), (list, dict, bool))):
+            return rpc_error(None, -32600, "Invalid Request")
+        rid, method, params = message.get("id"), message["method"], message.get("params", {})
+        if "id" not in message:
+            if method == "notifications/initialized":
+                return Response(status_code=202)
+            return rpc_error(None, -32600, "Request ID required")
+        try:
+            if method == "initialize":
+                return rpc_result(rid, {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}, "events": {}},
+                                        "serverInfo": {"name": "agent-todo-dot-local", "version": get_runtime_version().package_version},
+                                        "instructions": "Readonly adviser. Local delivery skeleton; no production OAuth or webhooks."})
+            if method == "ping":
+                return rpc_result(rid, {})
+            if method == "events/list":
+                return rpc_result(rid, {"events": [{"name": name, "delivery": ["local"],
+                    "inputSchema": ProjectArgs.model_json_schema()} for name in EVENTS]})
+            if method == "events/subscribe":
+                args = SubscribeArgs.model_validate(params)
+                with engine.db.transaction():
+                    if args.arguments.project_key not in store.projects(settings.dot_principal_id):
+                        raise EngineError("not_found")
+                    return rpc_result(rid, store.subscribe(settings.dot_principal_id, settings.dot_worker_id,
+                                      args.arguments.project_key, args.name,
+                                      iso(now_dt() + timedelta(seconds=settings.dot_subscription_seconds))))
+            if method == "events/unsubscribe":
+                args = UnsubscribeArgs.model_validate(params)
+                if not store.unsubscribe(settings.dot_principal_id, args.id):
+                    raise EngineError("not_found")
+                return rpc_result(rid, {"id": args.id})
+            if method == "tools/list":
+                return rpc_result(rid, {"tools": [{"name": name, "description": desc,
+                    "inputSchema": model.model_json_schema(), "annotations": {
+                        "readOnlyHint": read, "destructiveHint": False,
+                        "idempotentHint": read or name in {"fetch_assigned_task", "submit_stage_result", "request_clarification"},
+                        "openWorldHint": False,
+                    }} for name, (model, read, desc) in TOOLS.items()]})
+            if method == "tools/call":
+                name = params.get("name")
+                if not isinstance(name, str) or name not in TOOLS:
+                    return rpc_error(rid, -32003, "forbidden")
+                args = TOOLS[name][0].model_validate(params.get("arguments", {}))
+                result = call_tool(name, args)
+                return rpc_result(rid, {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
+                                        "structuredContent": result, "isError": False})
+            return rpc_error(rid, -32601, "Method not found")
+        except ValidationError:
+            # Do not echo invalid argument values (which may include secrets).
+            return rpc_error(rid, -32602, "Invalid params")
+        except EngineError as exc:
+            message = str(exc)
+            return rpc_error(rid, -32004 if message == "not_found" else -32010, message)
+
+    return router

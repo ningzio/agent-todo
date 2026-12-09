@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import json
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -21,13 +23,14 @@ from shared.models import (
 )
 from shared.workflows import (
     StageDef, build_plan, load_catalog, task_stage, next_task_stage,
-    development_task_stage, pending_human_gate, route_stage,
+    development_task_stage, pending_human_gate, route_stage, effective_capabilities,
 )
 
 from .config import Settings
 from .attachments import AttachmentStore
 from .cleanup import ArtifactCleanup
-from .db import Database, now_iso
+from .db import Database, now_iso, now_dt, iso
+from .dot.store import DotStore
 from .notifier.dispatcher import NotificationDispatcher
 
 MAX_SUBTASKS = 3
@@ -63,6 +66,7 @@ def summarize(task: dict[str, Any]) -> dict[str, Any]:
         "source_task_id": task["source_task_id"],
         "needs_human": task["needs_human"],
         "result_summary": (task["result_summary"] or "")[:300],
+        "review_entry_id": task.get("review_entry_id"),
         "last_progress_at": task.get("last_progress_at"),
         "last_progress_message": last_msg or None,
         "updated_at": task["updated_at"],
@@ -79,6 +83,7 @@ class TaskEngine:
         self.catalog = load_catalog(settings.workflow_config_path)
         self.attachments = AttachmentStore(db, settings)
         self.cleanup = ArtifactCleanup(self)
+        self.dot = DotStore(db)
 
     # ------------------------------------------------------------- helpers
 
@@ -97,15 +102,28 @@ class TaskEngine:
 
     def _release(self, task: dict[str, Any], **fields: Any) -> dict[str, Any]:
         old_worker = task.get("locked_by_worker_id")
+        # Final review visits have their own durable identity. Human gates are
+        # intermediate decisions and must never masquerade as final review.
+        candidate = {**task, **fields}
+        final_review = (candidate["status"] == TaskStatus.IN_REVIEW.value
+                        and not pending_human_gate(candidate)
+                        and next_task_stage(candidate) is None)
+        fields["review_entry_id"] = (
+            (task.get("review_entry_id") or uuid4().hex) if final_review else None
+        )
         updated = self.db.update_task(
             task["id"], locked_by_worker_id=None, lease_expires_at=None, **fields
         )
         if old_worker:
             self.db._sync_running_count(old_worker)
+        self.dot.settle(task["id"], "blocked" if updated["status"] == "blocked" else "aborted")
         return updated
 
     def _notify(self, task_id: str, trigger: str) -> None:
-        self.notifier.maybe_enqueue_for_task(self._get(task_id), trigger)
+        task = self._get(task_id)
+        self.notifier.maybe_enqueue_for_task(task, trigger)
+        if trigger == "in_review" and task.get("review_entry_id"):
+            self.dot.review_ready(task)
 
     def _merge_session_ref(
         self, task: dict[str, Any], stage: str, ref: dict[str, Any]
@@ -370,6 +388,8 @@ class TaskEngine:
         *, available_executors: list[str] | None = None,
     ) -> dict[str, Any] | None:
         def eligible(task: dict[str, Any]) -> bool:
+            if task["stage_executor"] == "dot":
+                return False  # Push nodes claim only a fenced, explicit dispatch.
             if not self._claimable_stage(task):
                 return False
             if available_executors is None:
@@ -476,6 +496,9 @@ class TaskEngine:
         return False
 
     def heartbeat(self, req) -> dict[str, Any]:
+        if any(w["id"] == req.worker_id and w["node_kind"] == "push_mcp"
+               for w in self.db.list_workers()):
+            raise EngineError("push nodes do not use worker heartbeats")
         self.db.heartbeat(
             req.worker_id,
             req.name,
@@ -520,6 +543,9 @@ class TaskEngine:
                 fresh = self._get(task["id"])
                 if fresh["status"] != TaskStatus.RUNNING.value:
                     continue
+                if not fresh["lease_expires_at"] or fresh["lease_expires_at"] >= now_iso():
+                    continue  # Activity may have renewed the lease since the scan.
+                self.dot.settle(fresh["id"], "timed_out")
                 n += 1
                 retries = fresh["retry_count"] + 1
                 self.db.add_event(
@@ -551,6 +577,174 @@ class TaskEngine:
             self._notify(task["id"], "failed")
 
     # --------------------------------------------------- agent-side updates
+
+    def register_dot_node(self) -> None:
+        """Register the configured adviser, without fabricating a heartbeat."""
+        worker, principal = self.settings.dot_worker_id, self.settings.dot_principal_id
+        with self.db.transaction() as c:
+            existing = self.dot.rows("SELECT * FROM workers WHERE id=?", (worker,))
+            if existing and (existing[0]["node_kind"] != "push_mcp"
+                             or json.loads(existing[0]["metadata_json"]).get("principal_id") != principal):
+                raise EngineError("Dot worker ID is already registered to another node")
+            c.execute("INSERT INTO workers(id,name,capabilities_json,node_kind,capability_profile,metadata_json) "
+                      "VALUES(?, 'Dot', '[\"dot\",\"adviser\",\"readonly\"]', 'push_mcp', 'readonly', ?) "
+                      "ON CONFLICT(id) DO NOTHING", (worker, json.dumps({"principal_id": principal, "role": "adviser"})))
+            self.db._sync_running_count(worker)
+            self.dot.refresh_liveness(worker)
+
+    def grant_dot_project(self, project_key: str, enabled: bool = True) -> None:
+        if not project_key or project_key != project_key.strip():
+            raise EngineError("a nonempty project key is required; use _none for non-repo tasks")
+        self.dot.grant(self.settings.dot_principal_id, project_key, enabled)
+
+    @staticmethod
+    def _dot_capable(task: dict) -> bool:
+        return effective_capabilities(
+            task["required_capabilities"], task["stage_executor"],
+            workflow_type=task["workflow_type"], current_stage=task["current_stage"],
+            plan=task["plan"], stage_routes=task["stage_routes"],
+        ) <= {"dot", "adviser", "readonly"}
+
+    def prepare_dot_dispatches(self) -> int:
+        """Assign one eligible readonly stage, leaving task status queued until fetch."""
+        if not self.settings.dot_enabled:
+            return 0
+        worker, principal = self.settings.dot_worker_id, self.settings.dot_principal_id
+        with self.db.transaction() as c:
+            self.dot.expire_subscriptions()
+            busy = c.execute("SELECT 1 FROM dot_dispatches WHERE worker_id=? "
+                             "AND status IN ('assigned','wake_accepted','claimed')", (worker,)).fetchone()
+            if busy:
+                return 0
+            for row in c.execute("SELECT id FROM tasks WHERE status='queued' AND stage_executor='dot' "
+                                 "ORDER BY CASE priority WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END,created_at,id").fetchall():
+                task = self._get(row["id"])
+                project = task["repo"] or "_none"
+                if (task["permission_mode"] != "readonly" or not self._claimable_stage(task)
+                        or project not in self.dot.projects(principal)
+                        or not self._dot_capable(task)
+                        or any(self._get(dep)["status"] != "done" for dep in task["depends_on"])):
+                    continue
+                preferred = task["preferred_worker_id"]
+                if preferred and preferred != worker and any(
+                    w["id"] == preferred and w["online"] for w in self.db.list_workers()
+                ):
+                    continue
+                name = "task.resumed" if any(h["stage"] == task["current_stage"] for h in task["stage_history"]) else "task.assigned"
+                subs = self.dot.rows("SELECT * FROM dot_subscriptions WHERE principal_id=? AND worker_id=? "
+                                     "AND project_key=? AND event_name=? AND status='active' AND expires_at>?",
+                                     (principal, worker, project, name, now_iso()))
+                if not subs:
+                    continue
+                dispatch_id, ts = uuid4().hex, now_iso()
+                sub = subs[0]
+                c.execute("INSERT INTO dot_dispatches(dispatch_id,task_id,stage,worker_id,principal_id,"
+                          "subscription_id,assigned_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                          (dispatch_id, task["id"], task["current_stage"], worker, principal, sub["id"], ts, ts))
+                self.dot.enqueue(sub, task["id"], name,
+                                 {"project_key": project, "task_id": task["id"], "stage": task["current_stage"], "dispatch_id": dispatch_id},
+                                 f"{name}:{dispatch_id}", dispatch_id)
+                self.db.add_event(task["id"], "system:dot", "dot_assigned", "assigned to Dot; awaiting fetch",
+                                  {"dispatch_id": dispatch_id, "worker_id": worker})
+                return 1
+        return 0
+
+    def _dot_binding(self, task_id: str, dispatch_id: str, principal: str) -> tuple[dict, dict]:
+        task = self.db.get_task(task_id)
+        dispatch = self.dot.dispatch(dispatch_id)
+        if (not task or not dispatch or dispatch["task_id"] != task_id
+                or dispatch["principal_id"] != principal
+                or dispatch["worker_id"] != self.settings.dot_worker_id
+                or (task["repo"] or "_none") not in self.dot.projects(principal)):
+            raise EngineError("not_found")
+        if self.dot.latest_dispatch(task_id)["dispatch_id"] != dispatch_id:
+            raise EngineError("stale_dispatch")
+        return task, dispatch
+
+    def touch_activity_lease(self, task_id: str, dispatch_id: str, principal: str) -> dict:
+        with self.db.transaction():
+            task, dispatch = self._dot_binding(task_id, dispatch_id, principal)
+            ref = task["session_refs"].get(task["current_stage"], {})
+            if (task["status"] != "running" or task["current_stage"] != dispatch["stage"]
+                    or task["stage_executor"] != "dot" or task["permission_mode"] != "readonly"
+                    or task["locked_by_worker_id"] != dispatch["worker_id"]
+                    or ref.get("claim_id") != dispatch_id or dispatch["status"] != "claimed"):
+                raise EngineError("stale_dispatch")
+            now = now_dt()
+            deadline = datetime.fromisoformat(dispatch["claimed_at"]) + timedelta(
+                seconds=min(task["timeout_sec"], self.settings.dot_max_runtime_seconds))
+            if deadline <= now or not task["lease_expires_at"] or task["lease_expires_at"] <= iso(now):
+                raise EngineError("stale_dispatch")
+            return self.db.update_task(task_id, lease_expires_at=iso(min(
+                deadline, now + timedelta(seconds=self.settings.dot_idle_lease_seconds))),
+                agent_seen_at=task["agent_seen_at"] or iso(now), last_agent_activity_at=iso(now))
+
+    def claim_for_push_node(self, task_id: str, dispatch_id: str, principal: str) -> dict:
+        with self.db.transaction() as c:
+            task, dispatch = self._dot_binding(task_id, dispatch_id, principal)
+            replay = dispatch["status"] == "claimed"
+            if replay:
+                self.touch_activity_lease(task_id, dispatch_id, principal)
+            else:
+                sub = self.dot.subscription(dispatch["subscription_id"])
+                if (dispatch["status"] not in {"assigned", "wake_accepted"}
+                        or task["status"] != "queued" or task["current_stage"] != dispatch["stage"]
+                        or task["stage_executor"] != "dot" or task["permission_mode"] != "readonly"
+                        or not self._claimable_stage(task) or sub["status"] != "active" or sub["expires_at"] <= now_iso()
+                        or any(self._get(dep)["status"] != "done" for dep in task["depends_on"])
+                        or not self._dot_capable(task)):
+                    raise EngineError("stale_dispatch")
+                ts = now_iso()
+                refs = self._merge_session_ref(task, task["current_stage"], {
+                    "claim_id": dispatch_id, "worker_id": dispatch["worker_id"], "executor": "dot",
+                    "principal_id": principal, "subscription_id": sub["id"], "profile": "readonly",
+                    "attachment_ids_before": [a["id"] for a in self.list_attachments(task_id)],
+                })
+                history = [*task["stage_history"], {
+                    "stage": task["current_stage"], "attempt_id": dispatch_id,
+                    "worker_id": dispatch["worker_id"], "executor": "dot", "role": "adviser",
+                    "stage_config": task_stage(task).model_dump(), "started_at": ts, "outcome": "running",
+                }]
+                self.db.update_task(task_id, status="running", locked_by_worker_id=dispatch["worker_id"],
+                                    started_at=task["started_at"] or ts, session_refs=refs, stage_history=history,
+                                    lease_expires_at=iso(now_dt() + timedelta(seconds=min(
+                                        self.settings.dot_idle_lease_seconds, self.settings.dot_max_runtime_seconds, task["timeout_sec"]))),
+                                    agent_seen_at=ts, last_agent_activity_at=ts)
+                c.execute("UPDATE dot_dispatches SET status='claimed',claimed_at=?,updated_at=? WHERE dispatch_id=?",
+                          (ts, ts, dispatch_id))
+                c.execute("UPDATE dot_event_outbox SET status='skipped' WHERE dispatch_id=? AND status='pending'", (dispatch_id,))
+                self.db._sync_running_count(dispatch["worker_id"])
+                self.db.add_event(task_id, f"dot:{principal}", EventType.CLAIMED, "Dot fetched assigned task", {"attempt_id": dispatch_id})
+            context = self.my_task_context(task_id)
+            # Dot has no checkout or local artifact directory. Rehydrate the
+            # task and its history; never advertise workspace write instructions.
+            context.pop("branch", None)
+            context["execution_rules"] = ["Act as a readonly adviser. Submit only your own report.",
+                                          "On stale_dispatch stop; never infer another assignment."]
+            return {**context, "dispatch_id": dispatch_id, "idempotent_replay": replay,
+                    "already_claimed_at": self.dot.dispatch(dispatch_id)["claimed_at"]}
+
+    def submit_dot_result(self, task_id: str, dispatch_id: str, principal: str, summary: str,
+                          verdict: str | None = None) -> dict:
+        with self.db.transaction():
+            task, dispatch = self._dot_binding(task_id, dispatch_id, principal)
+            if dispatch["status"] == "submitted":
+                return {"ok": True, "idempotent_replay": True}
+            self.touch_activity_lease(task_id, dispatch_id, principal)
+            self.dot.settle(task_id, "submitted")
+            task = self.submit_stage_result(task_id, summary, verdict=verdict,
+                                            actor=f"dot:{principal}", attempt_id=dispatch_id)
+            return {"ok": True, "idempotent_replay": False, "status": task["status"],
+                    "review_entry_id": task["review_entry_id"]}
+
+    def clarify_from_dot(self, task_id: str, dispatch_id: str, principal: str, question: str) -> dict:
+        with self.db.transaction():
+            _, dispatch = self._dot_binding(task_id, dispatch_id, principal)
+            if dispatch["status"] == "blocked":
+                return {"ok": True, "idempotent_replay": True}
+            self.touch_activity_lease(task_id, dispatch_id, principal)
+            self.request_clarification(task_id, question, actor=f"dot:{principal}", attempt_id=dispatch_id)
+            return {"ok": True, "idempotent_replay": False}
 
     def report_progress(
         self, task_id: str, content: str, actor: str = "executor",
@@ -829,8 +1023,8 @@ class TaskEngine:
             expected = stage_ref.get("claim_id") if isinstance(stage_ref, dict) else None
             strict_attempt = (
                 design_first
-                or task.get("stage_executor") == "cue"
-                or (isinstance(stage_ref, dict) and stage_ref.get("executor") == "cue")
+                or task.get("stage_executor") in {"cue", "dot"}
+                or (isinstance(stage_ref, dict) and stage_ref.get("executor") in {"cue", "dot"})
                 or stage in task.get("stage_routes", {})
                 or not req.allow_fallback_advance
             )
@@ -911,7 +1105,7 @@ class TaskEngine:
             )
             fallback_allowed = (
                 req.allow_fallback_advance
-                and task.get("stage_executor") != "cue"
+                and task.get("stage_executor") not in {"cue", "dot"}
                 and task_stage(task).allow_fallback_advance
             )
             if req.exit_code == 0 and fallback_allowed:
@@ -1068,6 +1262,7 @@ class TaskEngine:
             self.db.update_task(
                 task_id,
                 status=TaskStatus.QUEUED.value,
+                review_entry_id=None,
                 current_stage=first.name,
                 **self._stage_fields(task, first, executor=ref.get("executor")),
                 preferred_worker_id=ref.get("worker_id"),

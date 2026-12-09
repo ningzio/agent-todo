@@ -39,6 +39,8 @@ from .auth import (
 from .config import Settings
 from .cleanup import SYSTEM_EVENTS
 from .db import Database
+from .dot.dispatcher import DotEventDispatcher
+from .dot.protocol import create_dot_router
 from .engine import EngineError, TaskEngine, summarize
 from .event_bus import ConnectionLimit, EventBus, EventStreamResponse, event_page
 from .mcp_agent import create_agent_mcp
@@ -79,6 +81,10 @@ class ReasonBody(BaseModel):
     reason: str = ""
 
 
+class DotGrantBody(BaseModel):
+    enabled: bool = True
+
+
 class StageRetryBody(StageRouteOverride):
     pass
 
@@ -96,6 +102,7 @@ async def _background_loop(app: FastAPI) -> None:
         try:
             app.state.engine.reclaim_expired_leases()
             await app.state.notifier.process_outbox_once()
+            await app.state.dot_dispatcher.tick()
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001
@@ -111,6 +118,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     provider = create_email_provider(settings)
     notifier = NotificationDispatcher(db, settings, provider)
     engine = TaskEngine(db, settings, notifier)
+    if settings.dot_enabled:
+        engine.register_dot_node()
 
     muse_mcp = create_muse_mcp(engine, db)
     agent_mcp = create_agent_mcp(engine, db)
@@ -141,6 +150,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.event_bus = event_bus
     app.state.engine = engine
     app.state.notifier = notifier
+    app.state.dot_dispatcher = DotEventDispatcher(engine)
+    app.include_router(create_dot_router(engine))
     dashboard_static = DashboardStaticFiles(directory=WEB_DIR)
 
     def normalized_origin(
@@ -264,6 +275,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # ----------------------------------------------------------- dashboard
 
     admin = [Depends(require_admin_auth)]
+
+    @app.put("/api/ui/dot/projects/{project_key}", dependencies=admin)
+    def dot_project_grant(project_key: str, body: DotGrantBody) -> dict[str, Any]:
+        if not settings.dot_enabled:
+            raise HTTPException(status_code=404, detail="Dot is disabled")
+        engine.grant_dot_project(project_key, body.enabled)
+        return {"project_key": project_key, "enabled": body.enabled}
 
     @app.post("/api/admin/cleanup", dependencies=admin)
     def admin_cleanup(body: CleanupRequest = CleanupRequest()) -> dict[str, Any]:
