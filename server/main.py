@@ -190,7 +190,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/workers/claim", dependencies=[Depends(require_worker_token)])
     def worker_claim(req: WorkerClaimRequest) -> dict[str, Any]:
-        return {"task": engine.claim(req.worker_id, req.capabilities)}
+        return {
+            "task": engine.claim(
+                req.worker_id,
+                req.capabilities,
+                available_executors=req.available_executors,
+            )
+        }
 
     @app.post(
         "/api/workers/tasks/{task_id}/progress",

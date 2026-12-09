@@ -261,6 +261,8 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
                 "capabilities": w["capabilities"],
                 "running": w["running_count"],
                 "max_concurrency": w["max_concurrency"],
+                "executor_concurrency": w["executor_concurrency"],
+                "running_by_executor": w["running_by_executor"],
                 "online": w["online"],
                 "last_heartbeat_at": w["last_heartbeat_at"],
                 "version": w["version"],

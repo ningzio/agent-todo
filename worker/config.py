@@ -6,7 +6,7 @@ import os
 import re
 import tomllib
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -50,7 +50,11 @@ class WorkerConfig(BaseModel):
     worker_token: str
     agent_mcp_token: str | None = None
     capabilities: list[str] = Field(default_factory=lambda: ["codex"])
-    max_concurrency: int = 2
+    max_concurrency: int = Field(default=2, gt=0)
+    executor_concurrency: dict[str, Annotated[int, Field(strict=True, gt=0)]] = Field(
+        default_factory=dict
+    )
+    global_concurrency: int | None = Field(default=None, gt=0)
     poll_interval_sec: float = 5.0
     heartbeat_interval_sec: float = 20.0
     progress_interval_sec: float = 15.0
@@ -80,6 +84,18 @@ class WorkerConfig(BaseModel):
     cue_worktree_mode: Literal["disabled", "shared"] = "disabled"
     cue_inflight_state_path: str = "~/.agent-todo/cue-inflight.json"
     repos: dict[str, str] = Field(default_factory=dict)
+
+    @property
+    def concurrency_limit(self) -> int:
+        """Effective machine ceiling; legacy configs retain their shared pool."""
+        if self.executor_concurrency:
+            total = sum(self.executor_concurrency.values())
+            if self.global_concurrency is not None:
+                return min(self.global_concurrency, total)
+            return total
+        if self.global_concurrency is not None:
+            return self.global_concurrency
+        return self.max_concurrency
 
     @field_validator("hub_url")
     @classmethod
@@ -128,6 +144,19 @@ class WorkerConfig(BaseModel):
         self.scratch_root = str(Path(self.scratch_root).expanduser())
         self.cue_inflight_state_path = str(Path(self.cue_inflight_state_path).expanduser())
         caps = set(self.capabilities)
+        if self.executor_concurrency:
+            executors = caps & {"codex", "antigravity", "cue"}
+            missing = executors - set(self.executor_concurrency)
+            if missing:
+                raise ValueError(
+                    "executor_concurrency must set a limit for every enabled executor "
+                    f"(missing: {', '.join(sorted(missing))})"
+                )
+            if any(
+                not name.strip() or any(ch.isspace() for ch in name)
+                for name in self.executor_concurrency
+            ):
+                raise ValueError("executor_concurrency names must be nonblank tokens")
         if caps & {"codex", "antigravity"}:
             if not (self.agent_mcp_token and self.agent_mcp_token.strip()):
                 raise ValueError(

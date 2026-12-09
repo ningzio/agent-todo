@@ -172,6 +172,8 @@ class Database:
                 "id TEXT PRIMARY KEY, name TEXT, capabilities_json TEXT NOT NULL DEFAULT '[]',"
                 "max_concurrency INTEGER NOT NULL DEFAULT 1,"
                 "running_count INTEGER NOT NULL DEFAULT 0,"
+                "executor_concurrency_json TEXT NOT NULL DEFAULT '{}',"
+                "running_by_executor_json TEXT NOT NULL DEFAULT '{}',"
                 "status TEXT NOT NULL DEFAULT 'online',"
                 "last_heartbeat_at TEXT, metadata_json TEXT NOT NULL DEFAULT '{}',"
                 "version_json TEXT)"
@@ -179,6 +181,9 @@ class Database:
             worker_cols = {row["name"] for row in c.execute("PRAGMA table_info(workers)")}
             if "version_json" not in worker_cols:
                 c.execute("ALTER TABLE workers ADD COLUMN version_json TEXT")
+            for col in ("executor_concurrency_json", "running_by_executor_json"):
+                if col not in worker_cols:
+                    c.execute(f"ALTER TABLE workers ADD COLUMN {col} TEXT NOT NULL DEFAULT '{{}}'")
             c.execute(f"CREATE TABLE IF NOT EXISTS tasks (\n    {cols}\n)")
             existing_cols = {
                 row["name"]
@@ -519,20 +524,25 @@ class Database:
         metadata: dict[str, Any],
         lease_seconds: int,
         version: dict[str, Any] | None = None,
+        executor_concurrency: dict[str, int] | None = None,
+        running_by_executor: dict[str, int] | None = None,
     ) -> None:
         now = now_dt()
         lease = iso(now + timedelta(seconds=lease_seconds))
         with self.transaction() as c:
             c.execute(
                 "INSERT INTO workers(id, name, capabilities_json, max_concurrency, "
-                "running_count, status, last_heartbeat_at, metadata_json, version_json) "
-                "VALUES (?,?,?,?,?,'online',?,?,?) "
+                "running_count, status, last_heartbeat_at, metadata_json, version_json, "
+                "executor_concurrency_json, running_by_executor_json) "
+                "VALUES (?,?,?,?,?,'online',?,?,?,?,?) "
                 "ON CONFLICT(id) DO UPDATE SET name=excluded.name, "
                 "capabilities_json=excluded.capabilities_json, "
                 "max_concurrency=excluded.max_concurrency, "
                 "running_count=excluded.running_count, status='online', "
                 "last_heartbeat_at=excluded.last_heartbeat_at, "
-                "metadata_json=excluded.metadata_json, version_json=excluded.version_json",
+                "metadata_json=excluded.metadata_json, version_json=excluded.version_json, "
+                "executor_concurrency_json=excluded.executor_concurrency_json, "
+                "running_by_executor_json=excluded.running_by_executor_json",
                 (
                     worker_id,
                     name or worker_id,
@@ -542,6 +552,8 @@ class Database:
                     iso(now),
                     json.dumps(metadata),
                     json.dumps(version) if version is not None else None,
+                    json.dumps(executor_concurrency or {}),
+                    json.dumps(running_by_executor or {}),
                 ),
             )
             for tid in running_task_ids:
@@ -563,17 +575,35 @@ class Database:
             d["capabilities"] = json.loads(d.pop("capabilities_json"))
             d["metadata"] = json.loads(d.pop("metadata_json"))
             d["version"] = json.loads(d.pop("version_json") or "null")
+            d["executor_concurrency"] = json.loads(d.pop("executor_concurrency_json"))
+            d["running_by_executor"] = json.loads(d.pop("running_by_executor_json"))
             d["online"] = bool(d["last_heartbeat_at"] and d["last_heartbeat_at"] >= cutoff)
             out.append(d)
         return out
 
     def _sync_running_count(self, worker_id: str) -> None:
         with self.transaction() as c:
+            worker = c.execute("SELECT * FROM workers WHERE id=?", (worker_id,)).fetchone()
+            if worker is None:
+                return
+            counts = dict.fromkeys({
+                *json.loads(worker["executor_concurrency_json"]),
+                *json.loads(worker["running_by_executor_json"]),
+            }, 0)
+            caps = json.loads(worker["capabilities_json"])
+            for row in c.execute(
+                "SELECT stage_executor, COUNT(*) AS n FROM tasks "
+                "WHERE status='running' AND locked_by_worker_id=? GROUP BY stage_executor",
+                (worker_id,),
+            ).fetchall():
+                executor = row["stage_executor"]
+                if not executor or executor == "auto":
+                    executor = next((name for name in ("codex", "antigravity")
+                                     if name in caps), "auto")
+                counts[executor] = counts.get(executor, 0) + row["n"]
             c.execute(
-                "UPDATE workers SET running_count=("
-                "SELECT COUNT(*) FROM tasks WHERE status='running' AND "
-                "locked_by_worker_id=?) WHERE id=?",
-                (worker_id, worker_id),
+                "UPDATE workers SET running_count=?, running_by_executor_json=? WHERE id=?",
+                (sum(counts.values()), json.dumps(counts), worker_id),
             )
 
     def claim_next_task(

@@ -71,6 +71,9 @@ class DashboardFixture:
                 ("mac-local", ["codex", "antigravity", "local-dev"], True, 0, 2, 6, HUB_VERSION.copy(), False),
                 ("cue-sandbox-default", ["cue", "sandbox"], True, 1, 1, 12, {"sha": "ac6247e", "package_version": "0.1.0"}, True),
             ]]
+        self.workers[0].update(executor_concurrency={"codex": 5}, running_by_executor={"codex": 1})
+        self.workers[1].update(executor_concurrency={"codex": 2, "antigravity": 1}, running_by_executor={"codex": 0, "antigravity": 0})
+        self.workers[2].update(executor_concurrency={"cue": 1}, running_by_executor={"cue": 1})
         self.events = {t["id"]: [dict(id=i, actor="executor:fixture", event_type="progress", content=f"验证进度 {i}：检查任务工作流与界面。", created_at=(now - timedelta(seconds=(231-i)*45)).isoformat())
             for i in range(1, 231 if t["id"] == "T-7" else 17)] for t in self.tasks}
         for tid in ["T-10", "T-8", "T-6"]:
@@ -236,6 +239,7 @@ def check_views(page, fixture, width, output):
     page.locator('[data-worker-id="osaka-a1-01"]').press("Enter")
     expect(page.locator('[data-worker-id="osaka-a1-01"]')).to_be_focused()
     expect(page.locator(".worker-current")).to_contain_text("适配执行器的会话恢复")
+    expect(page.locator(".worker-current")).to_contain_text("codex 1/5")
     capture(page, output, "workers-dark", width)
     theme(page, "light")
     capture(page, output, "workers-light", width)
@@ -399,6 +403,7 @@ def check_forms_and_recovery(page, fixture):
     fixture.posted("/api/ui/tasks", dict(title="验证中文任务表单", description="**描述**", acceptance_criteria="- 通过测试", workflow_type="design_first", priority="P1", repo="agent-todo", required_capabilities=["codex", "local-dev"], include_review=True))
     page.locator("#worker-group").click()
     expect(page.locator("#worker-popover")).to_contain_text("6666cac")
+    expect(page.locator("#worker-popover")).to_contain_text("antigravity 0/1")
     page.keyboard.press("Escape")
     expect(page.locator("#worker-group")).to_be_focused()
     if page.viewport_size["width"] <= 700:

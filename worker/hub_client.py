@@ -44,6 +44,8 @@ class HubClient:
         capabilities: list[str],
         max_concurrency: int,
         running_task_ids: list[str],
+        executor_concurrency: dict[str, int] | None = None,
+        running_by_executor: dict[str, int] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> HeartbeatResult:
         resp = await self._client.post(
@@ -55,6 +57,8 @@ class HubClient:
                 "capabilities": capabilities,
                 "max_concurrency": max_concurrency,
                 "running_task_ids": running_task_ids,
+                "executor_concurrency": executor_concurrency or {},
+                "running_by_executor": running_by_executor or {},
                 "metadata": metadata or {},
                 "version": self.version.model_dump(),
             },
@@ -76,12 +80,14 @@ class HubClient:
         return resp.json()
 
     async def claim(
-        self, worker_id: str, capabilities: list[str]
+        self, worker_id: str, capabilities: list[str],
+        *, available_executors: list[str] | None = None,
     ) -> dict[str, Any] | None:
         resp = await self._client.post(
             "/api/workers/claim",
             headers=self.headers,
-            json={"worker_id": worker_id, "capabilities": capabilities},
+            json={"worker_id": worker_id, "capabilities": capabilities,
+                  "available_executors": available_executors},
         )
         resp.raise_for_status()
         return resp.json().get("task")

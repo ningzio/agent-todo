@@ -365,11 +365,25 @@ class TaskEngine:
             task["session_refs"].get("design_review", {}).get("approved_at")
         )
 
-    def claim(self, worker_id: str, capabilities: list[str]) -> dict[str, Any] | None:
+    def claim(
+        self, worker_id: str, capabilities: list[str],
+        *, available_executors: list[str] | None = None,
+    ) -> dict[str, Any] | None:
+        def eligible(task: dict[str, Any]) -> bool:
+            if not self._claimable_stage(task):
+                return False
+            if available_executors is None:
+                return True  # legacy worker: no per-executor filter
+            executor = task["stage_executor"]
+            if not executor or executor == "auto":
+                executor = next((name for name in ("codex", "antigravity")
+                                 if name in capabilities), None)
+            return executor in available_executors
+
         with self.db.transaction():
             task = self.db.claim_next_task(
                 worker_id, capabilities, self.settings.lease_seconds,
-                eligible=self._claimable_stage,
+                eligible=eligible,
             )
             if task is None:
                 return None
@@ -471,6 +485,8 @@ class TaskEngine:
             req.metadata,
             self.settings.lease_seconds,
             version=req.version.model_dump() if req.version is not None else None,
+            executor_concurrency=req.executor_concurrency,
+            running_by_executor=req.running_by_executor,
         )
         cancel: list[str] = []
         settled: list[str] = []
