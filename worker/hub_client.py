@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 
+from shared.models import PushCheckpoint
 from shared.version import get_runtime_version
 
 
@@ -87,7 +88,8 @@ class HubClient:
             "/api/workers/claim",
             headers=self.headers,
             json={"worker_id": worker_id, "capabilities": capabilities,
-                  "available_executors": available_executors},
+                  "available_executors": available_executors,
+                  "finalize_push_check": True},
         )
         resp.raise_for_status()
         return resp.json().get("task")
@@ -128,6 +130,7 @@ class HubClient:
         artifacts: dict[str, Any] | None = None,
         summary: str | None = None,
         allow_fallback_advance: bool = True,
+        push_checkpoint: PushCheckpoint | None = None,
     ) -> dict[str, Any]:
         resp = await self._client.post(
             f"/api/workers/tasks/{task_id}/finalize",
@@ -141,6 +144,7 @@ class HubClient:
                 "artifacts": artifacts,
                 "summary": summary,
                 "allow_fallback_advance": allow_fallback_advance,
+                "push_checkpoint": push_checkpoint.model_dump() if push_checkpoint else None,
             },
         )
         resp.raise_for_status()

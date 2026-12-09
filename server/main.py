@@ -225,6 +225,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 req.worker_id,
                 req.capabilities,
                 available_executors=req.available_executors,
+                finalize_push_check=req.finalize_push_check,
             )
         }
 

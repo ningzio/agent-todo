@@ -302,6 +302,110 @@ async def test_daemon_end_to_end_dev_review_with_real_git_and_mcp(
         await _run_e2e(tmp_path, settings, app, hub, async_client)
 
 
+@pytest.mark.parametrize("submit_mcp", [False, True])
+@pytest.mark.parametrize("remote_state", ["missing", "behind", "matches", "reject", "bad_readback"])
+async def test_daemon_finalize_checks_remote_before_review(tmp_path, settings, monkeypatch, submit_mcp, remote_state):
+    repo = _make_repo(tmp_path)
+    origin = tmp_path / "origin.git"
+    if remote_state == "reject":
+        hook = origin / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+    report = "Full MCP report and test evidence" if submit_mcp else "worker fallback report"
+    async with open_hub(settings) as (app, hub, client):
+        cfg = WorkerConfig(
+            worker_id="push-check", hub_url="http://hub.test", worker_token=settings.worker_token,
+            agent_mcp_token=settings.agent_mcp_token, capabilities=["codex"],
+            repos={"app": str(repo)}, worktree_root=str(tmp_path / "wt"),
+            scratch_root=str(tmp_path / "scratch"), auto_push_branch=False,
+        )
+        manager = WorktreeManager(cfg.repos, cfg.worktree_root, cfg.scratch_root, auto_push=False)
+        network_calls = []
+        real_git = manager._git
+        sha = ""
+
+        async def record_git(cwd, *args, **kw):
+            if args[0] in {"push", "ls-remote"}:
+                network_calls.append(args[0])
+                state = app.state.db.get_task(task["id"])
+                assert state["status"] == "running"
+                assert not app.state.db.list_outbox()
+            if remote_state == "bad_readback" and network_calls == ["ls-remote", "push", "ls-remote"]:
+                if args[0] == "ls-remote":
+                    return 0, "", ""
+            return await real_git(cwd, *args, **kw)
+
+        monkeypatch.setattr(manager, "_git", record_git)
+
+        class Writer:
+            name = "codex"
+
+            async def run(self, task, handle, prompt, **kwargs):
+                nonlocal sha
+                if remote_state == "behind":
+                    _git(handle.workdir, "push", "origin", f"HEAD:refs/heads/{handle.branch_name}")
+                (handle.workdir / "feature.py").write_text("x = 1\n")
+                _git(handle.workdir, "add", "feature.py")
+                _git(handle.workdir, "commit", "-m", "feature")
+                sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=handle.workdir, text=True).strip()
+                if remote_state == "matches":
+                    _git(handle.workdir, "push", "origin", f"HEAD:refs/heads/{handle.branch_name}")
+                (handle.output_dir / "test.log").write_text("verified\n")
+                if submit_mcp:
+                    args = {
+                        "task_id": task["id"], "summary": report,
+                        "attempt_id": task["session_refs"]["execute"]["claim_id"],
+                        "test_summary": "tests passed",
+                        "attachments": [{"filename": "test.log", "content_base64": "b2s="}],
+                    }
+                    for _ in range(2):
+                        response = await _mcp_call(client, settings.agent_mcp_token, "submit_stage_result", args)
+                        assert not response.get("isError"), response
+                    pending = app.state.db.get_task(task["id"])
+                    assert pending["status"] == "running"
+                    assert pending["result_summary"] == report
+                    assert pending["stage_history"][-1]["outcome"] == "running"
+                    assert len(app.state.engine.list_attachments(task["id"])) == 1
+                return ExecutionResult(exit_code=0, summary=report if not submit_mcp else "short adapter summary",
+                                       artifacts={"commit_sha": "incorrect", "pushed": True, "branch_name": "incorrect"})
+
+        daemon = WorkerDaemon(cfg, hub, manager, {"codex": Writer()})
+        task = app.state.engine.create_task(TaskCreate(title="push checkpoint", repo="app"))
+        assert await daemon.poll_once()
+        await asyncio.gather(*list(daemon._running.values()))
+        final = app.state.db.get_task(task["id"])
+        failed = remote_state in {"reject", "bad_readback"}
+        assert final["status"] == ("blocked" if failed else "in_review")
+        assert final["artifacts"]["pushed"] is not failed
+        assert final["artifacts"]["branch_name"] == f"agent/{task['id']}"
+        assert final["artifacts"]["commit_sha"] == sha
+        assert final["artifacts"]["changed_files"] == ["feature.py"]
+        assert final["artifacts"]["output_files"] == [str(tmp_path / "scratch" / task["id"] / "test.log")]
+        assert final["locked_by_worker_id"] is None
+        assert final["retry_count"] == 0
+        assert final["stage_history"][-1]["outcome"] == ("blocked" if failed else "completed")
+        if submit_mcp or not failed:
+            assert final["result_summary"] == report
+        events = app.state.db.list_events(task["id"])
+        if failed:
+            event = next(e for e in events if e["event_type"] == "finalize_push_failed")
+            assert event["payload"]["local_sha"] == sha
+            assert event["payload"]["branch_name"] == f"agent/{task['id']}"
+            assert sha in event["content"] and "finalize_push_failed" in final["blocking_question"]
+            assert "BLOCKED" in app.state.db.list_outbox()[0]["subject"]
+            assert not any(e["event_type"] == "stage_completed" for e in events)
+        else:
+            remote = subprocess.check_output(
+                ["git", "ls-remote", "origin", f"refs/heads/agent/{task['id']}"], cwd=repo, text=True,
+            ).split()[0]
+            assert remote == sha
+            assert "IN_REVIEW" in app.state.db.list_outbox()[0]["subject"]
+            assert len([e for e in events if e["event_type"] == "stage_completed"]) == int(submit_mcp)
+        assert network_calls == (["ls-remote"] if remote_state == "matches" else
+                                 ["ls-remote", "push"] if remote_state == "reject" else
+                                 ["ls-remote", "push", "ls-remote"])
+
+
 async def _run_e2e(tmp_path, settings, app, hub, async_client):
     repo = _make_repo(tmp_path)
     report = "Implemented feature. Verification: feature file committed; evidence kept outside git."

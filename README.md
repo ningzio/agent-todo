@@ -33,6 +33,18 @@ uv run agent-todo-worker --config ~/.config/agent-todo/worker.toml
 Service templates for `systemd` (`deploy/osaka-worker.service`) and `launchd`
 (`deploy/mac-worker.plist`) are in `deploy/`.
 
+Local code stages keep MCP reports and attachments in `running` until the worker
+finalizes. After publishing any remaining changes, the worker reads
+`refs/heads/agent/<task_id>` on origin with `git ls-remote` and requires its SHA to
+match the worktree HEAD. A missing/different SHA triggers one ordinary push and
+a second remote read, even if `auto_push_branch=false`. Failure blocks the task
+with a `finalize_push_failed` event containing the branch and local/remote SHAs;
+the report is retained and the task never becomes ready for review. Research,
+non-repo stages and read-only review keep their existing submission behavior.
+This check is negotiated on each claim (`finalize_push_check=true`) for rolling
+Hub/worker upgrades; older workers and Cue's external checkout contract keep
+their existing behavior until separately upgraded.
+
 On macOS, you can also manage the worker with `brew services` using the bundled Formula:
 
 ```bash

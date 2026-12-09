@@ -10,6 +10,7 @@ import platform
 import signal
 from typing import Any
 
+from shared.models import PushCheckpoint
 from .adapters.antigravity import AntigravityAdapter, AntigravityCliAdapter
 from .adapters.base import ExecutorAdapter
 from .adapters.codex import CodexAdapter
@@ -23,7 +24,7 @@ from .config import WorkerConfig, load_worker_config
 from .hub_client import HubClient
 from .progress import ProgressReporter
 from .prompt import build_prompt
-from .worktree import WorktreeHandle, WorktreeManager
+from .worktree import FinalizePushError, WorktreeHandle, WorktreeManager
 
 log = logging.getLogger("agent_todo.worker")
 
@@ -385,6 +386,7 @@ class WorkerDaemon:
         is_external = False
         allow_fallback_advance = True
         skip_finalize = False
+        push_checkpoint: PushCheckpoint | None = None
 
         try:
             adapter = self._pick_adapter(task.get("stage_executor") or "auto")
@@ -432,8 +434,16 @@ class WorkerDaemon:
             skip_finalize = res.skip_finalize
 
             if exit_code == 0 and handle is not None and not is_external:
-                pub = await self.worktrees.publish(handle, task)
-                artifacts = _merge_artifacts(pub, artifacts)
+                pub = await self.worktrees.publish(handle, task, require_remote=True)
+                artifacts = _merge_artifacts(artifacts, pub)
+                if pub.get("push_checkpoint"):
+                    push_checkpoint = PushCheckpoint.model_validate(pub["push_checkpoint"])
+        except FinalizePushError as exc:
+            exit_code = 1
+            push_checkpoint = exc.checkpoint
+            artifacts = _merge_artifacts(artifacts, exc.artifacts)
+            summary = str(exc)
+            log.warning("task %s: %s", tid, summary)
         except asyncio.TimeoutError:
             exit_code = 124
             summary = f"timed out after {task.get('timeout_sec')}s"
@@ -492,6 +502,7 @@ class WorkerDaemon:
                         artifacts=artifacts or None,
                         summary=summary or None,
                         allow_fallback_advance=allow_fallback_advance,
+                        push_checkpoint=push_checkpoint,
                     )
                 except Exception:  # noqa: BLE001
                     log.exception("finalize failed for %s", tid)

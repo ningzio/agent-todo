@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from worker.worktree import WorktreeError, WorktreeManager
+from worker.worktree import FinalizePushError, WorktreeError, WorktreeManager
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -160,19 +160,116 @@ async def test_research_worktree_readonly_never_pushes(git_env):
     h = await git_env.mgr.prepare(task)
     assert h.workdir.name == "T-3-research"
     assert (h.workdir / "README.md").exists()
-    assert await git_env.mgr.publish(h, task) == {}
+    assert await git_env.mgr.publish(h, task, require_remote=True) == {}
 
 
 async def test_non_git_task_uses_scratch_dir(git_env):
     task = {"id": "T-4", "repo": None, "current_stage": "execute", "permission_mode": "workspace-write"}
     h = await git_env.mgr.prepare(task)
     assert not h.is_git and h.workdir.exists() and h.workdir.name == "T-4"
-    assert await git_env.mgr.publish(h, task) == {}
+    assert await git_env.mgr.publish(h, task, require_remote=True) == {}
 
 
 async def test_unlisted_repo_raises(git_env):
     with pytest.raises(WorktreeError, match="allowlist"):
         await git_env.mgr.prepare({"id": "T-5", "repo": "secret", "permission_mode": "workspace-write"})
+
+
+@pytest.mark.parametrize("remote_state", ["missing", "behind", "matches"])
+async def test_finalize_checkpoint_repairs_remote_then_reads_back(git_env, monkeypatch, remote_state):
+    task = {"id": "T-20", "repo": "app", "current_stage": "execute",
+            "permission_mode": "workspace-write"}
+    handle = await git_env.mgr.prepare(task)
+    ref = f"refs/heads/{handle.branch_name}"
+    if remote_state == "behind":
+        _git(handle.workdir, "push", "origin", f"HEAD:{ref}")
+    (handle.workdir / "feature.py").write_text("x = 1\n")
+    _git(handle.workdir, "add", "feature.py")
+    _git(handle.workdir, "commit", "-m", "feature")
+    sha = _git(handle.workdir, "rev-parse", "HEAD")
+    if remote_state == "matches":
+        _git(handle.workdir, "push", "origin", f"HEAD:{ref}")
+    else:
+        assert not _git(handle.workdir, "ls-remote", "origin", ref).startswith(sha)
+    # The mandatory checkpoint must heal even with optional auto-push disabled.
+    git_env.mgr.auto_push = False
+    calls = []
+    real_git = git_env.mgr._git
+
+    async def record_git(cwd, *args, **kw):
+        if args[0] in {"push", "ls-remote"}:
+            calls.append(args[0])
+        return await real_git(cwd, *args, **kw)
+
+    monkeypatch.setattr(git_env.mgr, "_git", record_git)
+    artifacts = await git_env.mgr.publish(handle, task, require_remote=True)
+    assert calls == (["ls-remote"] if remote_state == "matches" else ["ls-remote", "push", "ls-remote"])
+    assert artifacts["pushed"] is True
+    assert artifacts["commit_sha"] == sha
+    assert artifacts["push_checkpoint"] == {
+        "branch_name": handle.branch_name, "local_sha": sha, "remote_sha": sha, "error": None,
+    }
+    assert _git(handle.workdir, "rev-parse", "--abbrev-ref", "@{upstream}") == f"origin/{handle.branch_name}"
+    assert _git(git_env.repo, "ls-remote", "origin", ref).split()[0] == sha
+
+
+@pytest.mark.parametrize("failure", ["reject", "no_origin", "non_fast_forward"])
+async def test_finalize_checkpoint_reports_push_failure_without_force(git_env, failure):
+    task = {"id": "T-21", "repo": "app", "current_stage": "execute",
+            "permission_mode": "workspace-write"}
+    handle = await git_env.mgr.prepare(task)
+    ref = f"refs/heads/{handle.branch_name}"
+    if failure == "non_fast_forward":
+        _git(handle.workdir, "push", "origin", f"HEAD:{ref}")
+        (handle.workdir / "remote.py").write_text("remote\n")
+        _git(handle.workdir, "add", "remote.py")
+        _git(handle.workdir, "commit", "-m", "remote commit")
+        _git(handle.workdir, "push", "origin", f"HEAD:{ref}")
+        # Move only this temporary fixture's local ref behind the remote.
+        _git(handle.workdir, "reset", "--hard", "HEAD~1")
+    elif failure == "reject":
+        hook = git_env.origin / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+    else:
+        _git(handle.workdir, "remote", "remove", "origin")
+    sha = _git(handle.workdir, "rev-parse", "HEAD")
+    with pytest.raises(FinalizePushError, match="finalize_push_failed") as error:
+        await git_env.mgr.publish(handle, task, require_remote=True)
+    checkpoint = error.value.checkpoint
+    assert checkpoint.branch_name == handle.branch_name
+    assert checkpoint.local_sha == sha
+    assert "git push failed" in checkpoint.error
+    assert error.value.artifacts["pushed"] is False
+    assert error.value.artifacts["commit_sha"] == sha
+    if failure == "non_fast_forward":
+        assert _git(git_env.origin, "rev-parse", ref) != sha
+
+
+@pytest.mark.parametrize("readback", ["missing", "different", "error"])
+async def test_finalize_checkpoint_requires_readback_after_successful_push(git_env, monkeypatch, readback):
+    task = {"id": "T-22", "repo": "app", "current_stage": "dev",
+            "permission_mode": "workspace-write"}
+    handle = await git_env.mgr.prepare(task)
+    real_git = git_env.mgr._git
+    reads = 0
+
+    async def change_readback(cwd, *args, **kw):
+        nonlocal reads
+        if args[0] == "ls-remote":
+            reads += 1
+            if reads == 2:
+                if readback == "error":
+                    return 128, "", "unavailable"
+                return 0, (f"{'0' * 40}\trefs/heads/{handle.branch_name}" if readback == "different" else ""), ""
+        return await real_git(cwd, *args, **kw)
+
+    monkeypatch.setattr(git_env.mgr, "_git", change_readback)
+    with pytest.raises(FinalizePushError) as error:
+        await git_env.mgr.publish(handle, task, require_remote=True)
+    assert reads == 2
+    assert error.value.checkpoint.error
+    assert error.value.artifacts["pushed"] is False
 
 
 async def test_publish_auto_commits_uncommitted_files_without_git_identity(git_env):

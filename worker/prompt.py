@@ -142,7 +142,8 @@ def build_prompt(
             "First check `git status` and recent commits against the expected baseline. "
             "Commit only clean code changes and required repo documentation on this feature branch and run tests. "
             "Save artifacts in output_dir; submit `branch_name`, `commit_sha`, `changed_files`, "
-            "`test_summary` and `output_files`."
+            "`test_summary` and `output_files`. After submitting, finish your session so the worker "
+            "can verify the remote branch and finalize; the task may remain running until then."
         )
     lines.append(contract)
     if stage_guidance:
