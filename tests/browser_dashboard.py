@@ -79,6 +79,122 @@ def task_card(page, task_id):
     return card
 
 
+def run_agenthub(output_dir=None, widths=(1440, 390)):
+    """Exercise the AgentHub list, themes, detail, workers and status board."""
+    output = output_dir or Path.home() / ".agent-todo" / "scratch" / "dashboard-checks"
+    output.mkdir(parents=True, exist_ok=True)
+    results = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        for width in widths:
+            context = browser.new_context(viewport={"width": width, "height": 960}, device_scale_factor=1)
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            tasks, workers = fixtures()
+            logged_in = False
+
+            def route_handler(route):
+                nonlocal logged_in
+                from urllib.parse import urlparse
+                path = urlparse(route.request.url).path
+                if path.startswith("/api/"):
+                    if path == "/api/auth/login":
+                        logged_in = route.request.post_data_json["token"] == "fixture-token"
+                        return route.fulfill(status=200 if logged_in else 401, json={"ok": logged_in})
+                    if path == "/api/auth/logout":
+                        logged_in = False
+                        return route.fulfill(json={"ok": True})
+                    if not logged_in:
+                        return route.fulfill(status=401, json={"detail": "unauthorized"})
+                    if path == "/api/ui/overview":
+                        return route.fulfill(json={"tasks": tasks, "workers": workers, "hub_version": HUB_VERSION})
+                    if path == "/api/ui/outbox":
+                        return route.fulfill(json={"outbox": []})
+                    task_id = path.split("/")[4]
+                    task = next(task for task in tasks if task["id"] == task_id)
+                    if path == "/api/ui/tasks":
+                        return route.fulfill(json={"id": "T-10"})
+                    if route.request.method == "POST":
+                        return route.fulfill(json=task)
+                    return route.fulfill(json=detail_fixture(task))
+                if path == "/":
+                    return route.fulfill(path=str(ROOT / "server/web/index.html"), content_type="text/html")
+                if path.startswith("/static/"):
+                    target = ROOT / "server/web" / path.removeprefix("/static/")
+                    content_type = {".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2"}.get(target.suffix, "text/plain")
+                    return route.fulfill(path=str(target), content_type=content_type)
+                return route.abort()
+
+            page.route("**/*", route_handler)
+            page.goto("http://dashboard.test/")
+            page.locator("#tok").fill("fixture-token")
+            page.locator("#go").click()
+            expect(page.locator(".brand-name").first).to_have_text("AgentHub")
+            expect(page.locator(".task-row")).to_have_count(9)
+            expect(page.locator(".task-table thead th")).to_have_count(9)
+            page.evaluate("document.fonts.ready")
+            page.screenshot(path=str(output / f"agenthub-list-light-{width}.png"), full_page=True)
+
+            if width == 390:
+                assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+                assert page.locator(".task-table-wrap").evaluate("e => e.scrollWidth > e.clientWidth")
+
+            page.locator("[data-theme-toggle]").click()
+            expect(page.locator(".agent-shell")).to_have_attribute("data-theme", "dark")
+            assert page.evaluate("getComputedStyle(document.querySelector('.agent-shell')).backgroundColor === 'rgb(21, 23, 28)'")
+            page.screenshot(path=str(output / f"agenthub-list-dark-{width}.png"), full_page=True)
+            page.locator("[data-theme-toggle]").click()
+
+            page.locator("#board-search").fill("T-8")
+            expect(page.locator(".task-row")).to_have_count(1)
+            page.locator("#board-search").fill("")
+            page.locator("#executor-filter").select_option("codex")
+            expect(page.locator(".task-row")).to_have_count(9)
+            page.locator("#worker-filter").select_option("大板鲫")
+            expect(page.locator(".task-row")).to_have_count(9)
+            page.locator("#sidebar-reset").click()
+            page.locator("#board-view").click()
+            assert not errors, errors
+            assert page.evaluate("state.view") == "board"
+            expect(page.locator(".column")).to_have_count(8)
+            expect(page.locator(".card")).to_have_count(9)
+            expect(page.locator('.column[data-column-section="blocked"] .card[data-id="T-6"]')).to_be_visible()
+            page.screenshot(path=str(output / f"agenthub-board-{width}.png"), full_page=True)
+            if width == 390:
+                assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+                assert page.locator(".kanban-scroll").evaluate("e => e.scrollWidth > e.clientWidth")
+
+            page.locator("[data-view=workers]").click()
+            expect(page.locator(".worker-row")).to_have_count(3)
+            expect(page.locator(".version-alignment")).to_contain_text("Hub")
+            expect(page.locator('[data-worker-id="linux-build"] .version-upgrade')).to_have_text("待升级")
+            expect(page.locator(".worker-summary")).to_contain_text("1 个节点待升级")
+            page.locator('[data-worker-id="linux-build"]').click()
+            expect(page.locator(".worker-current")).to_contain_text("linux-build")
+            page.screenshot(path=str(output / f"agenthub-workers-{width}.png"), full_page=True)
+
+            page.locator("[data-view=list]").click()
+            task = page.locator('.task-row[data-id="T-8"]')
+            task.click()
+            expect(page.get_by_role("dialog")).to_be_visible()
+            expect(page.locator(".stage-chain")).to_be_visible()
+            expect(page.locator("#detail-result")).to_contain_text("阶段结果")
+            expect(page.locator("#dialog-title")).to_contain_text("看板 UI 修复")
+            page.screenshot(path=str(output / f"agenthub-detail-{width}.png"))
+            expect(page.locator(".timeline")).to_contain_text("执行完成")
+            page.keyboard.press("Escape")
+            expect(task).to_be_focused()
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            assert not errors, errors
+            results.append({"width": width, "checks": ["task list", "light/dark theme", "filters", "8-status kanban", "worker versions", "task detail", "responsive width"], "console_errors": errors})
+            context.close()
+        browser.close()
+    (output / "agenthub-checks.json").write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n")
+    print(json.dumps({"screenshots": str(output), "checks": results}, ensure_ascii=False, indent=2))
+    return results
+
+
 def open_menu(page):
     menu = page.locator("#menu")
     if menu.is_visible() and menu.get_attribute("aria-expanded") == "false":
@@ -141,6 +257,8 @@ def check_board_flow(page, width, tasks):
 
 
 def run(baseline=False, baseline_css=None, output_dir=None, widths=(1440, 390)):
+    if not baseline:
+        return run_agenthub(output_dir, widths)
     output = output_dir or Path.home() / ".agent-todo" / "scratch" / "dashboard-checks"
     output.mkdir(parents=True, exist_ok=True)
     prefix = "before" if baseline else "after"
