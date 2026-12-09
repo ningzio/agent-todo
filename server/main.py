@@ -77,6 +77,10 @@ class ReasonBody(BaseModel):
     reason: str = ""
 
 
+class StageRetryBody(BaseModel):
+    executor: str | None = None
+
+
 class ApproveBody(BaseModel):
     workflow_type: str | None = None
     required_capabilities: list[str] | None = None
@@ -323,6 +327,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/ui/tasks/{task_id}/retry-review", dependencies=admin)
     def ui_retry_review(task_id: str) -> dict[str, Any]:
         return summarize(engine.retry_review(task_id, actor="admin"))
+
+    @app.post("/api/ui/tasks/{task_id}/retry-stage", dependencies=admin)
+    def ui_retry_stage(task_id: str, body: StageRetryBody = StageRetryBody()) -> dict[str, Any]:
+        return summarize(engine.retry_stage(task_id, body.executor, actor="admin"))
 
     @app.post("/api/ui/tasks/{task_id}/cancel", dependencies=admin)
     def ui_cancel(task_id: str, body: ReasonBody) -> dict[str, Any]:

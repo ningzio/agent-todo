@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from shared.models import PRIORITY_RANK, TaskStatus
-from shared.workflows import effective_capabilities
+from shared.workflows import effective_capabilities, legacy_plan
 
 JSON_FIELDS = (
     "depends_on",
@@ -20,6 +20,9 @@ JSON_FIELDS = (
     "required_capabilities",
     "session_refs",
     "artifacts",
+    "plan",
+    "stage_routes",
+    "stage_history",
 )
 
 TASK_COLUMNS: dict[str, str] = {
@@ -36,6 +39,9 @@ TASK_COLUMNS: dict[str, str] = {
     "context_refs_json": "TEXT NOT NULL DEFAULT '[]'",
     "workflow_type": "TEXT NOT NULL",
     "include_review": "INTEGER NOT NULL DEFAULT 0",
+    "plan_json": "TEXT NOT NULL DEFAULT '{}'",
+    "stage_routes_json": "TEXT NOT NULL DEFAULT '{}'",
+    "stage_history_json": "TEXT NOT NULL DEFAULT '[]'",
     "current_stage": "TEXT NOT NULL",
     "stage_executor": "TEXT NOT NULL",
     "required_capabilities_json": "TEXT NOT NULL DEFAULT '[]'",
@@ -93,7 +99,7 @@ def _decode_task(row: sqlite3.Row | None) -> dict[str, Any] | None:
         return None
     d = dict(row)
     for f in JSON_FIELDS:
-        d[f] = json.loads(d.pop(f + "_json") or ("{}" if f in ("session_refs", "artifacts") else "[]"))
+        d[f] = json.loads(d.pop(f + "_json") or ("{}" if f in ("session_refs", "artifacts", "plan", "stage_routes") else "[]"))
     d["allow_subtasks"] = bool(d["allow_subtasks"])
     d["include_review"] = bool(d["include_review"])
     d["needs_human"] = bool(d["needs_human"])
@@ -181,6 +187,11 @@ class Database:
             for col_name, col_type in TASK_COLUMNS.items():
                 if col_name not in existing_cols:
                     c.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_type}")
+            # Freeze pre-upgrade tasks against the packaged compatibility presets.
+            for row in c.execute("SELECT * FROM tasks WHERE plan_json='{}'").fetchall():
+                task = _decode_task(row)
+                c.execute("UPDATE tasks SET plan_json=? WHERE id=?",
+                          (json.dumps(legacy_plan(task), ensure_ascii=False), task["id"]))
             c.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id)")
             c.execute(
@@ -583,6 +594,7 @@ class Database:
                     t["stage_executor"],
                     workflow_type=t["workflow_type"],
                     current_stage=t["current_stage"],
+                    plan=t["plan"], stage_routes=t["stage_routes"],
                 ) <= caps:
                     continue
                 if t["depends_on"]:

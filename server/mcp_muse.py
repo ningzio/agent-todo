@@ -52,8 +52,12 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         allow_subtasks: bool = False,
         draft: bool = False,
         include_review: bool = False,
+        stage_options: dict[str, bool] | None = None,
+        stage_overrides: dict[str, dict[str, Any]] | None = None,
+        bug_ui_triage: dict[str, bool] | None = None,
+        acceptance_executor: str = "human",
     ) -> dict[str, Any]:
-        """Register a task. workflow_type: simple | research | dev_review | design_first
+        """Register a task. workflow_type: simple | research | dev_review | design_first | bug_ui
         (dev_review = Codex develops on branch agent/<id>, Antigravity reviews,
         auto-rework up to 2 rounds). repo is a repo name known to the workers.
         design_first = Codex design -> human design_review gate -> Codex develop;
@@ -65,7 +69,10 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         required_capabilities e.g. ["macos"] or ["server-ops"] picks the first-stage
         machine (also for rework); later stages require only their own executor.
         executor optionally overrides the first stage's agent (codex|antigravity).
-        draft=true parks it until approve_proposal."""
+        draft=true parks it until approve_proposal. bug_ui keeps acceptance at a
+        human gate by default; set acceptance_executor=cue for important UI changes.
+        stage_options and stage_overrides can only refer to stages in the preset.
+        """
         task = engine.create_task(
             TaskCreate(
                 title=title,
@@ -75,6 +82,10 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
                 base_branch=base_branch,
                 workflow_type=WorkflowType(workflow_type),
                 include_review=include_review,
+                stage_options=stage_options or {},
+                stage_overrides=stage_overrides or {},
+                bug_ui_triage=bug_ui_triage,
+                acceptance_executor=acceptance_executor,
                 required_capabilities=required_capabilities or [],
                 stage_executor=executor,
                 priority=Priority(priority),
@@ -197,6 +208,11 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         starts a fresh review session. Use request_rework to rerun dev instead.
         """
         return summarize(engine.retry_review(task_id, actor="muse"))
+
+    @mcp.tool()
+    def retry_stage(task_id: str, executor: str | None = None) -> dict[str, Any]:
+        """Retry the failed current stage in this task; executor optionally reassigns it."""
+        return summarize(engine.retry_stage(task_id, executor=executor, actor="muse"))
 
     @mcp.tool()
     def cancel_task(task_id: str, reason: str = "") -> dict[str, Any]:

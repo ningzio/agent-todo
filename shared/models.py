@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from shared.version import VersionInfo
 
@@ -35,6 +35,7 @@ class WorkflowType(StrEnum):
     RESEARCH = "research"
     DEV_REVIEW = "dev_review"
     DESIGN_FIRST = "design_first"
+    BUG_UI = "bug_ui"
 
 
 class Priority(StrEnum):
@@ -112,6 +113,23 @@ class WorkerCleanupFinish(BaseModel):
     released_bytes: int = Field(default=0, ge=0)
 
 
+class StageRouteOverride(BaseModel):
+    """Per-task routing override that leaves role and stage policy intact."""
+    model_config = ConfigDict(extra="forbid")
+    executor: str | None = Field(default=None, min_length=1)
+    model: str | None = None
+    effort: str | None = None
+    required_capabilities: list[str] | None = None
+
+
+class BugUITriage(BaseModel):
+    """Wally's recorded basis for skipping the optional pre-confirmation stage."""
+    model_config = ConfigDict(extra="forbid")
+    trivial: bool = False
+    user_screenshot: bool = False
+    code_verified: bool = False
+
+
 class TaskCreate(BaseModel):
     title: str
     description: str = ""
@@ -121,6 +139,10 @@ class TaskCreate(BaseModel):
     context_refs: list[str] = Field(default_factory=list)
     workflow_type: WorkflowType = WorkflowType.SIMPLE
     include_review: bool = False  # optional cross-review after design_first develop
+    stage_options: dict[str, bool] = Field(default_factory=dict)
+    stage_overrides: dict[str, StageRouteOverride] = Field(default_factory=dict)
+    bug_ui_triage: BugUITriage | None = None
+    acceptance_executor: str = "human"
     required_capabilities: list[str] = Field(default_factory=list)  # first-stage machine pin
     stage_executor: str | None = None  # override the first stage's executor
     preferred_worker_id: str | None = None

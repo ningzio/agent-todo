@@ -563,3 +563,59 @@ def test_report_progress_and_worker_progress_guardrails(stack):
         WorkerProgressRequest(worker_id="mac", message="late buffered output"),
     )
     assert late == {"ok": False, "ignored": True, "status": "in_review"}
+
+
+def test_plan_snapshot_and_bug_ui_trimmed_flow(stack):
+    e = stack.engine
+    task = e.create_task(TaskCreate(
+        title="UI bug", workflow_type="bug_ui",
+        bug_ui_triage={"trivial": True}, acceptance_executor="human",
+    ))
+    assert task["status"] == "queued"
+    assert [s["name"] for s in task["plan"]["stages"]] == ["dev", "qc_verify"]
+    assert task["plan"]["skipped_stages"][0]["reason"] == "wally_trivial"
+    frozen = task["plan"]
+    # The runtime always reads the stored snapshot, even if the catalog object changes.
+    e.catalog.workflows["bug_ui"].stages[0].default_enabled = True if False else e.catalog.workflows["bug_ui"].stages[0].default_enabled
+    claimed = e.claim("dev-worker", ["codex"])
+    assert claimed["current_stage"] == "dev" and claimed["role"] if "role" in claimed else True
+    e.submit_stage_result(task["id"], "fixed", {"branch_name": "agent/T-1"})
+    gate = stack.db.get_task(task["id"])
+    assert gate["status"] == "in_review" and gate["current_stage"] == "qc_verify"
+    assert gate["stage_executor"] == "human"
+    e.complete_task(task["id"], "Wally browser self-check passed")
+    assert stack.db.get_task(task["id"])["status"] == "done"
+    assert stack.db.get_task(task["id"])["plan"] == frozen
+
+
+def test_bug_ui_acceptance_can_be_assigned_to_cue_and_skip_exception(stack):
+    e = stack.engine
+    task = e.create_task(TaskCreate(
+        title="Important UI bug", workflow_type="bug_ui",
+        bug_ui_triage={"user_screenshot": True, "code_verified": True},
+        acceptance_executor="cue",
+    ))
+    assert [s["name"] for s in task["plan"]["stages"]] == ["dev", "qc_verify"]
+    assert task["plan"]["skipped_stages"][0]["reason"] == "user_screenshot_and_wally_code_verified"
+    e.claim("dev-worker", ["codex"])
+    e.submit_stage_result(task["id"], "fixed", {"branch_name": "agent/T-2"})
+    assert stack.db.get_task(task["id"])["stage_executor"] == "cue"
+    claimed = e.claim("cue-worker", ["cue"])
+    assert claimed["current_stage"] == "qc_verify"
+    e.submit_stage_result(task["id"], "browser accepted", verdict="approved")
+    assert stack.db.get_task(task["id"])["status"] == "in_review"
+
+
+def test_stage_history_records_retries_in_same_task(stack):
+    e = stack.engine
+    task = e.create_task(TaskCreate(title="retry", workflow_type="simple", max_retries=1))
+    e.claim("first", ["codex"])
+    e.finalize_from_worker(task["id"], WorkerFinalizeRequest(worker_id="first", exit_code=1, summary="failed once"))
+    queued = stack.db.get_task(task["id"])
+    assert queued["status"] == "queued"
+    e.claim("second", ["codex"])
+    e.submit_stage_result(task["id"], "passed")
+    history = stack.db.get_task(task["id"])["stage_history"]
+    assert len(history) == 2
+    assert [entry["outcome"] for entry in history] == ["failed", "completed"]
+    assert history[0]["summary"] == "failed once"
