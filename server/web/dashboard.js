@@ -465,6 +465,8 @@ function renderKanbanPage() {
     <div id="board-content"></div><footer class="page-footer"><span id="board-count" role="status"></span><span>${state.workers.filter(workerOnline).length} 个执行节点在线</span><span class="hub-version">Hub ${esc(versionText(state.hubVersion))}</span><span>最近同步 ${esc(formatTime(state.loadedAt))}</span></footer></section>`;
 }
 function renderBoard() {
+  // Shell navigation also retires the detail timer and any in-flight response.
+  if (state.dialogOpen) closeModal(false);
   const savedScroll = [".task-table-wrap", ".kanban-scroll", ".app-sidebar"].map(selector => ({ selector, top: $(selector)?.scrollTop || 0, left: $(selector)?.scrollLeft || 0 }));
   const focused = document.activeElement;
   const focusedId = focused?.id;
@@ -546,7 +548,14 @@ function focusTask(id) {
   renderBoard();
   [...root.querySelectorAll(".card, .task-row")].find(el => el.dataset.id === id)?.focus({ preventScroll: true });
 }
-function setInert(value) { root.querySelectorAll("[data-background]").forEach(el => { el.inert = value; }); }
+function syncDialogInert() {
+  const drawer = $(".drawer");
+  const blocking = Boolean($("#lightbox")) || drawer?.getAttribute("aria-modal") === "true";
+  // Detail replaces the workspace; only true modals disable shell navigation.
+  root.querySelectorAll("[data-background]").forEach(el => {
+    el.inert = blocking || Boolean(drawer && el.matches(".workspace"));
+  });
+}
 function clearDetailTimer() {
   if (detailTimer) { clearTimeout(detailTimer); detailTimer = null; }
 }
@@ -557,12 +566,12 @@ function closeModal(restoreFocus = true) {
   state.dialogOpen = false;
   const host = $("#modal"); if (host) host.innerHTML = "";
   document.body.style.overflow = "";
-  setInert(false);
+  syncDialogInert();
   if (restoreFocus) {
     if (returnFocus?.isConnected) returnFocus.focus(); else $("#new")?.focus();
   }
 }
-function modal(title, content, kicker = "") {
+function modal(title, content, kicker = "", { blocking = true } = {}) {
   state.menuOpen = false;
   $("#menu")?.setAttribute("aria-expanded", "false");
   $(".actions")?.classList.remove("menu-open");
@@ -571,11 +580,11 @@ function modal(title, content, kicker = "") {
   detailRequest++;
   if (!$("#ov")) returnFocus = document.activeElement;
   state.dialogOpen = true;
-  $("#modal").innerHTML = `<div class="overlay" id="ov"><section class="drawer" role="dialog" aria-modal="true" aria-labelledby="dialog-title" tabindex="-1">
+  $("#modal").innerHTML = `<div class="overlay${blocking ? "" : " detail-route"}" id="ov"><section class="drawer" role="dialog" aria-modal="${blocking}" aria-labelledby="dialog-title" tabindex="-1">
     <header class="drawer-header"><div>${kicker ? `<p class="drawer-kicker">${esc(kicker)}</p>` : ""}<h2 id="dialog-title">${esc(title)}</h2></div>
     <button class="btn icon-btn" id="dialog-close" aria-label="关闭面板" title="关闭面板">${icon("close")}</button></header><div class="drawer-body">${content}</div></section></div>`;
   document.body.style.overflow = "hidden";
-  setInert(true);
+  syncDialogInert();
   $("#dialog-close").onclick = () => closeModal();
   $("#ov").onclick = e => { if (e.target.id === "ov") closeModal(); };
   $("#dialog-close").focus();
@@ -583,7 +592,7 @@ function modal(title, content, kicker = "") {
 function renderTaskDetail(title, content, taskId, hydrate, footer, header, more) {
   let drawer = $(".drawer");
   if (drawer?.dataset.taskId !== taskId) {
-    modal(title, "", taskId);
+    modal(title, "", taskId, { blocking: false });
     drawer = $(".drawer");
     drawer.dataset.taskId = taskId;
   }
@@ -656,7 +665,8 @@ document.addEventListener("keydown", event => {
     return;
   }
   if (event.key === "Tab") {
-    const scope = $("#lightbox") || $("#ov");
+    const scope = $("#lightbox") || $('.drawer[aria-modal="true"]');
+    if (!scope) return;
     const elements = [...scope.querySelectorAll('button:not(:disabled), summary, a[href], input, textarea, select, [tabindex="0"]')].filter(el => el.tabIndex >= 0 && el.getClientRects().length && !el.closest("[inert]"));
     const first = elements[0], last = elements[elements.length - 1];
     if (event.shiftKey && (document.activeElement === first || !elements.includes(document.activeElement))) { event.preventDefault(); last?.focus(); }
@@ -671,7 +681,8 @@ function closeImagePreview(restoreFocus = true) {
   previewCleanup = null;
   lightbox.remove();
   const drawer = $(".drawer");
-  if (drawer) { drawer.inert = false; drawer.setAttribute("aria-modal", "true"); }
+  if (drawer) { drawer.inert = false; drawer.setAttribute("aria-modal", String(!$("#ov").classList.contains("detail-route"))); }
+  syncDialogInert();
   if (restoreFocus) (document.getElementById(previewReturnId) || $("#dialog-close"))?.focus({ preventScroll: true });
   previewReturnId = null;
 }
@@ -694,6 +705,7 @@ function showImagePreview(attachments, index, attachmentUrl, trigger) {
   $("#modal").append(host);
   drawer.inert = true;
   drawer.setAttribute("aria-modal", "false");
+  syncDialogInert();
   $("#preview-close").onclick = () => closeImagePreview();
   const viewport = $(".lightbox-viewport", host), image = $("#preview-image", host), status = $("#preview-status", host);
   const zoomIn = $("#preview-zoom-in", host), zoomOut = $("#preview-zoom-out", host), reset = $("#preview-reset", host);
@@ -880,8 +892,7 @@ async function showDetail(id) {
   if ($(".drawer")?.dataset.taskId !== id) {
     currentDetailView = null;
     const task = state.tasks.find(t => t.id === id);
-    modal(task?.title || "任务详情", '<div class="detail-loading" role="status"><p>正在加载任务详情…</p><div class="skeleton-line"></div><div class="skeleton-line"></div><div class="skeleton-block"></div></div>', id);
-    $("#ov").classList.add("detail-route");
+    modal(task?.title || "任务详情", '<div class="detail-loading" role="status"><p>正在加载任务详情…</p><div class="skeleton-line"></div><div class="skeleton-line"></div><div class="skeleton-block"></div></div>', id, { blocking: false });
     $(".drawer").dataset.taskId = id;
     $(".drawer-body").setAttribute("aria-busy", "true");
   }
