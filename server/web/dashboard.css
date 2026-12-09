@@ -929,6 +929,8 @@ html[data-theme="dark"] .task-detail { --stage-green: #7dcc9e; --stage-green-bg:
 .card-move:hover { color: var(--hub-ink); background: var(--hub-selected); }
 .card-move svg { width: 14px; height: 14px; }
 .card-open { display: block; width: 100%; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; }
+.kanban-scroll .engine { display: block; max-width: 70px; white-space: nowrap; }
+.kanban-scroll .card-worker { display: block; flex: 1; min-width: 0; }
 .task-table code, .worker-hub-sha, .kanban-scroll :is(.card-worker, .engine, .card-flow, .column-status) { font-size: 11px; }
 .detail-properties .detail-meta dt, .detail-event-list :is(time, .events-status), .detail-event-panel .detail-section-heading p, .detail-primary .attachment-meta { font-size: 11px; }
 .list-selects #status-filter { font-size: 12px; }
