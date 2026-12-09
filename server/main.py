@@ -40,6 +40,7 @@ from .auth import (
     tokens_equal,
 )
 from .analytics import RANGES, build_stats
+from .attachments import HTML_PREVIEW_PREFIX, byte_range, preview_csp, preview_media_type
 from .config import Settings
 from .cleanup import SYSTEM_EVENTS
 from .db import Database
@@ -389,22 +390,39 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.get("/api/ui/tasks/{task_id}/attachments/{attachment_id}", dependencies=admin)
-    def ui_attachment(task_id: str, attachment_id: str, preview: bool = False) -> Response:
+    def ui_attachment(request: Request, task_id: str, attachment_id: str, preview: bool = False) -> Response:
         with db.transaction():
             engine._get(task_id)
+            record = db.get_attachment(task_id, attachment_id)
+            if record is None:
+                # Keep the existing REST error contract for a cross-task id.
+                raise ValueError("attachment not found (or already cleaned)")
+            media_type = preview_media_type(record) if preview else "application/octet-stream"
+            if media_type is None:
+                raise HTTPException(status_code=415, detail="attachment type cannot be previewed; download instead")
+            headers = {
+                "Content-Disposition": f"{'inline' if preview else 'attachment'}; filename*=UTF-8''{quote(record['name'])}",
+                "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
+                "Content-Security-Policy": preview_csp(media_type) if preview else "sandbox",
+            }
+            selected = None
+            if preview and media_type.startswith(("audio/", "video/")):
+                headers["Accept-Ranges"] = "bytes"
+                # No cache validator is emitted; an If-Range request gets the full file.
+                if request.headers.get("range") and not request.headers.get("if-range"):
+                    try:
+                        selected = byte_range(request.headers["range"], record["size_bytes"])
+                    except ValueError:
+                        return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{record['size_bytes']}"})
+            start, end = selected if selected is not None else (0, record["size_bytes"] - 1)
             record, data = engine.attachments.read(
-                task_id, attachment_id, 0, None
+                task_id, attachment_id, start, end - start + 1
             )
-        media_type = record["media_type"].lower()
-        if preview and not media_type.startswith("image/"):
-            raise HTTPException(status_code=415, detail="only image attachments can be previewed")
-        return Response(data, media_type=media_type if preview else "application/octet-stream", headers={
-            "Content-Disposition": f"{'inline' if preview else 'attachment'}; filename*=UTF-8''{quote(record['name'])}",
-            "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
-            # Images (including SVG) can display, but active content and external
-            # resources remain blocked if the preview URL is opened directly.
-            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'" if preview else "sandbox",
-        })
+        if selected is not None:
+            headers["Content-Range"] = f"bytes {start}-{end}/{record['size_bytes']}"
+        if preview and media_type == "text/html":
+            data = HTML_PREVIEW_PREFIX + data
+        return Response(data, status_code=206 if selected is not None else 200, media_type=media_type, headers=headers)
 
     @app.post("/api/ui/tasks", dependencies=admin)
     def ui_create(data: TaskCreate) -> dict[str, Any]:

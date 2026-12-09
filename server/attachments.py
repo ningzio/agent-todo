@@ -21,6 +21,80 @@ from .config import Settings
 from .db import Database, now_iso
 
 
+# Do not trust uploader-provided MIME types for active content. Keep this
+# allowlist in sync with attachmentPreviewType() in the dashboard.
+PREVIEW_TYPES = {
+    **dict.fromkeys((".png",), "image/png"),
+    **dict.fromkeys((".jpg", ".jpeg"), "image/jpeg"),
+    ".gif": "image/gif", ".webp": "image/webp", ".avif": "image/avif",
+    ".bmp": "image/bmp", ".ico": "image/x-icon", ".svg": "image/svg+xml",
+    ".pdf": "application/pdf", ".html": "text/html", ".htm": "text/html",
+    ".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg",
+    ".oga": "audio/ogg", ".m4a": "audio/mp4", ".aac": "audio/aac",
+    ".flac": "audio/flac", ".opus": "audio/ogg",
+    ".mp4": "video/mp4", ".webm": "video/webm", ".ogv": "video/ogg",
+    ".mov": "video/quicktime", ".m4v": "video/mp4",
+    ".md": "text/markdown", ".markdown": "text/markdown",
+    ".json": "application/json",
+    **dict.fromkeys((
+        ".txt", ".log", ".csv", ".tsv", ".xml", ".yaml", ".yml", ".toml",
+        ".ini", ".cfg", ".conf", ".py", ".js", ".mjs", ".cjs", ".ts",
+        ".tsx", ".jsx", ".css", ".scss", ".sh", ".bash", ".zsh", ".sql",
+        ".c", ".h", ".cpp", ".hpp", ".cc", ".cs", ".java", ".go", ".rs",
+        ".rb", ".php", ".swift", ".kt", ".diff", ".patch", ".rst",
+    ), "text/plain"),
+}
+IMAGE_MIME_TYPES = {mime for mime in PREVIEW_TYPES.values() if mime.startswith("image/")}
+# Keyboard events in an opaque-origin frame do not reach the dashboard. This
+# document-start bridge sends only a close request; the parent checks its source.
+HTML_PREVIEW_PREFIX = b'''<!doctype html><meta charset="utf-8"><script>
+addEventListener('keydown', function(event) {
+  if (event.key === 'Escape') parent.postMessage({type: 'agenthub:preview-escape'}, '*');
+}, true);
+</script>'''
+
+
+def preview_media_type(record: dict[str, Any]) -> str | None:
+    suffix = Path(record["name"]).suffix.lower()
+    if suffix:
+        return PREVIEW_TYPES.get(suffix)
+    # Preserve existing extensionless image attachments, but never promote an
+    # unknown extension (such as .zip) based on its supplied MIME type.
+    mime = record["media_type"].lower()
+    return mime if mime in IMAGE_MIME_TYPES else None
+
+
+def preview_csp(media_type: str) -> str:
+    if media_type == "text/html":
+        # Opaque origin even on direct navigation; scripts cannot use the Hub's
+        # DOM/storage, authenticated network requests, forms, or nested frames.
+        return ("sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; "
+                "style-src 'unsafe-inline'; img-src data: blob:; font-src data:; "
+                "media-src data: blob:; connect-src 'none'; frame-src 'none'; "
+                "form-action 'none'; base-uri 'none'")
+    if media_type == "image/svg+xml" or media_type.startswith("text/") or media_type == "application/json":
+        return "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
+    return "default-src 'none'; base-uri 'none'"
+
+
+def byte_range(value: str, size: int) -> tuple[int, int] | None:
+    """One media byte range; ignore other units/multipart, reject invalid bounds."""
+    if not value.startswith("bytes=") or "," in value:
+        return None
+    match = re.fullmatch(r"bytes=(\d*)-(\d*)", value)
+    if not match or not any(match.groups()) or size == 0:
+        raise ValueError("invalid byte range")
+    start, end = match.groups()
+    if not start:
+        if int(end) == 0:
+            raise ValueError("invalid byte range")
+        return max(0, size - int(end)), size - 1
+    first, last = int(start), min(int(end), size - 1) if end else size - 1
+    if first >= size or last < first:
+        raise ValueError("unsatisfiable byte range")
+    return first, last
+
+
 def safe_filename(filename: str) -> str:
     filename = unicodedata.normalize("NFC", filename.replace("\\", "/").split("/")[-1])
     clean = "".join(c if c.isalnum() or c in "-_. " else "_" for c in filename)

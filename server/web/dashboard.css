@@ -349,6 +349,8 @@ body:has(.workspace) { background: #f7f6f3; }
 .attachment-image { position: relative; display: flex; align-items: center; }
 .attachment-image .attachment-preview { flex: 1; min-width: 0; padding: 12px 0; }
 .attachment-preview img, .thumbnail-error { width: 110px; height: 75px; object-fit: contain; flex: 0 0 auto; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: var(--radius-xs); }
+.attachment-type-icon { width: 44px; height: 44px; flex: 0 0 auto; display: grid; place-items: center; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: var(--radius-xs); color: var(--muted); }
+.attachment-type-icon svg { width: 20px; height: 20px; }
 .thumbnail-error { display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: var(--text-xs); }
 .attachment-save { min-width: 44px; min-height: 44px; display: flex; justify-content: center; align-items: center; flex: 0 0 auto; color: var(--muted); }
 #attachments-more { margin-top: var(--space-3); }
@@ -356,7 +358,7 @@ body:has(.workspace) { background: #f7f6f3; }
 .attachment-name { color: var(--blue); }
 .attachment-meta { font-size: var(--text-xs); }
 .attachment-download { display: flex; align-items: center; gap: var(--space-1); color: var(--muted); font-size: var(--text-xs); white-space: nowrap; }
-.lightbox { position: fixed; inset: 0; z-index: 40; display: flex; flex-direction: column; min-width: 0; overflow: hidden; background: var(--surface); padding: max(var(--space-4), env(safe-area-inset-top)) max(var(--space-4), env(safe-area-inset-right)) max(var(--space-4), env(safe-area-inset-bottom)) max(var(--space-4), env(safe-area-inset-left)); }
+.lightbox { position: fixed; inset: 0; z-index: 40; display: flex; flex-direction: column; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; border: 0; min-width: 0; overflow: hidden; color: var(--text); background: var(--surface); padding: max(var(--space-4), env(safe-area-inset-top)) max(var(--space-4), env(safe-area-inset-right)) max(var(--space-4), env(safe-area-inset-bottom)) max(var(--space-4), env(safe-area-inset-left)); }
 .lightbox-header { display: flex; align-items: center; gap: var(--space-3); padding-bottom: var(--space-4); border-bottom: 1px solid var(--border); }
 .lightbox-heading { flex: 1; min-width: 0; }
 .lightbox-header h2 { max-height: 4.8em; overflow-y: auto; overflow-wrap: anywhere; font-size: var(--text-base); font-weight: 600; }
@@ -365,7 +367,18 @@ body:has(.workspace) { background: #f7f6f3; }
 .lightbox .icon-btn { width: 44px; height: 44px; }
 .lightbox button:disabled { cursor: default; }
 .lightbox-stage { position: relative; min-height: 0; flex: 1; margin-block: var(--space-4); overflow: hidden; background: var(--surface-subtle); border-radius: var(--radius-xs); }
+.lightbox-stage > [hidden], .lightbox-footer > [hidden] { display: none !important; }
 .lightbox-viewport { position: absolute; inset: 0 56px; display: flex; align-items: center; justify-content: center; overflow: hidden; touch-action: none; user-select: none; }
+.preview-content { position: absolute; inset: 0; min-width: 0; overflow: auto; background: var(--surface); }
+.preview-content iframe { display: block; width: 100%; height: 100%; border: 0; background: #fff; }
+.preview-content:has(iframe) { overflow: hidden; }
+.preview-content pre { min-height: 100%; margin: 0; padding: 24px clamp(16px, 5vw, 64px); color: var(--text); background: var(--surface); font: 13px/1.7 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2; user-select: text; }
+.preview-content audio { display: block; width: min(640px, calc(100% - 32px)); margin: 32px auto; }
+.preview-content video { display: block; width: 100%; height: 100%; object-fit: contain; background: #111; }
+.preview-file-nav { display: flex; gap: var(--space-2); }
+.preview-file-nav .lightbox-nav { position: static; }
+.attachment-previewable { display: flex; align-items: center; }
+.attachment-previewable .attachment-preview { flex: 1; min-width: 0; }
 .lightbox-viewport img { display: block; max-width: none; max-height: none; flex: 0 0 auto; object-fit: contain; cursor: zoom-in; }
 .lightbox-viewport.is-zoomed { cursor: grab; }
 .lightbox-viewport.is-zoomed img { cursor: inherit; }
