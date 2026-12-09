@@ -1312,9 +1312,11 @@ async function load({ background = false } = {}) {
   startLive();
 }
 guard(load)();
-setInterval(() => {
-  if (liveRefreshBlocked() || (live.connected && Date.now() - state.loadedAt.getTime() < 30000)) return;
+function reconcileLive() {
+  if (liveRefreshBlocked()) return;
   live.pendingSnapshot = true;
   if (!live.connected) live.pendingDetail = $(".drawer")?.dataset.taskId || null;
   scheduleLiveRefresh();
-}, 15000);
+}
+setInterval(() => { if (!live.connected) reconcileLive(); }, 15000);
+setInterval(() => { if (live.connected) reconcileLive(); }, 30000);
