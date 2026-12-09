@@ -5,7 +5,7 @@ const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;
 const root = $("#app");
 const state = { workers: [], tasks: [], loadedAt: null, authenticated: false, dialogOpen: false,
   status: "all", search: "", column: "in_review", endedOpen: false, menuOpen: false,
-  workerPanel: null, workerTrigger: null, hubVersion: null };
+  workerPanel: null, workerTrigger: null, hubVersion: null, view: "list", theme: "light", executor: "all", worker: "all" };
 let noticeTimer, detailTimer, returnFocus, detailRequest = 0;
 let previewReturnId, previewCleanup, workerResizeObserver, detailResizeObserver, currentDetailView;
 
@@ -117,7 +117,7 @@ async function api(path, options = {}) {
     ? "操作未完成。请检查填写内容；若任务状态已更新，请返回任务后重试。" : "服务暂时不可用，请稍后刷新重试。");
   return response.json();
 }
-const brand = context => `<div class="brand"><span class="brand-mark">${icon("logo")}</span><span class="brand-name">AgentTodo</span>${context ? '<span class="brand-context">任务空间</span>' : ""}</div>`;
+const brand = context => `<div class="brand"><span class="brand-mark">${icon("logo")}</span><span class="brand-name">AgentHub</span>${context ? '<span class="brand-context">任务空间</span>' : ""}</div>`;
 
 function renderLogin(message = "") {
   state.authenticated = false;
@@ -129,7 +129,7 @@ function renderLogin(message = "") {
     <form id="login-form"><label class="field" for="tok">管理令牌<input id="tok" type="password" placeholder="输入管理令牌" autocomplete="current-password" required aria-describedby="login-error"></label>
       <p id="login-error" class="form-error" role="alert" ${message ? "" : "hidden"}>${esc(message)}</p>
       <button id="go" type="submit" class="btn btn-primary">登录${icon("chevron")}</button></form>
-    </section><p class="login-note">AgentTodo · 异步任务管理</p></main>`;
+    </section><p class="login-note">AgentHub · 异步任务管理</p></main>`;
   $("#login-form").onsubmit = guard(async event => {
     event.preventDefault();
     const button = $("#go"); button.disabled = true;
