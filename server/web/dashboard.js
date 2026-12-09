@@ -5,7 +5,8 @@ const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;
 const root = $("#app");
 const state = { workers: [], tasks: [], loadedAt: null, authenticated: false, dialogOpen: false,
   status: "all", search: "", column: "in_review", menuOpen: false,
-  workerPanel: null, workerTrigger: null, hubVersion: null, view: "list", theme: "light", executors: [], group: "attention", collapsed: new Set(), boardDragging: null, worker: "all", selectedWorker: null, upgradesOnly: false };
+  workerPanel: null, workerTrigger: null, hubVersion: null, view: "list", theme: "light", executors: [], group: "attention", collapsed: new Set(), boardDragging: null, worker: "all", selectedWorker: null, upgradesOnly: false,
+  analytics: null, analyticsRange: "7d", analyticsLoading: false };
 try { if (localStorage.getItem("agenthub-theme") === "dark") state.theme = "dark"; } catch {}
 document.documentElement.dataset.theme = state.theme;
 let noticeTimer, detailTimer, returnFocus, detailRequest = 0;
@@ -156,6 +157,7 @@ const ICONS = {
   folder: '<path d="M3 7V4h6l2 3h10v13H3Z"/>',
   chevron: '<path d="m9 5 7 7-7 7"/>',
   worker: '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/>',
+  chart: '<path d="M4 19V5m0 14h17"/><path d="m7 15 3-4 3 2 5-7"/>',
   file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M8 13h8m-8 4h5"/>',
   download: '<path d="M12 3v12m-4-4 4 4 4-4M4 16v5h16v-5"/>',
   board: '<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18M15 3v18M3 9h6m0 6h6m0-8h6"/>',
@@ -601,6 +603,46 @@ function renderKanbanPage() {
     <div class="board-toolbar"><div class="filter-tabs" role="group" aria-label="快捷筛选"><button id="filter-all" data-filter="all" aria-pressed="${state.status === "all"}">全部<span class="filter-count">${state.tasks.length}</span></button><button id="filter-attention" data-filter="attention" aria-pressed="${state.status === "attention"}">需要处理<span class="filter-count">${attention}</span></button><button id="filter-running" data-filter="running" aria-pressed="${state.status === "running"}">运行中<span class="filter-count">${running}</span></button></div><div class="board-filters"><select id="status-filter" aria-label="筛选任务状态">${[["all", "全部状态"], ["attention", "需要处理"], ...Object.entries(STATUS)].map(([value, label]) => `<option value="${value}"${state.status === value ? " selected" : ""}>${label}</option>`).join("")}</select></div></div>
     <div id="board-content"></div><footer class="page-footer"><span id="board-count" role="status"></span><span>${state.workers.filter(workerOnline).length} 个执行节点在线</span><span class="hub-version">Hub ${esc(versionText(state.hubVersion))}</span><span>最近同步 ${esc(formatTime(state.loadedAt))}</span></footer></section>`;
 }
+function formatMetricDuration(seconds) {
+  const value = Number(seconds || 0);
+  if (!value) return "0 秒";
+  if (value < 60) return `${Math.round(value)} 秒`;
+  if (value < 3600) return `${Math.round(value / 60)} 分钟`;
+  if (value < 86400) return `${(value / 3600).toFixed(value >= 36000 ? 0 : 1)} 小时`;
+  return `${(value / 86400).toFixed(value >= 864000 ? 0 : 1)} 天`;
+}
+function analyticsBars(days) {
+  const width = 720, height = 220, pad = { top: 12, right: 16, bottom: 30, left: 30 };
+  const innerW = width - pad.left - pad.right, innerH = height - pad.top - pad.bottom;
+  const max = Math.max(1, ...days.map(item => Math.max(item.created, item.completed, item.failed + item.cancelled)));
+  const step = days.length ? innerW / days.length : innerW;
+  const bars = days.map((item, index) => {
+    const x = pad.left + index * step + Math.max(1, step * .16);
+    const bw = Math.max(2, step * .28);
+    const createdH = item.created / max * innerH;
+    const completedH = item.completed / max * innerH;
+    const label = item.date.slice(5);
+    return `<g class="analytics-bar"><rect x="${x.toFixed(1)}" y="${(pad.top + innerH - createdH).toFixed(1)}" width="${bw.toFixed(1)}" height="${createdH.toFixed(1)}" rx="2"/><rect class="is-complete" x="${(x + bw + 2).toFixed(1)}" y="${(pad.top + innerH - completedH).toFixed(1)}" width="${bw.toFixed(1)}" height="${completedH.toFixed(1)}" rx="2"/><text x="${(x + bw).toFixed(1)}" y="${height - 8}" text-anchor="middle">${esc(label)}</text></g>`;
+  }).join("");
+  return `<svg class="analytics-svg analytics-throughput" viewBox="0 0 ${width} ${height}" role="img" aria-label="按天创建与完成任务数"><line class="analytics-axis" x1="${pad.left}" y1="${pad.top + innerH}" x2="${width - pad.right}" y2="${pad.top + innerH}"/><text class="analytics-y-label" x="8" y="${pad.top + 4}">${max}</text>${bars || `<text class="analytics-empty-svg" x="50%" y="50%" text-anchor="middle">暂无任务数据</text>`}</svg>`;
+}
+function analyticsDistribution(items, title) {
+  const max = Math.max(1, ...items.map(item => Number(item.count || 0)));
+  return `<section class="analytics-distribution"><h3>${esc(title)}</h3>${items.length ? items.map(item => `<div class="analytics-distribution-row"><span title="${esc(item.label)}">${esc(item.label)}</span><div class="analytics-track"><i style="width:${(Number(item.count || 0) / max * 100).toFixed(1)}%"></i></div><strong>${item.count}</strong></div>`).join("") : `<p class="analytics-empty">暂无数据</p>`}</section>`;
+}
+function renderAnalyticsPage() {
+  const data = state.analytics;
+  if (!data) return `<section class="analytics-page" aria-labelledby="analytics-title"><header class="page-heading"><div><p class="eyebrow">任务数据 · 服务端聚合</p><h1 id="analytics-title" tabindex="-1">分析</h1></div><div class="analytics-range-tabs" role="group" aria-label="分析时间范围">${[["7d", "近 7 天"], ["30d", "近 30 天"], ["all", "全部"]].map(([value, label]) => `<button data-analytics-range="${value}" aria-pressed="${state.analyticsRange === value}">${label}</button>`).join("")}</div></header><div class="analytics-loading" role="status">${state.analyticsLoading ? "正在汇总任务数据…" : "暂无分析数据"}</div></section>`;
+  const totals = data.throughput.totals;
+  const timing = data.timing || [];
+  return `<section class="analytics-page" aria-labelledby="analytics-title"><header class="page-heading"><div><p class="eyebrow">任务数据 · ${data.range === "all" ? "全部时间" : data.range === "30d" ? "近 30 天" : "近 7 天"}</p><h1 id="analytics-title" tabindex="-1">分析</h1></div><div class="analytics-range-tabs" role="group" aria-label="分析时间范围">${[["7d", "近 7 天"], ["30d", "近 30 天"], ["all", "全部"]].map(([value, label]) => `<button data-analytics-range="${value}" aria-pressed="${data.range === value}">${label}</button>`).join("")}</div></header>
+    <div class="analytics-grid"><section class="analytics-card analytics-card-wide"><header><div><p class="eyebrow">吞吐</p><h2>创建与完成</h2></div><div class="analytics-legend"><span><i></i>创建</span><span><i class="complete"></i>完成</span></div></header>${analyticsBars(data.throughput.days)}<div class="analytics-kpis"><div><strong>${totals.created}</strong><span>创建</span></div><div><strong>${totals.completed}</strong><span>完成</span></div><div><strong>${(data.throughput.completion_rate * 100).toFixed(1)}%</strong><span>完成率</span></div><div><strong>${(data.throughput.failure_cancel_rate * 100).toFixed(1)}%</strong><span>失败 / 取消</span></div></div></section>
+      <section class="analytics-card"><header><div><p class="eyebrow">时效</p><h2>按工作流</h2></div></header><div class="analytics-timing-table"><div class="analytics-timing-head"><span>工作流</span><span>平均完成</span><span>中位完成</span><span>平均排队</span></div>${timing.length ? timing.map(row => `<div class="analytics-timing-row"><code>${esc(row.workflow_type)}</code><span>${formatMetricDuration(row.average_completion_seconds)}</span><span>${formatMetricDuration(row.median_completion_seconds)}</span><span>${formatMetricDuration(row.average_queue_seconds)}</span></div>`).join("") : `<p class="analytics-empty">暂无完成任务</p>`}</div></section>
+      <section class="analytics-card"><header><div><p class="eyebrow">积压快照</p><h2>需要关注的队列</h2></div></header><div class="analytics-backlog">${data.backlog.map(row => `<button class="analytics-backlog-row" data-open="${esc(row.oldest_task_id || "")}"${row.oldest_task_id ? "" : " disabled"}><span class="status-cell"><i class="state-mark state-${esc(row.status)}"></i>${esc(STATUS[row.status] || row.status)}</span><strong>${row.count}</strong><small>${row.oldest_created_at ? `最老 ${formatMetricDuration(row.oldest_age_seconds)}` : "暂无任务"}</small></button>`).join("")}</div></section>
+      <section class="analytics-card analytics-card-wide"><header><div><p class="eyebrow">结构分布</p><h2>任务从哪里来</h2></div></header><div class="analytics-distributions">${analyticsDistribution(data.distribution.repo, "Repo")}${analyticsDistribution(data.distribution.executor, "Executor")}${analyticsDistribution(data.distribution.status, "Status")}</div></section>
+      <section class="analytics-card analytics-card-wide"><header><div><p class="eyebrow">负载</p><h2>Worker 当前负载</h2></div></header><div class="analytics-worker-grid">${data.workers.length ? data.workers.map(worker => `<article class="analytics-worker"><header><strong>${esc(worker.name || worker.id)}</strong><span class="worker-state">${workerDot(worker)}${worker.online ? "在线" : "离线"}</span></header><div class="analytics-worker-capacity"><span>${worker.running} / ${worker.max_concurrency}</span><div class="analytics-track"><i style="width:${Math.min(100, worker.max_concurrency ? worker.running / worker.max_concurrency * 100 : 0).toFixed(1)}%"></i></div></div><small>最近心跳 ${esc(relativeTime(worker.last_heartbeat_at))}</small></article>`).join("") : `<p class="analytics-empty">暂无 Worker 心跳</p>`}</div></section>
+    </div><footer class="page-footer"><span>数据由 Hub SQLite 服务端聚合</span><span>生成于 ${esc(formatTime(data.generated_at))}</span></footer></section>`;
+}
 function renderBoard() {
   // Shell navigation also retires the detail timer and any in-flight response.
   if (state.dialogOpen) closeModal(false);
@@ -609,10 +651,10 @@ function renderBoard() {
   const focusedId = focused?.id;
   const focusedTask = focused?.closest(".card, .task-row, .worker-row")?.dataset.id || focused?.closest(".worker-row")?.dataset.workerId;
   const selection = focusedId === "board-search" ? [focused.selectionStart, focused.selectionEnd] : null;
-  const navItems = [["list", "全部任务", "queue"], ["attention", "需要处理", "alert"], ["board", "看板", "board"], ["workers", "Workers", "worker"]];
+  const navItems = [["list", "全部任务", "queue"], ["attention", "需要处理", "alert"], ["board", "看板", "board"], ["analytics", "分析", "chart"], ["workers", "Workers", "worker"]];
   const statusItems = [["draft", "草稿"], ["queued", "排队中"], ["running", "运行中"], ["blocked", "阻塞"], ["in_review", "待审批 / 验收"], ["done", "已完成"], ["failed", "失败"], ["cancelled", "已取消"]];
-  const pageLabel = { list: "任务", board: "任务看板", workers: "Workers" }[state.view] || "任务";
-  const page = state.view === "workers" ? renderWorkersPage() : state.view === "board" ? renderKanbanPage() : renderListPage();
+  const pageLabel = { list: "任务", board: "任务看板", analytics: "分析", workers: "Workers" }[state.view] || "任务";
+  const page = state.view === "workers" ? renderWorkersPage() : state.view === "analytics" ? renderAnalyticsPage() : state.view === "board" ? renderKanbanPage() : renderListPage();
   document.documentElement.dataset.theme = state.theme;
   root.innerHTML = `<div class="agent-shell" data-theme="${state.theme}" data-view="${state.view}">
     <aside class="app-sidebar" data-background aria-label="任务空间"><div class="sidebar-brand">${brand(false)}</div><div class="workspace-switch"><span class="workspace-avatar">A</span><span><strong>个人工作空间</strong><small>AgentHub</small></span></div>
@@ -628,11 +670,12 @@ function renderBoard() {
     renderBoard(); root.querySelector(`[data-group="${button.dataset.group}"]`)?.focus({ preventScroll: true });
   });
   bindWorkerBar();
-  root.querySelectorAll("button[data-view]").forEach(el => el.onclick = () => { state.view = el.dataset.view; if (state.view === "attention") { state.view = "list"; state.status = "attention"; } else if (state.view === "list") state.status = "all"; state.menuOpen = false; renderBoard(); });
+  root.querySelectorAll("button[data-view]").forEach(el => el.onclick = () => { state.view = el.dataset.view; if (state.view === "attention") { state.view = "list"; state.status = "attention"; } else if (state.view === "list") state.status = "all"; state.menuOpen = false; renderBoard(); if (state.view === "analytics" && !state.analytics) void loadAnalytics(); });
+  root.querySelectorAll("[data-analytics-range]").forEach(el => el.onclick = () => { state.analyticsRange = el.dataset.analyticsRange; void loadAnalytics(); });
   root.querySelectorAll("[data-status-filter]").forEach(el => el.onclick = () => selectTaskStatus(el.dataset.statusFilter));
   root.querySelectorAll("[data-executor]").forEach(el => el.onclick = () => { state.executors = state.executors.includes(el.dataset.executor) ? state.executors.filter(value => value !== el.dataset.executor) : [...state.executors, el.dataset.executor]; if (state.view === "workers") state.view = "list"; renderBoard(); });
   root.querySelectorAll("[data-filter]").forEach(el => el.onclick = () => selectTaskStatus(el.dataset.filter));
-  root.querySelectorAll("[data-open]").forEach(el => el.onclick = guard(() => showDetail(el.dataset.open)));
+  root.querySelectorAll("[data-open]").forEach(el => { if (el.dataset.open) el.onclick = guard(() => showDetail(el.dataset.open)); });
   root.querySelectorAll(".task-row").forEach(el => {
     el.onclick = guard(() => showDetail(el.dataset.id));
     el.onkeydown = guard(async event => { if (event.target === el && ["Enter", " "].includes(event.key)) { event.preventDefault(); await showDetail(el.dataset.id); } });
@@ -1301,6 +1344,20 @@ async function showOutbox() {
   $(".drawer-body").innerHTML = data.outbox?.length ? data.outbox.map(o => `<article class="outbox-item"><header><h3>${esc(o.subject)}</h3><span class="status ${o.status === "failed" ? "tone-failed" : "tone-queued"}">${esc(label[o.status] || "等待处理")}</span></header>
     <time datetime="${esc(o.created_at)}">${esc(formatTime(o.created_at))}</time><p>收件人 ${esc(o.recipient)}</p>${o.error ? `<p class="form-error">${esc(o.error)}</p>` : ""}</article>`).join("") : `<div class="empty-state">${icon("inbox")}暂无通知</div>`;
 }
+async function loadAnalytics() {
+  if (state.analyticsLoading || !state.authenticated) return;
+  state.analyticsLoading = true;
+  if (state.view === "analytics") renderBoard();
+  try {
+    state.analytics = await api(`/api/ui/stats?range=${encodeURIComponent(state.analyticsRange)}`);
+  } catch (error) {
+    state.analytics = null;
+    if (state.view === "analytics") notify(error.message || "分析数据加载失败，请稍后重试。");
+  } finally {
+    state.analyticsLoading = false;
+    if (state.view === "analytics") renderBoard();
+  }
+}
 async function load({ background = false } = {}) {
   const generation = live.authGeneration;
   let data;
@@ -1315,6 +1372,7 @@ async function load({ background = false } = {}) {
     live.repaintPending = false;
     renderBoard();
   } else live.repaintPending = true;
+  if (state.view === "analytics" && !state.analyticsLoading) void loadAnalytics();
   if (live.cursor === null && Number.isSafeInteger(data.event_cursor)) live.cursor = data.event_cursor;
   startLive();
 }
