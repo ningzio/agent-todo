@@ -254,13 +254,15 @@ async def test_design_gate_rework_mail_thread_and_cooldown(stack):
     for i in range(3):
         finish_design(stack, tid, f"Design v{i}")
         if i < 2:
+            assert await stack.notifier.process_outbox_once() == 1
             e.request_design_rework(tid, "Revise layout")
     rows = list(reversed(stack.db.list_outbox()))
-    assert [r["status"] for r in rows] == ["pending", "pending", "suppressed"]
+    assert [r["status"] for r in rows] == ["sent", "sent", "suppressed"]
     assert rows[1]["in_reply_to"] == rows[0]["message_id"]
     assert rows[1]["message_id"] != rows[0]["message_id"]
     assert e.task_detail(tid)["task"]["needs_human"] is True
-    assert await stack.notifier.process_outbox_once() == 2
+    assert await stack.notifier.process_outbox_once() == 0
+    assert len(stack.provider.sent) == 2
 
 
 def test_design_gate_child_wakes_without_waiting_for_parent_rollup(stack):

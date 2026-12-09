@@ -56,7 +56,9 @@ class Settings(BaseSettings):
     muse_email: str = "muse@example.com"
     email_from: str = "agent-todo@todo.ningzio.com"
     email_domain: str = "todo.ningzio.com"
-    resend_api_key: str = ""
+    resend_api_key: str = Field(default="", repr=False)
+    resend_api_keys: str | None = Field(default=None, repr=False)
+    resend_from_addresses: str | None = None
     smtp_host: str = ""
     smtp_port: int = 587
     smtp_username: str = ""
@@ -71,6 +73,23 @@ class Settings(BaseSettings):
     digest_interval_minutes: int = 120
     background_interval_seconds: float = 5.0
     run_background_loop: bool = True
+
+    def parsed_resend_credentials(self) -> list[tuple[str, str]]:
+        """Ordered keys and senders; an explicitly set pool overrides the legacy key."""
+        if self.resend_api_keys is None:
+            keys = [self.resend_api_key.strip()]
+        else:
+            keys = [key.strip() for key in self.resend_api_keys.split(",")]
+            if not all(keys) or len(set(keys)) != len(keys):
+                raise ValueError("RESEND_API_KEYS must contain distinct, nonempty keys")
+        if self.resend_from_addresses is None:
+            senders = [self.email_from] * len(keys)
+        else:
+            senders = [addr.strip() for addr in self.resend_from_addresses.split(",")]
+            if len(senders) != len(keys):
+                raise ValueError("RESEND_FROM_ADDRESSES must have one entry per Resend key")
+            senders = [addr or self.email_from for addr in senders]
+        return list(zip(keys, senders))
 
     def parsed_agent_mcp_tokens(self) -> dict[str, str]:
         """Parse ``AGENT_MCP_TOKENS`` (``name=token,name2=token2``) into a dict."""

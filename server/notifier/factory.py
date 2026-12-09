@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 from ..config import Settings
+from ..db import Database
 from .base import EmailProvider
 from .console import ConsoleEmailProvider
 from .resend import ResendEmailProvider
 from .smtp import SMTPEmailProvider
 
 
-def create_email_provider(settings: Settings) -> EmailProvider:
+def create_email_provider(settings: Settings, db: Database | None = None) -> EmailProvider:
     kind = settings.email_provider.lower()
     if kind == "resend":
-        return ResendEmailProvider(settings.resend_api_key, settings.email_from)
+        return ResendEmailProvider(
+            settings.resend_api_key, settings.email_from,
+            credentials=settings.parsed_resend_credentials(), db=db,
+        )
     if kind == "smtp":
         return SMTPEmailProvider(
             settings.smtp_host,

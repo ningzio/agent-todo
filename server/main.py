@@ -115,7 +115,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     hub_version = get_runtime_version()
     event_bus = EventBus()
     db = Database(settings.db_path, on_events_committed=event_bus.publish)
-    provider = create_email_provider(settings)
+    provider = create_email_provider(settings, db)
     notifier = NotificationDispatcher(db, settings, provider)
     engine = TaskEngine(db, settings, notifier)
     if settings.dot_enabled:

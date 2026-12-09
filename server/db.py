@@ -267,6 +267,22 @@ class Database:
                 "scheduled_for TEXT NOT NULL, sent_at TEXT, error TEXT,"
                 "created_at TEXT NOT NULL)"
             )
+            outbox_cols = {row["name"] for row in c.execute("PRAGMA table_info(notifications_outbox)")}
+            if "cooldown_exempt" not in outbox_cols:
+                c.execute(
+                    "ALTER TABLE notifications_outbox ADD COLUMN cooldown_exempt INTEGER NOT NULL DEFAULT 0"
+                )
+                # Before retry scheduling existed, a pending row scheduled after
+                # creation was a delayed digest. Preserve its guard exemption.
+                c.execute(
+                    "UPDATE notifications_outbox SET cooldown_exempt=1 "
+                    "WHERE status='pending' AND scheduled_for > created_at"
+                )
+            c.execute(
+                "CREATE TABLE IF NOT EXISTS resend_key_health ("
+                "key_fingerprint TEXT PRIMARY KEY, status TEXT NOT NULL,"
+                "cooldown_until TEXT, last_error_type TEXT, updated_at TEXT NOT NULL)"
+            )
 
     # --------------------------------------------------------------- tasks
 
@@ -765,6 +781,30 @@ class Database:
             ).fetchall()
         return [_decode_task(r) for r in rows]  # type: ignore[misc]
 
+    # --------------------------------------------------- Resend key health
+
+    def get_resend_key_health(self, fingerprint: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM resend_key_health WHERE key_fingerprint=?", (fingerprint,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def set_resend_key_health(
+        self, fingerprint: str, *, status: str, cooldown_until: str | None,
+        last_error_type: str | None,
+    ) -> None:
+        """Only hashes and fixed error categories belong in this table."""
+        with self.transaction() as c:
+            c.execute(
+                "INSERT INTO resend_key_health(key_fingerprint, status, cooldown_until,"
+                " last_error_type, updated_at) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(key_fingerprint) DO UPDATE SET status=excluded.status,"
+                " cooldown_until=excluded.cooldown_until,"
+                " last_error_type=excluded.last_error_type, updated_at=excluded.updated_at",
+                (fingerprint, status, cooldown_until, last_error_type, now_iso()),
+            )
+
     # -------------------------------------------------------------- outbox
 
     def insert_outbox(self, row: dict[str, Any]) -> int | None:
@@ -774,7 +814,7 @@ class Database:
                 cur = c.execute(
                     "INSERT INTO notifications_outbox(task_id, trigger_event, recipient,"
                     " subject, body, message_id, in_reply_to, status, dedup_key,"
-                    " scheduled_for, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    " scheduled_for, created_at, cooldown_exempt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         row["task_id"],
                         row["trigger_event"],
@@ -787,6 +827,7 @@ class Database:
                         row.get("dedup_key"),
                         row["scheduled_for"],
                         now_iso(),
+                        int(row.get("cooldown_exempt", False)),
                     ),
                 )
             except sqlite3.IntegrityError:
@@ -830,7 +871,7 @@ class Database:
         with self._lock:
             row = self._conn.execute(
                 "SELECT COUNT(*) AS n FROM notifications_outbox WHERE task_id=? "
-                "AND status IN ('pending','sent') AND created_at >= ?",
+                "AND status='sent' AND sent_at > ?",
                 (task_id, since_iso),
             ).fetchone()
         return row["n"]
