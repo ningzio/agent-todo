@@ -414,7 +414,7 @@ class Database:
         if review:
             predicate = "event_type='stage_completed' AND json_extract(payload_json, '$.verdict') IS NOT NULL"
         else:
-            predicate = "event_type IN ('completed', 'rework_requested', 'design_approved', 'design_rework_requested')"
+            predicate = "event_type IN ('completed', 'rework_requested', 'design_approved', 'design_rework_requested', 'gate_approved', 'gate_rejected')"
         with self._lock:
             row = self._conn.execute(
                 f"SELECT * FROM task_events WHERE task_id=? AND ({predicate}) ORDER BY id DESC LIMIT 1",

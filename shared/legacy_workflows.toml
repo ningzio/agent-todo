@@ -1,0 +1,63 @@
+# Frozen pre-Phase-1 defaults, used only to migrate tasks without a plan.
+# Role defaults and ordered presets. New tasks freeze the resolved configuration.
+[roles.dev]
+default_executor = "codex"
+default_permission = "workspace-write"
+[roles.qc]
+default_executor = "cue"
+default_permission = "readonly"
+requires_verdict = true
+allow_fallback_advance = false
+workspace_ref = "task_branch"
+output_scope = "stage"
+prompt_contract = "Perform read-only verification. Do not modify code. Upload browser evidence and submit an explicit verdict."
+[roles.reviewer]
+default_executor = "antigravity"
+default_permission = "readonly"
+requires_verdict = true
+workspace_ref = "task_branch"
+[roles.ui]
+default_executor = "codex"
+default_permission = "readonly"
+output_scope = "stage"
+prompt_contract = "Produce design artifacts in output_dir without modifying repository files."
+[roles.researcher]
+default_executor = "antigravity"
+default_permission = "readonly"
+[roles.human_gate]
+default_executor = "human"
+default_permission = "readonly"
+human_gate = true
+allow_human = true
+reroutable = false
+
+[[workflows.simple.stages]]
+name = "execute"
+role = "dev"
+[[workflows.research.stages]]
+name = "research"
+role = "researcher"
+[[workflows.dev_review.stages]]
+name = "dev"
+role = "dev"
+[[workflows.dev_review.stages]]
+name = "review"
+role = "reviewer"
+on_reject = "dev"
+[[workflows.design_first.stages]]
+name = "design"
+role = "ui"
+[[workflows.design_first.stages]]
+name = "design_review"
+role = "human_gate"
+on_reject = "design"
+[[workflows.design_first.stages]]
+name = "develop"
+role = "dev"
+[[workflows.design_first.stages]]
+name = "review"
+role = "reviewer"
+optional = true
+default_enabled = false
+on_reject = "develop"
+

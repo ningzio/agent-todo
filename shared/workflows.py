@@ -1,4 +1,9 @@
-"""Validated, data-defined presets and immutable per-task plan snapshots."""
+"""Validated configuration presets and frozen per-task plans.
+
+Roles describe work; executor/model/capabilities route it. Only preset-declared
+optional stages and routing can be changed at creation, never arbitrary topology.
+Runtime retries live in stage_routes, leaving the original plan intact.
+"""
 from __future__ import annotations
 
 import tomllib
@@ -7,12 +12,16 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .models import TaskCreate
+
 
 class RoleProfile(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-    default_executor: str = "codex"
+    default_executor: str = Field(default="codex", min_length=1, pattern=r"^\S+$")
     default_permission: Literal["readonly", "workspace-write"] = "readonly"
     human_gate: bool = False
+    allow_human: bool = False
+    reroutable: bool = True
     model: str | None = None
     effort: str | None = None
     required_capabilities: list[str] = Field(default_factory=list)
@@ -31,6 +40,14 @@ class StageDef(RoleProfile):
     default_enabled: bool = True
     on_reject: str | None = None
 
+    @model_validator(mode="after")
+    def valid_gate(self):
+        if self.human_gate != (self.default_executor == "human"):
+            raise ValueError("human gates require executor human; agent stages require a worker executor")
+        if self.human_gate and self.default_permission != "readonly":
+            raise ValueError("human gates must be readonly")
+        return self
+
 
 class StageTemplate(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -43,6 +60,8 @@ class StageTemplate(BaseModel):
     default_executor: str | None = None
     default_permission: Literal["readonly", "workspace-write"] | None = None
     human_gate: bool | None = None
+    allow_human: bool | None = None
+    reroutable: bool | None = None
     model: str | None = None
     effort: str | None = None
     required_capabilities: list[str] | None = None
@@ -55,6 +74,7 @@ class StageTemplate(BaseModel):
 
 class WorkflowPreset(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    label: str = ""
     stages: list[StageTemplate] = Field(min_length=1)
 
 
@@ -72,11 +92,11 @@ class WorkflowCatalog(BaseModel):
                     raise ValueError(f"unknown role {template.role!r} in {workflow}")
                 if template.name in seen:
                     raise ValueError(f"duplicate stage {template.name!r} in {workflow}")
+                if not template.optional and not template.default_enabled:
+                    raise ValueError("only optional stages may be disabled")
                 if template.on_reject and template.on_reject != "block_human" and template.on_reject not in seen:
                     raise ValueError("on_reject must point to an earlier stage or block_human")
-                stage = self.resolve(template)
-                if stage.human_gate != (stage.default_executor == "human"):
-                    raise ValueError("human_gate must use executor human, and workers cannot use human")
+                self.resolve(template)
                 seen.add(template.name)
         return self
 
@@ -97,11 +117,32 @@ def load_catalog(path: str | Path | None = None) -> WorkflowCatalog:
 DEFAULT_CATALOG = load_catalog()
 WORKFLOWS = {name: tuple(DEFAULT_CATALOG.resolve(s) for s in p.stages)
              for name, p in DEFAULT_CATALOG.workflows.items()}
-# Compatibility definitions are packaged defaults, never an operator's config.
-LEGACY_WORKFLOWS = dict(WORKFLOWS)
+# Kept separately so future edits to packaged presets cannot change old tasks.
+_LEGACY_CATALOG = load_catalog(DEFAULT_CONFIG.with_name("legacy_workflows.toml"))
+LEGACY_WORKFLOWS = {name: tuple(_LEGACY_CATALOG.resolve(s) for s in p.stages)
+                    for name, p in _LEGACY_CATALOG.workflows.items()}
 
 
-def build_plan(data, catalog: WorkflowCatalog | None = None) -> dict[str, Any]:
+def route_stage(stage: StageDef, values: dict[str, Any]) -> StageDef:
+    """Apply routing only; preserve permission, workspace and output contracts."""
+    fields = stage.model_dump()
+    values = dict(values)
+    executor = values.pop("executor", None)
+    if executor is not None:
+        if not stage.reroutable and executor != stage.default_executor:
+            raise ValueError(f"stage {stage.name} does not allow executor reassignment")
+        if executor == "human" and not (stage.allow_human or stage.human_gate):
+            raise ValueError(f"stage {stage.name} does not allow human execution")
+        fields.update(default_executor=executor, human_gate=executor == "human")
+    if values.get("required_capabilities") is None:
+        values.pop("required_capabilities", None)
+    fields.update(values)
+    if fields["human_gate"]:
+        fields.update(default_permission="readonly", model=None, effort=None, required_capabilities=[])
+    return StageDef.model_validate(fields)
+
+
+def build_plan(data: TaskCreate, catalog: WorkflowCatalog | None = None) -> dict[str, Any]:
     catalog = catalog or DEFAULT_CATALOG
     workflow = str(data.workflow_type)
     if workflow not in catalog.workflows:
@@ -110,8 +151,7 @@ def build_plan(data, catalog: WorkflowCatalog | None = None) -> dict[str, Any]:
     names = {s.name for s in templates}
     if (set(data.stage_options) | set(data.stage_overrides)) - names:
         raise ValueError("stage options/overrides must name stages in the preset")
-    optional = {s.name for s in templates if s.optional}
-    if set(data.stage_options) - optional:
+    if set(data.stage_options) - {s.name for s in templates if s.optional}:
         raise ValueError("only optional stages can be enabled/disabled")
     triage = data.bug_ui_triage
     skip = None
@@ -120,58 +160,44 @@ def build_plan(data, catalog: WorkflowCatalog | None = None) -> dict[str, Any]:
             skip = "wally_trivial"
         elif triage and triage.user_screenshot and triage.code_verified:
             skip = "user_screenshot_and_wally_code_verified"
-        if data.acceptance_executor not in {"cue", "human"}:
-            raise ValueError("bug_ui acceptance_executor must be cue or human")
         if data.stage_options.get("qc_repro") is False and not skip:
             raise ValueError("skipping qc_repro requires Wally trivial triage or user screenshot + Wally code verification")
-    stages, skipped = [], []
+    stages, skipped, preset_stages = [], [], []
     for template in templates:
         enabled = template.default_enabled
         if workflow == "design_first" and template.name == "review":
             enabled = data.include_review
         if workflow == "bug_ui" and template.name == "qc_repro" and skip:
             enabled = False
+        enabled = data.stage_options.get(template.name, enabled)
+        stage = catalog.resolve(template)
+        defaults: dict[str, Any] = {}
+        if workflow == "bug_ui" and template.name == "qc_verify":
+            defaults["executor"] = data.acceptance_executor
+        # Preserve existing presets' first-stage pin and task-wide model defaults.
+        # bug_ui pins the development stage, even when repro runs before it.
+        if (workflow == "bug_ui" and template.name == "dev") or (workflow != "bug_ui" and template is templates[0]):
+            defaults["required_capabilities"] = sorted(set(stage.required_capabilities) | set(data.required_capabilities))
+        if template is templates[0] and data.stage_executor:
+            defaults["executor"] = data.stage_executor
+        defaults.update({f: getattr(data, f) for f in ("model", "effort") if getattr(data, f) is not None})
+        stage = route_stage(stage, defaults)
+        if override := data.stage_overrides.get(template.name):
+            stage = route_stage(stage, override.model_dump(exclude_unset=True))
+        if workflow == "bug_ui" and stage.name == "qc_verify" and stage.human_gate:
+            stage = stage.model_copy(update={"role": "human_gate"})
+        preset_stages.append(stage.model_dump())
+        if enabled:
+            stages.append(stage.model_dump())
         else:
-            enabled = data.stage_options.get(template.name, enabled)
-        if not enabled:
-            skipped.append({"name": template.name, "reason": skip if template.name == "qc_repro" else "optional_disabled"})
-            continue
-        resolved_template = template
-        if workflow == "bug_ui" and template.name == "qc_verify" and data.acceptance_executor == "human":
-            resolved_template = template.model_copy(update={"role": "human_gate"})
-        stage = catalog.resolve(resolved_template).model_dump()
-        override = data.stage_overrides.get(template.name)
-        if override:
-            values = override.model_dump(exclude_unset=True)
-            if "executor" in values:
-                executor = values.pop("executor")
-                if executor:
-                    stage.update(default_executor=executor, human_gate=executor == "human")
-            if values.get("required_capabilities") is None:
-                values.pop("required_capabilities", None)
-            stage.update(values)
-        stages.append(stage)
+            skipped.append({"name": template.name, "reason": skip if template.name == "qc_repro" and skip else "optional_disabled"})
     if not stages:
         raise ValueError("a plan must contain at least one stage")
-    # Preserve legacy top-level semantics: pins/executor on the initial stage,
-    # model/effort apply throughout unless a stage explicitly overrides them.
-    for i, stage in enumerate(stages):
-        override = data.stage_overrides.get(stage["name"])
-        explicit = override.model_fields_set if override else set()
-        if i == 0 and data.stage_executor and "executor" not in explicit:
-            stage.update(default_executor=data.stage_executor, human_gate=data.stage_executor == "human")
-        if i == 0:
-            stage["required_capabilities"] = sorted(set(stage["required_capabilities"]) | set(data.required_capabilities))
-        for field in ("model", "effort"):
-            if field not in explicit and getattr(data, field) is not None:
-                stage[field] = getattr(data, field)
-        if stage["human_gate"]:
-            stage.update(default_permission="readonly", model=None, effort=None, required_capabilities=[])
-        StageDef.model_validate(stage)
     enabled_names = {s["name"] for s in stages}
     if any(s["on_reject"] and s["on_reject"] != "block_human" and s["on_reject"] not in enabled_names for s in stages):
         raise ValueError("cannot disable a rejection target")
-    return {"version": 1, "workflow_type": workflow, "stages": stages, "skipped_stages": skipped,
+    return {"version": 1, "workflow_type": workflow, "stages": stages,
+            "preset_stages": preset_stages, "skipped_stages": skipped,
             "triage": triage.model_dump() if triage else None}
 
 
@@ -182,6 +208,10 @@ def legacy_plan(task: dict[str, Any]) -> dict[str, Any]:
         stage.update(model=task.get("model"), effort=task.get("effort"))
         if i == 0:
             stage["required_capabilities"] = task["required_capabilities"]
+        # Preserve a first-stage executor override on a later review rejection.
+        ref = task["session_refs"].get(stage["name"], {})
+        if ref.get("executor"):
+            stage["default_executor"] = ref["executor"]
         if stage["name"] == task["current_stage"]:
             stage.update(default_executor=task["stage_executor"], default_permission=task["permission_mode"])
     return {"version": 1, "workflow_type": task["workflow_type"], "stages": stages,
@@ -192,23 +222,25 @@ def task_stage(task: dict[str, Any], name: str | None = None) -> StageDef:
     plan = task.get("plan") or legacy_plan(task)
     for stage in plan["stages"]:
         if stage["name"] == (name or task["current_stage"]):
-            fields = {**stage, **task.get("stage_routes", {}).get(stage["name"], {})}
-            executor = fields.pop("executor", fields["default_executor"])
-            fields.update(default_executor=executor, human_gate=executor == "human")
-            return StageDef.model_validate(fields)
+            return route_stage(StageDef.model_validate(stage), task.get("stage_routes", {}).get(stage["name"], {}))
     raise KeyError(f"unknown stage {name!r}")
 
 
 def next_task_stage(task: dict[str, Any]) -> StageDef | None:
     stages = (task.get("plan") or legacy_plan(task))["stages"]
     index = next(i for i, s in enumerate(stages) if s["name"] == task["current_stage"])
-    return StageDef.model_validate(stages[index + 1]) if index + 1 < len(stages) else None
+    return task_stage(task, stages[index + 1]["name"]) if index + 1 < len(stages) else None
 
 
 def development_task_stage(task: dict[str, Any]) -> StageDef:
     stages = (task.get("plan") or legacy_plan(task))["stages"]
     stage = next((s for s in stages if s["default_permission"] == "workspace-write"), stages[0])
-    return StageDef.model_validate(stage)
+    return task_stage(task, stage["name"])
+
+
+def pending_human_gate(task: dict[str, Any]) -> bool:
+    stage = task_stage(task)
+    return stage.human_gate and not task.get("session_refs", {}).get(stage.name, {}).get("approved_at")
 
 
 def get_initial_stage(workflow_type: str) -> StageDef:
@@ -216,7 +248,10 @@ def get_initial_stage(workflow_type: str) -> StageDef:
 
 
 def get_stage_def(workflow_type: str, stage: str) -> StageDef:
-    return next(s for s in WORKFLOWS[workflow_type] if s.name == stage)
+    for s in WORKFLOWS[workflow_type]:
+        if s.name == stage:
+            return s
+    raise KeyError(f"unknown stage {stage!r} for workflow {workflow_type!r}")
 
 
 def get_next_stage(workflow_type: str, stage: str, *, include_review: bool = False) -> StageDef | None:
@@ -233,9 +268,8 @@ def effective_capabilities(required: list[str], stage_executor: str, *, workflow
                            current_stage: str, plan: dict[str, Any] | None = None,
                            stage_routes: dict[str, Any] | None = None) -> set[str]:
     if plan:
-        stage = next(s for s in plan["stages"] if s["name"] == current_stage)
-        route = (stage_routes or {}).get(current_stage, {})
-        caps = set(route.get("required_capabilities", stage["required_capabilities"]))
+        stage = task_stage({"plan": plan, "stage_routes": stage_routes or {}, "current_stage": current_stage})
+        caps = set(stage.required_capabilities)
     else:
         caps = set(required) if current_stage == get_initial_stage(workflow_type).name else set()
     if stage_executor and stage_executor not in {"auto", "human"}:

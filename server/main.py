@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from shared.models import (
+    StageRouteOverride,
     CleanupRequest,
     TaskCreate,
     WorkerClaimRequest,
@@ -77,8 +78,8 @@ class ReasonBody(BaseModel):
     reason: str = ""
 
 
-class StageRetryBody(BaseModel):
-    executor: str | None = None
+class StageRetryBody(StageRouteOverride):
+    pass
 
 
 class ApproveBody(BaseModel):
@@ -330,7 +331,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/ui/tasks/{task_id}/retry-stage", dependencies=admin)
     def ui_retry_stage(task_id: str, body: StageRetryBody = StageRetryBody()) -> dict[str, Any]:
-        return summarize(engine.retry_stage(task_id, body.executor, actor="admin"))
+        return summarize(engine.retry_stage(task_id, routing=body, actor="admin"))
+
+    @app.post("/api/ui/tasks/{task_id}/approve-gate", dependencies=admin)
+    def ui_approve_gate(task_id: str, body: NoteBody = NoteBody()) -> dict[str, Any]:
+        return summarize(engine.approve_gate(task_id, body.note, actor="admin"))
+
+    @app.post("/api/ui/tasks/{task_id}/reject-gate", dependencies=admin)
+    def ui_reject_gate(task_id: str, body: FeedbackBody) -> dict[str, Any]:
+        return summarize(engine.reject_gate(task_id, body.feedback, actor="admin"))
+
+    @app.get("/api/ui/workflows", dependencies=admin)
+    def ui_workflows() -> dict[str, Any]:
+        return engine.catalog.model_dump()
 
     @app.post("/api/ui/tasks/{task_id}/cancel", dependencies=admin)
     def ui_cancel(task_id: str, body: ReasonBody) -> dict[str, Any]:

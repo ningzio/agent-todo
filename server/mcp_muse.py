@@ -7,7 +7,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-from shared.models import NotifyPolicy, Priority, TaskCreate, WorkflowType
+from shared.models import NotifyPolicy, Priority, StageRouteOverride, TaskCreate
 
 from .db import Database
 from .engine import TaskEngine, summarize
@@ -16,7 +16,8 @@ INSTRUCTIONS = (
     "AgentTodo orchestrator. Register tasks for local agents (Codex / Antigravity), "
     "answer their clarification questions, accept or rework finished tasks, and "
     "approve_design or request_design_rework at the design_first human gate; "
-    "retry only a failed/blocked review stage when development output is present. "
+    "retry/reassign failed stages in the same task with retry_stage; "
+    "approve_gate/reject_gate decide human acceptance stages. "
     "You are woken by email when a task is blocked, failed or ready for review. "
     "Write clear acceptance_criteria: executors use it to know when they are done."
 )
@@ -57,7 +58,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         bug_ui_triage: dict[str, bool] | None = None,
         acceptance_executor: str = "human",
     ) -> dict[str, Any]:
-        """Register a task. workflow_type: simple | research | dev_review | design_first | bug_ui
+        """Register a task from a configured preset (list_workflow_presets lists them).
         (dev_review = Codex develops on branch agent/<id>, Antigravity reviews,
         auto-rework up to 2 rounds). repo is a repo name known to the workers.
         design_first = Codex design -> human design_review gate -> Codex develop;
@@ -67,11 +68,14 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         (so the second task starts after the first is merged) or specify an
         explicit base_branch, avoiding parallel baseline drift.
         required_capabilities e.g. ["macos"] or ["server-ops"] picks the first-stage
-        machine (also for rework); later stages require only their own executor.
+        machine (also for rework); bug_ui pins development. stage_overrides adds
+        per-stage executor/model/effort/required_capabilities routing.
         executor optionally overrides the first stage's agent (codex|antigravity).
         draft=true parks it until approve_proposal. bug_ui keeps acceptance at a
         human gate by default; set acceptance_executor=cue for important UI changes.
         stage_options and stage_overrides can only refer to stages in the preset.
+        bug_ui_triage={trivial:true} or {user_screenshot:true,code_verified:true}
+        skips qc_repro automatically; otherwise pre-confirmation runs first.
         """
         task = engine.create_task(
             TaskCreate(
@@ -80,7 +84,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
                 acceptance_criteria=acceptance_criteria,
                 repo=repo,
                 base_branch=base_branch,
-                workflow_type=WorkflowType(workflow_type),
+                workflow_type=workflow_type,
                 include_review=include_review,
                 stage_options=stage_options or {},
                 stage_overrides=stage_overrides or {},
@@ -99,6 +103,14 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
             actor="muse",
         )
         return summarize(task)
+
+    @mcp.tool()
+    def list_workflow_presets() -> dict[str, Any]:
+        """Read configured roles and preset stages/options before creating a task.
+
+        New tasks freeze this configuration; edits do not affect existing plans.
+        """
+        return engine.catalog.model_dump()
 
     @mcp.tool()
     def list_tasks(
@@ -190,6 +202,20 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         return summarize(engine.request_design_rework(task_id, feedback, actor="muse"))
 
     @mcp.tool()
+    def approve_gate(task_id: str, note: str = "") -> dict[str, Any]:
+        """Record human acceptance (e.g. Wally's browser self-check); advance the plan.
+
+        The final gate advances to in_review for complete_task. It never deploys.
+        Also supports the existing design_review gate via approve_design.
+        """
+        return summarize(engine.approve_gate(task_id, note, actor="muse"))
+
+    @mcp.tool()
+    def reject_gate(task_id: str, feedback: str) -> dict[str, Any]:
+        """Reject human acceptance with feedback; follow the frozen rework policy."""
+        return summarize(engine.reject_gate(task_id, feedback, actor="muse"))
+
+    @mcp.tool()
     def complete_task(task_id: str, note: str = "") -> dict[str, Any]:
         """Accept a final in_review task as done (not a design approval gate)."""
         return summarize(engine.complete_task(task_id, note, actor="muse"))
@@ -210,9 +236,16 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         return summarize(engine.retry_review(task_id, actor="muse"))
 
     @mcp.tool()
-    def retry_stage(task_id: str, executor: str | None = None) -> dict[str, Any]:
-        """Retry the failed current stage in this task; executor optionally reassigns it."""
-        return summarize(engine.retry_stage(task_id, executor=executor, actor="muse"))
+    def retry_stage(task_id: str, executor: str | None = None,
+                    routing: StageRouteOverride | None = None) -> dict[str, Any]:
+        """Retry a failed/blocked current stage in this task with a fresh session.
+
+        executor optionally reassigns it; routing can set executor/model/effort/
+        required_capabilities (model:null clears a model). Preserves the frozen
+        plan, upstream results and full attempt history. Can also reassign a
+        pending acceptance gate between a worker and human. Does not restart dev.
+        """
+        return summarize(engine.retry_stage(task_id, executor=executor, routing=routing, actor="muse"))
 
     @mcp.tool()
     def cancel_task(task_id: str, reason: str = "") -> dict[str, Any]:

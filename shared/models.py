@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from shared.version import VersionInfo
 
@@ -71,6 +71,8 @@ class EventType(StrEnum):
     STAGE_COMPLETED = "stage_completed"
     STAGE_ADVANCED = "stage_advanced"
     STAGE_RETRIED = "stage_retried"
+    GATE_APPROVED = "gate_approved"
+    GATE_REJECTED = "gate_rejected"
     DESIGN_APPROVED = "design_approved"
     DESIGN_REWORK_REQUESTED = "design_rework_requested"
     REWORK_REQUESTED = "rework_requested"
@@ -121,6 +123,13 @@ class StageRouteOverride(BaseModel):
     effort: str | None = None
     required_capabilities: list[str] | None = None
 
+    @field_validator("executor")
+    @classmethod
+    def valid_executor(cls, value: str | None) -> str | None:
+        if value is not None and (not value.strip() or value != value.strip()):
+            raise ValueError("executor must be a nonblank name without surrounding whitespace")
+        return value
+
 
 class BugUITriage(BaseModel):
     """Wally's recorded basis for skipping the optional pre-confirmation stage."""
@@ -137,7 +146,7 @@ class TaskCreate(BaseModel):
     repo: str | None = None
     base_branch: str | None = None
     context_refs: list[str] = Field(default_factory=list)
-    workflow_type: WorkflowType = WorkflowType.SIMPLE
+    workflow_type: str = WorkflowType.SIMPLE  # validated against the configured catalog
     include_review: bool = False  # optional cross-review after design_first develop
     stage_options: dict[str, bool] = Field(default_factory=dict)
     stage_overrides: dict[str, StageRouteOverride] = Field(default_factory=dict)

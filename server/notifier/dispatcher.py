@@ -7,6 +7,7 @@ from datetime import timedelta
 from typing import Any
 
 from shared.models import SETTLED_STATUSES, EventType, NotifyPolicy, TaskStatus
+from shared.workflows import pending_human_gate
 
 from ..config import Settings
 from ..db import Database, iso, now_dt, now_iso
@@ -36,10 +37,9 @@ class NotificationDispatcher:
 
         # A design gate always needs a decision. on_attention must wake Muse;
         # parent_done must not wait for siblings while this child cannot proceed.
-        if (task["workflow_type"] == "design_first" and task["current_stage"] == "design_review"
-                and status == TaskStatus.IN_REVIEW.value):
+        if pending_human_gate(task) and status == TaskStatus.IN_REVIEW.value:
             delay = self.settings.digest_interval_minutes if policy == NotifyPolicy.DIGEST.value else 0
-            return self._enqueue(task, "design_review", delay_minutes=delay)
+            return self._enqueue(task, task["current_stage"], delay_minutes=delay)
 
         if status in ATTENTION:
             return self._enqueue(task, trigger_event or status, delay_minutes=0)
@@ -64,7 +64,7 @@ class NotificationDispatcher:
         siblings = self.db.children_of(parent["id"])
         if not all(
             TaskStatus(s["status"]) in SETTLED_STATUSES
-            and not (s["workflow_type"] == "design_first" and s["current_stage"] == "design_review")
+            and not pending_human_gate(s)
             for s in siblings
         ):
             return None
@@ -154,6 +154,8 @@ class NotificationDispatcher:
         tid = task["id"]
         design_gate = task["workflow_type"] == "design_first" and task["current_stage"] == "design_review"
         status = "DESIGN_REVIEW / 待设计审批" if design_gate else task["status"].upper()
+        if not design_gate and pending_human_gate(task):
+            status = "HUMAN_GATE / 待人工验收"
         subject = f"[AgentTodo][{status}][{tid}] {task['title']}"
         lines = [
             f"Task: {tid}  |  {task['title']}",
@@ -197,6 +199,11 @@ class NotificationDispatcher:
             return (
                 f"Await the user's design decision, then approve_design('{tid}') to queue develop "
                 f"or request_design_rework('{tid}', feedback=...). Development cannot be claimed before approval."
+            )
+        if pending_human_gate(task) and status == TaskStatus.IN_REVIEW.value:
+            return (
+                f"Verify in the browser, then approve_gate('{tid}', note=...) or "
+                f"reject_gate('{tid}', feedback=...). To assign acceptance to a worker, use retry_stage."
             )
         if status == TaskStatus.BLOCKED.value:
             return (

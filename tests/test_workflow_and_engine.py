@@ -576,14 +576,17 @@ def test_plan_snapshot_and_bug_ui_trimmed_flow(stack):
     assert task["plan"]["skipped_stages"][0]["reason"] == "wally_trivial"
     frozen = task["plan"]
     # The runtime always reads the stored snapshot, even if the catalog object changes.
-    e.catalog.workflows["bug_ui"].stages[0].default_enabled = True if False else e.catalog.workflows["bug_ui"].stages[0].default_enabled
+    from shared.workflows import RoleProfile
+    e.catalog.roles["dev"] = RoleProfile(default_executor="antigravity", default_permission="workspace-write")
     claimed = e.claim("dev-worker", ["codex"])
-    assert claimed["current_stage"] == "dev" and claimed["role"] if "role" in claimed else True
+    assert claimed["current_stage"] == "dev" and claimed["stage_executor"] == "codex"
     e.submit_stage_result(task["id"], "fixed", {"branch_name": "agent/T-1"})
     gate = stack.db.get_task(task["id"])
     assert gate["status"] == "in_review" and gate["current_stage"] == "qc_verify"
     assert gate["stage_executor"] == "human"
-    e.complete_task(task["id"], "Wally browser self-check passed")
+    e.approve_gate(task["id"], "Wally browser self-check passed")
+    assert stack.db.get_task(task["id"])["status"] == "in_review"
+    e.complete_task(task["id"], "accepted")
     assert stack.db.get_task(task["id"])["status"] == "done"
     assert stack.db.get_task(task["id"])["plan"] == frozen
 

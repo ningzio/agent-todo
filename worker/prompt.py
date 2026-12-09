@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from shared.workflows import task_stage
+
 from .worktree import WorktreeHandle, is_strictly_readonly
 
 REFERENCE_GUIDANCE = (
@@ -19,6 +21,13 @@ def build_prompt(
     tid = task["id"]
     stage = task.get("current_stage") or "execute"
     stage_guidance = ""
+    policy = task_stage(task) if task.get("plan") else None
+    role_guidance = ""
+    if policy:
+        role_guidance = f"Role: {policy.role}. {policy.prompt_contract}"
+        if policy.requires_verdict:
+            role_guidance += " Submit verdict=approved or changes_requested; process exit alone cannot approve this stage."
+        role_guidance += " Read stage_history and artifacts in get_my_task for prior attempts and upstream reports/evidence."
     if task.get("workflow_type") == "design_first":
         if stage == "design":
             stage_guidance = (
@@ -47,6 +56,7 @@ def build_prompt(
             "`request_clarification` and STOP immediately; never bypass boundaries or guess."
             + (f" Writable scratch output directory: {handle.output_dir}" if handle.output_dir else "")
             + (f"\n{stage_guidance}" if stage_guidance else "")
+            + (f"\n{role_guidance}" if role_guidance else "")
         )
 
     readonly = is_strictly_readonly(task, handle)
@@ -137,5 +147,7 @@ def build_prompt(
     lines.append(contract)
     if stage_guidance:
         lines += ["", stage_guidance]
+    if role_guidance:
+        lines += ["", role_guidance]
 
     return "\n".join(lines)

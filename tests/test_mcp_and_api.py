@@ -19,6 +19,7 @@ MUSE_TOOLS = {
     "approve_proposal", "complete_task", "request_rework", "cancel_task",
     "list_workers", "list_attachments", "get_attachment",
     "approve_design", "request_design_rework",
+    "retry_stage", "approve_gate", "reject_gate", "list_workflow_presets",
 }
 AGENT_TOOLS = {
     "get_my_task", "report_progress", "request_clarification",

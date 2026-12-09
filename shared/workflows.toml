@@ -5,6 +5,7 @@ default_permission = "workspace-write"
 [roles.qc]
 default_executor = "cue"
 default_permission = "readonly"
+allow_human = true
 requires_verdict = true
 allow_fallback_advance = false
 workspace_ref = "task_branch"
@@ -27,6 +28,8 @@ default_permission = "readonly"
 default_executor = "human"
 default_permission = "readonly"
 human_gate = true
+allow_human = true
+reroutable = false
 
 [[workflows.simple.stages]]
 name = "execute"
@@ -66,6 +69,7 @@ role = "qc"
 optional = true
 default_enabled = true
 on_reject = "block_human"
+workspace_ref = "base"
 [[workflows.bug_ui.stages]]
 name = "dev"
 label = "开发"

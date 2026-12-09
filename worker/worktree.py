@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from shared.workflows import task_stage
+
 
 class WorktreeError(RuntimeError):
     """Raised on repo allowlist violations or git worktree failures."""
@@ -159,10 +161,12 @@ class WorktreeManager:
 
     async def prepare(self, task: dict[str, Any]) -> WorktreeHandle:
         tid = task["id"]
+        policy = task_stage(task) if task.get("plan") else None
+        stage_output = task.get("workflow_type") == "design_first" or bool(policy and policy.output_scope == "stage")
         repo_name = task.get("repo")
         if not repo_name:
             workdir = self.scratch_root / tid
-            if task.get("workflow_type") == "design_first":
+            if stage_output:
                 workdir /= task.get("current_stage") or "design"
             workdir.mkdir(parents=True, exist_ok=True)
             return WorktreeHandle(
@@ -197,7 +201,8 @@ class WorktreeManager:
                 shutil.rmtree(workdir, ignore_errors=True)
             await self._git(repo_path, "worktree", "prune", check=False)
 
-            if stage == "review":
+            task_branch = policy.workspace_ref == "task_branch" if policy else stage == "review"
+            if task_branch:
                 target_ref = None
                 for cand in (f"origin/{branch_name}", branch_name):
                     if await self._ref_exists(repo_path, cand):
@@ -212,15 +217,15 @@ class WorktreeManager:
                 repo_path, "worktree", "add", "--detach", str(workdir), target_ref
             )
             output_dir: Path | None = None
-            if stage in {"research", "design"}:
+            if stage in {"research", "design"} or (policy and policy.output_scope == "stage"):
                 output_dir = self.scratch_root / tid
-                if stage == "design":
-                    output_dir /= "design"
+                if stage_output:
+                    output_dir /= stage
                 output_dir.mkdir(parents=True, exist_ok=True)
             return WorktreeHandle(
                 workdir=workdir,
                 repo_path=repo_path,
-                branch_name=branch_name if stage == "review" else None,
+                branch_name=branch_name if task_branch else None,
                 is_git=True,
                 output_dir=output_dir,
             )
@@ -229,7 +234,7 @@ class WorktreeManager:
         workdir = self.worktree_root / repo_name / tid
         workdir.parent.mkdir(parents=True, exist_ok=True)
         output_dir = self.scratch_root / tid
-        if task.get("workflow_type") == "design_first":
+        if stage_output:
             output_dir /= stage
         output_dir.mkdir(parents=True, exist_ok=True)
 

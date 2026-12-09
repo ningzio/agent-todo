@@ -21,7 +21,7 @@ from shared.models import (
 )
 from shared.workflows import (
     StageDef, build_plan, load_catalog, task_stage, next_task_stage,
-    development_task_stage, get_initial_stage, WORKFLOWS,
+    development_task_stage, pending_human_gate, route_stage,
 )
 
 from .config import Settings
@@ -56,7 +56,7 @@ def summarize(task: dict[str, Any]) -> dict[str, Any]:
         "stage": task["current_stage"],
         "executor": task["stage_executor"],
         "role": task_stage(task).role,
-        "human_gate": task_stage(task).human_gate and task["stage_executor"] == "human",
+        "human_gate": pending_human_gate(task),
         "priority": task["priority"],
         "repo": task["repo"],
         "parent_id": task["parent_id"],
@@ -125,22 +125,43 @@ class TaskEngine:
                 "permission_mode": stage.default_permission,
                 "model": stage.model, "effort": stage.effort}
 
-    def _finish_attempt(self, task: dict[str, Any], outcome: str, summary: str = "",
+    def _finish_attempt(self, task: dict[str, Any], outcome: str, summary: str | None = "",
                         *, verdict: str | None = None, artifacts: dict[str, Any] | None = None,
                         attachment_ids: list[str] | None = None) -> None:
-        """Keep every claim's routing and full report after session refs are reset."""
+        """Retain complete reports and routing for every claim, including legacy claims."""
         stage = task["current_stage"]
-        claim_id = task["session_refs"].get(stage, {}).get("claim_id")
+        ref = task["session_refs"].get(stage, {})
+        claim_id = ref.get("claim_id")
         history = list(self._get(task["id"])["stage_history"])
-        for i in range(len(history) - 1, -1, -1):
-            if history[i]["attempt_id"] == claim_id:
-                if history[i]["outcome"] != "running":
-                    return
-                history[i] = {**history[i], "outcome": outcome, "summary": summary,
-                              "verdict": verdict, "artifacts": artifacts or {},
-                              "attachment_ids": attachment_ids or [], "finished_at": now_iso()}
-                self.db.update_task(task["id"], stage_history=history)
-                return
+        index = next((i for i in range(len(history) - 1, -1, -1)
+                      if history[i]["attempt_id"] == claim_id and history[i]["stage"] == stage), None)
+        if index is None:
+            # A task that was running during migration has no claim history yet.
+            history.append({"stage": stage, "attempt_id": claim_id or uuid4().hex,
+                            "executor": task["stage_executor"], "worker_id": ref.get("worker_id"),
+                            "role": task_stage(task).role, "started_at": task.get("started_at"),
+                            "outcome": "running"})
+            index = len(history) - 1
+        if history[index]["outcome"] != "running":
+            return
+        before = set(ref.get("attachment_ids_before", []))
+        evidence = [a["id"] for a in self.list_attachments(task["id"]) if a["id"] not in before]
+        history[index] = {**history[index], "outcome": outcome, "summary": summary or "",
+                          "verdict": verdict, "artifacts": artifacts or {},
+                          "attachment_ids": list(dict.fromkeys(evidence + (attachment_ids or []))),
+                          "finished_at": now_iso()}
+        self.db.update_task(task["id"], stage_history=history)
+
+    def _record_gate_decision(self, task: dict[str, Any], summary: str, approved: bool, actor: str) -> None:
+        stage = task_stage(task)
+        history = list(task["stage_history"])
+        verdict = "approved" if approved else "changes_requested"
+        history.append({"stage": stage.name, "attempt_id": uuid4().hex,
+                        "executor": "human", "role": stage.role, "actor": actor,
+                        "outcome": "completed" if approved else "rejected", "verdict": verdict,
+                        "summary": summary, "started_at": now_iso(), "finished_at": now_iso(),
+                        "artifacts": {}, "attachment_ids": []})
+        self.db.update_task(task["id"], stage_history=history)
 
     # -------------------------------------------------------------- create
 
@@ -185,9 +206,9 @@ class TaskEngine:
                     "include_review": data.include_review,
                     "current_stage": stage.name,
                     "stage_executor": stage.default_executor,
-                    "stage_routes": {name: override.model_dump(exclude_unset=True) for name, override in data.stage_overrides.items()},
+                    "stage_routes": {},
                     "stage_history": [],
-                    "required_capabilities": stage.required_capabilities,
+                    "required_capabilities": data.required_capabilities,
                     "preferred_worker_id": data.preferred_worker_id,
                     "model": stage.model,
                     "effort": stage.effort,
@@ -282,29 +303,49 @@ class TaskEngine:
                 if k in allowed and v is not None:
                     fields[k] = v
             wf = overrides.get("workflow_type")
-            if wf is not None or "include_review" in overrides:
-                plan_data = TaskCreate(
-                    title=task["title"], description=task["description"],
-                    acceptance_criteria=task["acceptance_criteria"], repo=task["repo"],
-                    base_branch=task["base_branch"],
-                    workflow_type=WorkflowType(wf or task["workflow_type"]),
-                    include_review=task["include_review"] if overrides.get("include_review") is None else bool(overrides["include_review"]),
-                    required_capabilities=task["required_capabilities"],
-                    model=task["model"], effort=task["effort"],
-                )
+            if wf is not None and wf != task["workflow_type"]:
+                # An explicit workflow change creates a new plan; merely approving
+                # a draft must never reread a changed catalog.
                 try:
-                    plan = build_plan(plan_data, self.catalog)
+                    plan = build_plan(TaskCreate(
+                        title=task["title"], workflow_type=wf,
+                        include_review=fields.get("include_review", task["include_review"]),
+                        required_capabilities=fields.get("required_capabilities", task["required_capabilities"]),
+                        model=fields.get("model", task["model"]),
+                        effort=fields.get("effort", task["effort"]),
+                        stage_executor=fields.get("stage_executor"),
+                    ), self.catalog)
                 except ValueError as exc:
                     raise EngineError(str(exc)) from exc
-                stage = StageDef.model_validate(plan["stages"][0])
-                fields.update(
-                    workflow_type=str(wf or task["workflow_type"]),
-                    plan=plan,
-                    current_stage=stage.name,
-                    stage_executor=stage.default_executor,
-                    permission_mode=stage.default_permission,
-                    model=stage.model, effort=stage.effort,
-                )
+                task = {**task, "workflow_type": wf, "plan": plan, "stage_routes": {},
+                        "current_stage": plan["stages"][0]["name"]}
+                fields.update(workflow_type=wf, plan=plan, stage_routes={}, current_stage=task["current_stage"])
+            elif overrides.get("include_review") is not None and task["workflow_type"] == "design_first":
+                plan = dict(task["plan"])
+                available = plan.get("preset_stages", plan["stages"])
+                if fields["include_review"] and not any(s["name"] == "review" for s in available):
+                    # Legacy drafts predate frozen optional nodes.
+                    from shared.workflows import LEGACY_WORKFLOWS
+                    available = [s.model_dump() for s in LEGACY_WORKFLOWS["design_first"]]
+                plan["stages"] = [s for s in available if s["name"] != "review" or fields["include_review"]]
+                plan["skipped_stages"] = [] if fields["include_review"] else [{"name": "review", "reason": "optional_disabled"}]
+                task = {**task, "plan": plan}
+                fields["plan"] = plan
+            routes = dict(task["stage_routes"])
+            route = dict(routes.get(task["current_stage"], {}))
+            for key in ("stage_executor", "model", "effort", "required_capabilities"):
+                if key in fields:
+                    route["executor" if key == "stage_executor" else key] = fields[key]
+            if route:
+                routes[task["current_stage"]] = route
+                task = {**task, "stage_routes": routes}
+                fields["stage_routes"] = routes
+            try:
+                stage = task_stage(task)
+            except ValueError as exc:
+                raise EngineError(str(exc)) from exc
+            fields.update(self._stage_fields(task, stage))
+            fields["status"] = TaskStatus.IN_REVIEW.value if stage.human_gate else TaskStatus.QUEUED.value
             self.db.update_task(task_id, **fields)
             self.db.add_event(task_id, actor, EventType.APPROVED, "approved")
         return self._get(task_id)
@@ -342,6 +383,7 @@ class TaskEngine:
                     "worker_id": worker_id,
                     "claim_id": uuid4().hex,
                     "executor": task["stage_executor"],
+                    "attachment_ids_before": [a["id"] for a in self.list_attachments(task["id"])],
                 },
             )
             if task["workflow_type"] == WorkflowType.DESIGN_FIRST.value:
@@ -353,6 +395,9 @@ class TaskEngine:
             history = list(task["stage_history"])
             history.append({"stage": stage, "attempt_id": claim_id, "worker_id": worker_id,
                             "executor": task["stage_executor"], "role": task_stage(task).role,
+                            "model": task["model"], "effort": task["effort"],
+                            "required_capabilities": task_stage(task).required_capabilities,
+                            "stage_config": task_stage(task).model_dump(),
                             "started_at": now_iso(), "outcome": "running"})
             return self.db.update_task(
                 task["id"],
@@ -572,6 +617,7 @@ class TaskEngine:
                 raise EngineError(
                     f"stale attempt_id {attempt_id!r} for task {task_id}"
                 )
+            self._finish_attempt(task, "blocked", question)
             self._release(
                 task, status=TaskStatus.BLOCKED.value, blocking_question=question
             )
@@ -593,7 +639,7 @@ class TaskEngine:
             home = task["session_refs"].get(task["current_stage"], {}).get("worker_id")
             self.db.update_task(
                 task_id,
-                status=TaskStatus.QUEUED.value,
+                status=TaskStatus.IN_REVIEW.value if task_stage(task).human_gate else TaskStatus.QUEUED.value,
                 blocking_question=None,
                 needs_human=False,
                 preferred_worker_id=home or task["preferred_worker_id"],
@@ -678,7 +724,7 @@ class TaskEngine:
                     f"[{stage}] {summary}",
                     event_payload,
                 )
-                self._finish_attempt(self._get(task_id), "completed", summary,
+                self._finish_attempt(self._get(task_id), "rejected" if verdict == "changes_requested" else "completed", summary,
                                      verdict=verdict, artifacts=artifacts,
                                      attachment_ids=[r["id"] for r in records])
                 self._advance(self._get(task_id), verdict, allow_missing_verdict=False)
@@ -701,8 +747,12 @@ class TaskEngine:
         if nxt is None:
             self._release(task, status=TaskStatus.IN_REVIEW.value)
             return self._notify(task["id"], "in_review")
+        refs = dict(task["session_refs"])
+        if nxt.human_gate:
+            refs.pop(nxt.name, None)  # a new gate visit requires a new decision
         self._release(
             task,
+            session_refs=refs,
             status=(TaskStatus.IN_REVIEW if nxt.human_gate else TaskStatus.QUEUED).value,
             current_stage=nxt.name,
             **self._stage_fields(task, nxt),
@@ -720,6 +770,10 @@ class TaskEngine:
         if policy.on_reject == "block_human":
             self._release(task, status=TaskStatus.BLOCKED.value, needs_human=True,
                           blocking_question="Pre-confirmation did not approve proceeding. Retry or reassign this stage after a human decision.")
+            return self._notify(task["id"], "blocked")
+        if not policy.on_reject:
+            self._release(task, status=TaskStatus.BLOCKED.value, needs_human=True,
+                          blocking_question="Stage rejected. Retry or reassign after a human decision.")
             return self._notify(task["id"], "blocked")
         if task["review_round"] >= task["max_review_rounds"]:
             self._release(
@@ -761,6 +815,7 @@ class TaskEngine:
                 design_first
                 or task.get("stage_executor") == "cue"
                 or (isinstance(stage_ref, dict) and stage_ref.get("executor") == "cue")
+                or stage in task.get("stage_routes", {})
                 or not req.allow_fallback_advance
             )
             stale_attempt = (
@@ -809,6 +864,15 @@ class TaskEngine:
                 )
             if updates:
                 task = self.db.update_task(task_id, **updates)
+            # Worker publish often follows MCP submission; attach its artifacts
+            # to that same historical attempt without altering the stage result.
+            history = list(task["stage_history"])
+            for i in range(len(history) - 1, -1, -1):
+                if history[i]["stage"] == stage and history[i]["attempt_id"] == expected:
+                    history[i] = {**history[i], "session_ref": session_ref,
+                                  "artifacts": self._merge_artifacts(history[i].get("artifacts", {}), req.artifacts or {})}
+                    task = self.db.update_task(task_id, stage_history=history)
+                    break
 
             if (task["status"] != TaskStatus.RUNNING.value
                     or stage != task["current_stage"]):
@@ -832,6 +896,7 @@ class TaskEngine:
             fallback_allowed = (
                 req.allow_fallback_advance
                 and task.get("stage_executor") != "cue"
+                and task_stage(task).allow_fallback_advance
             )
             if req.exit_code == 0 and fallback_allowed:
                 self._finish_attempt(task, "completed", req.summary, artifacts=req.artifacts)
@@ -870,11 +935,48 @@ class TaskEngine:
             raise EngineError("design decision requires a design_first task at design_review")
         self._require_status(task, TaskStatus.IN_REVIEW)
 
+    def approve_gate(self, task_id: str, note: str = "", actor: str = "muse") -> dict[str, Any]:
+        """Record human acceptance, then advance to the next stage/final review."""
+        with self.db.transaction():
+            task = self._get(task_id)
+            if task["workflow_type"] == "design_first" and task["current_stage"] == "design_review":
+                return self.approve_design(task_id, actor)
+            self._require_status(task, TaskStatus.IN_REVIEW)
+            if not pending_human_gate(task):
+                raise EngineError("task is not waiting at a human gate")
+            self._record_gate_decision(task, note, True, actor)
+            refs = self._merge_session_ref(task, task["current_stage"], {
+                "approved_at": now_iso(), "approved_by": actor, "summary": note,
+            })
+            task = self.db.update_task(task_id, session_refs=refs, result_summary=note, needs_human=False)
+            self.db.add_event(task_id, actor, EventType.GATE_APPROVED, note or "human gate approved",
+                              {"stage": task["current_stage"], "verdict": "approved"})
+            self._advance(task, "approved", allow_missing_verdict=False)
+        return self._get(task_id)
+
+    def reject_gate(self, task_id: str, feedback: str, actor: str = "muse") -> dict[str, Any]:
+        with self.db.transaction():
+            task = self._get(task_id)
+            if task["workflow_type"] == "design_first" and task["current_stage"] == "design_review":
+                return self.request_design_rework(task_id, feedback, actor)
+            self._require_status(task, TaskStatus.IN_REVIEW)
+            if not pending_human_gate(task):
+                raise EngineError("task is not waiting at a human gate")
+            if not feedback.strip():
+                raise EngineError("gate rejection feedback is required")
+            self._record_gate_decision(task, feedback, False, actor)
+            self.db.update_task(task_id, result_summary=feedback)
+            self.db.add_event(task_id, actor, EventType.GATE_REJECTED, feedback,
+                              {"stage": task["current_stage"], "verdict": "changes_requested"})
+            self._request_changes(self._get(task_id))
+        return self._get(task_id)
+
     def approve_design(self, task_id: str, actor: str = "muse") -> dict[str, Any]:
         """Human approval is the only transition from design_review to develop."""
         with self.db.transaction():
             task = self._get(task_id)
             self._require_design_gate(task)
+            self._record_gate_decision(task, "design approved", True, actor)
             develop = task_stage(task, "develop")
             refs = self._merge_session_ref(task, "design_review", {
                 "approved_at": now_iso(), "approved_by": actor,
@@ -899,6 +1001,7 @@ class TaskEngine:
             self._require_design_gate(task)
             if not feedback.strip():
                 raise EngineError("design rework feedback is required")
+            self._record_gate_decision(task, feedback, False, actor)
             design = task_stage(task, "design")
             refs = dict(task["session_refs"])
             previous = refs.pop("design", {})
@@ -921,6 +1024,8 @@ class TaskEngine:
             self._require_status(task, TaskStatus.IN_REVIEW)
             if task["current_stage"] == "design_review":
                 raise EngineError("design approval is required; use approve_design instead of complete_task")
+            if pending_human_gate(task):
+                raise EngineError("human acceptance is required; use approve_gate before complete_task")
             self.db.update_task(
                 task_id, status=TaskStatus.DONE.value, finished_at=now_iso(),
                 needs_human=False,
@@ -940,7 +1045,7 @@ class TaskEngine:
                 raise EngineError("artifact cleanup in progress; finish/release the cleanup reservation first")
             first = (
                 development_task_stage(task)
-                if task["workflow_type"] == WorkflowType.DESIGN_FIRST.value and task["current_stage"] != "design"
+                if task["workflow_type"] in {WorkflowType.DESIGN_FIRST.value, WorkflowType.BUG_UI.value} and task["current_stage"] != "design"
                 else StageDef.model_validate(task["plan"]["stages"][0])
             )
             ref = task["session_refs"].get(first.name, {})
@@ -1011,6 +1116,7 @@ class TaskEngine:
                 **self._stage_fields(task, review),
                 preferred_worker_id=None,
                 session_refs=refs,
+                stage_routes={**task["stage_routes"], "review": task["stage_routes"].get("review", {})},
                 retry_count=0,
                 needs_human=False,
                 blocking_question=None,
@@ -1036,31 +1142,49 @@ class TaskEngine:
         return self._get(task_id)
 
     def retry_stage(self, task_id: str, executor: str | None = None,
-                    actor: str = "muse") -> dict[str, Any]:
-        """Retry the failed current stage, optionally routing it to another executor."""
+                    actor: str = "muse", *, routing: StageRouteOverride | None = None) -> dict[str, Any]:
+        """Retry/reassign the current stage with a fresh session and attempt fence."""
         with self.db.transaction():
             task = self._get(task_id)
-            self._require_status(task, TaskStatus.FAILED, TaskStatus.BLOCKED)
-            if task["current_stage"] == "design_review":
-                raise EngineError("human design decisions use approve_design or request_design_rework")
             stage = task_stage(task)
-            route = dict(task.get("stage_routes", {}).get(stage.name, {}))
-            if executor is not None:
-                if not executor.strip() or executor == "human" and not stage.human_gate:
-                    raise EngineError("executor reassignment is invalid for this stage")
-                route["executor"] = executor
-            routes = dict(task.get("stage_routes", {}))
-            if route:
-                routes[stage.name] = route
-            task = self._release(
-                task, status=TaskStatus.IN_REVIEW.value if (executor == "human" or (executor is None and stage.human_gate)) else TaskStatus.QUEUED.value,
-                stage_routes=routes, **self._stage_fields(task, stage, executor=executor or route.get("executor")),
-                retry_count=0, needs_human=bool(executor == "human" or (executor is None and stage.human_gate)),
+            pending_gate = task["status"] == TaskStatus.IN_REVIEW.value and pending_human_gate(task)
+            if not pending_gate:
+                self._require_status(task, TaskStatus.FAILED, TaskStatus.BLOCKED)
+            if not stage.reroutable:
+                raise EngineError("human design decisions use approve_design or request_design_rework")
+            if self.db.cleanup_reservation(task_id):
+                raise EngineError("artifact cleanup in progress; finish/release the cleanup reservation first")
+            try:
+                values = (routing or StageRouteOverride()).model_dump(exclude_unset=True)
+                if executor is not None:
+                    values["executor"] = executor
+                values = StageRouteOverride.model_validate(values).model_dump(exclude_unset=True)
+                route = {**task["stage_routes"].get(stage.name, {}), **values}
+                resolved = route_stage(StageDef.model_validate(next(
+                    s for s in task["plan"]["stages"] if s["name"] == stage.name
+                )), route)
+            except ValueError as exc:
+                raise EngineError(str(exc)) from exc
+            refs = dict(task["session_refs"])
+            refs.pop(stage.name, None)  # never resume a failed/reassigned executor's session
+            routes = {**task["stage_routes"], stage.name: route}
+            self._release(
+                task, status=TaskStatus.IN_REVIEW.value if resolved.human_gate else TaskStatus.QUEUED.value,
+                stage_routes=routes, session_refs=refs,
+                stage_executor=resolved.default_executor, permission_mode=resolved.default_permission,
+                model=resolved.model, effort=resolved.effort,
+                retry_count=0, preferred_worker_id=None, needs_human=False,
                 blocking_question=None, finished_at=None,
+                agent_seen_at=None, last_agent_activity_at=None,
+                last_progress_at=None, last_progress_message=None,
             )
             self.db.add_event(task_id, actor, EventType.STAGE_RETRIED,
-                              f"{stage.name} stage requeued" + (f" to {executor}" if executor else ""),
-                              {"stage": stage.name, "executor": task["stage_executor"], "reassigned": executor is not None})
+                              f"{stage.name} stage retried with {resolved.default_executor}; fresh session",
+                              {"stage": stage.name, "routing": route, "executor": resolved.default_executor,
+                               "reassigned": resolved.default_executor != task["stage_executor"],
+                               "session_reset": True})
+            if resolved.human_gate:
+                self._notify(task_id, stage.name)
         return self._get(task_id)
 
     def cancel_task(self, task_id: str, reason: str = "", actor: str = "muse") -> dict[str, Any]:
@@ -1068,6 +1192,8 @@ class TaskEngine:
             task = self._get(task_id)
             if TaskStatus(task["status"]) in TERMINAL_STATUSES:
                 raise EngineError(f"task {task_id} is already {task['status']}")
+            if task["status"] == TaskStatus.RUNNING.value:
+                self._finish_attempt(task, "cancelled", reason or "cancelled")
             self._release(
                 task, status=TaskStatus.CANCELLED.value, finished_at=now_iso()
             )
@@ -1183,6 +1309,7 @@ class TaskEngine:
             "clarification_requested", "clarification_answered",
             "rework_requested", "stage_completed", "stage_retried",
             "design_approved", "design_rework_requested",
+            "gate_approved", "gate_rejected",
         }
         events = [e for e in self.db.list_events(task_id, 100) if e["event_type"] in relevant]
         stage_ref = task["session_refs"].get(task["current_stage"], {})
@@ -1203,6 +1330,7 @@ class TaskEngine:
             "stage_config": task_stage(task).model_dump(),
             "plan": task["plan"],
             "stage_history": task["stage_history"],
+            "stage_routes": task["stage_routes"],
             "attempt_id": attempt_id,
             "permission_mode": task["permission_mode"],
             "execution_rules": [
