@@ -69,6 +69,7 @@ class EventType(StrEnum):
     CLARIFICATION_REQUESTED = "clarification_requested"
     CLARIFICATION_ANSWERED = "clarification_answered"
     STAGE_COMPLETED = "stage_completed"
+    STAGE_SUBMITTED = "stage_submitted"
     STAGE_ADVANCED = "stage_advanced"
     STAGE_RETRIED = "stage_retried"
     GATE_APPROVED = "gate_approved"
@@ -79,6 +80,7 @@ class EventType(StrEnum):
     LEASE_EXPIRED = "lease_expired"
     RETRY = "retry"
     FINALIZED = "finalized"
+    FINALIZE_PUSH_FAILED = "finalize_push_failed"
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -189,6 +191,18 @@ class WorkerClaimRequest(BaseModel):
     worker_id: str
     capabilities: list[str] = Field(default_factory=list)
     available_executors: list[str] | None = None
+    finalize_push_check: bool = False  # New workers defer code-stage submission until finalize.
+
+
+class PushCheckpoint(BaseModel):
+    branch_name: str
+    local_sha: str | None = None
+    remote_sha: str | None = None
+    error: str | None = None
+
+    @property
+    def verified(self) -> bool:
+        return bool(self.local_sha and self.local_sha == self.remote_sha and not self.error)
 
 
 class WorkerFinalizeRequest(BaseModel):
@@ -200,6 +214,7 @@ class WorkerFinalizeRequest(BaseModel):
     artifacts: dict[str, Any] | None = None
     summary: str | None = None
     allow_fallback_advance: bool = True
+    push_checkpoint: PushCheckpoint | None = None
 
 
 class WorkerProgressRequest(BaseModel):

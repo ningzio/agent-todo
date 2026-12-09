@@ -8,11 +8,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from shared.models import PushCheckpoint
 from shared.workflows import task_stage
 
 
 class WorktreeError(RuntimeError):
     """Raised on repo allowlist violations or git worktree failures."""
+
+
+class FinalizePushError(WorktreeError):
+    """A completed checkout could not be verified on origin."""
+
+    def __init__(self, checkpoint: PushCheckpoint, artifacts: dict[str, Any]) -> None:
+        self.checkpoint = checkpoint
+        self.artifacts = artifacts
+        super().__init__(
+            f"finalize_push_failed: branch={checkpoint.branch_name}; "
+            f"local_sha={checkpoint.local_sha}; {checkpoint.error}"
+        )
 
 
 @dataclass
@@ -292,7 +305,7 @@ class WorktreeManager:
         )
 
     async def publish(
-        self, handle: WorktreeHandle, task: dict[str, Any]
+        self, handle: WorktreeHandle, task: dict[str, Any], *, require_remote: bool = False
     ) -> dict[str, Any]:
         if not handle.is_git or handle.repo_path is None:
             output_dir = handle.output_dir or handle.workdir
@@ -349,6 +362,10 @@ class WorktreeManager:
 
         rc, sha, _ = await self._git(handle.workdir, "rev-parse", "HEAD", check=False)
         if rc != 0 or not sha:
+            if require_remote and handle.branch_name:
+                raise FinalizePushError(PushCheckpoint(
+                    branch_name=handle.branch_name, error="cannot read local HEAD",
+                ), {**artifacts, "auto_committed": auto_committed, "pushed": False})
             return {**artifacts, "auto_committed": auto_committed}
 
         changed_files: list[str] = []
@@ -376,25 +393,70 @@ class WorktreeManager:
                     line for line in tree_out.splitlines() if line.strip()
                 ]
 
-        pushed = False
-        if self.auto_push and handle.branch_name and await self._has_origin(handle.workdir):
-            await self._git(
-                handle.workdir, "push", "-u", "origin", handle.branch_name
-            )
-            pushed = True
-
         artifacts.update({
             "commit_sha": sha,
             "changed_files": changed_files,
             "auto_committed": auto_committed,
-            "pushed": pushed,
+            "pushed": False,
         })
         if handle.output_dir is not None:
             output_files = collect_output_files(handle.output_dir)
             if output_files:
                 artifacts["output_dir"] = str(handle.output_dir.resolve())
                 artifacts["output_files"] = output_files
+        if require_remote and handle.branch_name:
+            # Finalization is mandatory even when optional auto-push is disabled.
+            checkpoint = await self.verify_pushed_head(handle, sha)
+            artifacts["push_checkpoint"] = checkpoint.model_dump()
+            artifacts["pushed"] = checkpoint.verified
+            if not checkpoint.verified:
+                raise FinalizePushError(checkpoint, artifacts)
+        elif self.auto_push and handle.branch_name and await self._has_origin(handle.workdir):
+            await self._git(
+                handle.workdir, "push", "-u", "origin", handle.branch_name
+            )
+            artifacts["pushed"] = True
         return artifacts
+
+    async def verify_pushed_head(
+        self, handle: WorktreeHandle, local_sha: str
+    ) -> PushCheckpoint:
+        """Read origin directly, repair once without force, then read it again."""
+        assert handle.branch_name is not None
+        checkpoint = PushCheckpoint(branch_name=handle.branch_name, local_sha=local_sha)
+        ref = f"refs/heads/{handle.branch_name}"
+
+        async def read_remote() -> int:
+            rc, out, _ = await self._git(
+                handle.workdir, "ls-remote", "--heads", "origin", ref, check=False
+            )
+            checkpoint.remote_sha = next(
+                (fields[0] for line in out.splitlines()
+                 if len(fields := line.split()) == 2 and fields[1] == ref),
+                None,
+            ) if rc == 0 else None
+            return rc
+
+        rc = await read_remote()
+        if rc != 0 or checkpoint.remote_sha != local_sha:
+            # Pin the source commit, so a moving local ref cannot publish some
+            # other commit and accidentally satisfy the checkpoint.
+            rc, _, _ = await self._git(
+                handle.workdir, "push", "origin", f"{local_sha}:{ref}", check=False
+            )
+            if rc != 0:
+                checkpoint.error = f"git push failed (exit_code={rc})"
+                return checkpoint
+            rc = await read_remote()
+            if rc != 0:
+                checkpoint.error = f"git ls-remote failed after push (exit_code={rc})"
+                return checkpoint
+        rc, head, _ = await self._git(handle.workdir, "rev-parse", "HEAD", check=False)
+        if rc != 0 or head != local_sha:
+            checkpoint.error = "local HEAD changed or could not be read during push checkpoint"
+        elif checkpoint.remote_sha != local_sha:
+            checkpoint.error = "remote branch is missing or SHA differs after push"
+        return checkpoint
 
     async def cleanup(self, handle: WorktreeHandle) -> None:
         if not handle.is_git or handle.repo_path is None:

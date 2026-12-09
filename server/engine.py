@@ -368,6 +368,7 @@ class TaskEngine:
     def claim(
         self, worker_id: str, capabilities: list[str],
         *, available_executors: list[str] | None = None,
+        finalize_push_check: bool = False,
     ) -> dict[str, Any] | None:
         def eligible(task: dict[str, Any]) -> bool:
             if not self._claimable_stage(task):
@@ -397,6 +398,14 @@ class TaskEngine:
                     "worker_id": worker_id,
                     "claim_id": uuid4().hex,
                     "executor": task["stage_executor"],
+                    # Negotiated per attempt so rolling upgrades preserve old
+                    # workers and remote executors that own their own checkout.
+                    "push_check_required": bool(
+                        finalize_push_check and task.get("repo")
+                        and task["permission_mode"] == "workspace-write"
+                        and task["stage_executor"] != "cue"
+                    ),
+                    "pending_submission": None,
                     "attachment_ids_before": [a["id"] for a in self.list_attachments(task["id"])],
                 },
             )
@@ -707,6 +716,8 @@ class TaskEngine:
                 raise EngineError(f"verdict is required when submitting the {stage} stage")
             if verdict and verdict not in {v.value for v in ReviewVerdict}:
                 raise EngineError(f"invalid verdict {verdict!r}")
+            if stage_ref.get("push_check_required") and stage_ref.get("pending_submission"):
+                return task
             with self.attachments.add_many(task_id, attachments or []) as records:
                 self._attachment_events(task_id, records, actor)
                 if (task["workflow_type"] == WorkflowType.DESIGN_FIRST.value
@@ -735,11 +746,23 @@ class TaskEngine:
                 }
                 if current_claim_id:
                     event_payload["attempt_id"] = current_claim_id
+                pending_push = stage_ref.get("push_check_required", False)
                 self.db.add_event(
-                    task_id, actor, EventType.STAGE_COMPLETED,
+                    task_id, actor,
+                    EventType.STAGE_SUBMITTED if pending_push else EventType.STAGE_COMPLETED,
                     f"[{stage}] {summary}",
                     event_payload,
                 )
+                if pending_push:
+                    self.db.update_task(task_id, session_refs=self._merge_session_ref(
+                        self._get(task_id), stage, {"pending_submission": {
+                            "attempt_id": current_claim_id, "actor": actor,
+                            "verdict": verdict, "attachment_ids": [r["id"] for r in records],
+                        }},
+                    ))
+                    # Keep the lease and running state until the worker has
+                    # published and verified this attempt's actual local HEAD.
+                    return self._get(task_id)
                 self._finish_attempt(self._get(task_id), "rejected" if verdict == "changes_requested" else "completed", summary,
                                      verdict=verdict, artifacts=artifacts,
                                      attachment_ids=[r["id"] for r in records])
@@ -832,6 +855,7 @@ class TaskEngine:
                 or task.get("stage_executor") == "cue"
                 or (isinstance(stage_ref, dict) and stage_ref.get("executor") == "cue")
                 or stage in task.get("stage_routes", {})
+                or stage_ref.get("push_check_required", False)
                 or not req.allow_fallback_advance
             )
             stale_attempt = (
@@ -855,6 +879,8 @@ class TaskEngine:
                 "blocked_attempt_id",
                 "agent_seen_at",
                 "last_agent_activity_at",
+                "push_check_required",
+                "pending_submission",
             ):
                 session_ref.pop(engine_owned, None)
             if stage in {"dev", "develop"} and req.artifacts:
@@ -903,6 +929,58 @@ class TaskEngine:
                 raise EngineError(
                     f"task {task_id} is locked by {task['locked_by_worker_id']}"
                 )
+
+            checkpoint = req.push_checkpoint
+            pending = stage_ref.get("pending_submission")
+            check_required = stage_ref.get("push_check_required", False)
+            if check_required and (req.exit_code == 0 or pending or checkpoint is not None):
+                branch = f"agent/{task_id}"
+                if (checkpoint is None or not checkpoint.verified
+                        or checkpoint.branch_name != branch
+                        or not req.artifacts
+                        or req.artifacts.get("commit_sha") != checkpoint.local_sha):
+                    reason = (
+                        f"finalize_push_failed: branch={branch}; "
+                        f"local_sha={checkpoint.local_sha if checkpoint else None}; "
+                        f"remote_sha={checkpoint.remote_sha if checkpoint else None}; "
+                        f"{checkpoint.error if checkpoint and checkpoint.error else 'missing or invalid push checkpoint'}"
+                    )
+                    self._finish_attempt(task, "blocked", task.get("result_summary") or req.summary or reason,
+                                         artifacts=task["artifacts"])
+                    self._release(task, status=TaskStatus.BLOCKED.value, needs_human=True,
+                                  blocking_question=reason)
+                    self.db.add_event(
+                        task_id, f"worker:{req.worker_id}", EventType.FINALIZE_PUSH_FAILED,
+                        reason, {"stage": stage, "attempt_id": expected,
+                                 "branch_name": branch,
+                                 "local_sha": checkpoint.local_sha if checkpoint else None,
+                                 "remote_sha": checkpoint.remote_sha if checkpoint else None},
+                    )
+                    self._notify(task_id, "blocked")
+                    return self._get(task_id)
+            if check_required and pending:
+                # A complete MCP report remains authoritative even when the
+                # executor exits nonzero after submitting it.
+                verdict = pending.get("verdict")
+                self.db.update_task(task_id, session_refs=self._merge_session_ref(
+                    task, stage, {"pending_submission": None},
+                ))
+                self.db.add_event(
+                    task_id, pending["actor"], EventType.STAGE_COMPLETED,
+                    f"[{stage}] {task['result_summary']}",
+                    {"stage": stage, "attempt_id": expected, "verdict": verdict,
+                     "artifacts": task["artifacts"], "attachment_ids": pending["attachment_ids"]},
+                )
+                self._finish_attempt(self._get(task_id), "rejected" if verdict == "changes_requested" else "completed",
+                                     task["result_summary"], verdict=verdict, artifacts=task["artifacts"],
+                                     attachment_ids=pending["attachment_ids"])
+                self.db.add_event(
+                    task_id, f"worker:{req.worker_id}", EventType.FINALIZED,
+                    f"exit_code={req.exit_code}; remote HEAD verified; releasing submitted stage result",
+                    {"stage": stage, "attempt_id": expected},
+                )
+                self._advance(self._get(task_id), verdict, allow_missing_verdict=False)
+                return self._get(task_id)
 
             self.db.add_event(
                 task_id, f"worker:{req.worker_id}", EventType.FINALIZED,
@@ -1326,6 +1404,7 @@ class TaskEngine:
             "rework_requested", "stage_completed", "stage_retried",
             "design_approved", "design_rework_requested",
             "gate_approved", "gate_rejected",
+            "finalize_push_failed",
         }
         events = [e for e in self.db.list_events(task_id, 100) if e["event_type"] in relevant]
         stage_ref = task["session_refs"].get(task["current_stage"], {})
