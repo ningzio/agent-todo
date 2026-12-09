@@ -495,6 +495,8 @@ def test_dashboard_assets_are_local_and_available_without_login(client):
     for asset, content_type in (
         ("dashboard.css", "text/css"),
         ("dashboard.js", "javascript"),
+        ("dashboard-views.css", "text/css"),
+        ("dashboard-views.js", "javascript"),
         ("vendor/marked.umd.js", "javascript"),
     ):
         path = f"/static/{asset}"
@@ -648,4 +650,4 @@ def test_health_and_index(client):
     assert health["ok"] is True
     assert set(health["version"]) == {"sha", "package_version"}
     r = client.get("/")
-    assert r.status_code == 200 and "AgentTodo" in r.text
+    assert r.status_code == 200 and "AgentHub" in r.text

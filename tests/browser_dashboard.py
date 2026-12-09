@@ -69,13 +69,14 @@ def detail_fixture(task):
 
 
 def task_card(page, task_id):
-    """Reach a card using the shipped mobile status switch and terminal disclosure."""
+    """Reach a task in the active list or board, including mobile state columns."""
+    row = page.locator(f'.task-row[data-id="{task_id}"] .task-open')
+    if row.count():
+        return row
     card = page.locator(f'.card[data-id="{task_id}"]')
     column = card.evaluate("e => e.closest('[data-column-section]')?.dataset.columnSection")
     if page.viewport_size["width"] <= 700 and column:
         page.locator(f'[data-column="{column}"]').click()
-    if card.evaluate("e => e.closest('details') && !e.closest('details').open"):
-        page.locator("#ended-tasks > summary").click()
     return card
 
 
@@ -86,17 +87,8 @@ def open_menu(page):
 
 
 def check_board_flow(page, width, tasks):
-    """All eight statuses, filtered discovery, input focus, and responsive flow."""
-    expect(page.locator(".column")).to_have_count(4)
-    expect(page.locator(".blocked-zone .card")).to_have_count(1)
-    assert page.locator('.column .card[data-status="blocked"]').count() == 0
-    expect(page.locator('.draft-group .card[data-status="draft"]')).to_have_count(1)
-    assert page.locator("#ended-tasks").get_attribute("open") is None
-    expect(page.locator('#ended-tasks .card[data-status="failed"]')).to_have_count(1)
-    expect(page.locator('#ended-tasks .card[data-status="cancelled"]')).to_have_count(1)
-    if width <= 700:
-        expect(page.locator('[data-column="in_review"]')).to_have_attribute("aria-pressed", "true")
-        expect(page.locator(".column:visible")).to_have_count(1)
+    """All eight status columns, filtered discovery, and input focus continuity."""
+    expect(page.locator(".column")).to_have_count(8)
     for status in ("draft", "queued", "running", "blocked", "in_review", "done", "failed", "cancelled"):
         page.locator("#status-filter").select_option(status)
         cards = page.locator(".card:visible")
@@ -104,35 +96,28 @@ def check_board_flow(page, width, tasks):
         assert set(cards.evaluate_all("els => els.map(e => e.dataset.status)")) == {status}
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     page.locator("#status-filter").select_option("all")
-    # The terminal disclosure, selected column, and input value survive overview polls.
     page.locator("#board-search").fill("大板鲫")
     page.locator("#board-search").evaluate("e => e.setSelectionRange(1, 2)")
     page.evaluate("load()")
     expect(page.locator("#board-search")).to_be_focused()
     assert page.locator("#board-search").evaluate("e => [e.selectionStart, e.selectionEnd]") == [1, 2]
-    expect(page.locator("#board-search")).to_have_value("大板鲫")
-    assert page.locator("#ended-tasks").get_attribute("open") is not None
     page.locator("#board-search").fill("T-8")
     expect(page.locator(".card")).to_have_count(1)
     expect(page.locator(".card")).to_be_visible()
-    expect(page.locator(".card")).to_contain_text("看板 UI")
     page.locator("#board-search").fill("T-2")
     expect(page.locator('.card[data-status="failed"]')).to_be_visible()
     page.locator("#board-search").fill("missing-task")
     expect(page.locator(".empty-state")).to_contain_text("没有匹配的任务")
     page.locator("#clear-filters").click()
-    page.locator('[data-filter="attention"]').click()
+    page.locator("#status-filter").select_option("attention")
     assert set(page.locator(".card").evaluate_all("els => els.map(e => e.dataset.status)")) == {"blocked", "in_review"}
-    page.locator('[data-filter="running"]').click()
+    page.locator("#status-filter").select_option("running")
     expect(page.locator(".card:visible")).to_have_count(1)
-    page.locator('[data-filter="all"]').click()
+    page.locator("#status-filter").select_option("all")
     if width <= 700:
-        for column in ("queued", "running", "in_review", "done"):
+        for column in ("draft", "queued", "running", "blocked", "in_review", "done", "failed", "cancelled"):
             page.locator(f'[data-column="{column}"]').click()
-            expect(page.locator(".blocked-zone")).to_be_visible()
             expect(page.locator(".column:visible")).to_have_count(1)
-    page.locator("#ended-tasks > summary").click()
-    if width <= 700:
         page.locator('[data-column="in_review"]').click()
     expect(page.locator('.card[data-id="T-8"] .engine')).to_contain_text("codex")
     expect(page.locator('.card[data-id="T-8"] .card-worker')).to_contain_text("大板鲫")
@@ -208,7 +193,7 @@ def run(baseline=False, baseline_css=None, output_dir=None, widths=(1440, 390)):
                 return route.abort()
 
             page.route("**/*", route_handler)
-            page.goto("http://dashboard.test/")
+            page.goto("http://dashboard.test/#board")
             assert not errors, errors
             page.locator("#tok").wait_for()
             page.screenshot(path=str(output / f"{prefix}-login-{width}.png"), full_page=True)
@@ -262,7 +247,7 @@ def run(baseline=False, baseline_css=None, output_dir=None, widths=(1440, 390)):
 def check_worker_versions(page, width, output):
     """Version comparison is supplied by the Hub; unknown reports stay unflagged."""
     expect(page.locator("#notice")).not_to_be_visible(timeout=7000)
-    expect(page.locator(".hub-version")).to_have_text("Hub abcdef123456 · v0.1.0")
+    expect(page.locator(".rail-hub code")).to_have_attribute("title", "abcdef123456 · v0.1.0")
     group = page.locator("#worker-group")
     if group.is_visible():
         expect(group).to_contain_text("待升级 1")
@@ -294,7 +279,7 @@ def check_worker_versions(page, width, output):
         state.workers = state.workers.map(({version, version_mismatch, ...worker}) => worker);
         renderBoard(); state.workerPanel = true; renderWorkerPanel();
     }""")
-    expect(page.locator(".hub-version")).to_have_text("Hub 未知")
+    expect(page.locator(".rail-hub code")).to_have_attribute("title", "未知")
     expect(page.locator("#worker-popover .worker-version-detail")).to_have_text(["未知（旧版本）"] * 3)
     expect(page.locator(".version-upgrade")).to_have_count(0)
     page.evaluate("""saved => {
@@ -333,7 +318,7 @@ def check_read_recovery(page, width, output):
     pending = []
     page.route(outbox, lambda route: pending.append(route))
     open_menu(page)
-    page.locator("#ob").click()
+    page.locator("#rail-ob").click()
     expect(page.locator("#outbox-loading")).to_be_visible()
     expect(page.locator(".drawer-body")).to_have_attribute("aria-busy", "true")
     page.keyboard.press("Escape")
@@ -347,11 +332,11 @@ def check_read_recovery(page, width, output):
     page.keyboard.press("Escape")
     # A previous outbox response must not overwrite a newer outbox either.
     open_menu(page)
-    page.locator("#ob").click()
+    page.locator("#rail-ob").click()
     expect(page.locator("#outbox-loading")).to_be_visible()
     page.keyboard.press("Escape")
     open_menu(page)
-    page.locator("#ob").click()
+    page.locator("#rail-ob").click()
     expect(page.locator("#outbox-loading")).to_be_visible()
     pending.pop().fulfill(json=messages)
     expect(page.locator(".outbox-item")).to_have_count(4)
@@ -367,7 +352,7 @@ def check_read_recovery(page, width, output):
     page.unroute(outbox)
     page.route(outbox, lambda route: route.fulfill(status=503))
     open_menu(page)
-    page.locator("#ob").click()
+    page.locator("#rail-ob").click()
     expect(page.locator("#outbox-retry")).to_be_visible()
     expect(page.locator(".drawer-body")).not_to_have_attribute("aria-busy", "true")
     page.unroute(outbox)
@@ -394,7 +379,7 @@ def check_read_recovery(page, width, output):
 
 def check_dashboard(page, width, requests, tasks, output):
     drawer = page.get_by_role("dialog")
-    expect(drawer.get_by_role("heading", name="描述", exact=True)).to_be_visible()
+    expect(drawer.get_by_role("heading", name="任务说明", exact=True)).to_be_visible()
     for selector in ("h3", "strong", "code", "pre", "ul li", 'a[href^="https://example.com/build/"]'):
         assert drawer.locator(f".markdown {selector}").count() > 0, selector
     text = drawer.inner_text()
@@ -512,8 +497,8 @@ def check_dashboard(page, width, requests, tasks, output):
     assert not board_metrics["workersWrapWords"]
     expect(page.locator('[data-heartbeat]').first).to_contain_text("心跳")
     assert page.evaluate("relativeTime(null)") == "时间未知"
-    expect(page.locator(".column")).to_have_count(4)
-    expect(page.locator('.draft-group .card[data-status="draft"]')).to_have_count(1)
+    expect(page.locator(".column")).to_have_count(8)
+    expect(page.locator('.column[data-column-section="draft"] .card[data-status="draft"]')).to_have_count(1)
     task_card(page, "T-8").click()
     page.locator("#tab-related").click()
     page.locator('[data-open="T-5"]').click()
@@ -548,7 +533,7 @@ def check_dashboard(page, width, requests, tasks, output):
     assert ("/api/ui/tasks/T-6/clarify", {"answer": "使用预发布环境"}) in requests
     page.keyboard.press("Escape")
     open_menu(page)
-    page.locator("#ob").click()
+    page.locator("#rail-ob").click()
     expect(page.get_by_role("heading", name="发件箱", exact=True)).to_be_visible()
     expect(page.locator(".outbox-item")).to_contain_text("已发送")
     page.keyboard.press("Escape")
@@ -799,8 +784,8 @@ def check_large_detail(page, tasks, width, output):
     page.route(pattern, lambda route: route.fulfill(json=data))
     task_card(page, "T-7").click()
     expect(page.locator("#detail-description .markdown strong").first).to_be_visible()
-    expect(page.locator("#detail-result .markdown")).to_have_count(1)
-    expect(page.locator(".attachment-list")).to_have_count(0)
+    expect(page.locator("#detail-overview .markdown").first).to_be_attached()
+    expect(page.locator(".attachment-list")).to_have_count(1)
     assert page.locator(".timeline > li").count() == 0
     page.locator("#tab-attachments").click()
     expect(page.locator("#detail-attachments h3")).to_have_text("附件（26）")

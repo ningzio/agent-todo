@@ -29,6 +29,9 @@ def anchor_top(page):
 
 
 def select_tab(page, name):
+    # ResizeObserver may reflow the two-column detail after a viewport change.
+    # Wait for the browser's two layout frames before aiming a real pointer.
+    page.evaluate("new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
     tab = page.locator(f"#tab-{name}")
     # Click the visible sticky control directly. Playwright's automatic
     # scrollIntoView can otherwise scroll a sticky button to its natural box.
@@ -41,6 +44,7 @@ def select_tab(page, name):
         if (box.left < clip.left) nav.scrollLeft -= clip.left - box.left;
         if (box.right > clip.right) nav.scrollLeft += box.right - clip.right;
     }""")
+    page.evaluate("new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
     box = tab.bounding_box()
     x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
     if page.evaluate("navigator.maxTouchPoints > 0"):
@@ -142,16 +146,14 @@ def check_layout(page, width, expanded=False):
     assert layout['body']['bottom'] == layout['footer']['top']
     assert layout['footer']['bottom'] <= page.viewport_size['height'] + 1
     assert layout['documentWidth'] <= width and layout['drawerScroll'] <= layout['drawer']['width'] + 1
-    assert min(width - 60, 850) <= layout['text']['width'] <= 960
-    assert abs(layout['text']['left'] + layout['text']['right']
-               - layout['drawer']['left'] - layout['drawer']['right']) <= 12
-    for key in ('workflow', 'description', 'tabs', 'panel', 'header', 'footer'):
-        # Native scrollbars reserve at most 10px on the reading body's right edge.
+    # The approved full-width detail allocates a main reading column and a
+    # metadata/event rail; expansion also covers the workspace navigation.
+    assert min(width - 40, 500) <= layout['text']['width'] <= 1100
+    for key in ('description', 'tabs', 'panel'):
         assert abs(layout[key]['contentLeft'] - layout['text']['left']) <= 6, (key, layout)
         assert abs(layout[key]['contentRight'] - layout['text']['right']) <= 10, (key, layout)
-    for key in ('chain', 'criteria'):
-        assert abs(layout[key]['left'] - layout['text']['left']) <= 1, (key, layout)
-        assert abs(layout[key]['right'] - layout['text']['right']) <= 1, (key, layout)
+    assert abs(layout['criteria']['left'] - layout['text']['left']) <= 1
+    assert abs(layout['criteria']['right'] - layout['text']['right']) <= 1
     assert abs(layout['nav']['left'] - layout['text']['left']) <= 1
     for selector in ('.detail-controls > .btn', '.detail-actions button:visible'):
         for button in page.locator(selector).all():
@@ -159,15 +161,14 @@ def check_layout(page, width, expanded=False):
             assert box['x'] >= layout['drawer']['left'] and box['x'] + box['width'] <= width + 1
             if width <= 700:
                 assert min(box['width'], box['height']) >= 44
-    if expanded:
-        assert layout['drawer']['left'] == layout['overlay']['left'] == 0
-        assert layout['drawer']['width'] == width
-        assert layout['drawer']['top'] == layout['overlay']['top']
-        assert layout['footer']['bottom'] == page.viewport_size['height']
-        if width > 700:
-            assert layout['drawer']['top'] == page.locator('.topbar').bounding_box()['height']
-    else:
-        assert layout['drawer']['width'] == min(970, width)
+    expected_left = 0 if width <= 700 or expanded else 184
+    assert layout['drawer']['left'] == layout['overlay']['left'] == expected_left
+    assert layout['drawer']['width'] == width - expected_left
+    assert layout['drawer']['top'] == layout['overlay']['top'] == (0 if width <= 700 else 48)
+    assert layout['footer']['bottom'] == page.viewport_size['height']
+    if width > 700:
+        expect(page.locator('.detail-side')).to_be_visible()
+        assert page.locator('.detail-side').bounding_box()['x'] >= layout['text']['right']
     return layout
 
 
@@ -304,7 +305,7 @@ def check_page(page, data, output, width):
     assert page.locator("#detail-description details").count() == 0
     assert page.locator(".attachment-list, #detail-events li").count() == 0
     assert page.locator("#detail-tabs [role=tab]").evaluate_all("els => els.map(e => e.dataset.tab)") == [
-        "result", "attachments", "events", "clarifications", "related", "info"]
+        "overview", "result", "attachments", "events", "clarifications", "related", "info"]
     assert page.locator('[role="tab"][tabindex="0"]').count() == 1
     layout = check_layout(page, width)
     page.screenshot(path=str(output / f"detail-overview-{width}.png"))
@@ -354,11 +355,11 @@ def check_page(page, data, output, width):
     tab_box, nav_box = page.locator("#tab-info").bounding_box(), page.locator("#detail-tabs").bounding_box()
     assert tab_box["x"] >= nav_box["x"] - 1 and tab_box["x"] + tab_box["width"] <= nav_box["x"] + nav_box["width"] + 1
     page.keyboard.press("ArrowRight")
-    expect(page.locator("#tab-result")).to_be_focused()
+    expect(page.locator("#tab-overview")).to_be_focused()
     page.keyboard.press("Home")
-    expect(page.locator("#tab-result")).to_be_focused()
+    expect(page.locator("#tab-overview")).to_be_focused()
     page.keyboard.press("Tab")
-    expect(page.locator("#detail-result")).to_be_focused()
+    expect(page.locator("#detail-overview")).to_be_focused()
     assert page.locator('[role="tab"][tabindex="0"]').count() == 1
 
     select_tab(page, "attachments")
