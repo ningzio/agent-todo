@@ -411,6 +411,12 @@ class WorktreeManager:
             artifacts["pushed"] = checkpoint.verified
             if not checkpoint.verified:
                 raise FinalizePushError(checkpoint, artifacts)
+            # The pinned-SHA push above cannot set an upstream itself. Preserve
+            # publish's branch tracking rather than leaving it on origin/main.
+            await self._git(
+                handle.workdir, "branch", "--set-upstream-to",
+                f"origin/{handle.branch_name}", handle.branch_name, check=False,
+            )
         elif self.auto_push and handle.branch_name and await self._has_origin(handle.workdir):
             await self._git(
                 handle.workdir, "push", "-u", "origin", handle.branch_name

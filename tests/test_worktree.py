@@ -209,6 +209,7 @@ async def test_finalize_checkpoint_repairs_remote_then_reads_back(git_env, monke
     assert artifacts["push_checkpoint"] == {
         "branch_name": handle.branch_name, "local_sha": sha, "remote_sha": sha, "error": None,
     }
+    assert _git(handle.workdir, "rev-parse", "--abbrev-ref", "@{upstream}") == f"origin/{handle.branch_name}"
     assert _git(git_env.repo, "ls-remote", "origin", ref).split()[0] == sha
 
 
