@@ -648,4 +648,4 @@ def test_health_and_index(client):
     assert health["ok"] is True
     assert set(health["version"]) == {"sha", "package_version"}
     r = client.get("/")
-    assert r.status_code == 200 and "AgentTodo" in r.text
+    assert r.status_code == 200 and "AgentHub" in r.text
