@@ -7,11 +7,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, TYPE_CHECKING
+from typing import Any
 from uuid import uuid4
 
-if TYPE_CHECKING:
-    from server.db import Database
+from server.db import Database, now_iso
 
 ACTIVE = ("assigned", "wake_accepted", "claimed")
 EVENTS = ("task.assigned", "task.resumed", "task.review_ready")
@@ -65,7 +64,6 @@ class DotStore:
         )]
 
     def grant(self, principal: str, project: str, enabled: bool) -> None:
-        from server.db import now_iso
         with self.db.transaction() as c:
             c.execute(
                 "INSERT INTO dot_project_grants(principal_id,project_key,enabled,updated_at) "
@@ -79,7 +77,6 @@ class DotStore:
                 self.expire_subscriptions()
 
     def refresh_liveness(self, worker_id: str) -> None:
-        from server.db import now_iso
         with self.db.transaction() as c:
             row = c.execute("SELECT MAX(expires_at) AS until FROM dot_subscriptions "
                             "WHERE worker_id=? AND status='active' AND expires_at>?",
@@ -88,7 +85,6 @@ class DotStore:
                       (row["until"], worker_id))
 
     def subscribe(self, principal: str, worker: str, project: str, name: str, expires: str) -> dict:
-        from server.db import now_iso
         sid = "sub_" + hashlib.sha256(json.dumps([principal, worker, project, name]).encode()).hexdigest()[:24]
         with self.db.transaction() as c:
             c.execute("INSERT INTO dot_subscriptions VALUES(?,?,?,?,?,'active',?,?,?) "
@@ -98,7 +94,6 @@ class DotStore:
         return {"id": sid, "refreshBefore": expires, "cursor": None, "truncated": False}
 
     def unsubscribe(self, principal: str, sid: str) -> bool:
-        from server.db import now_iso
         with self.db.transaction() as c:
             rows = self.rows("SELECT * FROM dot_subscriptions WHERE id=? AND principal_id=?", (sid, principal))
             if not rows:
@@ -109,7 +104,6 @@ class DotStore:
             return True
 
     def expire_subscriptions(self) -> None:
-        from server.db import now_iso
         with self.db.transaction() as c:
             c.execute("UPDATE dot_subscriptions SET status='expired',updated_at=? "
                       "WHERE status='active' AND expires_at<=?", (now_iso(), now_iso()))
@@ -134,7 +128,6 @@ class DotStore:
         return rows[0] if rows else None
 
     def settle(self, task_id: str, status: str) -> None:
-        from server.db import now_iso
         with self.db.transaction() as c:
             c.execute("UPDATE dot_dispatches SET status=?,settled_at=?,updated_at=? "
                       "WHERE task_id=? AND status IN ('assigned','wake_accepted','claimed')",
@@ -144,7 +137,6 @@ class DotStore:
 
     def enqueue(self, subscription: dict, task_id: str, name: str, data: dict,
                 dedup_key: str, dispatch_id: str | None = None) -> None:
-        from server.db import now_iso
         event = {"eventId": "evt_" + uuid4().hex, "name": name,
                  "timestamp": now_iso(), "data": data, "cursor": None}
         with self.db.transaction() as c:
@@ -154,7 +146,6 @@ class DotStore:
                        name, json.dumps(event, ensure_ascii=False, separators=(",", ":")), now_iso()))
 
     def review_ready(self, task: dict) -> None:
-        from server.db import now_iso
         project = task["repo"] or "_none"
         for sub in self.rows("SELECT * FROM dot_subscriptions WHERE project_key=? AND event_name='task.review_ready' "
                              "AND status='active' AND expires_at>?", (project, now_iso())):

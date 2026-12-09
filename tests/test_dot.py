@@ -93,6 +93,9 @@ def test_dot_is_opt_in_and_requires_independent_credentials(settings):
         with pytest.raises(ValidationError, match="independent credential"):
             Settings(**{**settings.model_dump(), "dot_enabled": True,
                         "dot_mcp_token": token, "agent_mcp_tokens": "named=named-tok"}, _env_file=None)
+    with pytest.raises(ValidationError) as exc:
+        Settings(dot_enabled=True, dot_mcp_token="synthetic-secret", admin_token="synthetic-secret", _env_file=None)
+    assert "synthetic-secret" not in str(exc.value)
 
 
 async def test_disabled_endpoint_and_auth_separation(settings, dot_app):
@@ -236,6 +239,7 @@ async def test_clarification_resume_rehydrates_and_fences_old_attempt(dot_app):
         assert (await call(c, "request_clarification", args))["idempotent_replay"]
         assert db.get_task(t["id"])["status"] == "blocked"
         engine.answer_clarification(t["id"], "Prioritize consistency")
+        await error(c, "request_clarification", args, "stale_dispatch")
         await dot_app.state.dot_dispatcher.tick()
         new = events[-1]["data"]["dispatch_id"]
         assert new != did and events[-1]["name"] == "task.resumed"
@@ -315,6 +319,7 @@ async def test_review_visit_identity_events_and_staleness(dot_app):
         assert review["data"] == {"project_key": "public", "task_id": t["id"], "review_entry_id": old}
         engine.request_rework(t["id"], "Add evidence")
         assert db.get_task(t["id"])["review_entry_id"] is None
+        await error(c, "submit_stage_result", {"task_id": t["id"], "attempt_id": did, "summary": "already superseded"}, "stale_dispatch")
         await error(c, "get_review_context", {"task_id": t["id"], "review_entry_id": old}, "stale_review")
         await dispatcher.tick()
         new = events[-1]["data"]["dispatch_id"]
@@ -419,6 +424,15 @@ def test_legacy_schema_migration_preserves_rows(tmp_path):
     db = Database(path)
     # Existing task/worker records are retained by the additive migration.
     db.heartbeat("old-worker", "old", ["codex"], 1, [], {}, 90)
+    from shared.workflows import build_plan
+    before = db.insert_task({
+        "id": "T-41", "title": "existing research", "description": "preserve the original spec",
+        "result_summary": "preserve the original report", "repo": "public",
+        "workflow_type": "research", "current_stage": "research", "stage_executor": "antigravity",
+        "permission_mode": "readonly", "status": "in_review",
+        "created_at": iso(now_dt()), "updated_at": iso(now_dt()),
+        "plan": build_plan(TaskCreate(title="existing research", workflow_type="research")),
+    })
     db.close()
     with sqlite3.connect(path) as c:
         for table in ("dot_event_outbox", "dot_dispatches", "dot_subscriptions", "dot_project_grants"):
@@ -431,6 +445,7 @@ def test_legacy_schema_migration_preserves_rows(tmp_path):
         old = db.list_workers()[0]
         assert old["id"] == "old-worker" and old["capabilities"] == ["codex"]
         assert old["node_kind"] == "pull_worker" and old["capability_profile"] is None
+        assert db.get_task("T-41") == before
     finally:
         db.close()
 
@@ -444,3 +459,156 @@ def test_human_gate_has_no_final_review_identity_or_dot_review_event(dot_app):
     assert current["status"] == "in_review" and current["current_stage"] == "design_review"
     assert current["review_entry_id"] is None
     assert not engine.dot.rows("SELECT * FROM dot_event_outbox WHERE task_id=?", (t["id"],))
+
+
+async def test_restart_recovers_assigned_and_running_work(dot_app):
+    engine, db = dot_app.state.engine, dot_app.state.db
+    async with connected(dot_app) as c:
+        t, did, _ = await assigned(dot_app, c)
+    restarted = create_app(dot_app.state.settings)
+    try:
+        async with connected(restarted) as c:
+            assert (await call(c, "list_assigned_tasks"))["tasks"][0]["dispatch_id"] == did
+            assert restarted.state.engine.prepare_dot_dispatches() == 0
+            await call(c, "fetch_assigned_task", {"task_id": t["id"], "dispatch_id": did})
+            await call(c, "report_progress", {"task_id": t["id"], "attempt_id": did, "message": "checkpoint survives restart"})
+        again = create_app(dot_app.state.settings)
+        try:
+            async with connected(again) as c:
+                restored = await call(c, "fetch_assigned_task", {"task_id": t["id"], "dispatch_id": did})
+                assert restored["idempotent_replay"]
+                assert len(restored["stage_history"]) == 1
+                assert again.state.db.get_task(t["id"])["last_progress_message"] == "checkpoint survives restart"
+                assert again.state.db.list_workers()[0]["running_count"] == 1
+                await call(c, "submit_stage_result", {"task_id": t["id"], "attempt_id": did, "summary": "recovered"})
+        finally:
+            again.state.db.close()
+        assert db.get_task(t["id"])["result_summary"] == "recovered"
+    finally:
+        restarted.state.db.close()
+
+
+async def test_muse_assigns_dot_review_and_requires_verdict(dot_app):
+    engine, db = dot_app.state.engine, dot_app.state.db
+    engine.grant_dot_project("public")
+    async with connected(dot_app) as c:
+        await subscribe(c)
+        created = await rpc(c, "tools/call", {"name": "create_task", "arguments": {
+            "title": "architecture review", "repo": "public", "workflow_type": "dev_review",
+            "stage_overrides": {"review": {"executor": "dot"}},
+        }}, token="muse-tok", path="/mcp/muse")
+        assert "error" not in created.json(), created.text
+        t = engine.claim("local-dev", ["codex"])
+        engine.submit_stage_result(t["id"], "development result")
+        events = []
+        async def deliver(sub, event):
+            events.append(event)
+            return True
+        dot_app.state.dot_dispatcher.deliver = deliver
+        assert await dot_app.state.dot_dispatcher.tick() == 1
+        did = events[0]["data"]["dispatch_id"]
+        await call(c, "fetch_assigned_task", {"task_id": t["id"], "dispatch_id": did})
+        await error(c, "submit_stage_result", {"task_id": t["id"], "attempt_id": did, "summary": "reviewed"}, "verdict is required")
+        assert engine.dot.dispatch(did)["status"] == "claimed"  # Failed submit is atomic.
+        result = await call(c, "submit_stage_result", {"task_id": t["id"], "attempt_id": did,
+                                                       "summary": "reviewed", "verdict": "approved"})
+        assert result["review_entry_id"] and db.get_task(t["id"])["status"] == "in_review"
+        assert db.get_task(t["id"])["stage_history"][-1]["verdict"] == "approved"
+        listed = await rpc(c, "tools/call", {"name": "list_workers", "arguments": {}}, token="muse-tok", path="/mcp/muse")
+        assert '"push_mcp"' in listed.text and '"readonly"' in listed.text
+
+
+async def test_inline_agent_settlement_cannot_be_overwritten_by_late_delivery_ack(dot_app):
+    engine, db = dot_app.state.engine, dot_app.state.db
+    engine.grant_dot_project("public")
+    async with connected(dot_app) as c:
+        await subscribe(c)
+        t = task(dot_app)
+        async def deliver(sub, event):
+            did = event["data"]["dispatch_id"]
+            # Simulate a consumer that fetches and finishes before its sender
+            # returns L1. No transaction may span the awaited consumer.
+            await call(c, "fetch_assigned_task", {"task_id": t["id"], "dispatch_id": did})
+            await call(c, "submit_stage_result", {"task_id": t["id"], "attempt_id": did, "summary": "inline report"})
+            return True
+        dot_app.state.dot_dispatcher.deliver = deliver
+        assert await dot_app.state.dot_dispatcher.tick() == 1
+        dispatch = engine.dot.latest_dispatch(t["id"])
+        assert dispatch["status"] == "submitted"
+        assert db.get_task(t["id"])["status"] == "in_review"
+        outbox = engine.dot.rows("SELECT * FROM dot_event_outbox")[0]
+        assert outbox["status"] == "accepted" and outbox["accepted_at"]
+        assert await dot_app.state.dot_dispatcher.tick() == 0
+
+
+async def test_unsubscribe_revocation_cancellation_and_stale_review_stop_pending_deliveries(dot_app):
+    engine, db, dispatcher = dot_app.state.engine, dot_app.state.db, dot_app.state.dot_dispatcher
+    engine.grant_dot_project("public")
+    async with connected(dot_app) as c:
+        sub = await subscribe(c)
+        assert (await subscribe(c))["id"] == sub["id"]  # same identity, refreshed expiration
+        t = task(dot_app)
+        assert engine.prepare_dot_dispatches() == 1
+        did = engine.dot.latest_dispatch(t["id"])["dispatch_id"]
+        assert (await rpc(c, "events/unsubscribe", {"id": sub["id"]})).json()["result"]["id"] == sub["id"]
+        await error(c, "fetch_assigned_task", {"task_id": t["id"], "dispatch_id": did}, "stale_dispatch")
+        assert db.get_task(t["id"])["retry_count"] == 0
+        await subscribe(c)
+        assert engine.prepare_dot_dispatches() == 1
+        engine.cancel_task(t["id"])
+        calls = []
+        async def deliver(sub, event):
+            calls.append(event)
+            return True
+        dispatcher.deliver = deliver
+        assert await dispatcher.tick() == 0
+        assert not calls
+        # A final-review event left pending must not deliver after rework.
+        await subscribe(c, "task.review_ready")
+        other = engine.create_task(TaskCreate(title="another report", repo="public"))
+        engine.claim("writer", ["codex"])
+        engine.submit_stage_result(other["id"], "done")
+        engine.request_rework(other["id"], "more evidence")
+        assert await dispatcher.tick() == 0
+        engine.grant_dot_project("public", False)
+        assert not db.list_workers()[0]["online"]
+        assert (await call(c, "list_assigned_tasks"))["tasks"] == []
+
+
+def test_push_node_cannot_poll_write_tasks_or_finalize_without_mcp(dot_app):
+    engine, db = dot_app.state.engine, dot_app.state.db
+    writable = engine.create_task(TaskCreate(title="local development"))
+    with pytest.raises(EngineError, match="assigned dispatch"):
+        engine.claim("dot", ["codex"])
+    assert db.get_task(writable["id"])["status"] == "queued"
+    engine.grant_dot_project("public")
+    engine.dot.subscribe("dot", "dot", "public", "task.assigned", iso(now_dt() + timedelta(hours=1)))
+    t = task(dot_app, max_retries=0)
+    engine.prepare_dot_dispatches()
+    did = engine.dot.latest_dispatch(t["id"])["dispatch_id"]
+    engine.claim_for_push_node(t["id"], did, "dot")
+    engine.finalize_from_worker(t["id"], WorkerFinalizeRequest(worker_id="dot", stage_attempt_id=did, exit_code=0))
+    assert db.get_task(t["id"])["status"] == "failed"
+    assert not any(e["event_type"] == "stage_completed" for e in db.list_events(t["id"]))
+
+
+async def test_foreign_dispatch_or_task_id_rejected_uniformly(dot_app):
+    engine = dot_app.state.engine
+    async with connected(dot_app) as c:
+        t, did, _ = await assigned(dot_app, c)
+        foreign = task(dot_app, repo="secret")
+        for task_id, dispatch_id in ((foreign["id"], did), (t["id"], "unknown"), ("T-999999", did)):
+            await error(c, "fetch_assigned_task", {"task_id": task_id, "dispatch_id": dispatch_id}, "not_found")
+        with pytest.raises(EngineError, match="not_found"):
+            engine.claim_for_push_node(t["id"], did, "other-principal")
+        assert engine._get(t["id"])["status"] == "queued"
+
+
+def test_final_human_gate_receives_identity_only_after_acceptance(dot_app):
+    engine, db = dot_app.state.engine, dot_app.state.db
+    t = engine.create_task(TaskCreate(title="human final gate", workflow_type="bug_ui", bug_ui_triage={"trivial": True}))
+    engine.claim("local", ["codex"])
+    engine.submit_stage_result(t["id"], "development complete")
+    assert db.get_task(t["id"])["review_entry_id"] is None
+    engine.approve_gate(t["id"], "human verified")
+    assert db.get_task(t["id"])["review_entry_id"]

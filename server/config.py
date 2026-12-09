@@ -9,7 +9,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
 
     admin_token: str = "change-me-admin"
     muse_mcp_token: str = "change-me-muse"
@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     # Local Dot adviser skeleton only. OAuth and network webhook delivery are
     # deliberately not available in this phase; no credential enables them.
     dot_enabled: bool = False
-    dot_mcp_token: str = ""
+    dot_mcp_token: str = Field(default="", repr=False)
     dot_principal_id: str = "dot"
     dot_worker_id: str = "dot"
     dot_idle_lease_seconds: int = Field(default=600, gt=0)

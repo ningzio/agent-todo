@@ -113,6 +113,15 @@ TOOLS = {
 }
 
 
+def event_definition(name: str) -> dict:
+    fields = ("review_entry_id",) if name == "task.review_ready" else ("stage", "dispatch_id")
+    keys = ("project_key", "task_id", *fields)
+    return {"name": name, "description": "Local Dot control-plane event; data contains IDs only.",
+            "delivery": ["local"], "inputSchema": ProjectArgs.model_json_schema(),
+            "payloadSchema": {"type": "object", "properties": {key: {"type": "string"} for key in keys},
+                              "required": list(keys), "additionalProperties": False}}
+
+
 def rpc_result(request_id, result: dict) -> JSONResponse:
     return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": result})
 
@@ -195,8 +204,7 @@ def create_dot_router(engine) -> APIRouter:
             if method == "ping":
                 return rpc_result(rid, {})
             if method == "events/list":
-                return rpc_result(rid, {"events": [{"name": name, "delivery": ["local"],
-                    "inputSchema": ProjectArgs.model_json_schema()} for name in EVENTS]})
+                return rpc_result(rid, {"events": [event_definition(name) for name in EVENTS]})
             if method == "events/subscribe":
                 args = SubscribeArgs.model_validate(params)
                 with engine.db.transaction():

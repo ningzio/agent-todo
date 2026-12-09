@@ -1,4 +1,4 @@
-"""FastAPI app: REST for workers + dashboard, and two stateless MCP endpoints."""
+"""Hub REST, stateless Muse/agent MCP, and the optional local Dot skeleton."""
 
 from __future__ import annotations
 

@@ -55,7 +55,7 @@ class DotEventDispatcher:
                 if accepted:
                     with self.store.db.transaction() as c:
                         c.execute("UPDATE dot_event_outbox SET status='accepted',accepted_at=? "
-                                  "WHERE id=? AND status='pending'", (now_iso(), row["id"]))
+                                  "WHERE id=? AND status IN ('pending','consumed')", (now_iso(), row["id"]))
                         if dispatch:
                             c.execute("UPDATE dot_dispatches SET status='wake_accepted',updated_at=? "
                                       "WHERE dispatch_id=? AND status='assigned'", (now_iso(), dispatch["dispatch_id"]))

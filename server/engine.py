@@ -387,6 +387,9 @@ class TaskEngine:
         self, worker_id: str, capabilities: list[str],
         *, available_executors: list[str] | None = None,
     ) -> dict[str, Any] | None:
+        if any(w["id"] == worker_id and w["node_kind"] == "push_mcp"
+               for w in self.db.list_workers()):
+            raise EngineError("push nodes must fetch an assigned dispatch")
         def eligible(task: dict[str, Any]) -> bool:
             if task["stage_executor"] == "dot":
                 return False  # Push nodes claim only a fenced, explicit dispatch.
@@ -712,7 +715,7 @@ class TaskEngine:
                                     agent_seen_at=ts, last_agent_activity_at=ts)
                 c.execute("UPDATE dot_dispatches SET status='claimed',claimed_at=?,updated_at=? WHERE dispatch_id=?",
                           (ts, ts, dispatch_id))
-                c.execute("UPDATE dot_event_outbox SET status='skipped' WHERE dispatch_id=? AND status='pending'", (dispatch_id,))
+                c.execute("UPDATE dot_event_outbox SET status='consumed' WHERE dispatch_id=? AND status='pending'", (dispatch_id,))
                 self.db._sync_running_count(dispatch["worker_id"])
                 self.db.add_event(task_id, f"dot:{principal}", EventType.CLAIMED, "Dot fetched assigned task", {"attempt_id": dispatch_id})
             context = self.my_task_context(task_id)
@@ -729,6 +732,11 @@ class TaskEngine:
         with self.db.transaction():
             task, dispatch = self._dot_binding(task_id, dispatch_id, principal)
             if dispatch["status"] == "submitted":
+                ref = task["session_refs"].get(dispatch["stage"], {})
+                if (ref.get("claim_id") != dispatch_id
+                        or (task["current_stage"] == dispatch["stage"]
+                            and task["status"] in {"queued", "running", "blocked"})):
+                    raise EngineError("stale_dispatch")
                 return {"ok": True, "idempotent_replay": True}
             self.touch_activity_lease(task_id, dispatch_id, principal)
             self.dot.settle(task_id, "submitted")
@@ -739,8 +747,10 @@ class TaskEngine:
 
     def clarify_from_dot(self, task_id: str, dispatch_id: str, principal: str, question: str) -> dict:
         with self.db.transaction():
-            _, dispatch = self._dot_binding(task_id, dispatch_id, principal)
+            task, dispatch = self._dot_binding(task_id, dispatch_id, principal)
             if dispatch["status"] == "blocked":
+                if task["status"] != "blocked":
+                    raise EngineError("stale_dispatch")
                 return {"ok": True, "idempotent_replay": True}
             self.touch_activity_lease(task_id, dispatch_id, principal)
             self.request_clarification(task_id, question, actor=f"dot:{principal}", attempt_id=dispatch_id)
