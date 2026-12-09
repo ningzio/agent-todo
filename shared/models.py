@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from shared.version import VersionInfo
 
@@ -35,6 +35,7 @@ class WorkflowType(StrEnum):
     RESEARCH = "research"
     DEV_REVIEW = "dev_review"
     DESIGN_FIRST = "design_first"
+    BUG_UI = "bug_ui"
 
 
 class Priority(StrEnum):
@@ -70,6 +71,8 @@ class EventType(StrEnum):
     STAGE_COMPLETED = "stage_completed"
     STAGE_ADVANCED = "stage_advanced"
     STAGE_RETRIED = "stage_retried"
+    GATE_APPROVED = "gate_approved"
+    GATE_REJECTED = "gate_rejected"
     DESIGN_APPROVED = "design_approved"
     DESIGN_REWORK_REQUESTED = "design_rework_requested"
     REWORK_REQUESTED = "rework_requested"
@@ -112,6 +115,30 @@ class WorkerCleanupFinish(BaseModel):
     released_bytes: int = Field(default=0, ge=0)
 
 
+class StageRouteOverride(BaseModel):
+    """Per-task routing override that leaves role and stage policy intact."""
+    model_config = ConfigDict(extra="forbid")
+    executor: str | None = Field(default=None, min_length=1)
+    model: str | None = None
+    effort: str | None = None
+    required_capabilities: list[str] | None = None
+
+    @field_validator("executor")
+    @classmethod
+    def valid_executor(cls, value: str | None) -> str | None:
+        if value is not None and (not value.strip() or value != value.strip()):
+            raise ValueError("executor must be a nonblank name without surrounding whitespace")
+        return value
+
+
+class BugUITriage(BaseModel):
+    """Wally's recorded basis for skipping the optional pre-confirmation stage."""
+    model_config = ConfigDict(extra="forbid")
+    trivial: bool = False
+    user_screenshot: bool = False
+    code_verified: bool = False
+
+
 class TaskCreate(BaseModel):
     title: str
     description: str = ""
@@ -119,8 +146,12 @@ class TaskCreate(BaseModel):
     repo: str | None = None
     base_branch: str | None = None
     context_refs: list[str] = Field(default_factory=list)
-    workflow_type: WorkflowType = WorkflowType.SIMPLE
+    workflow_type: str = WorkflowType.SIMPLE  # validated against the configured catalog
     include_review: bool = False  # optional cross-review after design_first develop
+    stage_options: dict[str, bool] = Field(default_factory=dict)
+    stage_overrides: dict[str, StageRouteOverride] = Field(default_factory=dict)
+    bug_ui_triage: BugUITriage | None = None
+    acceptance_executor: str = "human"
     required_capabilities: list[str] = Field(default_factory=list)  # first-stage machine pin
     stage_executor: str | None = None  # override the first stage's executor
     preferred_worker_id: str | None = None

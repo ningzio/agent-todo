@@ -22,6 +22,8 @@ from uuid import uuid4
 
 import httpx
 
+from shared.workflows import task_stage
+
 from ..config import validate_cue_webhook_url
 from ..hub_client import HubClient
 from ..worktree import WorktreeHandle
@@ -139,6 +141,14 @@ def build_cloudevents_payload(
             "output_dir": str(handle.output_dir) if (handle and handle.output_dir) else None,
         },
     }
+    if task.get("plan"):
+        policy = task_stage(task)
+        payload["data"].update(
+            role=policy.role,
+            stage_config=policy.model_dump(),
+            instructions="First call get_my_task; read stage_history and artifacts for upstream reports and evidence. Follow the stage contract and submit an explicit verdict when required.",
+            upstream_artifacts={k: task.get("artifacts", {}).get(k) for k in ("branch_name", "commit_sha", "pr_url", "pushed")},
+        )
     encoded = _encode_json(payload)
     if len(encoded) > max_bytes:
         encoded = _truncate_field_to_fit(payload, "description", max_bytes)

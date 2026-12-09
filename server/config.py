@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     agent_mcp_tokens: str = ""
     worker_token: str = "change-me-worker"
 
+    workflow_config_path: str | None = None
+
     db_path: str = "./data/agent_todo.db"
     attachment_root: str = "~/.agent-todo/attachments"
     attachment_max_file_bytes: int = Field(default=10 * 1024 * 1024, gt=0)

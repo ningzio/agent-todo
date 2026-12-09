@@ -19,6 +19,7 @@ MUSE_TOOLS = {
     "approve_proposal", "complete_task", "request_rework", "cancel_task",
     "list_workers", "list_attachments", "get_attachment",
     "approve_design", "request_design_rework",
+    "retry_stage", "approve_gate", "reject_gate", "list_workflow_presets",
 }
 AGENT_TOOLS = {
     "get_my_task", "report_progress", "request_clarification",
@@ -649,3 +650,64 @@ def test_health_and_index(client):
     assert set(health["version"]) == {"sha", "package_version"}
     r = client.get("/")
     assert r.status_code == 200 and "AgentHub" in r.text
+
+
+def test_muse_bug_ui_gate_retry_and_frozen_context(client):
+    engine, db = client.app.state.engine, client.app.state.db
+    presets = call(client, "/mcp/muse", "muse-tok", "list_workflow_presets", {})
+    assert "bug_ui" in presets["workflows"] and "human_gate" in presets["roles"]
+    created = call(client, "/mcp/muse", "muse-tok", "create_task", {
+        "title": "small UI bug", "workflow_type": "bug_ui", "bug_ui_triage": {"trivial": True},
+    })
+    tid = created["id"]
+    dev = engine.claim("dev", ["codex"])
+    call(client, "/mcp/agent", "agent-tok", "submit_stage_result", {
+        "task_id": tid, "summary": "fixed", "attempt_id": dev["session_refs"]["dev"]["claim_id"],
+    })
+    detail = call(client, "/mcp/muse", "muse-tok", "get_task_detail", {"task_id": tid})
+    frozen = detail["task"]["plan"]
+    assert detail["task"]["stage_executor"] == "human"
+    # No executor-side gate/retry control leaks through the role boundary.
+    tools = rpc(client, "/mcp/agent", "agent-tok", "tools/list").json()["result"]["tools"]
+    assert not {"retry_stage", "approve_gate", "reject_gate"} & {t["name"] for t in tools}
+    queued = call(client, "/mcp/muse", "muse-tok", "retry_stage", {
+        "task_id": tid, "executor": "codex", "routing": {"model": "qc-model", "required_capabilities": ["macos"]},
+    })
+    assert queued["status"] == "queued"
+    qc = engine.claim("qc", ["codex", "macos"])
+    context = call(client, "/mcp/agent", "agent-tok", "get_my_task", {"task_id": tid})
+    assert context["plan"] == frozen
+    assert context["stage_config"]["model"] == "qc-model"
+    assert context["stage_history"][0]["summary"] == "fixed"
+    engine.request_clarification(tid, "need human verification")
+    gate = call(client, "/mcp/muse", "muse-tok", "retry_stage", {"task_id": tid, "executor": "human"})
+    assert gate["human_gate"] is True
+    approved = call(client, "/mcp/muse", "muse-tok", "approve_gate", {
+        "task_id": tid, "note": "browser check passed",
+    })
+    assert approved["status"] == "in_review" and approved["human_gate"] is False
+    call(client, "/mcp/muse", "muse-tok", "complete_task", {"task_id": tid})
+    assert db.get_task(tid)["status"] == "done"
+
+
+def test_admin_stage_routing_and_gate_endpoints_require_auth(client):
+    engine = client.app.state.engine
+    task = engine.create_task(TaskCreate(title="admin bug", workflow_type="bug_ui", bug_ui_triage={"trivial": True}))
+    tid = task["id"]
+    engine.claim("dev", ["codex"])
+    engine.submit_stage_result(tid, "fixed")
+    routes = [(f"/api/ui/tasks/{tid}/retry-stage", {"executor": "cue"}),
+              (f"/api/ui/tasks/{tid}/approve-gate", {"note": "accepted"}),
+              (f"/api/ui/tasks/{tid}/reject-gate", {"feedback": "failed"})]
+    for path, body in routes:
+        assert client.post(path, json=body).status_code == 401
+    assert client.get("/api/ui/workflows").status_code == 401
+    admin = {"Authorization": "Bearer adm"}
+    assert client.get("/api/ui/workflows", headers=admin).json()["workflows"]["bug_ui"]
+    rejected = client.post(f"/api/ui/tasks/{tid}/reject-gate", json={"feedback": "layout still broken"}, headers=admin)
+    assert rejected.status_code == 200 and rejected.json()["stage"] == "dev"
+    engine.claim("dev", ["codex"])
+    engine.submit_stage_result(tid, "fixed again")
+    approved = client.post(f"/api/ui/tasks/{tid}/approve-gate", json={"note": "browser passed"}, headers=admin)
+    assert approved.status_code == 200 and approved.json()["human_gate"] is False
+    assert client.post(f"/api/ui/tasks/{tid}/complete", json={}, headers=admin).json()["status"] == "done"
