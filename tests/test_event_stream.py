@@ -8,7 +8,7 @@ import threading
 import httpx
 import pytest
 
-from server.auth import COOKIE_NAME
+from server.auth import COOKIE_NAME, session_cookie_value
 from server.db import Database
 from server.event_bus import EventBus, event_page, public_event
 from server.main import create_app
@@ -209,6 +209,47 @@ async def test_stream_auth_validation_limit_heartbeat_and_cleanup(settings, monk
             assert app.state.event_bus.connection_count == 0
             await client.post("/api/auth/logout")
             assert (await client.get("/api/ui/events/stream")).status_code == 401
+    app.state.db.close()
+
+
+async def test_secure_cookie_origin_uses_public_https_and_normalizes_authority(settings):
+    secure_settings = settings.model_copy(update={"cookie_secure": True})
+    app = create_app(secure_settings)
+    cookie = f"{COOKIE_NAME}={session_cookie_value(secure_settings.admin_token)}"
+    async with app.router.lifespan_context(app):
+        for origin, expected_status in (
+            ("https://test", 200),
+            ("https://TEST:443", 200),
+            ("http://test", 403),
+            ("https://other", 403),
+            ("https://test:not-a-port", 403),
+            ("https://test:", 403),
+            ("https://test/path", 403),
+            ("https://test?", 403),
+            ("https://test#", 403),
+            ("", 403),
+        ):
+            stream = Stream(app, cookie, headers=[(b"origin", origin.encode())])
+            try:
+                await stream.start()
+                assert stream.response["status"] == expected_status, origin
+            finally:
+                await stream.close()
+            assert app.state.event_bus.connection_count == 0
+    app.state.db.close()
+
+
+async def test_insecure_cookie_origin_normalizes_default_http_port(settings):
+    app = create_app(settings.model_copy(update={"cookie_secure": False}))
+    cookie = f"{COOKIE_NAME}={session_cookie_value(settings.admin_token)}"
+    async with app.router.lifespan_context(app):
+        stream = Stream(app, cookie, headers=[(b"origin", b"HTTP://TEST:80")])
+        try:
+            await stream.start()
+            assert stream.response["status"] == 200
+        finally:
+            await stream.close()
+        assert app.state.event_bus.connection_count == 0
     app.state.db.close()
 
 

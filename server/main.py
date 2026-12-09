@@ -143,6 +143,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.notifier = notifier
     dashboard_static = DashboardStaticFiles(directory=WEB_DIR)
 
+    def normalized_origin(
+        value: str, *, scheme: str | None = None,
+    ) -> tuple[str, str, int | None] | None:
+        """Return a canonical HTTP origin, rejecting URL components outside an origin."""
+        if not value or value != value.strip() or any(char.isspace() for char in value):
+            return None
+        try:
+            parsed = urlsplit(value)
+            url_scheme = parsed.scheme.lower()
+            parsed_scheme = (scheme or url_scheme).lower()
+            hostname = parsed.hostname
+            port = parsed.port
+        except ValueError:
+            return None
+        if (parsed_scheme not in {"http", "https"} or not hostname
+                or parsed.username is not None or parsed.password is not None
+                or parsed.path not in {"", "/"} or parsed.query or parsed.fragment
+                or "?" in value or "#" in value
+                or parsed.netloc.endswith(":")):
+            return None
+        if ((url_scheme == "http" and port == 80)
+                or (url_scheme == "https" and port == 443)
+                or (parsed_scheme == "http" and port == 80)
+                or (parsed_scheme == "https" and port == 443)):
+            port = None
+        return parsed_scheme, hostname.lower(), port
+
     @app.exception_handler(ValueError)
     @app.exception_handler(EngineError)
     async def _engine_error(_: Request, exc: EngineError):
@@ -279,8 +306,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request: Request, after_id: int = Query(default=0, ge=0, le=2**63 - 1),
     ) -> Response:
         origin = request.headers.get("origin")
-        if origin and urlsplit(origin)[:2] != urlsplit(str(request.base_url))[:2]:
-            raise HTTPException(status_code=403, detail="same-origin stream required")
+        if origin is not None:
+            base_url = str(request.base_url)
+            base_scheme = urlsplit(base_url).scheme
+            # A secure-cookie deployment is served over public HTTPS even when
+            # Uvicorn sees the proxy's internal HTTP connection. Do not trust
+            # an unvalidated X-Forwarded-Proto header to establish this policy.
+            expected_scheme = "https" if settings.cookie_secure else base_scheme
+            expected_origin = normalized_origin(base_url, scheme=expected_scheme)
+            supplied_origin = normalized_origin(origin)
+            if expected_origin is None or supplied_origin != expected_origin:
+                raise HTTPException(status_code=403, detail="same-origin stream required")
         last_id = request.headers.get("last-event-id")
         if last_id is not None:
             if not last_id.isascii() or not last_id.isdecimal() or len(last_id) > 19 or int(last_id) > 2**63 - 1:
