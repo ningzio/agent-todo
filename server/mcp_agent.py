@@ -9,7 +9,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from shared.models import AttachmentUpload, Priority, TaskCreate, TaskStatus, WorkflowType
+from shared.models import AttachmentUpload, Priority, TaskCreate, TaskStatus
 
 from .auth import current_agent_actor
 from .db import Database
@@ -239,7 +239,7 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
                 description=description,
                 acceptance_criteria=acceptance_criteria,
                 repo=repo,
-                workflow_type=WorkflowType(workflow_type),
+                workflow_type=workflow_type,
                 priority=Priority(priority),
             ),
             actor=current_agent_actor.get(),
@@ -264,7 +264,7 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
                 description=description,
                 acceptance_criteria=acceptance_criteria,
                 repo=repo,
-                workflow_type=WorkflowType(workflow_type),
+                workflow_type=workflow_type,
             ),
             actor=current_agent_actor.get(),
         )
