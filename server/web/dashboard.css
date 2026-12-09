@@ -1007,7 +1007,27 @@ html[data-theme="dark"] .task-detail { --stage-green: #7dcc9e; --stage-green-bg:
 .kanban-scroll .card-worker { display: block; flex: 1; min-width: 0; }
 .task-table code, .worker-hub-sha, .kanban-scroll :is(.card-worker, .engine, .card-flow, .column-status) { font-size: 11px; }
 .detail-properties .detail-meta dt, .detail-event-list :is(time, .events-status), .detail-event-panel .detail-section-heading p, .detail-primary .attachment-meta { font-size: 11px; }
-.list-selects #status-filter { font-size: 12px; }
+.task-filters { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; padding: 10px 0; border-bottom: 1px solid var(--hub-line); }
+.status-chips { display: flex; flex: 1; flex-wrap: wrap; gap: 6px; }
+.status-chips button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 32px; padding: 4px 7px; border: 1px solid var(--hub-line); border-radius: 4px; color: var(--hub-ink); background: var(--hub-surface); font-size: 12px; white-space: nowrap; }
+.status-chips button:hover { background: var(--hub-hover); }
+.status-chips button[aria-pressed="true"] { border-color: var(--hub-accent); background: var(--hub-selected); color: var(--hub-accent); }
+.status-chips .state-mark { flex: 0 0 6px; width: 6px; height: 6px; }
+.status-chips .filter-count { color: var(--hub-muted); background: var(--hub-raised); font-variant-numeric: tabular-nums; }
+.terminal-controls, .terminal-controls label { display: flex; align-items: center; gap: 8px; }
+.terminal-controls label { color: var(--hub-muted); font-size: 12px; white-space: nowrap; }
+.terminal-controls select { min-height: 32px; padding: 4px 6px; border: 1px solid var(--hub-line); border-radius: 4px; color: var(--hub-ink); background: var(--hub-surface); font-size: 12px; }
+.terminal-controls select:disabled { opacity: .6; cursor: not-allowed; }
+.filter-hint { flex-basis: 100%; margin: 0; color: var(--hub-muted); font-size: 12px; }
+@media (max-width: 700px) {
+  .status-chips { flex-basis: 100%; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .status-chips button { min-height: 44px; }
+  .terminal-controls { flex-basis: 100%; justify-content: space-between; flex-wrap: wrap; }
+  .terminal-controls select, .terminal-controls .btn { min-height: 44px; }
+  .terminal-controls select, .global-search input { font-size: 16px; }
+  .global-search { min-height: 44px; }
+  .task-filters { gap: 8px; }
+}
 .card[draggable="true"] { cursor: grab; }
 .kanban-scroll .card.is-dragging { opacity: .45; transform: none; }
 .kanban-scroll .column { min-height: 200px; border-radius: 4px; }

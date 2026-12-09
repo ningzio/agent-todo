@@ -10,6 +10,7 @@ import argparse
 import base64
 import json
 import subprocess
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -59,6 +60,7 @@ class DashboardFixture:
                 result_summary=MARKDOWN if status in {"done", "in_review"} else "",
                 last_progress_message={"in_review": "结果已就绪，等待审批与验收", "running": "已复现问题，正在验证修复", "blocked": "等待确认执行环境与范围", "done": "回归通过，已提交结果", "failed": "执行中断，可单独重试审查"}.get(status, ""),
                 updated_at=(now - timedelta(minutes=index * 7)).isoformat(),
+                finished_at=(now - timedelta(minutes=index * 7)).isoformat() if status in {"done", "failed", "cancelled"} else None,
                 started_at=(now - timedelta(minutes=12)).isoformat() if status == "running" else None,
                 last_progress_at=(now - timedelta(seconds=30)).isoformat() if status == "running" else None,
                 artifacts={"branch_name": "agent/fixture", "commit_sha": "6666cac", "pr_url": "https://example.com/pull/8"},
@@ -123,7 +125,7 @@ class DashboardFixture:
                 for worker in self.workers:
                     if worker["online"]:
                         worker["last_heartbeat_at"] = (datetime.now(timezone.utc) - timedelta(seconds=3)).isoformat()
-                return route.fulfill(json={"tasks": self.tasks, "workers": self.workers, "hub_version": HUB_VERSION})
+                return route.fulfill(json={"tasks": self.tasks, "total": len(self.tasks), "by_status": dict(Counter(t["status"] for t in self.tasks)), "workers": self.workers, "hub_version": HUB_VERSION})
             if path == "/api/ui/outbox":
                 return route.fulfill(json={"outbox": [dict(subject="任务 T-8 等待验收", status="sent", recipient="fixture@example.com", created_at="2026-12-09T05:00:00Z")]})
             if path == "/api/ui/tasks":
@@ -135,6 +137,7 @@ class DashboardFixture:
             if route.request.method == "POST":
                 action = path.rsplit("/", 1)[1]
                 task["status"] = {"complete": "done", "cancel": "cancelled", "rework": "queued", "approve": "queued", "clarify": "queued", "retry-review": "queued", "approve-design": "queued", "design-rework": "queued"}[action]
+                task["finished_at"] = datetime.now(timezone.utc).isoformat() if task["status"] in {"done", "failed", "cancelled"} else None
                 if action in {"approve-design", "design-rework"}:
                     task["stage"] = task["current_stage"] = "develop" if action == "approve-design" else "design"
                 return route.fulfill(json=task)
@@ -211,9 +214,9 @@ def check_views(page, fixture, width, output):
     page.locator("#worker-filter").select_option("mac-local")
     expect(page.locator(".task-row")).to_have_count(3)
     page.locator("#worker-filter").select_option("all")
-    page.locator("#status-filter").select_option("blocked")
+    page.locator("#status-chip-blocked").click()
     expect(page.locator(".task-row")).to_have_count(1)
-    page.locator("#status-filter").select_option("all")
+    page.locator("#status-chip-all").click()
     if width > 700:
         page.locator('[data-executor="cue"]').click()
         expect(page.locator(".task-row")).to_have_count(1)
