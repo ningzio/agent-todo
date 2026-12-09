@@ -10,6 +10,134 @@ try { if (localStorage.getItem("agenthub-theme") === "dark") state.theme = "dark
 document.documentElement.dataset.theme = state.theme;
 let noticeTimer, detailTimer, returnFocus, detailRequest = 0;
 let previewReturnId, previewCleanup, workerResizeObserver, currentDetailView;
+const live = { source: null, cursor: null, connected: false, retryTimer: null, refreshTimer: null,
+  retryDelay: 1000, generation: 0, authGeneration: 0, refreshing: false, pendingSnapshot: false, pendingDetail: null,
+  repaintPending: false, composing: false, reconnecting: false };
+
+function liveRefreshBlocked() {
+  return !state.authenticated || document.hidden || state.boardDragging || live.composing ||
+    Boolean($("#lightbox")) || $(".drawer")?.getAttribute("aria-modal") === "true";
+}
+function scheduleLiveRefresh() {
+  if (live.refreshTimer || live.refreshing || liveRefreshBlocked()) return;
+  live.refreshTimer = setTimeout(() => { live.refreshTimer = null; void flushLiveRefresh(); }, 150);
+}
+async function flushLiveRefresh() {
+  if (live.refreshing || liveRefreshBlocked()) return;
+  live.refreshing = true;
+  let succeeded = false, detailId = null;
+  try {
+    if (live.pendingSnapshot) {
+      live.pendingSnapshot = false;
+      await load({ background: true });
+    } else if (live.repaintPending && !state.dialogOpen) {
+      live.repaintPending = false;
+      renderBoard();
+    }
+    if (!liveRefreshBlocked() && live.pendingDetail) {
+      const id = live.pendingDetail;
+      detailId = id;
+      live.pendingDetail = null;
+      if ($(".drawer")?.dataset.taskId === id) await showDetail(id, { background: true });
+    }
+    succeeded = true;
+  } catch {
+    live.pendingSnapshot = true;
+    if ($(".drawer")?.dataset.taskId === detailId) live.pendingDetail = detailId;
+  } // Retry on reconnect or the next reconciliation tick.
+  finally {
+    live.refreshing = false;
+    if (succeeded && (live.pendingSnapshot || live.pendingDetail)) scheduleLiveRefresh();
+  }
+}
+function receiveLiveEvent(event) {
+  if (!Number.isSafeInteger(event.id) || event.id <= (live.cursor ?? -1) || typeof event.task_id !== "string") return;
+  live.cursor = event.id;
+  live.pendingSnapshot = true;
+  if ($(".drawer")?.dataset.taskId === event.task_id) live.pendingDetail = event.task_id;
+  scheduleLiveRefresh();
+}
+function stopLive({ reset = false } = {}) {
+  live.generation++;
+  live.source?.close(); live.source = null; live.connected = false;
+  live.reconnecting = false;
+  clearTimeout(live.retryTimer); live.retryTimer = null;
+  clearTimeout(live.refreshTimer); live.refreshTimer = null;
+  if (reset) {
+    live.authGeneration++;
+    live.cursor = null; live.retryDelay = 1000;
+    live.pendingSnapshot = live.repaintPending = false; live.pendingDetail = null;
+    live.composing = false;
+  }
+}
+function resumeDetailPolling() {
+  clearDetailTimer();
+  const id = $(".drawer")?.dataset.taskId;
+  if (!live.connected && id && !liveRefreshBlocked() && state.tasks.some(task => task.id === id && task.status === "running")) {
+    detailTimer = setTimeout(() => { if (!live.connected && !liveRefreshBlocked() && $(".drawer")?.dataset.taskId === id) guard(showDetail)(id, { background: true }); }, 5000);
+  }
+}
+function queueLiveReconnect() {
+  if (!state.authenticated || document.hidden || live.retryTimer || live.reconnecting || live.cursor === null) return;
+  const generation = live.generation;
+  const delay = Math.min(30000, live.retryDelay * (.8 + Math.random() * .4));
+  live.retryDelay = Math.min(30000, live.retryDelay * 2);
+  live.retryTimer = setTimeout(async () => {
+    live.retryTimer = null;
+    live.reconnecting = true;
+    let succeeded = false;
+    try {
+      await api("/api/auth/me");
+      if (generation !== live.generation || document.hidden) return;
+      let page;
+      do {
+        page = await api(`/api/ui/events?after_id=${live.cursor}&limit=100`);
+        if (generation !== live.generation || document.hidden) return;
+        page.events.forEach(receiveLiveEvent);
+        // Advance over internal/system IDs and gaps even when there are no public events.
+        live.cursor = Math.max(live.cursor, page.next_after_id);
+      } while (page.has_more);
+      live.pendingSnapshot = true;
+      scheduleLiveRefresh();
+      succeeded = true;
+    } catch { /* Authentication errors already render the login form. */ }
+    finally {
+      if (generation === live.generation) {
+        live.reconnecting = false;
+        if (succeeded) startLive(); else queueLiveReconnect();
+      }
+    }
+  }, delay);
+}
+function startLive() {
+  if (!window.EventSource || !state.authenticated || document.hidden || live.source || live.retryTimer || live.reconnecting || live.cursor === null) return;
+  const source = new EventSource(`/api/ui/events/stream?after_id=${live.cursor}`);
+  live.source = source;
+  source.onopen = () => {
+    if (live.source !== source) return;
+    live.connected = true; live.retryDelay = 1000;
+    clearDetailTimer();
+  };
+  source.onmessage = message => {
+    if (live.source !== source) return;
+    try { receiveLiveEvent(JSON.parse(message.data)); }
+    catch { source.onerror(); }
+  };
+  source.onerror = () => {
+    if (live.source !== source) return;
+    source.close(); live.source = null; live.connected = false;
+    resumeDetailPolling();
+    queueLiveReconnect();
+  };
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { stopLive(); clearDetailTimer(); return; }
+  if (!state.authenticated) return;
+  live.pendingSnapshot = true; live.pendingDetail = $(".drawer")?.dataset.taskId || null;
+  scheduleLiveRefresh(); queueLiveReconnect(); resumeDetailPolling();
+});
+document.addEventListener("compositionstart", () => { live.composing = true; });
+document.addEventListener("compositionend", () => { live.composing = false; scheduleLiveRefresh(); });
 
 const ICONS = {
   logo: '<rect x="3" y="3" width="5" height="5" rx="1"/><rect x="16" y="3" width="5" height="5" rx="1"/><rect x="9.5" y="16" width="5" height="5" rx="1"/><path d="M8 6h8M6 8l6 8 6-8"/>',
@@ -128,6 +256,7 @@ async function api(path, options = {}) {
 const brand = context => `<div class="brand"><span class="brand-mark">${icon("logo")}</span><span class="brand-name">AgentHub</span>${context ? '<span class="brand-context">任务空间</span>' : ""}</div>`;
 
 function renderLogin(message = "") {
+  stopLive({ reset: true });
   state.authenticated = false;
   state.workerPanel = state.workerTrigger = null;
   workerResizeObserver?.disconnect();
@@ -313,6 +442,7 @@ function bindBoardMoves(host) {
   const clear = () => {
     state.boardDragging = null;
     host.querySelectorAll(".drop-allowed, .drop-over, .is-dragging").forEach(el => el.classList.remove("drop-allowed", "drop-over", "is-dragging"));
+    scheduleLiveRefresh();
   };
   host.querySelectorAll(".card").forEach(el => {
     const task = state.tasks.find(item => item.id === el.dataset.id);
@@ -557,7 +687,8 @@ function syncDialogInert() {
   });
 }
 function clearDetailTimer() {
-  if (detailTimer) { clearTimeout(detailTimer); detailTimer = null; }
+  if (detailTimer) clearTimeout(detailTimer);
+  detailTimer = null;
 }
 function closeModal(restoreFocus = true) {
   clearDetailTimer();
@@ -570,6 +701,7 @@ function closeModal(restoreFocus = true) {
   if (restoreFocus) {
     if (returnFocus?.isConnected) returnFocus.focus(); else $("#new")?.focus();
   }
+  scheduleLiveRefresh();
 }
 function modal(title, content, kicker = "", { blocking = true } = {}) {
   state.menuOpen = false;
@@ -685,6 +817,7 @@ function closeImagePreview(restoreFocus = true) {
   syncDialogInert();
   if (restoreFocus) (document.getElementById(previewReturnId) || $("#dialog-close"))?.focus({ preventScroll: true });
   previewReturnId = null;
+  scheduleLiveRefresh();
 }
 function showImagePreview(attachments, index, attachmentUrl, trigger) {
   closeImagePreview(false);
@@ -888,7 +1021,10 @@ function detailView(taskId) {
 function eventRows(events, latest = true) {
   return events.map((e, index) => `<li data-event-key="${esc(eventKey(e))}" class="${e.event_type === "progress" ? "is-progress" : ""}"><time datetime="${esc(e.created_at)}">${esc(formatTime(e.created_at))}</time><div class="event-label"><strong>${esc(EVENT[e.event_type] || "任务更新")}</strong>${latest && index === 0 ? '<span class="event-latest">最新</span>' : ""}<span class="muted"> ${esc(e.actor === "admin" ? "管理员" : e.actor === "system" ? "系统" : e.actor)}</span></div><div class="markdown">${md(e.content)}</div></li>`).join("");
 }
-async function showDetail(id) {
+async function showDetail(id, { background = false } = {}) {
+  // A user initiated detail navigation supersedes a queued live refresh. This
+  // keeps an older event response from replacing a newly selected panel.
+  if (!background) live.pendingDetail = null;
   if ($(".drawer")?.dataset.taskId !== id) {
     currentDetailView = null;
     const task = state.tasks.find(t => t.id === id);
@@ -908,6 +1044,7 @@ async function showDetail(id) {
     throw error;
   }
   if (request !== detailRequest || !state.authenticated) return;
+  if (background && liveRefreshBlocked()) { live.pendingDetail = id; return; }
   const t = d.task, artifacts = t.artifacts || {}, view = detailView(id);
   const attachments = d.attachments || [];
   let events = orderedEvents(d.events || []);
@@ -928,6 +1065,7 @@ async function showDetail(id) {
     headCursor = next;
   }
   const body = $(".drawer-body");
+  if (background && liveRefreshBlocked()) { live.pendingDetail = id; return; }
   const readingEvents = Number(view.eventScroll || 0) > 0;
   if (view.eventSnapshot === null) {
     view.eventSnapshot = events;
@@ -1083,9 +1221,11 @@ async function showDetail(id) {
   on("retry-review", () => act("retry-review", {}));
   on("cancel", () => showFeedback("取消任务", "确认取消此任务？可填写原因，便于后续追溯。", "确认取消", "reason", act, "cancel", id, t.title));
   on("refresh", () => showDetail(id));
-  if (t.status === "running") {
+  if (t.status === "running" && !live.connected && !document.hidden) {
     const activeReq = detailRequest;
-    detailTimer = setTimeout(() => { if (state.dialogOpen && detailRequest === activeReq) guard(showDetail)(id); }, 5000);
+    detailTimer = setTimeout(() => {
+      if (state.dialogOpen && detailRequest === activeReq && !liveRefreshBlocked()) guard(showDetail)(id, { background: true });
+    }, 5000);
   }
 }
 function showFeedback(title, hint, label, key, act, path, taskId, taskTitle, question) {
@@ -1154,15 +1294,27 @@ async function showOutbox() {
   $(".drawer-body").innerHTML = data.outbox?.length ? data.outbox.map(o => `<article class="outbox-item"><header><h3>${esc(o.subject)}</h3><span class="status ${o.status === "failed" ? "tone-failed" : "tone-queued"}">${esc(label[o.status] || "等待处理")}</span></header>
     <time datetime="${esc(o.created_at)}">${esc(formatTime(o.created_at))}</time><p>收件人 ${esc(o.recipient)}</p>${o.error ? `<p class="form-error">${esc(o.error)}</p>` : ""}</article>`).join("") : `<div class="empty-state">${icon("inbox")}暂无通知</div>`;
 }
-async function load() {
+async function load({ background = false } = {}) {
+  const generation = live.authGeneration;
   let data;
   try { data = await api("/api/ui/overview"); }
   catch (error) {
     if (!state.authenticated && error.message !== "登录已过期") renderLoadError(error.message);
     throw error;
   }
+  if (generation !== live.authGeneration) return;
   state.workers = data.workers; state.tasks = data.tasks; state.hubVersion = data.hub_version ?? null; state.loadedAt = new Date(); state.authenticated = true;
-  if (!state.dialogOpen) renderBoard();
+  if (!state.dialogOpen && (!background || !liveRefreshBlocked())) {
+    live.repaintPending = false;
+    renderBoard();
+  } else live.repaintPending = true;
+  if (live.cursor === null && Number.isSafeInteger(data.event_cursor)) live.cursor = data.event_cursor;
+  startLive();
 }
 guard(load)();
-setInterval(() => { if (state.authenticated && !state.dialogOpen && !state.boardDragging && !document.hidden) guard(load)(); }, 15000);
+setInterval(() => {
+  if (liveRefreshBlocked() || (live.connected && Date.now() - state.loadedAt.getTime() < 30000)) return;
+  live.pendingSnapshot = true;
+  if (!live.connected) live.pendingDetail = $(".drawer")?.dataset.taskId || null;
+  scheduleLiveRefresh();
+}, 15000);
