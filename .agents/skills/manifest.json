@@ -1,0 +1,218 @@
+{
+  "schema_version": 1,
+  "release": "T-237",
+  "source_task_id": "T-237",
+  "source_report_sha256": "26261ff9450b9a74708309554f8f990a20f84792a48055cfeba4f72917f3f549",
+  "sync_mode": "task-driven-manual",
+  "distribution_policy": {
+    "recommended": "Install on the listed target.",
+    "on_demand": "Install only for a matching task type.",
+    "none": "Do not install on the listed target."
+  },
+  "skills": [
+    {
+      "name": "agenttodo-checkpoint-recovery",
+      "version": "T-237",
+      "owner": "agent-todo",
+      "path": "agenttodo-checkpoint-recovery/SKILL.md",
+      "sha256": "2717fd227e5d1fc341cfcff38248d2d1e5690e9f376e4058ac59ff6541337be4",
+      "size_bytes": 2616,
+      "source_attachment_id": "c2a0749883e3448aaf381adeb02b2d0e",
+      "runtimes": {
+        "osaka_codex": "recommended",
+        "mac_codex": "recommended",
+        "antigravity": "recommended",
+        "cue": "recommended",
+        "wally": "recommended"
+      },
+      "change_summary": "Initial approved T-237 final content."
+    },
+    {
+      "name": "agenttodo-task-branch-handoff",
+      "version": "T-237",
+      "owner": "agent-todo",
+      "path": "agenttodo-task-branch-handoff/SKILL.md",
+      "sha256": "dc6e486d78a37c92f58613c03d4899c7a1fd927c7df2f6b616709512bc4fe4f8",
+      "size_bytes": 2441,
+      "source_attachment_id": "04ced07ab7824a93876383c66cafe124",
+      "runtimes": {
+        "osaka_codex": "recommended",
+        "mac_codex": "recommended",
+        "antigravity": "on_demand",
+        "cue": "none",
+        "wally": "recommended"
+      },
+      "change_summary": "Initial approved T-237 final content."
+    },
+    {
+      "name": "agenttodo-task-wip-recovery",
+      "version": "T-237",
+      "owner": "agent-todo",
+      "path": "agenttodo-task-wip-recovery/SKILL.md",
+      "sha256": "eeebdd4b1dead333679b3e0c6a35a73eff371a5a3c4c304c831743a376c5e435",
+      "size_bytes": 2267,
+      "source_attachment_id": "251c2a26e8ad4406a5bd7dda5da305e0",
+      "runtimes": {
+        "osaka_codex": "recommended",
+        "mac_codex": "recommended",
+        "antigravity": "on_demand",
+        "cue": "none",
+        "wally": "on_demand"
+      },
+      "change_summary": "Initial approved T-237 final content."
+    },
+    {
+      "name": "backend-config-contracts",
+      "version": "T-237",
+      "owner": "agent-todo",
+      "path": "backend-config-contracts/SKILL.md",
+      "sha256": "e120c33857b240f0b906fb519652bb7d3c9915cb880390eeaae948afb859872f",
+      "size_bytes": 2510,
+      "source_attachment_id": "9109e5deda8345dfaf80d88ef87a5ff6",
+      "runtimes": {
+        "osaka_codex": "recommended",
+        "mac_codex": "recommended",
+        "antigravity": "recommended",
+        "cue": "on_demand",
+        "wally": "on_demand"
+      },
+      "change_summary": "Initial approved T-237 final content."
+    },
+    {
+      "name": "browser-ui-regression-qc",
+      "version": "T-237",
+      "owner": "agent-todo",
+      "path": "browser-ui-regression-qc/SKILL.md",
+      "sha256": "792ca613fa5fbf1a6fc0edea0f2fb2d1dc930be2e2302fa641df8d052130fa31",
+      "size_bytes": 2992,
+      "source_attachment_id": "02fa04b4a75c4377a8a158202009a360",
+      "runtimes": {
+        "osaka_codex": "recommended",
+        "mac_codex": "recommended",
+        "antigravity": "recommended",
+        "cue": "recommended",
+        "wally": "recommended"
+      },
+      "change_summary": "Initial approved T-237 final content."
+    },
+    {
+      "name": "cross-model-code-review",
+      "version": "T-237",
+      "owner": "agent-todo",
+      "path": "cross-model-code-review/SKILL.md",
+      "sha256": "b2764258086ab40325b68f026b32786ed6603bbfba6d36768435bc04ac8f2df1",
+      "size_bytes": 2349,
+      "source_attachment_id": "4a1479e4128f4d71b79d87e489ed3d3f",
+      "runtimes": {
+        "osaka_codex": "on_demand",
+        "mac_codex": "on_demand",
+        "antigravity": "recommended",
+        "cue": "on_demand",
+        "wally": "recommended"
+      },
+      "change_summary": "Initial approved T-237 final content."
+    },
+    {
+      "name": "design-artifact-engineering-critique",
+      "version": "T-237",
+      "owner": "agent-todo",
+      "path": "design-artifact-engineering-critique/SKILL.md",
+      "sha256": "e1bc670b560a344c553e8ae3ee4392578e3d11d5ec0e6f0ce14c919b4dc1dbbd",
+      "size_bytes": 2170,
+      "source_attachment_id": "3818b91a3ccc47ef9948029c0511d938",
+      "runtimes": {
+        "osaka_codex": "on_demand",
+        "mac_codex": "on_demand",
+        "antigravity": "recommended",
+        "cue": "none",
+        "wally": "recommended"
+      },
+      "change_summary": "Initial approved T-237 final content."
+    },
+    {
+      "name": "diagnosis-evidence-patterns",
+      "version": "T-237",
+      "owner": "agent-todo",
+      "path": "diagnosis-evidence-patterns/SKILL.md",
+      "sha256": "9f0f5d9f285b4332a9c53fd690a95acbac387dd795041116a9d39037d7b71668",
+      "size_bytes": 2007,
+      "source_attachment_id": "b5b7364111e54ede8c62ffdf926ffd2b",
+      "runtimes": {
+        "osaka_codex": "recommended",
+        "mac_codex": "recommended",
+        "antigravity": "recommended",
+        "cue": "recommended",
+        "wally": "recommended"
+      },
+      "change_summary": "Initial approved T-237 final content."
+    },
+    {
+      "name": "evidence-based-tech-research",
+      "version": "T-237",
+      "owner": "agent-todo",
+      "path": "evidence-based-tech-research/SKILL.md",
+      "sha256": "eaf1404c8b9ede52cc1cec52431cbda975d9e24ab5eb7571ad0d987031a4b77d",
+      "size_bytes": 2298,
+      "source_attachment_id": "7a4f7884a5b14fd5b6989f4ac172b275",
+      "runtimes": {
+        "osaka_codex": "on_demand",
+        "mac_codex": "on_demand",
+        "antigravity": "recommended",
+        "cue": "on_demand",
+        "wally": "recommended"
+      },
+      "change_summary": "Initial approved T-237 final content."
+    },
+    {
+      "name": "qc-evidence-integrity",
+      "version": "T-237",
+      "owner": "agent-todo",
+      "path": "qc-evidence-integrity/SKILL.md",
+      "sha256": "de16b379f70bd82727f03b0f27247d477eb1db7996d8644b5c4b806851a69cb6",
+      "size_bytes": 2401,
+      "source_attachment_id": "5eb150a29fbd4def92a1300700ce24ec",
+      "runtimes": {
+        "osaka_codex": "recommended",
+        "mac_codex": "recommended",
+        "antigravity": "recommended",
+        "cue": "recommended",
+        "wally": "recommended"
+      },
+      "change_summary": "Initial approved T-237 final content."
+    },
+    {
+      "name": "source-grounded-architecture-review",
+      "version": "T-237",
+      "owner": "agent-todo",
+      "path": "source-grounded-architecture-review/SKILL.md",
+      "sha256": "9d317134b5ef9d4ac353cbaf3fbe6693cb98b967e74665372b7808ca21bf4a97",
+      "size_bytes": 2273,
+      "source_attachment_id": "8869c73de02a459b9821d79403968130",
+      "runtimes": {
+        "osaka_codex": "on_demand",
+        "mac_codex": "on_demand",
+        "antigravity": "recommended",
+        "cue": "none",
+        "wally": "recommended"
+      },
+      "change_summary": "Initial approved T-237 final content."
+    },
+    {
+      "name": "task-dispatch-hygiene",
+      "version": "T-237",
+      "owner": "agent-todo",
+      "path": "task-dispatch-hygiene/SKILL.md",
+      "sha256": "c0d61628832edc377fe8d53a0354b708ea87c0af52ef5b9808e78b77b31a37c5",
+      "size_bytes": 2478,
+      "source_attachment_id": "32bd8119cd524e97870c912c906227ae",
+      "runtimes": {
+        "osaka_codex": "none",
+        "mac_codex": "none",
+        "antigravity": "none",
+        "cue": "none",
+        "wally": "recommended"
+      },
+      "change_summary": "Initial approved T-237 final content."
+    }
+  ]
+}
