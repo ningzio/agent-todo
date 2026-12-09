@@ -382,6 +382,7 @@ function renderBoardTasks() {
 // Shortcuts and the select share one status value; only search is additive.
 function selectTaskStatus(status) {
   state.status = status;
+  if (state.view === "workers") state.view = "list";
   const bucket = BUCKETS.find(g => g.statuses.includes(status));
   if (bucket) state.column = bucket.id;
   if (status === "attention") state.column = "in_review";
@@ -490,7 +491,7 @@ function renderBoard() {
   bindWorkerBar();
   root.querySelectorAll("button[data-view]").forEach(el => el.onclick = () => { state.view = el.dataset.view; if (state.view === "attention") { state.view = "list"; state.status = "attention"; } else if (state.view === "list") state.status = "all"; state.menuOpen = false; renderBoard(); });
   root.querySelectorAll("[data-status-filter]").forEach(el => el.onclick = () => selectTaskStatus(el.dataset.statusFilter));
-  root.querySelectorAll("[data-executor]").forEach(el => el.onclick = () => { state.executors = state.executors.includes(el.dataset.executor) ? state.executors.filter(value => value !== el.dataset.executor) : [...state.executors, el.dataset.executor]; renderBoard(); });
+  root.querySelectorAll("[data-executor]").forEach(el => el.onclick = () => { state.executors = state.executors.includes(el.dataset.executor) ? state.executors.filter(value => value !== el.dataset.executor) : [...state.executors, el.dataset.executor]; if (state.view === "workers") state.view = "list"; renderBoard(); });
   root.querySelectorAll("[data-filter]").forEach(el => el.onclick = () => selectTaskStatus(el.dataset.filter));
   root.querySelectorAll("[data-open]").forEach(el => el.onclick = guard(() => showDetail(el.dataset.open)));
   root.querySelectorAll(".task-row").forEach(el => {
@@ -514,6 +515,7 @@ function renderBoard() {
   root.querySelectorAll("[data-theme-toggle]").forEach(button => button.onclick = () => { state.theme = state.theme === "dark" ? "light" : "dark"; state.menuOpen = false; try { localStorage.setItem("agenthub-theme", state.theme); } catch {} renderBoard(); });
   $("#board-search").oninput = event => {
     state.search = event.target.value;
+    if (state.view === "workers" && state.search.trim()) state.view = "list";
     if (state.view === "board" && state.search.trim()) {
       const matches = filteredTasks();
       if (!matches.some(task => BUCKETS.find(group => group.id === state.column)?.statuses.includes(task.status))) {

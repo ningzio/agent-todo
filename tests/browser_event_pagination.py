@@ -25,7 +25,11 @@ from server.config import Settings
 from server.main import create_app
 from shared.models import AttachmentUpload, TaskCreate
 
-from browser_task_detail import anchor_top, event_ids, select_tab, set_scroll
+from browser_task_detail import event_ids
+
+
+def show_timeline(page):
+    page.locator("#detail-event-list").scroll_into_view_if_needed()
 
 
 @contextmanager
@@ -85,19 +89,20 @@ def stored_ids(app, task_id):
 
 
 def bottom(page):
-    page.locator(".drawer-body").evaluate("e => e.scrollTo({top: e.scrollHeight, behavior: 'instant'})")
+    show_timeline(page)
+    page.locator("#detail-event-list").evaluate("e => e.scrollTo({top: e.scrollHeight, behavior: 'instant'})")
 
 
 def reading_anchor(page):
     return page.evaluate("""() => {
-        const edge = document.querySelector('.detail-tabs-shell').getBoundingClientRect().bottom;
-        const row = [...document.querySelectorAll('.timeline > li')].find(e => e.getBoundingClientRect().bottom > edge);
+        const edge = document.querySelector('#detail-event-list').getBoundingClientRect().top;
+        const row = [...document.querySelectorAll('#detail-event-list .timeline > li')].find(e => e.getBoundingClientRect().bottom > edge);
         return {key: row.dataset.eventKey, y: row.getBoundingClientRect().top};
     }""")
 
 
 def assert_anchor(page, anchor):
-    row = page.locator(f'.timeline > li[data-event-key="{anchor["key"]}"]')
+    row = page.locator(f'#detail-event-list .timeline > li[data-event-key="{anchor["key"]}"]')
     assert abs(row.bounding_box()["y"] - anchor["y"]) < 1
 
 
@@ -125,16 +130,14 @@ def check_events(page, app, url, output, width):
     page.locator("#go").click()
     expect(page.locator(".workspace")).to_be_visible()
     page.evaluate("id => showDetail(id)", task_id)
-    expect(page.locator("#tab-events .tab-count")).to_have_text("212")
-    expect(page.locator("#tab-attachments .tab-count")).to_have_text("26")
-    assert event_ids(page) == []  # Inactive tabs stay lazy.
-    select_tab(page, "attachments")
+    expect(page.locator("#detail-events")).to_contain_text("共 212 条")
+    expect(page.locator("#detail-attachments .tab-count")).to_have_text("26")
     expect(page.locator(".attachment-list > li")).to_have_count(6)
-    expect(page.locator("#tab-attachments .tab-count")).to_have_text("26")
-    select_tab(page, "events")
+    expect(page.locator("#detail-attachments .tab-count")).to_have_text("26")
+    show_timeline(page)
     assert event_ids(page) == expected[:100]
     expect(page.locator("#events-more")).to_have_count(0)
-    set_scroll(page, anchor_top(page))
+    show_timeline(page)
     page.screenshot(path=str(output / f"events-first-{width}.png"))
 
     pattern = re.compile(rf"/api/ui/tasks/{re.escape(task_id)}\?.*events_before_id=")
@@ -142,7 +145,7 @@ def check_events(page, app, url, output, width):
     page.route(pattern, lambda route: pending.append(route))
     with page.expect_request(pattern):
         bottom(page)
-    expect(page.locator("#detail-events")).to_have_attribute("aria-busy", "true")
+    expect(page.locator("#detail-event-list")).to_have_attribute("aria-busy", "true")
     expect(page.locator("#events-status")).to_have_text("正在加载更早事件…")
     wait_for_route(page, pending)
     assert len(pending) == 1 and event_ids(page) == expected[:100]
@@ -153,31 +156,31 @@ def check_events(page, app, url, output, width):
     anchor = reading_anchor(page)
     app.state.db.add_event(task_id, "codex", "progress", "分页期间新到的进展")
     page.evaluate("id => showDetail(id)", task_id)
-    expect(page.locator("#tab-events .tab-count")).to_have_text("213")
+    expect(page.locator("#detail-events")).to_contain_text("共 213 条")
     expect(page.locator("#events-new")).to_contain_text("有 1 条新事件")
     assert event_ids(page) == expected[:100]
     assert_anchor(page, anchor)
     for _ in range(3):
-        page.locator(".drawer-body").evaluate("e => e.scrollTop -= 10")
+        page.locator("#detail-event-list").evaluate("e => e.scrollTop -= 10")
         bottom(page)
     assert len(pending) == 1
-    page.evaluate("window.retainedEventRow = document.querySelector('.timeline > li')")
+    page.evaluate("window.retainedEventRow = document.querySelector('#detail-event-list .timeline > li')")
     anchor = reading_anchor(page)
     release(pending.pop())
-    expect(page.locator(".timeline > li")).to_have_count(200)
+    expect(page.locator("#detail-event-list .timeline > li")).to_have_count(200)
     assert event_ids(page) == expected[:200]
-    assert page.evaluate("window.retainedEventRow === document.querySelector('.timeline > li')")
+    assert page.evaluate("window.retainedEventRow === document.querySelector('#detail-event-list .timeline > li')")
     assert_anchor(page, anchor)
 
-    # Tab changes and refresh keep all loaded pages and the saved reading position.
-    select_tab(page, "info")
-    select_tab(page, "events")
+    # Scrolling the main reading column keeps the sidebar pages and position.
+    page.locator("#detail-result").scroll_into_view_if_needed()
+    show_timeline(page)
     assert event_ids(page) == expected[:200]
     with page.expect_request(pattern):
         bottom(page)
     wait_for_route(page, pending)
     release(pending.pop())
-    expect(page.locator(".timeline > li")).to_have_count(212)
+    expect(page.locator("#detail-event-list .timeline > li")).to_have_count(212)
     assert event_ids(page) == expected
     expect(page.locator("#events-status")).to_contain_text("已到最早记录")
     for _ in range(3):
@@ -187,7 +190,7 @@ def check_events(page, app, url, output, width):
     old_queries = [q for request in requests if (q := parse_qs(urlparse(request).query))]
     assert [int(q["events_before_id"][0]) for q in old_queries] == [expected[99], expected[199]]
     page.unroute(pattern)
-    set_scroll(page, anchor_top(page))
+    show_timeline(page)
     page.locator("#events-new").click()
     assert event_ids(page) == stored_ids(app, task_id)
 
@@ -197,10 +200,10 @@ def check_events(page, app, url, output, width):
     for i in range(120):
         app.state.db.add_event(task_id, "codex", "progress", f"批量新进展 {i + 1}")
     page.evaluate("id => showDetail(id)", task_id)
-    expect(page.locator("#tab-events .tab-count")).to_have_text("333")
+    expect(page.locator("#detail-events")).to_contain_text("共 333 条")
     expect(page.locator("#events-new")).to_contain_text("有 120 条新事件")
     assert_anchor(page, anchor)
-    set_scroll(page, anchor_top(page))
+    show_timeline(page)
     page.locator("#events-new").click()
     ids = event_ids(page)
     assert ids == stored_ids(app, task_id) and len(ids) == len(set(ids)) == 333
@@ -211,7 +214,7 @@ def check_events(page, app, url, output, width):
     # never loops requests or exposes a normal "load more" control.
     page.locator("#dialog-close").click()
     page.evaluate("id => showDetail(id)", task_id)
-    select_tab(page, "events")
+    show_timeline(page)
     attempts = []
 
     def fail_once(route):
@@ -229,7 +232,7 @@ def check_events(page, app, url, output, width):
     assert len(attempts) == 1
     page.screenshot(path=str(output / f"events-error-{width}.png"))
     page.locator("#events-retry").click()
-    expect(page.locator(".timeline > li")).to_have_count(200)
+    expect(page.locator("#detail-event-list .timeline > li")).to_have_count(200)
     assert len(attempts) == 2
     page.unroute(pattern)
 
@@ -240,7 +243,7 @@ def check_events(page, app, url, output, width):
     wait_for_route(page, pending)
     page.evaluate("id => showDetail(id)", other_id)
     release(pending.pop())
-    select_tab(page, "events")
+    show_timeline(page)
     assert event_ids(page) == stored_ids(app, other_id)
     page.unroute(pattern)
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")

@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 
 from playwright.sync_api import expect, sync_playwright
 
-from browser_dashboard import ROOT, detail_fixture, fixtures, task_card
+from browser_dashboard import ROOT, DashboardFixture, login, open_task
 
 
 def picture(width, height, title):
@@ -28,7 +28,9 @@ def picture(width, height, title):
 
 
 def install_fixtures(page):
-    tasks, workers = fixtures()
+    fixture = DashboardFixture()
+    tasks, workers = fixture.tasks, fixture.workers
+    fixture.authenticated = True
     images = [dict(id=f"image-{n}", name=name, media_type="image/svg+xml", size_bytes=2048)
               for n, name in enumerate(("桌面设计稿.svg", "手机设计稿.svg", "尚未展开的截图.svg"))]
     documents = [dict(id=f"document-{n}", name=f"交付记录 {n}.txt", media_type="text/plain", size_bytes=32)
@@ -50,7 +52,7 @@ def install_fixtures(page):
                                  content_type="image/svg+xml")
         if path.startswith("/api/ui/tasks/"):
             task = next(t for t in tasks if t["id"] == path.rsplit("/", 1)[1])
-            data = detail_fixture(task)
+            data = fixture.detail(task["id"], {})
             data["attachments"] = attachments if task["id"] == "T-8" else images[:1]
             return route.fulfill(json=data)
         if path == "/":
@@ -59,12 +61,11 @@ def install_fixtures(page):
             target = ROOT / "server/web" / path.removeprefix("/static/")
             return route.fulfill(path=str(target), content_type={".js": "text/javascript", ".css": "text/css",
                                                                ".woff2": "font/woff2"}[target.suffix])
-        return route.abort()
+        return fixture.route(route)
 
     page.route("**/*", handler)
     page.goto("http://dashboard.test/")
-    task_card(page, "T-8").click()
-    page.locator("#tab-attachments").click()
+    open_task(page, "T-8")
     expect(page.locator(".attachment-list > li")).to_have_count(6)
     return images
 
@@ -268,8 +269,7 @@ def check_failure_and_single(page, output, label, images):
     expect(page.locator("#preview-zoom-in")).to_be_enabled()
     page.keyboard.press("Escape")
     page.keyboard.press("Escape")
-    task_card(page, "T-5").click()
-    page.locator("#tab-attachments").click()
+    open_task(page, "T-5")
     page.locator("#preview-image-0").click()
     loaded(page)
     expect(page.locator("#preview-prev")).not_to_be_visible()
@@ -290,7 +290,6 @@ def check_pinch_backdrop_close(page, context, output, label, images):
         pending = []
         page.route(pattern, lambda route: pending.append(route) if state == "loading" else route.fulfill(status=500))
         page.evaluate("showDetail('T-8')")
-        page.locator("#tab-attachments").click()
         page.locator("#preview-image-0").tap()
         loaded(page)
         viewport = page.locator(".lightbox-viewport")

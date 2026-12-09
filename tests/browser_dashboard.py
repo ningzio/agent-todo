@@ -175,7 +175,8 @@ def theme(page, value):
 
 def capture(page, output, name, width):
     page.evaluate("document.fonts.ready")
-    page.screenshot(path=str(output / f"agenthub-{name}-{width}.png"), full_page=True)
+    page.mouse.move(0,0)
+    page.screenshot(path=str(output / f"agenthub-{name}-{width}.png"), full_page=not name.startswith("detail"))
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), name
 
 
@@ -263,7 +264,7 @@ def check_views(page, fixture, width, output):
     page.keyboard.press("Escape")
     theme(page, "light")
     if width <= 700:
-        assert page.locator(".task-table-wrap").evaluate("e => e.scrollWidth > e.clientWidth")
+        assert page.locator(".task-table-wrap").evaluate("e => e.scrollWidth <= e.clientWidth")
 
 
 def check_actions(page, fixture):

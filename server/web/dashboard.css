@@ -635,7 +635,7 @@ html[data-theme="dark"] body { background: var(--hub-canvas); color: var(--hub-i
 .worker-table-toolbar input { accent-color: var(--hub-accent); }
 .worker-table td { overflow-wrap: anywhere; }
 .design-actions { display: flex; justify-content: flex-end; gap: 8px; }
-.workspace { min-height: calc(100dvh - 48px); margin: 0; padding: 0 20px 16px; color: var(--hub-ink); background: var(--hub-canvas); }
+.workspace { --muted: var(--hub-muted); --border: var(--hub-line); --control-border: var(--hub-line); --surface-subtle: var(--hub-raised); --surface-hover: var(--hub-hover); --status-queued: var(--hub-muted); --status-running: var(--hub-accent); --status-review: var(--hub-accent); --status-done: var(--hub-green); min-height: calc(100dvh - 48px); margin: 0; padding: 0 20px 16px; color: var(--hub-ink); background: var(--hub-canvas); }
 .page-heading { min-height: 64px; display: flex; align-items: center; justify-content: space-between; gap: 15px; border-bottom: 1px solid var(--hub-line); }
 .page-heading h1 { display: flex; align-items: center; gap: 9px; font-size: 20px; font-weight: 650; letter-spacing: -.02em; line-height: 1.3; }
 .eyebrow { margin-bottom: 2px; color: var(--hub-muted); font-size: 11px; }
@@ -929,6 +929,9 @@ html[data-theme="dark"] .task-detail { --stage-green: #7dcc9e; --stage-green-bg:
 .card-move:hover { color: var(--hub-ink); background: var(--hub-selected); }
 .card-move svg { width: 14px; height: 14px; }
 .card-open { display: block; width: 100%; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; }
+.task-table code, .worker-hub-sha, .kanban-scroll :is(.card-worker, .engine, .card-flow, .column-status) { font-size: 11px; }
+.detail-properties .detail-meta dt, .detail-event-list :is(time, .events-status), .detail-event-panel .detail-section-heading p, .detail-primary .attachment-meta { font-size: 11px; }
+.list-selects #status-filter { font-size: 12px; }
 .card[draggable="true"] { cursor: grab; }
 .kanban-scroll .card.is-dragging { opacity: .45; transform: none; }
 .kanban-scroll .column { min-height: 200px; border-radius: 4px; }
