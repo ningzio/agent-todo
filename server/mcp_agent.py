@@ -196,7 +196,9 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         attachments: optional {filename, content_base64, media_type} uploads;
         bytes are persisted on the Hub before completing the stage.
         For review stage, verdict is required: 'approved' or
-        'changes_requested' (put concrete required changes in summary)."""
+        'changes_requested' (put concrete required changes in summary).
+        Local code-stage reports stay running until the worker verifies the
+        published branch at finalize. Once submitted, exit so it can finalize."""
         artifacts = {
             k: v
             for k, v in {
