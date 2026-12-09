@@ -67,6 +67,15 @@ AGENT_TODO_GIT_SHA=$(git rev-parse HEAD) docker compose up -d --build
 The server binds `127.0.0.1:8080` so a reverse proxy (Caddy/Nginx) can front it and a
 same-host worker (`deploy/osaka-worker.service`) can connect directly over loopback.
 
+For Resend, `RESEND_API_KEY` remains the single-key fallback. To configure ordered
+failover, set `RESEND_API_KEYS=first,second`; optionally set
+`RESEND_FROM_ADDRESSES=sender-for-first,sender-for-second` with exactly one sender
+per key (an empty slot uses `EMAIL_FROM`). These values go in the server's environment
+or `.env`; keep credentials out of source control. The Hub stores only SHA-256 key
+fingerprints and fixed error categories in `DB_PATH`. Quota errors cool down a key
+until the next UTC midnight; other failed requests cool it for 10 minutes. Unsent
+Resend outbox rows remain pending for a later retry.
+
 The build stamps the commit into `/app/VERSION` for images without git. Hub and
 worker processes snapshot their running version once at startup (source checkout,
 then working-directory checkout, then a plain SHA in `VERSION` at either location;

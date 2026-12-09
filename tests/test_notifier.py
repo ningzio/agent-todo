@@ -129,16 +129,17 @@ def test_dedup_key_makes_enqueue_idempotent(stack):
     assert len(stack.db.list_outbox()) == 1
 
 
-def test_cooldown_suppresses_and_flags_needs_human(stack):
+async def test_cooldown_suppresses_and_flags_needs_human(stack):
     e = stack.engine
     t = mk(e)
     for i in range(3):
         e.claim("w", CAPS)
         e.request_clarification(t["id"], f"q{i}")
         if i < 2:
+            assert await stack.notifier.process_outbox_once() == 1
             e.answer_clarification(t["id"], "a")
     rows = stack.db.list_outbox()
-    assert [r["status"] for r in reversed(rows)] == ["pending", "pending", "suppressed"]
+    assert [r["status"] for r in reversed(rows)] == ["sent", "sent", "suppressed"]
     assert stack.db.get_task(t["id"])["needs_human"] is True
 
 

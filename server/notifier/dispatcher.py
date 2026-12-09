@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import logging
 from datetime import timedelta
 from typing import Any
@@ -23,6 +25,7 @@ class NotificationDispatcher:
         self.db = db
         self.settings = settings
         self.provider = provider
+        self._drain_lock = asyncio.Lock()
 
     # ------------------------------------------------------------ enqueue
 
@@ -137,6 +140,7 @@ class NotificationDispatcher:
                 "status": "pending",
                 "dedup_key": dedup_key,
                 "scheduled_for": scheduled,
+                "cooldown_exempt": delay_minutes > 0,
             }
         )
         if oid is not None and not task.get("email_thread_id"):
@@ -225,8 +229,30 @@ class NotificationDispatcher:
     # -------------------------------------------------------------- drain
 
     async def process_outbox_once(self) -> int:
+        # Overlapping drains must not send the same pending row twice.
+        async with self._drain_lock:
+            return await self._process_outbox_once()
+
+    async def _process_outbox_once(self) -> int:
         sent = 0
         for row in self.db.due_outbox():
+            window_start = iso(
+                now_dt() - timedelta(seconds=self.settings.notify_cooldown_seconds)
+            )
+            if (
+                not row["cooldown_exempt"]
+                and self.db.count_sent_since(row["task_id"], window_start)
+                >= self.settings.notify_max_per_window
+            ):
+                # Keep recovery backlogs instead of dropping them or bursting past
+                # the per-task limit once the provider becomes available again.
+                self.db.update_outbox(
+                    row["id"], scheduled_for=iso(
+                        now_dt() + timedelta(seconds=self.settings.notify_cooldown_seconds)
+                    ),
+                )
+                continue
+            identity = row["dedup_key"] or row["message_id"] or f"outbox/{row['id']}"
             msg = EmailMessage(
                 to=row["recipient"],
                 subject=row["subject"],
@@ -234,10 +260,19 @@ class NotificationDispatcher:
                 message_id=row["message_id"],
                 in_reply_to=row["in_reply_to"],
                 references=[row["in_reply_to"]] if row["in_reply_to"] else [],
+                idempotency_key="agent-todo/" + hashlib.sha256(identity.encode()).hexdigest(),
             )
             try:
                 result = await self.provider.send(msg)
             except Exception as e:  # noqa: BLE001
+                if self.provider.name == "resend":
+                    # Never persist an arbitrary exception that could echo a key.
+                    self.db.update_outbox(
+                        row["id"], status="pending", error="resend send exception",
+                        scheduled_for=iso(now_dt() + timedelta(minutes=10)),
+                    )
+                    log.warning("Resend send crashed: error_type=%s", type(e).__name__)
+                    continue
                 self.db.update_outbox(row["id"], status="failed", error=str(e))
                 log.exception("email send crashed")
                 continue
@@ -248,19 +283,22 @@ class NotificationDispatcher:
                     provider=result.provider,
                     provider_msg_id=result.provider_msg_id,
                     sent_at=now_iso(),
+                    error=None,
                 )
                 self.db.add_event(
                     row["task_id"],
                     "system",
                     EventType.NOTIFIED,
-                    f"emailed {row['recipient']}: {row['subject']}",
+                    f"notification delivered by {result.provider}",
                 )
                 sent += 1
             else:
                 self.db.update_outbox(
                     row["id"],
-                    status="failed",
+                    status="pending" if result.retryable else "failed",
                     provider=result.provider,
                     error=result.error,
+                    scheduled_for=(result.retry_at or iso(now_dt() + timedelta(minutes=10)))
+                    if result.retryable else row["scheduled_for"],
                 )
         return sent
