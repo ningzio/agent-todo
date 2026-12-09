@@ -258,6 +258,12 @@ class Database:
                 "created_at TEXT NOT NULL)"
             )
 
+            c.execute(
+                "CREATE TABLE IF NOT EXISTS resend_key_health ("
+                "key_fingerprint TEXT PRIMARY KEY, status TEXT NOT NULL,"
+                "cooldown_until TEXT, last_error_type TEXT, updated_at TEXT NOT NULL)"
+            )
+
     # --------------------------------------------------------------- tasks
 
     def next_task_id(self) -> str:
@@ -739,6 +745,30 @@ class Database:
                 (now_iso(),),
             ).fetchall()
         return [_decode_task(r) for r in rows]  # type: ignore[misc]
+
+    # --------------------------------------------------- Resend key health
+
+    def get_resend_key_health(self, fingerprint: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM resend_key_health WHERE key_fingerprint=?", (fingerprint,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def set_resend_key_health(
+        self, fingerprint: str, *, status: str, cooldown_until: str | None,
+        last_error_type: str | None,
+    ) -> None:
+        """Only hashes and fixed error categories belong in this table."""
+        with self.transaction() as c:
+            c.execute(
+                "INSERT INTO resend_key_health(key_fingerprint, status, cooldown_until,"
+                " last_error_type, updated_at) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(key_fingerprint) DO UPDATE SET status=excluded.status,"
+                " cooldown_until=excluded.cooldown_until,"
+                " last_error_type=excluded.last_error_type, updated_at=excluded.updated_at",
+                (fingerprint, status, cooldown_until, last_error_type, now_iso()),
+            )
 
     # -------------------------------------------------------------- outbox
 

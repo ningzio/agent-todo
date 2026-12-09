@@ -16,6 +16,7 @@ class EmailMessage(BaseModel):
     message_id: str | None = None  # RFC 5322 Message-ID, e.g. <task-T-1-3@host>
     in_reply_to: str | None = None
     references: list[str] = Field(default_factory=list)
+    idempotency_key: str | None = None
 
 
 class SendResult(BaseModel):
@@ -23,6 +24,8 @@ class SendResult(BaseModel):
     provider_msg_id: str = ""
     ok: bool = True
     error: str | None = None
+    retryable: bool = False
+    retry_at: str | None = None
 
 
 class EmailProvider(Protocol):
