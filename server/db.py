@@ -4,6 +4,7 @@ columns decoded (``depends_on_json`` -> ``depends_on`` etc.)."""
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -113,7 +114,7 @@ def _encode_fields(fields: dict[str, Any]) -> dict[str, Any]:
 
 
 class Database:
-    def __init__(self, path: str):
+    def __init__(self, path: str, *, on_events_committed: Callable[[tuple[int, ...]], None] | None = None):
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.path = path
@@ -123,6 +124,8 @@ class Database:
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.RLock()
         self._depth = 0
+        self._event_ids: list[int] = []
+        self._on_events_committed = on_events_committed
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.execute("PRAGMA busy_timeout=5000")
@@ -132,23 +135,46 @@ class Database:
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        """Re-entrant ``BEGIN IMMEDIATE`` transaction."""
+        """Re-entrant transaction; publish IDs only after the outer commit and lock release.
+
+        Savepoints let a caught inner failure roll back its own writes and IDs.
+        Notification failures must never turn a committed write into an API error.
+        """
+        committed: tuple[int, ...] = ()
         with self._lock:
             outer = self._depth == 0
+            savepoint = f"nested_{self._depth}"
+            first_event = len(self._event_ids)
             if outer:
                 self._conn.execute("BEGIN IMMEDIATE")
+            else:
+                self._conn.execute(f"SAVEPOINT {savepoint}")
             self._depth += 1
             try:
                 yield self._conn
-            except BaseException:
-                self._depth -= 1
-                if outer:
-                    self._conn.execute("ROLLBACK")
-                raise
-            else:
-                self._depth -= 1
                 if outer:
                     self._conn.execute("COMMIT")
+                    committed = tuple(self._event_ids)
+                else:
+                    self._conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+            except BaseException:
+                if outer:
+                    if self._conn.in_transaction:
+                        self._conn.execute("ROLLBACK")
+                else:
+                    self._conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                    self._conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                del self._event_ids[first_event:]
+                raise
+            finally:
+                self._depth -= 1
+                if outer:
+                    self._event_ids.clear()
+        if committed and self._on_events_committed:
+            try:
+                self._on_events_committed(committed)
+            except Exception:
+                logging.getLogger(__name__).exception("event commit notification failed")
 
     def close(self) -> None:
         with self._lock:
@@ -376,9 +402,9 @@ class Database:
         content: str = "",
         payload: dict[str, Any] | None = None,
         created_at: str | None = None,
-    ) -> None:
+    ) -> int:
         with self.transaction() as c:
-            c.execute(
+            cursor = c.execute(
                 "INSERT INTO task_events(task_id, actor, event_type, content, "
                 "payload_json, created_at) VALUES (?,?,?,?,?,?)",
                 (
@@ -390,6 +416,32 @@ class Database:
                     created_at or now_iso(),
                 ),
             )
+            event_id = int(cursor.lastrowid)
+            self._event_ids.append(event_id)
+        return event_id
+
+    def event_head(self) -> int:
+        with self._lock:
+            return int(self._conn.execute("SELECT COALESCE(MAX(id), 0) FROM task_events").fetchone()[0])
+
+    def global_event_page(self, after_id: int, limit: int = 100) -> dict[str, Any]:
+        """Scan committed global IDs, including internal rows for cursor progress.
+
+        Content and actor are deliberately never read into the public event path.
+        The caller applies the public metadata contract before serialization.
+        """
+        if not 0 <= after_id <= 2**63 - 1 or not 1 <= limit <= 500:
+            raise ValueError("invalid global event cursor or limit")
+        with self._lock:
+            head = self.event_head()
+            rows = self._conn.execute(
+                "SELECT id, task_id, event_type, payload_json FROM task_events "
+                "WHERE id>? ORDER BY id LIMIT ?", (after_id, limit + 1),
+            ).fetchall()
+        page = rows[:limit]
+        return {"events": [self._decode_event(row) for row in page],
+                "next_after_id": int(page[-1]["id"]) if page else after_id,
+                "has_more": len(rows) > limit, "head_id": head}
 
     def get_event(self, task_id: str, event_id: int) -> dict[str, Any] | None:
         with self._lock:
