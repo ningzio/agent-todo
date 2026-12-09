@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 
 import httpx
 import pytest
@@ -245,3 +246,134 @@ def test_sync_rejects_foreign_pr_and_ignores_executor_pr_state(stack, monkeypatc
     with pytest.raises(EngineError, match="pr_state=merged"):
         stack.engine.complete_task(task["id"])
     assert stack.db.get_task(task["id"])["pr_state"] == "open"
+
+
+def test_existing_database_migrates_pr_defaults_and_preserves_history(tmp_path):
+    from server.db import Database
+
+    path = tmp_path / "legacy.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, "
+                     "workflow_type TEXT NOT NULL, current_stage TEXT NOT NULL, stage_executor TEXT NOT NULL, "
+                     "status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
+        conn.execute("INSERT INTO tasks VALUES ('T-1', 'Legacy task', 'simple', 'execute', 'codex', "
+                     "'in_review', '2026-12-01', '2026-12-01')")
+    db = Database(str(path))
+    try:
+        task = db.get_task("T-1")
+        assert task["status"] == "in_review" and task["title"] == "Legacy task"
+        assert task["pr_state"] == "none" and task["updated_at"] == "2026-12-01"
+        assert all(task[key] is None for key in ("pr_number", "pr_url", "pr_base", "integration_branch"))
+        db.update_task("T-1", pr_state="pending", pr_base="main")
+        db.add_event("T-1", "system", "pr_pending", "no token")
+        with pytest.raises(sqlite3.IntegrityError):
+            db.update_task("T-1", pr_state="bad")
+    finally:
+        db.close()
+    db = Database(str(path))
+    try:
+        assert db.get_task("T-1")["pr_state"] == "pending"
+        assert db.list_events("T-1")[0]["event_type"] == "pr_pending"
+    finally:
+        db.close()
+
+
+def test_dotenv_loads_hub_only_github_configuration(tmp_path, monkeypatch):
+    from server.config import Settings
+
+    for variable in ("GITHUB_TOKEN", "GITHUB_REPOS", "HUB_PUBLIC_URL"):
+        monkeypatch.delenv(variable, raising=False)
+    env = tmp_path / ".env"
+    env.write_text('GITHUB_TOKEN=test-pat\nGITHUB_REPOS={"app":"example/app"}\nHUB_PUBLIC_URL=https://hub.example\n')
+    settings = Settings(_env_file=env)
+    assert settings.github_token.get_secret_value() == "test-pat"
+    assert settings.github_repos == {"app": "example/app"}
+    assert settings.hub_public_url == "https://hub.example"
+    assert "test-pat" not in repr(settings)
+
+
+def test_pending_recovers_when_token_is_added(stack, monkeypatch):
+    task = submit_code(stack, code_task(stack))
+    assert task["pr_state"] == "pending"
+    mock_github(stack, monkeypatch, lambda req: httpx.Response(200, json=[pull()]))
+    result = stack.engine.sync_pr_state(task["id"])
+    assert result["pr_state"] == "open" and result["pr_number"] == 12
+    events = [e["event_type"] for e in stack.db.list_events(task["id"])]
+    assert events.count("pr_created") == 1 and events.count("pr_pending") == 1
+
+
+def test_post_race_recovers_existing_pr_without_duplicates(stack, monkeypatch):
+    calls = []
+
+    def github(request):
+        calls.append(request.method)
+        if request.method == "POST":
+            return httpx.Response(422, json={"message": "already exists"})
+        return httpx.Response(200, json=[] if len(calls) == 1 else [pull()])
+
+    mock_github(stack, monkeypatch, github)
+    task = submit_code(stack, code_task(stack))
+    assert task["pr_state"] == "open"
+    assert calls == ["GET", "POST", "GET"]
+    assert [e["event_type"] for e in stack.db.list_events(task["id"])].count("pr_created") == 1
+
+
+def test_dev_report_retained_in_pr_after_review_and_rework_reuses_pr(stack, monkeypatch):
+    e = stack.engine
+    calls = []
+
+    def github(request):
+        calls.append(request.method)
+        if request.method == "GET":
+            return httpx.Response(200, json=[])
+        body = json.loads(request.content)["body"]
+        assert "original executor report" in body
+        assert "review says LGTM" not in body
+        return httpx.Response(201, json=pull())
+
+    mock_github(stack, monkeypatch, github)
+    task = e.create_task(TaskCreate(title="dev review", repo="agent-todo", workflow_type="dev_review"))
+    tid = task["id"]
+    e.claim("dev", ["codex"])
+    e.submit_stage_result(tid, "original executor report", {"branch_name": f"agent/{tid}", "commit_sha": "abc123"})
+    assert calls == []  # review is queued; task has not entered in_review yet
+    e.claim("reviewer", ["antigravity"])
+    e.submit_stage_result(tid, "review says LGTM", verdict="approved")
+    e.request_rework(tid, "another test")
+    e.claim("dev", ["codex"])
+    e.submit_stage_result(tid, "fixed", {"branch_name": f"agent/{tid}"})
+    e.claim("reviewer", ["antigravity"])
+    final = e.submit_stage_result(tid, "approved again", verdict="approved")
+    assert final["pr_number"] == 12 and final["pr_state"] == "open"
+    assert calls == ["GET", "POST"]
+
+
+def test_design_gate_does_not_create_pr_for_design_only_checkout(stack, monkeypatch):
+    mock_github(stack, monkeypatch, lambda req: pytest.fail("design gate must not create PR"))
+    e = stack.engine
+    task = e.create_task(TaskCreate(title="design", repo="agent-todo", workflow_type="design_first"))
+    e.claim("design", ["codex"])
+    gate = e.submit_stage_result(task["id"], "design only", {"branch_name": "design-only"})
+    assert gate["current_stage"] == "design_review" and gate["pr_state"] == "none"
+    assert gate["artifacts"] == {}
+
+
+def test_rework_after_merge_requires_pr_for_new_commit(stack, monkeypatch):
+    task = submit_code(stack, code_task(stack))
+    tid = task["id"]
+    e = stack.engine
+    e.set_task_pr(tid, 12, "merged")
+    rework = e.request_rework(tid, "add another fix")
+    assert rework["pr_number"] is None and rework["pr_state"] == "pending"
+
+    def github(request):
+        if request.method == "GET":
+            return httpx.Response(200, json=[pull(state="closed", merged=True)])
+        new = pull(13)
+        new["head"]["sha"] = "def456"
+        return httpx.Response(201, json=new)
+
+    mock_github(stack, monkeypatch, github)
+    e.claim("dev", ["codex"])
+    result = e.submit_stage_result(tid, "additional fix", {"branch_name": f"agent/{tid}", "commit_sha": "def456"})
+    assert result["status"] == "in_review" and result["pr_number"] == 13 and result["pr_state"] == "open"

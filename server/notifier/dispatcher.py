@@ -174,9 +174,11 @@ class NotificationDispatcher:
         attachment_count = len(self.db.list_attachments(tid))
         if attachment_count:
             lines.append(f"Attachments: {attachment_count} (retrieve via MCP or dashboard)")
-        pr = (task["artifacts"] or {}).get("pr_url")
+        pr = task.get("pr_url") or (task["artifacts"] or {}).get("pr_url")
         if pr:
-            lines.append(f"PR: {pr}")
+            lines.append(f"PR: {pr} ({task.get('pr_state', 'none')})")
+        elif task.get("pr_state") == "pending":
+            lines.append("PR: pending; configure GITHUB_TOKEN or create manually and use set_task_pr.")
         if task["status"] == TaskStatus.BLOCKED.value and task.get("blocking_question"):
             lines += ["", "Blocking question:", task["blocking_question"]]
         if children:
@@ -220,6 +222,12 @@ class NotificationDispatcher:
                 "approach, or report the failure to the user."
             )
         if status == TaskStatus.IN_REVIEW.value:
+            if task.get("repo") and task.get("artifacts", {}).get("branch_name"):
+                return (
+                    f"Review and merge the PR, then call complete_task('{tid}') to refresh its state. "
+                    f"Without GitHub access, record the merged PR with set_task_pr first. "
+                    f"Otherwise request_rework('{tid}', feedback=...)."
+                )
             return (
                 f"If acceptance criteria are met call complete_task('{tid}') and report "
                 f"to the user; else request_rework('{tid}', feedback=...)."

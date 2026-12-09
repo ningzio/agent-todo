@@ -365,7 +365,8 @@ class Database:
     ) -> list[dict[str, Any]]:
         """Compact title-substring search; %, _ and backslash are literal text."""
         sql = (
-            "SELECT id, title, status, workflow_type, current_stage AS stage, repo, updated_at "
+            "SELECT id, title, status, workflow_type, current_stage AS stage, repo, updated_at, "
+            "pr_number, pr_url, pr_state, pr_base "
             "FROM tasks WHERE 1=1"
         )
         args: list[Any] = []

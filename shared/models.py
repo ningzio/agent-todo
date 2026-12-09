@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -111,6 +111,14 @@ class AttachmentUpload(BaseModel):
     filename: str = Field(min_length=1, max_length=1024)
     content_base64: str
     media_type: str | None = Field(default=None, max_length=128)
+
+
+class TaskPRUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pr_number: int = Field(gt=0, strict=True)
+    pr_state: Literal["open", "merged", "closed"] = "open"
+    pr_url: str | None = None
+    pr_base: str | None = None
 
 
 class CleanupRequest(BaseModel):

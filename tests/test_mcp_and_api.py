@@ -20,6 +20,7 @@ MUSE_TOOLS = {
     "list_workers", "list_attachments", "get_attachment",
     "approve_design", "request_design_rework",
     "retry_stage", "approve_gate", "reject_gate", "list_workflow_presets",
+    "set_task_pr",
 }
 AGENT_TOOLS = {
     "get_my_task", "report_progress", "request_clarification",
@@ -234,6 +235,8 @@ def test_end_to_end_dev_review_through_mcp_and_worker_api(client):
 
     detail = call(client, "/mcp/muse", "muse-tok", "get_task_detail", {"task_id": tid})
     assert detail["task"]["artifacts"]["branch_name"] == f"agent/{tid}"
+    client.app.state.settings.github_repos["app"] = "example/app"
+    call(client, "/mcp/muse", "muse-tok", "set_task_pr", {"task_id": tid, "pr_number": 1, "pr_state": "merged"})
     accepted = call(client, "/mcp/muse", "muse-tok", "complete_task", {"task_id": tid})
     assert accepted["status"] == "done"
 

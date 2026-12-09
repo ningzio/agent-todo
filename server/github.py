@@ -26,6 +26,7 @@ class PullRequest:
     url: str
     state: PRState
     base: str
+    head_sha: str | None = None
 
 
 def code_branch(task: dict[str, Any]) -> str | None:
@@ -85,7 +86,7 @@ class GitHubClient:
             if data["state"] not in {"open", "closed"}:
                 raise ValueError
             state = PRState.MERGED if data.get("merged_at") or data.get("merged") is True else PRState(data["state"])
-            return PullRequest(n, self.pr_url(repo, n), state, base)
+            return PullRequest(n, self.pr_url(repo, n), state, base, data["head"].get("sha"))
         except (KeyError, TypeError, ValueError, AttributeError):
             raise GitHubError("GitHub PR response does not match task repository/head/base/number") from None
 
@@ -98,10 +99,11 @@ class GitHubClient:
             raise GitHubError("GitHub PR list response is invalid")
         return self._pull(data[0], repo, head, base) if data else None
 
-    def ensure(self, repo: str, head: str, base: str, title: str, body: str) -> PullRequest:
+    def ensure(self, repo: str, head: str, base: str, title: str, body: str,
+               commit_sha: str | None = None) -> PullRequest:
         # Recover manual creation and the POST-succeeded/Hub-commit-lost window.
         existing = self.find(repo, head, base)
-        if existing:
+        if existing and not (existing.state == PRState.MERGED and commit_sha and existing.head_sha != commit_sha):
             return existing
         try:
             data = self._request("POST", f"/repos/{repo}/pulls", json={
@@ -110,7 +112,7 @@ class GitHubClient:
         except GitHubError:
             # Also handles two Hub requests racing to create the same PR.
             existing = self.find(repo, head, base)
-            if existing:
+            if existing and not (existing.state == PRState.MERGED and commit_sha and existing.head_sha != commit_sha):
                 return existing
             raise
         return self._pull(data, repo, head, base)

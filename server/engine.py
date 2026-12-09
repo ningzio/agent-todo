@@ -64,6 +64,10 @@ def summarize(task: dict[str, Any]) -> dict[str, Any]:
         "human_gate": pending_human_gate(task),
         "priority": task["priority"],
         "repo": task["repo"],
+        "pr_number": task["pr_number"],
+        "pr_url": task["pr_url"],
+        "pr_state": task["pr_state"],
+        "pr_base": task["pr_base"],
         "parent_id": task["parent_id"],
         "source_task_id": task["source_task_id"],
         "needs_human": task["needs_human"],
@@ -173,7 +177,8 @@ class TaskEngine:
             if not self.github.enabled:
                 raise GitHubError("GITHUB_TOKEN is not configured")
             repo = self.github.repository(task["repo"])
-            pr = self.github.ensure(repo, branch, base, f"[{task_id}] {task['title']}"[:256], self._pr_body(task))
+            pr = self.github.ensure(repo, branch, base, f"[{task_id}] {task['title']}"[:256],
+                                    self._pr_body(task), task["artifacts"].get("commit_sha"))
         except GitHubError as exc:
             # PR creation is best effort: preserve in_review, report and notification.
             if task["pr_state"] != PRState.PENDING.value or task["pr_base"] != base:
@@ -1482,6 +1487,13 @@ class TaskEngine:
                 retry_count=0,
                 finished_at=None,
             )
+            if task["pr_state"] == PRState.MERGED.value:
+                # Rework may publish more commits on the same branch. Its old
+                # merged PR must not satisfy acceptance of the new work.
+                self.db.update_task(task_id, pr_number=None, pr_url=None, pr_state=PRState.PENDING.value)
+                self.db.add_event(task_id, actor, EventType.PR_UPDATED,
+                                  "Rework after merge: discover/create a PR for the next published commit",
+                                  {"previous_pr_number": task["pr_number"], "previous_pr_url": task["pr_url"]})
             self.db.add_event(task_id, actor, EventType.REWORK_REQUESTED, feedback)
         return self._get(task_id)
 
@@ -1734,6 +1746,7 @@ class TaskEngine:
             "design_approved", "design_rework_requested",
             "gate_approved", "gate_rejected",
             "finalize_push_failed",
+            "pr_pending", "pr_created", "pr_updated", "pr_closed", "pr_merged", "pr_sync_failed",
         }
         events = [e for e in self.db.list_events(task_id, 100) if e["event_type"] in relevant]
         stage_ref = task["session_refs"].get(task["current_stage"], {})
@@ -1745,6 +1758,11 @@ class TaskEngine:
             "acceptance_criteria": task["acceptance_criteria"],
             "repo": task["repo"],
             "base_branch": task["base_branch"],
+            "integration_branch": task["integration_branch"],
+            "pr_number": task["pr_number"],
+            "pr_url": task["pr_url"],
+            "pr_state": task["pr_state"],
+            "pr_base": task["pr_base"],
             "branch": f"agent/{task['id']}",
             "workflow_type": task["workflow_type"],
             "include_review": task["include_review"],
