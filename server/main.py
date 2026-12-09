@@ -18,6 +18,7 @@ from shared.models import (
     StageRouteOverride,
     CleanupRequest,
     TaskCreate,
+    TaskPRUpdate,
     WorkerClaimRequest,
     WorkerFinalizeRequest,
     WorkerHeartbeatRequest,
@@ -404,6 +405,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/ui/tasks/{task_id}/complete", dependencies=admin)
     def ui_complete(task_id: str, body: NoteBody) -> dict[str, Any]:
         return summarize(engine.complete_task(task_id, body.note, actor="admin"))
+
+    @app.post("/api/ui/tasks/{task_id}/pr", dependencies=admin)
+    def ui_set_task_pr(task_id: str, body: TaskPRUpdate) -> dict[str, Any]:
+        return summarize(engine.set_task_pr(task_id, **body.model_dump(), actor="admin"))
 
     @app.post("/api/ui/tasks/{task_id}/approve-design", dependencies=admin)
     def ui_approve_design(task_id: str) -> dict[str, Any]:

@@ -42,6 +42,8 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         acceptance_criteria: str = "",
         repo: str | None = None,
         base_branch: str | None = None,
+        integration_branch: str | None = None,
+        pr_base: str | None = None,
         workflow_type: str = "simple",
         required_capabilities: list[str] | None = None,
         priority: str = "P1",
@@ -84,6 +86,8 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
                 acceptance_criteria=acceptance_criteria,
                 repo=repo,
                 base_branch=base_branch,
+                integration_branch=integration_branch,
+                pr_base=pr_base,
                 workflow_type=workflow_type,
                 include_review=include_review,
                 stage_options=stage_options or {},
@@ -217,8 +221,23 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
     @mcp.tool()
     def complete_task(task_id: str, note: str = "") -> dict[str, Any]:
-        """Accept a final in_review task as done (not a design approval gate)."""
+        """Accept final in_review as done; code tasks require a merged PR.
+
+        Refreshes GitHub before checking. A closed/unmerged PR keeps in_review;
+        reopen/merge, replace via set_task_pr, request_rework, or cancel_task.
+        """
         return summarize(engine.complete_task(task_id, note, actor="muse"))
+
+    @mcp.tool()
+    def set_task_pr(task_id: str, pr_number: int, pr_state: str = "open",
+                    pr_url: str | None = None, pr_base: str | None = None) -> dict[str, Any]:
+        """Record a manually created PR or merged/closed state when GitHub is unavailable.
+
+        Trusted orchestrator fallback, audited in task events. Code tasks require
+        repo + published branch_name. pr_url must match the configured GitHub repo.
+        With GITHUB_TOKEN, complete_task refreshes and validates it before acceptance.
+        """
+        return summarize(engine.set_task_pr(task_id, pr_number, pr_state, pr_url, pr_base, actor="muse"))
 
     @mcp.tool()
     def request_rework(task_id: str, feedback: str) -> dict[str, Any]:

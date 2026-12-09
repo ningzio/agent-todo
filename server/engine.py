@@ -13,6 +13,7 @@ from shared.models import (
     AttachmentUpload,
     EventType,
     NotifyPolicy,
+    PRState,
     ReviewVerdict,
     TaskCreate,
     StageRouteOverride,
@@ -31,6 +32,7 @@ from .attachments import AttachmentStore
 from .cleanup import ArtifactCleanup
 from .db import Database, now_iso, now_dt, iso
 from .dot.store import DotStore
+from .github import GitHubClient, GitHubError, PullRequest, code_branch, target_base
 from .notifier.dispatcher import NotificationDispatcher
 
 MAX_SUBTASKS = 3
@@ -62,6 +64,10 @@ def summarize(task: dict[str, Any]) -> dict[str, Any]:
         "human_gate": pending_human_gate(task),
         "priority": task["priority"],
         "repo": task["repo"],
+        "pr_number": task["pr_number"],
+        "pr_url": task["pr_url"],
+        "pr_state": task["pr_state"],
+        "pr_base": task["pr_base"],
         "parent_id": task["parent_id"],
         "source_task_id": task["source_task_id"],
         "needs_human": task["needs_human"],
@@ -84,6 +90,7 @@ class TaskEngine:
         self.attachments = AttachmentStore(db, settings)
         self.cleanup = ArtifactCleanup(self)
         self.dot = DotStore(db)
+        self.github = GitHubClient(settings)
 
     # ------------------------------------------------------------- helpers
 
@@ -120,10 +127,108 @@ class TaskEngine:
         return updated
 
     def _notify(self, task_id: str, trigger: str) -> None:
+        self._ensure_review_pr(task_id)
         task = self._get(task_id)
         self.notifier.maybe_enqueue_for_task(task, trigger)
         if trigger == "in_review" and task.get("review_entry_id"):
             self.dot.review_ready(task)
+
+    # ------------------------------------------------------ pull requests
+
+    def _record_pr(self, task: dict[str, Any], pr: PullRequest, actor: str = "system") -> dict[str, Any]:
+        fields = {"pr_number": pr.number, "pr_url": pr.url, "pr_state": pr.state.value, "pr_base": pr.base}
+        changed = any(task[key] != value for key, value in fields.items())
+        if not changed:
+            return task
+        updated = self.db.update_task(task["id"], **fields)
+        new_ref = task["pr_number"] != pr.number or task["pr_url"] != pr.url
+        if new_ref:
+            self.db.add_event(task["id"], actor, EventType.PR_CREATED, f"PR #{pr.number}: {pr.url}", fields)
+        if new_ref or task["pr_state"] != pr.state.value:
+            if pr.state in {PRState.MERGED, PRState.CLOSED}:
+                event = EventType.PR_MERGED if pr.state == PRState.MERGED else EventType.PR_CLOSED
+                self.db.add_event(task["id"], actor, event, f"PR #{pr.number} {pr.state.value}: {pr.url}", fields)
+            elif not new_ref:
+                self.db.add_event(task["id"], actor, EventType.PR_UPDATED, f"PR #{pr.number} {pr.state.value}", fields)
+        elif not new_ref:
+            self.db.add_event(task["id"], actor, EventType.PR_UPDATED, f"PR #{pr.number} reference updated", fields)
+        return updated
+
+    def _pr_body(self, task: dict[str, Any]) -> str:
+        # Later review/gate summaries must not replace the developer's report.
+        report = next((item.get("summary") for item in reversed(task["stage_history"])
+                       if item.get("artifacts", {}).get("branch_name") and item.get("summary")),
+                      task.get("result_summary") or "")
+        report_url = f"{self.settings.hub_public_url.rstrip('/')}/api/ui/tasks/{task['id']}"
+        return (f"Task: {task['id']} — {task['title']}\n\n"
+                f"{task['description'][:3000]}\n\n"
+                f"## Executor report\n\n{report[:6000]}\n\n"
+                f"[Full task and executor reports (Hub login required)]({report_url})\n\n"
+                f"Branch: `{code_branch(task)}`\n"
+                f"Commit: `{task['artifacts'].get('commit_sha') or 'see executor report'}`\n")
+
+    def _ensure_review_pr(self, task_id: str) -> dict[str, Any]:
+        task = self._get(task_id)
+        branch = code_branch(task)
+        if task["status"] != TaskStatus.IN_REVIEW.value or not branch or task["pr_number"]:
+            return task
+        base = target_base(task)
+        try:
+            if not self.github.enabled:
+                raise GitHubError("GITHUB_TOKEN is not configured")
+            repo = self.github.repository(task["repo"])
+            pr = self.github.ensure(repo, branch, base, f"[{task_id}] {task['title']}"[:256],
+                                    self._pr_body(task), task["artifacts"].get("commit_sha"))
+        except GitHubError as exc:
+            # PR creation is best effort: preserve in_review, report and notification.
+            if task["pr_state"] != PRState.PENDING.value or task["pr_base"] != base:
+                self.db.update_task(task_id, pr_state=PRState.PENDING.value, pr_base=base)
+                self.db.add_event(task_id, "system", EventType.PR_PENDING,
+                                  f"PR pending: {exc}. Create a PR manually and use set_task_pr, or retry with sync_pr_state.",
+                                  {"pr_state": "pending", "pr_base": base, "reason": str(exc)})
+            return self._get(task_id)
+        return self._record_pr(task, pr)
+
+    def sync_pr_state(self, task_id: str) -> dict[str, Any]:
+        """Refresh a recorded PR; keep last known state on a safe, recorded failure.
+
+        Called outside complete_task's transaction so a rejected completion does
+        not roll back the refreshed state or its pr_closed/pr_merged event.
+        """
+        with self.db.transaction():
+            task = self._ensure_review_pr(task_id)
+            branch = code_branch(task)
+            if not branch or not task["pr_number"] or not self.github.enabled:
+                return task
+            try:
+                pr = self.github.get(self.github.repository(task["repo"]), task["pr_number"], branch, target_base(task))
+            except GitHubError as exc:
+                self.db.add_event(task_id, "system", EventType.PR_SYNC_FAILED, f"PR sync failed: {exc}")
+                return task
+            return self._record_pr(task, pr)
+
+    def set_task_pr(self, task_id: str, pr_number: int, pr_state: str = "open",
+                    pr_url: str | None = None, pr_base: str | None = None,
+                    actor: str = "muse") -> dict[str, Any]:
+        """Orchestrator-only manual fallback. Executors cannot set trusted PR state."""
+        with self.db.transaction():
+            task = self._get(task_id)
+            if TaskStatus(task["status"]) in TERMINAL_STATUSES:
+                raise EngineError("cannot replace the PR of a terminal task")
+            if not code_branch(task):
+                raise EngineError("PR reference requires a task with a repo and published branch_name")
+            if type(pr_number) is not int or pr_number <= 0 or pr_state not in {"open", "merged", "closed"}:
+                raise EngineError("pr_number must be positive; pr_state must be open/merged/closed")
+            try:
+                url = self.github.pr_url(self.github.repository(task["repo"]), pr_number)
+            except GitHubError as exc:
+                raise EngineError(str(exc)) from None
+            if pr_url is not None and pr_url != url:
+                raise EngineError("pr_url must match the task GitHub repository and pr_number")
+            base = pr_base if pr_base is not None else target_base(task)
+            if not base.strip() or base != base.strip():
+                raise EngineError("pr_base must be a nonblank branch name without surrounding whitespace")
+            return self._record_pr(task, PullRequest(pr_number, url, PRState(pr_state), base), actor)
 
     def _merge_session_ref(
         self, task: dict[str, Any], stage: str, ref: dict[str, Any]
@@ -218,6 +323,8 @@ class TaskEngine:
                     "acceptance_criteria": data.acceptance_criteria,
                     "repo": data.repo,
                     "base_branch": data.base_branch,
+                    "integration_branch": data.integration_branch,
+                    "pr_base": data.pr_base,
                     "context_refs": data.context_refs,
                     "workflow_type": str(data.workflow_type),
                     "plan": plan,
@@ -310,6 +417,8 @@ class TaskEngine:
                 "effort",
                 "repo",
                 "base_branch",
+                "integration_branch",
+                "pr_base",
                 "preferred_worker_id",
                 "acceptance_criteria",
                 "description",
@@ -1128,6 +1237,9 @@ class TaskEngine:
                     f"exit_code={req.exit_code}; state already '{task['status']}'",
                 )
                 self.db._sync_running_count(req.worker_id)
+                # Legacy workers can publish the branch after MCP has already
+                # advanced the stage. Keep their task PR reference discoverable.
+                self._ensure_review_pr(task_id)
                 return self._get(task_id)
             if task["locked_by_worker_id"] != req.worker_id:
                 raise EngineError(
@@ -1317,6 +1429,11 @@ class TaskEngine:
         return self._get(task_id)
 
     def complete_task(self, task_id: str, note: str = "", actor: str = "muse") -> dict[str, Any]:
+        # Refresh in its own committed transaction, even when the gate below rejects.
+        task = self._get(task_id)
+        self._require_status(task, TaskStatus.IN_REVIEW)
+        if code_branch(task) and not pending_human_gate(task):
+            self.sync_pr_state(task_id)
         with self.db.transaction():
             task = self._get(task_id)
             self._require_status(task, TaskStatus.IN_REVIEW)
@@ -1324,6 +1441,18 @@ class TaskEngine:
                 raise EngineError("design approval is required; use approve_design instead of complete_task")
             if pending_human_gate(task):
                 raise EngineError("human acceptance is required; use approve_gate before complete_task")
+            if code_branch(task) and task["pr_state"] != PRState.MERGED.value:
+                guidance = (
+                    "Reopen and merge the PR, or attach a merged replacement with set_task_pr; "
+                    "request_rework or cancel_task are also available."
+                    if task["pr_state"] == PRState.CLOSED.value else
+                    "Merge the PR, then retry complete_task to sync GitHub; "
+                    "without GITHUB_TOKEN use set_task_pr to record the merged PR."
+                )
+                raise EngineError(
+                    f"task {task_id} requires pr_state=merged; PR is {task['pr_state']}. "
+                    f"Task remains in_review. {guidance}"
+                )
             self.db.update_task(
                 task_id, status=TaskStatus.DONE.value, finished_at=now_iso(),
                 needs_human=False,
@@ -1358,6 +1487,13 @@ class TaskEngine:
                 retry_count=0,
                 finished_at=None,
             )
+            if task["pr_state"] == PRState.MERGED.value:
+                # Rework may publish more commits on the same branch. Its old
+                # merged PR must not satisfy acceptance of the new work.
+                self.db.update_task(task_id, pr_number=None, pr_url=None, pr_state=PRState.PENDING.value)
+                self.db.add_event(task_id, actor, EventType.PR_UPDATED,
+                                  "Rework after merge: discover/create a PR for the next published commit",
+                                  {"previous_pr_number": task["pr_number"], "previous_pr_url": task["pr_url"]})
             self.db.add_event(task_id, actor, EventType.REWORK_REQUESTED, feedback)
         return self._get(task_id)
 
@@ -1610,6 +1746,7 @@ class TaskEngine:
             "design_approved", "design_rework_requested",
             "gate_approved", "gate_rejected",
             "finalize_push_failed",
+            "pr_pending", "pr_created", "pr_updated", "pr_closed", "pr_merged", "pr_sync_failed",
         }
         events = [e for e in self.db.list_events(task_id, 100) if e["event_type"] in relevant]
         stage_ref = task["session_refs"].get(task["current_stage"], {})
@@ -1621,6 +1758,11 @@ class TaskEngine:
             "acceptance_criteria": task["acceptance_criteria"],
             "repo": task["repo"],
             "base_branch": task["base_branch"],
+            "integration_branch": task["integration_branch"],
+            "pr_number": task["pr_number"],
+            "pr_url": task["pr_url"],
+            "pr_state": task["pr_state"],
+            "pr_base": task["pr_base"],
             "branch": f"agent/{task['id']}",
             "workflow_type": task["workflow_type"],
             "include_review": task["include_review"],

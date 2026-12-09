@@ -45,6 +45,27 @@ This check is negotiated on each claim (`finalize_push_check=true`) for rolling
 Hub/worker upgrades; older workers and Cue's external checkout contract keep
 their existing behavior until separately upgraded.
 
+When a code task (repo + published `artifacts.branch_name`) enters `in_review`,
+the Hub creates or discovers its GitHub PR. Configure `GITHUB_TOKEN` on the Hub
+(fine-grained PAT with Pull requests read/write and Contents read) and map worker
+repository aliases with `GITHUB_REPOS` (JSON; defaults to
+`{"agent-todo":"ningzio/agent-todo"}`). Fully qualified `owner/repo` also works.
+The target is `integration_branch` when set, then `pr_base`, then `base_branch`,
+otherwise `main`. `integration_branch` reserves Phase 2's requirement branch;
+this feature does not create or merge integration branches. `HUB_PUBLIC_URL`
+sets the authenticated task/report link included in PR bodies.
+
+Task details, lists, and executor cross-task queries expose `pr_number`, `pr_url`,
+`pr_state` (`none/pending/open/merged/closed`), and `pr_base`. Missing credentials
+or API failures leave review available with `pr_state=pending` and an event.
+Muse can backfill a manually created PR with `set_task_pr(task_id, pr_number,
+pr_state="open"|"merged"|"closed")`; the admin API also provides
+`POST /api/ui/tasks/{id}/pr`. This trusted fallback is audited and is unavailable
+to executors. `complete_task` refreshes GitHub state when a token is configured
+and requires `pr_state=merged` for code tasks. A closed, unmerged PR keeps the
+task `in_review`: reopen/merge it, attach a replacement, request rework, or cancel.
+The Hub never merges PRs. Tasks without a repo or published branch skip this gate.
+
 On macOS, you can also manage the worker with `brew services` using the bundled Formula:
 
 ```bash
