@@ -216,9 +216,16 @@ def check_views(page, fixture, width, output):
         page.locator("#sidebar-reset").click()
     page.locator("#board-view").click()
     expect(page.locator(".column")).to_have_count(8)
+    assert page.locator(".column").evaluate_all("columns => columns.every(column => getComputedStyle(column).display !== 'none')")
+    assert page.locator(".column").evaluate_all("columns => columns.every((column, index) => Math.abs(column.getBoundingClientRect().top - columns[0].getBoundingClientRect().top) < 2 && (!index || column.getBoundingClientRect().left > columns[index - 1].getBoundingClientRect().right))")
     expect(page.locator(".card")).to_have_count(14)
     expect(page.locator('.column[data-column-section="blocked"] .card')).to_have_count(1)
     capture(page, output, "board-light", width)
+    if width <= 700:
+        assert page.locator(".kanban-scroll").evaluate("e => e.scrollWidth > e.clientWidth")
+        page.locator('.card[data-id="T-1"]').click()
+        expect(page.locator("#dialog-title")).to_have_text("旧版看板探索")
+        page.keyboard.press("Escape")
     theme(page, "dark")
     capture(page, output, "board-dark", width)
     navigate(page, "workers")
@@ -324,14 +331,21 @@ def check_events_and_refresh(page, fixture):
     page.locator("#events-new").click()
     expect(page.locator(".timeline > li")).to_have_count(231)
     expect(page.locator(".timeline > li").first).to_contain_text("增量更新")
-    # Advance the actual 5s polling timer; assert updates and focus survive.
+    assert host.evaluate("e => e.scrollTop") == 0
+    # Install and pause the clock before opening a fresh detail, so its timer
+    # starts after the initial API response rather than racing an in-flight refresh.
+    page.keyboard.press("Escape")
     page.clock.install()
-    page.locator("#events-refresh").click()
-    expect(page.locator("#events-refresh")).to_be_focused()
-    fixture.task("T-7")["last_progress_message"] = "自动刷新已到达"
-    page.clock.run_for(5100)
-    expect(page.locator(".detail-footer-context")).to_contain_text("自动刷新已到达")
-    expect(page.locator("#events-refresh")).to_be_focused()
+    page.clock.pause_at(datetime.now(timezone.utc) + timedelta(seconds=1))
+    open_task(page, "T-7")
+    page.locator("#events-refresh").focus()
+    for index in range(2):
+        message = f"自动刷新已到达 {index + 1}"
+        fixture.task("T-7")["last_progress_message"] = message
+        with page.expect_response(lambda response: urlparse(response.url).path == "/api/ui/tasks/T-7"):
+            page.clock.run_for(5000)
+        expect(page.locator(".detail-footer-context")).to_contain_text(message)
+        expect(page.locator("#events-refresh")).to_be_focused()
     page.keyboard.press("Escape")
     # Late responses never reopen a closed detail page.
     fixture.pending = lambda request: urlparse(request.url).path == "/api/ui/tasks/T-7"

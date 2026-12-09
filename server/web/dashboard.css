@@ -677,7 +677,8 @@ html[data-theme="dark"] body { background: var(--hub-canvas); color: var(--hub-i
 .board-toolbar { min-height: 48px; margin: 0; padding: 0; border: 0; border-bottom: 1px solid var(--hub-line); border-radius: 0; background: transparent; }
 .board-toolbar .filter-tabs { margin-right: auto; }.board-filters { margin-left: 0; }
 .kanban-page .page-heading, .workers-page > .page-heading { min-height: 64px; }
-.kanban-scroll { overflow-x: auto; }.kanban-scroll .board-grid { min-width: 1120px; grid-template-columns: repeat(8, minmax(130px, 1fr)); gap: 8px; }
+.kanban-scroll { overflow-x: auto; }.kanban-scroll .board-grid { display: grid; min-width: 1120px; grid-template-columns: repeat(8, minmax(130px, 1fr)); gap: 8px; }
+.kanban-scroll .column { display: block; }
 .kanban-scroll .column-heading { min-height: 36px; padding: 0 2px 7px; margin-bottom: 8px; }
 .kanban-scroll .column-heading h2 { gap: 5px; font-size: 11px; color: var(--hub-ink); }
 .kanban-scroll .column-list { gap: 7px; }.kanban-scroll .card { padding: 8px 8px 0; border-radius: 4px; box-shadow: none; background: var(--hub-surface); }
@@ -874,7 +875,8 @@ html[data-theme="dark"] .task-detail { --stage-green: #7dcc9e; --stage-green-bg:
 }
 @media (max-width: 700px) {
   .overlay.detail-route { inset: 52px 0 0; }
-  .detail-route .stage-node { display: flex; align-items: center; text-align: center; }
+  .detail-route .stage-node { display: flex; flex-direction: column; align-items: center; text-align: center; }
+  .detail-route .stage-symbol { flex: 0 0 auto; margin: 0 0 5px; }
   .detail-route .drawer-header { min-height: 64px; padding: 7px 12px; }
   .detail-route .drawer-header h2 { max-width: calc(100vw - 145px); font-size: 15px; }
   .detail-route .detail-status { gap: 6px; font-size: 10px; }

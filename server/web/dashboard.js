@@ -872,14 +872,14 @@ async function showDetail(id) {
   const renderTimeline = () => {
     const host = eventHost();
     if (!host) return;
-    const scrollTop = host.scrollTop || view.eventScroll || 0;
+    const scrollTop = Number(view.eventScroll || 0);
     const snapshot = view.eventSnapshot || [];
     const known = new Set(snapshot.map(eventKey));
     const pending = (view.latestEvents || []).filter(event => !known.has(eventKey(event))).length;
     host.innerHTML = `${pending ? `<button type="button" id="events-new" class="btn events-new">有 ${pending} 条新事件 · 查看最新</button>` : ""}<ol class="timeline">${eventRows(snapshot)}</ol><p class="events-empty muted"${snapshot.length ? " hidden" : ""}>暂无事件记录。</p><p id="events-status" class="events-status muted" role="status">${view.eventsLoading ? "正在加载更早事件…" : view.eventsError || `已加载 ${snapshot.length} / ${view.eventsTotal} 条事件${view.eventsHasMore ? " · 向下滚动加载更早事件" : " · 已到最早记录"}`}</p><button type="button" id="events-retry" class="btn"${view.eventsError ? "" : " hidden"}>重试加载</button>`;
     host.scrollTop = scrollTop;
     view.eventScroll = scrollTop;
-    $("#events-new", host)?.addEventListener("click", () => { view.eventSnapshot = mergeEvents(view.eventSnapshot, view.latestEvents); view.eventScroll = 0; renderTimeline(); });
+    $("#events-new", host)?.addEventListener("click", () => { view.eventSnapshot = mergeEvents(view.eventSnapshot, view.latestEvents); view.eventScroll = 0; renderTimeline(); host.focus({ preventScroll: true }); });
     $("#events-retry", host)?.addEventListener("click", () => void loadOlderEvents(true));
     host.onscroll = () => { view.eventScroll = host.scrollTop; if (host.scrollTop + host.clientHeight >= host.scrollHeight - 120) void loadOlderEvents(); };
   };
