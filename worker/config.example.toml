@@ -23,19 +23,29 @@ antigravity_bin = "agy"
 antigravity_max_sessions = 4
 antigravity_session_ttl_sec = 1800
 
+# Optional per-executor slots. With this table, max_concurrency is retained for
+# legacy config compatibility but is ignored. Set global_concurrency to add a
+# machine-wide ceiling; omit it to use the sum of executor slots.
+# global_concurrency = 3
+# [executor_concurrency]
+# codex = 2
+# antigravity = 1
+# cue = 1
+
 # Allowlist of repo_name -> local checkout path (only these repos can be touched)
 [repos]
 agent-todo = "/Users/ningzi/workspace/agent-todo"
 mini-agent-gateway = "/Users/ningzi/workspace/mini-agent-gateway"
 
 # --- Osaka server worker ("osaka-a1-01") example ---
+# These are root-level entries for a separate worker.toml file.
 # worker_id = "osaka-a1-01"
 # name = "大板鲫"
 # hub_url = "http://127.0.0.1:8080"
 # worker_token = "${WORKER_TOKEN}"
 # agent_mcp_token = "${AGENT_MCP_TOKEN}"
 # capabilities = ["codex", "linux", "server-ops"]
-# max_concurrency = 2
+# executor_concurrency = { codex = 5 }
 # [repos]
 # infra = "/opt/repos/infra"
 

@@ -107,6 +107,8 @@ class WorkerDaemon:
         self.worktrees = worktrees
         self.adapters = adapters
         self._running: dict[str, asyncio.Task[None]] = {}
+        self._running_executors: dict[str, str] = {}
+        self._claim_lock = asyncio.Lock()
         self._remotely_aborted: set[str] = set()
         self._shutting_down = False
 
@@ -117,11 +119,15 @@ class WorkerDaemon:
             self.config.cue_webhook_token,
         )
 
-    def _pick_adapter(self, executor_name: str) -> ExecutorAdapter:
+    def _executor_name(self, executor_name: str) -> str:
         if executor_name == "auto" or not executor_name:
             for candidate in ("codex", "antigravity"):
                 if candidate in self.adapters:
-                    return self.adapters[candidate]
+                    return candidate
+        return executor_name
+
+    def _pick_adapter(self, executor_name: str) -> ExecutorAdapter:
+        executor_name = self._executor_name(executor_name)
         if executor_name in self.adapters:
             return self.adapters[executor_name]
         raise RuntimeError(
@@ -129,13 +135,33 @@ class WorkerDaemon:
             f"(available: {sorted(self.adapters)})"
         )
 
+    def running_by_executor(self) -> dict[str, int]:
+        counts = dict.fromkeys(self.adapters, 0)
+        for tid in self._running:
+            executor = self._running_executors[tid]
+            counts[executor] = counts.get(executor, 0) + 1
+        return counts
+
+    def available_executors(self) -> list[str]:
+        if len(self._running) >= self.config.concurrency_limit:
+            return []
+        counts = self.running_by_executor()
+        limits = self.config.executor_concurrency
+        return [
+            executor
+            for executor in self.adapters
+            if executor not in limits or counts[executor] < limits[executor]
+        ]
+
     async def heartbeat_once(self) -> None:
         hb = await self.hub.heartbeat(
             worker_id=self.config.worker_id,
             name=self.config.name,
             capabilities=self.config.capabilities,
-            max_concurrency=self.config.max_concurrency,
+            max_concurrency=self.config.concurrency_limit,
             running_task_ids=list(self._running),
+            executor_concurrency=self.config.executor_concurrency,
+            running_by_executor=self.running_by_executor(),
             metadata={"platform": platform.system().lower()},
         )
         for tid in hb.settled_task_ids:
@@ -154,7 +180,7 @@ class WorkerDaemon:
     async def recover_inflight_tasks(self) -> list[str]:
         """Re-attach monitors for persisted external tasks still owned by this worker."""
         recovered: list[str] = []
-        for adapter in self.adapters.values():
+        for executor, adapter in self.adapters.items():
             journal = getattr(adapter, "journal", None)
             monitor_fn = getattr(adapter, "monitor_recovered", None)
             if journal is None or not callable(monitor_fn):
@@ -192,6 +218,7 @@ class WorkerDaemon:
                     and cur_stage == stage
                     and (not claim_id or cur_claim == claim_id)
                 ):
+                    self._running_executors[tid] = executor
                     self._running[tid] = asyncio.create_task(
                         self._execute_recovered_task(adapter, entry),
                         name=f"task-{tid}",
@@ -222,24 +249,29 @@ class WorkerDaemon:
         return recovered
 
     async def poll_once(self) -> bool:
-        if len(self._running) >= self.config.max_concurrency:
-            return False
-        task = await self.hub.claim(
-            self.config.worker_id, self.config.capabilities
-        )
-        if task is None:
-            return False
-        tid = task["id"]
-        log.info(
-            "claimed %s (stage=%s, executor=%s)",
-            tid,
-            task.get("current_stage"),
-            task.get("stage_executor"),
-        )
-        self._running[tid] = asyncio.create_task(
-            self._execute_task(task), name=f"task-{tid}"
-        )
-        return True
+        # Reserve the local slot before another poll can issue a claim.  Counts
+        # include claimed tasks even before their adapter coroutine starts.
+        async with self._claim_lock:
+            available = self.available_executors()
+            if not available:
+                return False
+            task = await self.hub.claim(
+                self.config.worker_id, self.config.capabilities,
+                available_executors=available,
+            )
+            if task is None:
+                return False
+            tid = task["id"]
+            executor = self._executor_name(task.get("stage_executor") or "auto")
+            log.info(
+                "claimed %s (stage=%s, executor=%s)",
+                tid, task.get("current_stage"), executor,
+            )
+            self._running_executors[tid] = executor
+            self._running[tid] = asyncio.create_task(
+                self._execute_task(task), name=f"task-{tid}"
+            )
+            return True
 
     async def _execute_recovered_task(
         self, adapter: Any, entry: dict[str, Any]
@@ -321,6 +353,7 @@ class WorkerDaemon:
             if reporter is not None:
                 await reporter.stop()
             self._running.pop(tid, None)
+            self._running_executors.pop(tid, None)
             aborted = tid in self._remotely_aborted
             self._remotely_aborted.discard(tid)
             if not aborted and not skip_finalize:
@@ -444,6 +477,7 @@ class WorkerDaemon:
             if reporter is not None:
                 await reporter.stop()
             self._running.pop(tid, None)
+            self._running_executors.pop(tid, None)
             aborted = tid in self._remotely_aborted
             self._remotely_aborted.discard(tid)
             if not aborted and not skip_finalize:
@@ -486,7 +520,7 @@ class WorkerDaemon:
                 raise
             except Exception:  # noqa: BLE001
                 log.exception("poll error")
-            if claimed and len(self._running) < self.config.max_concurrency:
+            if claimed and self.available_executors():
                 continue
             try:
                 await asyncio.wait_for(

@@ -704,6 +704,7 @@ html[data-theme="dark"] body { background: var(--hub-canvas); color: var(--hub-i
 .worker-state .dot.online, .worker-summary .dot.online { background: var(--hub-green); }
 .worker-state .dot.offline, .worker-summary .dot.offline { background: var(--hub-muted); }
 .concurrency-value { display: block; white-space: nowrap; }.capacity-bars { display: flex; gap: 3px; margin-top: 5px; }
+.executor-occupancy { max-width: 220px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .capacity-bars i { width: 7px; height: 11px; border: 1px solid var(--hub-line); border-radius: 2px; }
 .capacity-bars i.occupied { border-color: var(--hub-accent); background: var(--hub-accent); }
 .capability-list { display: flex; flex-wrap: wrap; gap: 4px; }

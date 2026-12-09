@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -175,6 +175,12 @@ class WorkerHeartbeatRequest(BaseModel):
     capabilities: list[str] = Field(default_factory=list)
     max_concurrency: int = 1
     running_task_ids: list[str] = Field(default_factory=list)
+    executor_concurrency: dict[
+        str, Annotated[int, Field(strict=True, gt=0)]
+    ] = Field(default_factory=dict)
+    running_by_executor: dict[
+        str, Annotated[int, Field(strict=True, ge=0)]
+    ] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
     version: VersionInfo | None = None
 
@@ -182,6 +188,7 @@ class WorkerHeartbeatRequest(BaseModel):
 class WorkerClaimRequest(BaseModel):
     worker_id: str
     capabilities: list[str] = Field(default_factory=list)
+    available_executors: list[str] | None = None
 
 
 class WorkerFinalizeRequest(BaseModel):
