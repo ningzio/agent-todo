@@ -161,7 +161,12 @@ class WorktreeManager:
 
     async def prepare(self, task: dict[str, Any]) -> WorktreeHandle:
         tid = task["id"]
-        policy = task_stage(task) if task.get("plan") else None
+        try:
+            policy = task_stage(task) if task.get("plan") else None
+        except KeyError:
+            # Cleanup and older worker callers may inspect a detached artifact
+            # by a historical stage not present in the task's enabled snapshot.
+            policy = None
         stage_output = task.get("workflow_type") == "design_first" or bool(policy and policy.output_scope == "stage")
         repo_name = task.get("repo")
         if not repo_name:

@@ -318,3 +318,43 @@ async def test_non_repo_design_first_stage_outputs_are_separate(git_env):
     develop = await git_env.mgr.prepare({**task, "current_stage": "develop", "permission_mode": "workspace-write"})
     assert design.workdir == git_env.tmp / "scratch" / "T-11" / "design"
     assert develop.workdir == git_env.tmp / "scratch" / "T-11" / "develop"
+
+
+async def test_frozen_qc_policy_uses_task_branch_and_stage_scratch_without_publish(git_env):
+    from shared.models import TaskCreate
+    from shared.workflows import build_plan
+    from worker.prompt import build_prompt
+    from worker.adapters.cue_webhook import build_cloudevents_payload
+
+    plan = build_plan(TaskCreate(title="UI bug", workflow_type="bug_ui", acceptance_executor="codex"))
+    task = {"id": "T-90", "title": "UI bug", "repo": "app", "base_branch": "main",
+            "workflow_type": "bug_ui", "plan": plan, "stage_routes": {},
+            "current_stage": "dev", "permission_mode": "workspace-write"}
+    dev = await git_env.mgr.prepare(task)
+    (dev.workdir / "fix.py").write_text("fixed = True\n")
+    published = await git_env.mgr.publish(dev, task)
+    before = _git(dev.workdir, "rev-parse", "HEAD")
+    task.update(current_stage="qc_verify", permission_mode="readonly", artifacts=published)
+    qc = await git_env.mgr.prepare(task)
+    assert qc.workdir != dev.workdir and qc.workdir.name == "T-90-qc_verify"
+    assert (qc.workdir / "fix.py").read_text() == "fixed = True\n"
+    assert _git(qc.workdir, "rev-parse", "HEAD") == before
+    assert _git(qc.workdir, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+    assert qc.output_dir == git_env.tmp / "scratch" / "T-90" / "qc_verify"
+    (qc.output_dir / "evidence.txt").write_text("browser passed")
+    for resume in (False, True):
+        prompt = build_prompt(task, qc, is_resume=resume)
+        assert "Role: qc" in prompt and "verdict=approved or changes_requested" in prompt
+        assert "stage_history" in prompt and str(qc.output_dir) in prompt
+    payload, _ = build_cloudevents_payload(task, stage="qc_verify", claim_id="attempt", dispatch_id="dispatch", handle=qc)
+    assert payload["data"]["stage_config"]["requires_verdict"] is True
+    assert payload["data"]["upstream_artifacts"]["commit_sha"] == published["commit_sha"]
+    assert "get_my_task" in payload["data"]["instructions"]
+    evidence = await git_env.mgr.publish(qc, task)
+    assert evidence["output_files"] == [str(qc.output_dir / "evidence.txt")]
+    assert "auto_committed" not in evidence and "pushed" not in evidence
+    assert _git(dev.workdir, "rev-parse", "HEAD") == before
+    task.update(current_stage="qc_repro")
+    repro = await git_env.mgr.prepare(task)
+    assert not (repro.workdir / "fix.py").exists()  # pre-confirmation uses the base
+    assert repro.output_dir == git_env.tmp / "scratch" / "T-90" / "qc_repro"
