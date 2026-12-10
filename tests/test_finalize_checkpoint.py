@@ -79,6 +79,43 @@ def test_pending_report_advances_once_only_after_matching_worker_checkpoint(stac
     assert stack.db.get_task(tid)["status"] == "in_review"
 
 
+@pytest.mark.parametrize("attempt", ["matching", "omitted", "stale"])
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_legacy_dev_finalizer_after_review_claim_preserves_review(stack, attempt, exit_code):
+    task = stack.engine.create_task(TaskCreate(title="late dev publish", repo="app", workflow_type="dev_review"))
+    tid = task["id"]
+    developer = stack.engine.claim("developer", ["codex"])
+    claim_id = developer["session_refs"]["dev"]["claim_id"]
+    # Old workers submit immediately, then publish after another node claims review.
+    stack.engine.submit_stage_result(tid, "dev report", attempt_id=claim_id)
+    reviewer = stack.engine.claim("reviewer", ["antigravity"])
+    stack.engine.report_progress(tid, "review in progress")
+    before = stack.db.get_task(tid)
+    artifacts = {"branch_name": f"agent/{tid}", "commit_sha": "a" * 40, "pushed": True}
+    request = WorkerFinalizeRequest(
+        worker_id="developer", stage="dev", exit_code=exit_code,
+        stage_attempt_id=claim_id if attempt == "matching" else "stale" if attempt == "stale" else None,
+        summary="late adapter summary", session_ref={"thread_id": "dev-thread"},
+        artifacts=artifacts,
+    )
+    after = stack.engine.finalize_from_worker(tid, request)
+    for field in ("status", "current_stage", "locked_by_worker_id", "lease_expires_at",
+                  "result_summary", "retry_count", "agent_seen_at", "last_agent_activity_at"):
+        assert after[field] == before[field]
+    assert after["session_refs"]["review"] == reviewer["session_refs"]["review"]
+    assert after["stage_history"][-1] == before["stage_history"][-1]
+    assert not stack.db.list_outbox()
+    event = stack.db.list_events(tid)[-1]
+    assert event["event_type"] == "finalized"
+    if attempt == "stale":
+        assert after == before
+        assert event["payload"]["ignored"] is True
+    else:
+        assert after["session_refs"]["dev"]["thread_id"] == "dev-thread"
+        assert after["stage_history"][0]["artifacts"] == artifacts
+        assert "state already 'running'" in event["content"]
+
+
 @pytest.mark.parametrize("missing_attempt", [False, True])
 def test_old_finalize_cannot_release_reclaimed_code_attempt(stack, missing_attempt):
     first = claim_code(stack)

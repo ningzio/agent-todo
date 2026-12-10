@@ -149,6 +149,111 @@ async def test_review_worktree_is_detached_and_does_not_collide_with_dev(git_env
     assert rev_artifacts == {"branch_name": "agent/T-2"}
 
 
+@pytest.mark.parametrize("branch_state", ["missing", "local_only", "stale_remote", "no_origin"])
+async def test_review_requires_a_published_branch(git_env, branch_state):
+    branch = "agent/T-30"
+    if branch_state != "missing":
+        _git(git_env.repo, "branch", branch)
+    if branch_state == "stale_remote":
+        _git(git_env.repo, "push", "origin", branch)
+        _git(git_env.repo, "push", "origin", "--delete", branch)
+        _git(git_env.repo, "update-ref", f"refs/remotes/origin/{branch}", "HEAD")
+    elif branch_state == "no_origin":
+        _git(git_env.repo, "remote", "remove", "origin")
+    task = {"id": "T-30", "repo": "app", "current_stage": "review",
+            "permission_mode": "readonly"}
+    with pytest.raises(WorktreeError, match="origin/agent/T-30"):
+        await git_env.mgr.prepare(task)
+    assert not (git_env.tmp / "worktrees/app/T-30-review").exists()
+
+
+async def test_review_fetch_failure_preserves_existing_checkout(git_env, monkeypatch):
+    branch = "agent/T-31"
+    _git(git_env.repo, "branch", branch)
+    _git(git_env.repo, "push", "origin", branch)
+    task = {"id": "T-31", "repo": "app", "current_stage": "review",
+            "permission_mode": "readonly"}
+    review = await git_env.mgr.prepare(task)
+    evidence = review.workdir / "existing.txt"
+    evidence.write_text("preserve until a new checkout can be verified")
+    real_git = git_env.mgr._git
+
+    async def fail_fetch(cwd, *args, **kwargs):
+        if args[0] == "fetch":
+            return 128, "", "origin unavailable"
+        return await real_git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(git_env.mgr, "_git", fail_fetch)
+    with pytest.raises(WorktreeError, match="origin/agent/T-31"):
+        await git_env.mgr.prepare(task)
+    assert evidence.exists()
+
+
+@pytest.mark.parametrize("source", ["artifacts", "session_refs"])
+@pytest.mark.parametrize("expected_kind", ["unpublished", "missing"])
+async def test_review_rejects_unpublished_expected_commit(git_env, source, expected_kind):
+    task = {"id": "T-32", "repo": "app", "current_stage": "dev",
+            "permission_mode": "workspace-write"}
+    dev = await git_env.mgr.prepare(task)
+    await git_env.mgr.publish(dev, task)
+    (dev.workdir / "feature.py").write_text("unpublished = True\n")
+    _git(dev.workdir, "add", "feature.py")
+    _git(dev.workdir, "commit", "-m", "unpublished feature")
+    expected_sha = _git(dev.workdir, "rev-parse", "HEAD") if expected_kind == "unpublished" else "0" * 40
+    task.update(current_stage="review", permission_mode="readonly")
+    if source == "artifacts":
+        task["artifacts"] = {"commit_sha": expected_sha}
+    else:
+        task["session_refs"] = {"dev": {"commit_sha": expected_sha}}
+    with pytest.raises(WorktreeError, match=f"expected commit {expected_sha}"):
+        await git_env.mgr.prepare(task)
+    assert not (git_env.tmp / "worktrees/app/T-32-review").exists()
+
+
+@pytest.mark.parametrize("workflow,dev_stage,review_stage", [
+    ("dev_review", "dev", "review"),
+    ("design_first", "develop", "review"),
+    ("bug_ui", "dev", "qc_verify"),
+])
+@pytest.mark.parametrize("source", ["artifacts", "session_refs"])
+async def test_task_branch_checkout_verifies_commit_with_restricted_fetch_refspec(
+    git_env, workflow, dev_stage, review_stage, source,
+):
+    from shared.models import TaskCreate
+    from shared.workflows import build_plan
+
+    plan = build_plan(TaskCreate(title="published code", workflow_type=workflow, include_review=True))
+    task = {"id": "T-33", "repo": "app", "workflow_type": workflow, "plan": plan,
+            "current_stage": dev_stage, "permission_mode": "workspace-write"}
+    dev = await git_env.mgr.prepare(task)
+    (dev.workdir / "feature.py").write_text("published = True\n")
+    artifacts = await git_env.mgr.publish(dev, task)
+    expected = artifacts["commit_sha"]
+    # A local branch can contain newer unpublished work; review must use origin.
+    (dev.workdir / "feature.py").write_text("unpublished = True\n")
+    _git(dev.workdir, "add", "feature.py")
+    _git(dev.workdir, "commit", "-m", "local work")
+    _git(git_env.repo, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+    _git(git_env.repo, "update-ref", "-d", "refs/remotes/origin/agent/T-33")
+    # Refresh the comparison base as well as the task branch during prepare.
+    old_base = _git(git_env.repo, "rev-parse", "main")
+    (git_env.repo / "README.md").write_text("updated main\n")
+    _git(git_env.repo, "add", "README.md")
+    _git(git_env.repo, "commit", "-m", "advance base")
+    _git(git_env.repo, "push", "origin", "main")
+    _git(git_env.repo, "update-ref", "refs/remotes/origin/main", old_base)
+    task.update(current_stage=review_stage, permission_mode="readonly")
+    if source == "artifacts":
+        task["artifacts"] = artifacts
+    else:
+        task["session_refs"] = {dev_stage: {"commit_sha": expected}}
+    review = await git_env.mgr.prepare(task)
+    assert _git(review.workdir, "rev-parse", "HEAD") == expected
+    assert _git(review.workdir, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+    assert (review.workdir / "feature.py").read_text() == "published = True\n"
+    assert _git(git_env.repo, "rev-parse", "origin/main") == _git(git_env.repo, "rev-parse", "main")
+
+
 async def test_research_worktree_readonly_never_pushes(git_env):
     task = {
         "id": "T-3",

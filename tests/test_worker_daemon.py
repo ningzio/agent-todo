@@ -302,6 +302,109 @@ async def test_daemon_end_to_end_dev_review_with_real_git_and_mcp(
         await _run_e2e(tmp_path, settings, app, hub, async_client)
 
 
+async def test_cross_node_review_waits_for_dev_push_and_readback(tmp_path, settings, monkeypatch):
+    repo = _make_repo(tmp_path)
+    reviewer_repo = tmp_path / "reviewer-repo"
+    _git(tmp_path, "clone", "--branch", "main", str(tmp_path / "origin.git"), str(reviewer_repo))
+    before_push, allow_push = asyncio.Event(), asyncio.Event()
+    before_readback, allow_readback = asyncio.Event(), asyncio.Event()
+    sha = ""
+    reviewed = []
+    async with open_hub(settings) as (app, hub, client):
+        class Writer:
+            name = "codex"
+
+            async def run(self, task, handle, prompt, **kwargs):
+                nonlocal sha
+                (handle.workdir / "feature.py").write_text("published = True\n")
+                _git(handle.workdir, "add", "feature.py")
+                _git(handle.workdir, "commit", "-m", "cross-node feature")
+                sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=handle.workdir, text=True).strip()
+                response = await _mcp_call(client, settings.agent_mcp_token, "submit_stage_result", {
+                    "task_id": task["id"], "summary": "complete dev report",
+                    "attempt_id": task["session_refs"]["dev"]["claim_id"],
+                    "branch_name": handle.branch_name, "commit_sha": sha,
+                })
+                assert not response.get("isError"), response
+                return ExecutionResult(exit_code=0, summary="short fallback")
+
+        class Reviewer:
+            name = "antigravity"
+
+            async def run(self, task, handle, prompt, **kwargs):
+                assert handle.repo_path == reviewer_repo
+                assert handle.output_dir is None
+                assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=handle.workdir, text=True).strip() == sha
+                assert task["artifacts"]["commit_sha"] == sha and task["artifacts"]["pushed"]
+                assert (handle.workdir / "feature.py").read_text() == "published = True\n"
+                assert subprocess.check_output(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=handle.workdir, text=True).strip() == "HEAD"
+                reviewed.append(sha)
+                response = await _mcp_call(client, settings.agent_mcp_token, "submit_stage_result", {
+                    "task_id": task["id"], "summary": "review approved", "verdict": "approved",
+                    "attempt_id": task["session_refs"]["review"]["claim_id"],
+                })
+                assert not response.get("isError"), response
+                return ExecutionResult(exit_code=0, summary="reviewed")
+
+        def node(worker_id, repo_path, adapter):
+            cfg = WorkerConfig(
+                worker_id=worker_id, hub_url="http://hub.test", worker_token=settings.worker_token,
+                agent_mcp_token=settings.agent_mcp_token, capabilities=[adapter.name],
+                repos={"app": str(repo_path)}, worktree_root=str(tmp_path / worker_id / "wt"),
+                scratch_root=str(tmp_path / worker_id / "scratch"),
+            )
+            manager = WorktreeManager(cfg.repos, cfg.worktree_root, cfg.scratch_root)
+            return WorkerDaemon(cfg, hub, manager, {adapter.name: adapter})
+
+        developer = node("dev-node", repo, Writer())
+        reviewer = node("review-node", reviewer_repo, Reviewer())
+        real_git = developer.worktrees._git
+        reads = 0
+
+        async def pause_publish(cwd, *args, **kwargs):
+            nonlocal reads
+            if args[0] == "push":
+                before_push.set()
+                await allow_push.wait()
+            elif args[0] == "ls-remote":
+                reads += 1
+                if reads == 2:
+                    before_readback.set()
+                    await allow_readback.wait()
+            return await real_git(cwd, *args, **kwargs)
+
+        monkeypatch.setattr(developer.worktrees, "_git", pause_publish)
+        task = app.state.engine.create_task(TaskCreate(title="cross-node delivery", repo="app", workflow_type="dev_review"))
+        tid = task["id"]
+        assert await developer.poll_once()
+        running = list(developer._running.values())
+        try:
+            await asyncio.wait_for(before_push.wait(), timeout=10)
+            pending = app.state.db.get_task(tid)
+            assert (pending["status"], pending["current_stage"]) == ("running", "dev")
+            assert pending["result_summary"] == "complete dev report"
+            assert pending["session_refs"]["dev"]["pending_submission"]
+            assert await reviewer.poll_once() is False
+            assert not app.state.db.list_outbox()
+            assert subprocess.run(["git", "cat-file", "-e", sha], cwd=reviewer_repo, capture_output=True).returncode != 0
+            allow_push.set()
+            await asyncio.wait_for(before_readback.wait(), timeout=10)
+            assert subprocess.check_output(["git", "ls-remote", "origin", f"refs/heads/agent/{tid}"], cwd=repo, text=True).split()[0] == sha
+            # Pushed bytes alone do not release the pending report before verification.
+            assert await reviewer.poll_once() is False
+        finally:
+            allow_push.set()
+            allow_readback.set()
+            await asyncio.wait_for(asyncio.gather(*running), timeout=10)
+        published = app.state.db.get_task(tid)
+        assert (published["status"], published["current_stage"]) == ("queued", "review")
+        assert published["result_summary"] == "complete dev report"
+        assert await reviewer.poll_once()
+        await asyncio.gather(*list(reviewer._running.values()))
+        assert reviewed == [sha]
+        assert app.state.db.get_task(tid)["status"] == "in_review"
+
+
 @pytest.mark.parametrize("submit_mcp", [False, True])
 @pytest.mark.parametrize("remote_state", ["missing", "behind", "matches", "reject", "bad_readback"])
 async def test_daemon_finalize_checks_remote_before_review(tmp_path, settings, monkeypatch, submit_mcp, remote_state):
