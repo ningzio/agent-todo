@@ -267,6 +267,8 @@ class Database:
             )
             from .dot.store import init_schema
             init_schema(c)
+            from .dot.oauth_store import init_schema as init_dot_oauth_schema
+            init_dot_oauth_schema(c)
             c.execute(
                 "CREATE TABLE IF NOT EXISTS task_events ("
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,"

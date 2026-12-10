@@ -2,7 +2,8 @@
 
 The legacy initialize/events framing is self-contained in the Hub. Subscriptions
 use an explicit ``local`` mode, with no URL/secret or network sender. This is not
-a production OAuth/webhook implementation. Read tools have no side effects;
+the webhook production path. OAuth authentication lives in dot.oauth.
+Read tools have no side effects;
 the four collaboration tools are fenced to the authenticated node's own attempt.
 """
 from __future__ import annotations
@@ -23,6 +24,7 @@ from shared.workflows import pending_human_gate, next_task_stage
 from shared.version import get_runtime_version
 
 from .store import EVENTS
+from .oauth_store import DotOAuthStore, issuer
 
 
 class Arguments(BaseModel):
@@ -134,6 +136,7 @@ def rpc_error(request_id, code: int, message: str) -> JSONResponse:
 def create_dot_router(engine) -> APIRouter:
     router = APIRouter()
     settings, store = engine.settings, engine.dot
+    oauth = DotOAuthStore(engine.db, settings)
 
     def queries() -> TaskQueries:
         # Read grants at every call so revocation takes effect immediately.
@@ -173,15 +176,20 @@ def create_dot_router(engine) -> APIRouter:
                 return {"ok": True, "recorded_at": ts}
         raise EngineError("forbidden")
 
-    @router.post("/mcp/dot", include_in_schema=False)
-    @router.post("/mcp/dot/", include_in_schema=False)
+    @router.api_route("/mcp/dot", methods=["POST", "GET", "DELETE"], include_in_schema=False)
+    @router.api_route("/mcp/dot/", methods=["POST", "GET", "DELETE"], include_in_schema=False)
     async def mcp(request: Request):
         if not settings.dot_enabled:
             return JSONResponse({"error": "not_found"}, status_code=404)
         auth = request.headers.get("authorization", "")
         supplied = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-        if not supplied or not tokens_equal(supplied, settings.dot_mcp_token):
-            return JSONResponse({"error": "unauthorized"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
+        if not supplied or not (tokens_equal(supplied, settings.dot_mcp_token) or oauth.valid_access(supplied)):
+            challenge = "Bearer"
+            if settings.dot_oauth_enabled:
+                challenge += f' resource_metadata="{issuer(settings)}/.well-known/oauth-protected-resource"'
+            return JSONResponse({"error": "unauthorized"}, status_code=401, headers={"WWW-Authenticate": challenge})
+        if request.method != "POST":
+            return Response(status_code=405, headers={"Allow": "POST"})
         try:
             message = await request.json()
         except (ValueError, UnicodeDecodeError):
@@ -200,7 +208,7 @@ def create_dot_router(engine) -> APIRouter:
             if method == "initialize":
                 return rpc_result(rid, {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}, "events": {}},
                                         "serverInfo": {"name": "agent-todo-dot-local", "version": get_runtime_version().package_version},
-                                        "instructions": "Readonly adviser. Local delivery skeleton; no production OAuth or webhooks."})
+                                        "instructions": "Readonly adviser. Local event delivery only; no production webhooks."})
             if method == "ping":
                 return rpc_result(rid, {})
             if method == "events/list":

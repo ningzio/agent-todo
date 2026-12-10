@@ -49,6 +49,7 @@ from .cleanup import SYSTEM_EVENTS
 from .db import Database
 from .dot.dispatcher import DotEventDispatcher
 from .dot.protocol import create_dot_router
+from .dot.oauth import create_dot_oauth_router
 from .engine import EngineError, TaskEngine, WorkerBusyError, summarize
 from .event_bus import ConnectionLimit, EventBus, EventStreamResponse, event_page
 from .mcp_agent import create_agent_mcp
@@ -160,6 +161,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.notifier = notifier
     app.state.dot_dispatcher = DotEventDispatcher(engine)
     app.include_router(create_dot_router(engine))
+    app.include_router(create_dot_oauth_router(db, settings))
     dashboard_static = DashboardStaticFiles(directory=WEB_DIR)
 
     def normalized_origin(
