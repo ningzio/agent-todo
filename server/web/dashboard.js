@@ -529,7 +529,7 @@ function renderBoardTasks() {
       ${group.id === "queued" ? `<button class="add-card" id="add-task">${icon("plus")}添加任务</button>` : ""}
       </section>`).join("");
   $("#board-content").innerHTML = `${!tasks.length ? `<div class="empty-state">${icon("inbox")}<p class="empty-title">${state.total ? "没有匹配的任务" : "暂无任务"}</p><p>${state.total ? "试试其他关键词或筛选条件。" : "点击「新建任务」，开始安排工作。"}</p>${state.total ? '<button id="clear-filters" class="btn">清除筛选</button>' : ""}</div>` : ""}
-    <nav class="mobile-columns" aria-label="切换状态列">${groups.map(group => `<button data-column="${group.id}" aria-pressed="${state.column === group.id}">${group.name}<span>${group.items.length}</span></button>`).join("")}</nav>
+    <nav class="mobile-columns" aria-label="切换状态列">${groups.map(group => `<button id="mobile-column-${group.id}" data-column="${group.id}" aria-pressed="${state.column === group.id}">${group.name}<span>${group.items.length}</span></button>`).join("")}</nav>
     <div class="kanban-scroll"><div class="board-grid">${columns}</div></div>`;
   $("#board-count").textContent = `显示 ${tasks.length} / 共 ${state.total} 个任务`;
   $("#board-content").querySelectorAll(".card").forEach(el => {
@@ -669,10 +669,20 @@ function renderAnalyticsPage() {
       <section class="analytics-card analytics-card-wide"><header><div><p class="eyebrow">负载</p><h2>Worker 当前负载</h2></div></header><div class="analytics-worker-grid">${data.workers.length ? data.workers.map(worker => `<article class="analytics-worker"><header><strong>${esc(worker.name || worker.id)}</strong><span class="worker-state">${workerDot(worker)}${worker.online ? "在线" : "离线"}</span></header><div class="analytics-worker-capacity"><span>${worker.running} / ${worker.max_concurrency}</span><div class="analytics-track"><i style="width:${Math.min(100, worker.max_concurrency ? worker.running / worker.max_concurrency * 100 : 0).toFixed(1)}%"></i></div></div><small>最近心跳 ${esc(relativeTime(worker.last_heartbeat_at))}</small></article>`).join("") : `<p class="analytics-empty">暂无 Worker 心跳</p>`}</div></section>
     </div><footer class="page-footer"><span>数据由 Hub SQLite 服务端聚合</span><span>生成于 ${esc(formatTime(data.generated_at))}</span></footer></section>`;
 }
+function revealMatchingColumn() {
+  const tasks = filteredTasks();
+  const selected = BUCKETS.find(group => group.id === state.column);
+  if (selected && tasks.some(task => selected.statuses.includes(task.status))) return;
+  const firstMatch = BUCKETS.find(group => tasks.some(task => group.statuses.includes(task.status)));
+  if (firstMatch) state.column = firstMatch.id;
+}
 function renderBoard({ revealMatches = false } = {}) {
   // Shell navigation also retires the detail timer and any in-flight response.
   if (state.dialogOpen) closeModal(false);
-  const savedScroll = [".task-table-wrap", ".kanban-scroll", ".app-sidebar"].map(selector => ({ selector, top: $(selector)?.scrollTop || 0, left: $(selector)?.scrollLeft || 0 }));
+  // Explicit filter/view changes select a matching mobile column. Background
+  // snapshots use the default path and retain the user's manually selected column.
+  if (revealMatches && state.view === "board") revealMatchingColumn();
+  const savedScroll = [".task-table-wrap", ".kanban-scroll", ".mobile-columns", ".app-sidebar"].map(selector => ({ selector, top: $(selector)?.scrollTop || 0, left: $(selector)?.scrollLeft || 0 }));
   const focused = document.activeElement;
   const focusedId = focused?.id;
   const focusedTask = focused?.closest(".card, .task-row, .worker-row")?.dataset.id || focused?.closest(".worker-row")?.dataset.workerId;
@@ -732,12 +742,6 @@ function renderBoard({ revealMatches = false } = {}) {
   $("#board-search").oninput = event => {
     state.search = event.target.value;
     if (state.view === "workers" && state.search.trim()) state.view = "list";
-    if (state.view === "board" && state.search.trim()) {
-      const matches = filteredTasks();
-      if (!matches.some(task => BUCKETS.find(group => group.id === state.column)?.statuses.includes(task.status))) {
-        state.column = BUCKETS.find(group => matches.some(task => group.statuses.includes(task.status)))?.id || state.column;
-      }
-    }
     renderBoard({ revealMatches: true });
   };
   root.querySelectorAll("[data-status-chip]").forEach(button => button.onclick = () => {
@@ -763,6 +767,12 @@ function renderBoard({ revealMatches = false } = {}) {
   // Reveal results after an explicit filter/view change. Background snapshots
   // preserve the user's horizontal reading position, including empty columns.
   if (revealMatches && state.view === "board") {
+    const tabs = $(".mobile-columns"), selected = $(`[data-column="${state.column}"]`, tabs);
+    if (tabs.clientWidth && selected) {
+      const bounds = tabs.getBoundingClientRect(), box = selected.getBoundingClientRect();
+      if (box.left < bounds.left) tabs.scrollLeft += box.left - bounds.left;
+      else if (box.right > bounds.right) tabs.scrollLeft += box.right - bounds.right;
+    }
     const host = $(".kanban-scroll"), bounds = host.getBoundingClientRect();
     const cards = [...host.querySelectorAll(".card")];
     const visible = cards.some(card => { const box = card.getBoundingClientRect(); return box.right > bounds.left + 16 && box.left < bounds.right - 16; });
