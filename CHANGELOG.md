@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add Hub-managed serialized merge jobs with worker-side Git prechecks, conflict reporting, safe merge retries, and task-visible merge state.
+- Add inline preview for task attachments (images, PDF, HTML, text, audio, and video).
+
 ### 修复
 
 - 移动端看板在筛选或切换视图后自动显示有匹配任务的状态列；后台更新保留手动选择的状态列。

@@ -95,6 +95,13 @@ class EventType(StrEnum):
     PR_MERGED = "pr_merged"
     PR_CLOSED = "pr_closed"
     PR_SYNC_FAILED = "pr_sync_failed"
+    MERGE_PENDING = "merge_pending"
+    MERGE_PRECHECKING = "merge_prechecking"
+    MERGE_QUEUED = "merge_queued"
+    MERGE_RUNNING = "merge_running"
+    MERGE_SUCCEEDED = "merge_succeeded"
+    MERGE_CONFLICT = "merge_conflict"
+    MERGE_FAILED = "merge_failed"
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -217,6 +224,30 @@ class WorkerClaimRequest(BaseModel):
     capabilities: list[str] = Field(default_factory=list)
     available_executors: list[str] | None = None
     finalize_push_check: bool = False  # New workers defer code-stage submission until finalize.
+
+
+class WorkerMergeClaimRequest(BaseModel):
+    worker_id: str = Field(min_length=1)
+    repos: list[str] = Field(default_factory=list)
+    phase: Literal["precheck", "merge"]
+
+
+class WorkerMergeResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    worker_id: str
+    claim_token: str
+    status: Literal["clean", "conflict", "succeeded", "failed"]
+    source_sha: str | None = Field(default=None, pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+    target_sha: str | None = Field(default=None, pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+    merge_commit_sha: str | None = Field(default=None, pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+    conflict_files: list[str] = Field(default_factory=list)
+    error: str | None = Field(default=None, max_length=4000)
+
+
+class WorkerMergeLease(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    worker_id: str = Field(min_length=1)
+    claim_token: str = Field(min_length=1, max_length=128)
 
 
 class PushCheckpoint(BaseModel):

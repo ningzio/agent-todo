@@ -9,6 +9,7 @@ from shared.models import TaskStatus
 
 from .db import Database
 from .engine import EngineError
+from .merge_queue import public_job
 
 DEFAULT_TEXT_LENGTH = 12000
 MAX_TEXT_LENGTH = 20000
@@ -93,6 +94,7 @@ class TaskQueries:
                 "id", "title", "description", "acceptance_criteria", "status", "workflow_type",
                 "include_review", "current_stage", "repo", "context_refs", "created_at", "updated_at", "finished_at", "review_entry_id",
                 "pr_number", "pr_url", "pr_state", "pr_base",
+                "merge_job_id", "merge_status", "merge_commit_sha",
             )},
             "result": text_page(task["result_summary"], result_offset, result_length),
             "acceptance": {
@@ -121,6 +123,7 @@ class TaskQueries:
                 "max_chunk_bytes": 1048576,
                 "scope": "Hub uploads only; worker-local output_files are not uploaded attachments",
             },
+            "merge_jobs": [public_job(job) for job in self.db.list_merge_jobs(task_id)],
         }
 
     def get_task_event(

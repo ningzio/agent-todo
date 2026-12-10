@@ -22,6 +22,7 @@ from .adapters.cue_webhook import (
 )
 from .config import WorkerConfig, load_worker_config
 from .hub_client import HubClient
+from .merger import MergeCoordinator
 from .progress import ProgressReporter
 from .prompt import build_prompt
 from .worktree import FinalizePushError, WorktreeHandle, WorktreeManager
@@ -106,6 +107,7 @@ class WorkerDaemon:
         self.config = config
         self.hub = hub
         self.worktrees = worktrees
+        self.merger = MergeCoordinator(worktrees.repos, config.worktree_root, hub, config.worker_id)
         self.adapters = adapters
         self._running: dict[str, asyncio.Task[None]] = {}
         self._running_executors: dict[str, str] = {}
@@ -540,20 +542,27 @@ class WorkerDaemon:
             except asyncio.TimeoutError:
                 pass
 
+    async def _merge_loop(self, phase: str, stop_event: asyncio.Event) -> None:
+        await self.merger.run(phase, stop_event)
+
     async def run_forever(self, stop_event: asyncio.Event) -> None:
         self._shutting_down = False
         await self.recover_inflight_tasks()
         hb = asyncio.create_task(self._heartbeat_loop(stop_event))
         pl = asyncio.create_task(self._poll_loop(stop_event))
+        precheck = asyncio.create_task(self._merge_loop("precheck", stop_event))
+        merge = asyncio.create_task(self._merge_loop("merge", stop_event))
         try:
             await stop_event.wait()
         finally:
             self._shutting_down = True
             hb.cancel()
             pl.cancel()
+            precheck.cancel()
+            merge.cancel()
             for t in list(self._running.values()):
                 t.cancel()
-            await asyncio.gather(hb, pl, *self._running.values(), return_exceptions=True)
+            await asyncio.gather(hb, pl, precheck, merge, *self._running.values(), return_exceptions=True)
             for adapter in self.adapters.values():
                 await adapter.close()
             await self.hub.close()
