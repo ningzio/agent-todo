@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 
-from shared.models import PushCheckpoint
+from shared.models import PushCheckpoint, WorkerMergeClaimRequest, WorkerMergeLease, WorkerMergeResult
 from shared.version import get_runtime_version
 
 
@@ -173,3 +173,23 @@ class HubClient:
                   "removed": removed, "errors": errors, "released_bytes": released_bytes},
         )
         resp.raise_for_status()
+
+    async def claim_merge_job(self, *, worker_id: str, repos: list[str],
+                              phase: str) -> dict[str, Any] | None:
+        req = WorkerMergeClaimRequest(worker_id=worker_id, repos=repos, phase=phase)
+        resp = await self._client.post("/api/workers/merge-jobs/claim", headers=self.headers,
+                                       json=req.model_dump())
+        resp.raise_for_status()
+        return resp.json().get("job")
+
+    async def report_merge_job(self, job_id: int, result: WorkerMergeResult) -> dict[str, Any]:
+        resp = await self._client.post(f"/api/workers/merge-jobs/{job_id}/result",
+                                       headers=self.headers, json=result.model_dump())
+        resp.raise_for_status()
+        return resp.json().get("job", {})
+
+    async def renew_merge_job(self, job_id: int, lease: WorkerMergeLease) -> dict[str, Any]:
+        resp = await self._client.post(f"/api/workers/merge-jobs/{job_id}/lease",
+                                       headers=self.headers, json=lease.model_dump())
+        resp.raise_for_status()
+        return resp.json().get("job", {})

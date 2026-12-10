@@ -27,6 +27,9 @@ from shared.models import (
     WorkerProgressRequest,
     WorkerCleanupBegin,
     WorkerCleanupFinish,
+    WorkerMergeClaimRequest,
+    WorkerMergeResult,
+    WorkerMergeLease,
 )
 from shared.version import VersionInfo, get_runtime_version, versions_differ
 
@@ -265,6 +268,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     def worker_task_state(task_id: str) -> dict[str, Any]:
         return engine.worker_task_state(task_id)
+
+    @app.post("/api/workers/merge-jobs/claim", dependencies=[Depends(require_worker_token)])
+    def worker_merge_claim(req: WorkerMergeClaimRequest) -> dict[str, Any]:
+        return {"job": engine.claim_merge_job(req)}
+
+    @app.post("/api/workers/merge-jobs/{job_id}/result", dependencies=[Depends(require_worker_token)])
+    def worker_merge_result(job_id: int, req: WorkerMergeResult) -> dict[str, Any]:
+        return {"job": engine.report_merge_job(job_id, req)}
+
+    @app.post("/api/workers/merge-jobs/{job_id}/lease", dependencies=[Depends(require_worker_token)])
+    def worker_merge_lease(job_id: int, req: WorkerMergeLease) -> dict[str, Any]:
+        return {"job": engine.renew_merge_job(job_id, req)}
 
     @app.get("/api/workers/cleanup/candidates", dependencies=[Depends(require_worker_token)])
     def worker_cleanup_candidates() -> dict[str, Any]:

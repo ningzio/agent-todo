@@ -21,6 +21,7 @@ MUSE_TOOLS = {
     "approve_design", "request_design_rework",
     "retry_stage", "approve_gate", "reject_gate", "list_workflow_presets",
     "set_task_pr",
+    "list_merge_jobs", "enqueue_merge", "retry_merge",
 }
 AGENT_TOOLS = {
     "get_my_task", "report_progress", "request_clarification",
