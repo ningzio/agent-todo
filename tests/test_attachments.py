@@ -97,20 +97,20 @@ def test_attachment_mcp_roundtrip_and_protected_dashboard_download(settings):
     app.state.db.close()
 
 
-@pytest.mark.parametrize("media_type,data", [
-    ("image/jpeg", b"\xff\xd8\xffjpeg"),
-    ("image/webp", b"RIFFimageWEBP"),
-    ("image/svg+xml", b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'),
-    ("text/html", b"<script>alert(1)</script>"),
-    ("application/octet-stream", b"opaque"),
+@pytest.mark.parametrize("media_type,data,name", [
+    ("image/jpeg", b"\xff\xd8\xffjpeg", "shot.jpg"),
+    ("image/webp", b"RIFFimageWEBP", "shot.webp"),
+    ("image/svg+xml", b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', "shot.svg"),
+    ("text/html", b"<script>alert(1)</script>", "report.html"),
+    ("application/octet-stream", b"opaque", "archive.zip"),
 ])
-def test_preview_is_image_only_and_keeps_active_content_restricted(settings, media_type, data):
+def test_preview_uses_extension_types_and_keeps_active_content_restricted(settings, media_type, data, name):
     app = create_app(settings)
     with TestClient(app) as client:
         tid = app.state.engine.create_task(TaskCreate(title="preview"))["id"]
         other = app.state.engine.create_task(TaskCreate(title="other"))["id"]
         app.state.engine.claim("mac", ["codex"])
-        attachment = app.state.engine.upload_attachment(tid, upload(data, '测试 image', media_type))
+        attachment = app.state.engine.upload_attachment(tid, upload(data, name, media_type))
         url = f"/api/ui/tasks/{tid}/attachments/{attachment['id']}"
         auth = {"Authorization": "Bearer adm"}
         response = client.get(url + "?preview=1", headers=auth)
@@ -118,9 +118,16 @@ def test_preview_is_image_only_and_keeps_active_content_restricted(settings, med
             assert response.status_code == 200
             assert response.content == data
             assert response.headers["content-type"] == media_type
-            assert "filename*=UTF-8''%E6%B5%8B%E8%AF%95%20image" in response.headers["content-disposition"]
-            assert response.headers["content-security-policy"].startswith("default-src 'none';")
-            assert "sandbox" not in response.headers["content-security-policy"]
+            assert f"filename*=UTF-8''{name}" in response.headers["content-disposition"]
+            if media_type == "image/svg+xml":
+                assert response.headers["content-security-policy"].startswith("sandbox;")
+            else:
+                assert response.headers["content-security-policy"].startswith("default-src 'none';")
+                assert "sandbox" not in response.headers["content-security-policy"]
+        elif media_type == "text/html":
+            assert response.status_code == 200
+            assert response.headers["content-type"].startswith("text/html")
+            assert "sandbox allow-scripts" in response.headers["content-security-policy"]
         else:
             assert response.status_code == 415
         download = client.get(url + "?preview=0", headers=auth)
@@ -160,6 +167,27 @@ def test_attachment_limits_and_invalid_data_are_atomic(stack):
     for offset, length in [(-1, 1), (0, 0), (0, 1024 * 1024 + 1)]:
         with pytest.raises(EngineError, match="offset"):
             stack.engine.get_attachment(tid, first["id"], offset, length)
+
+
+def test_media_preview_supports_ranges_and_download_remains_attachment(settings):
+    app = create_app(settings)
+    with TestClient(app) as client:
+        tid = app.state.engine.create_task(TaskCreate(title="media"))["id"]
+        app.state.engine.claim("mac", ["codex"])
+        data = b"0123456789"
+        attachment = app.state.engine.upload_attachment(tid, upload(data, "clip.mp4", "video/mp4"))
+        url = f"/api/ui/tasks/{tid}/attachments/{attachment['id']}"
+        auth = {"Authorization": "Bearer adm"}
+        response = client.get(url + "?preview=1", headers={**auth, "Range": "bytes=2-5"})
+        assert response.status_code == 206
+        assert response.content == b"2345"
+        assert response.headers["content-range"] == "bytes 2-5/10"
+        assert response.headers["accept-ranges"] == "bytes"
+        assert response.headers["content-type"] == "video/mp4"
+        assert response.headers["content-disposition"].startswith("inline;")
+        assert client.get(url, headers=auth).headers["content-disposition"].startswith("attachment;")
+        assert client.get(url + "?preview=1", headers={**auth, "Range": "bytes=50-60"}).status_code == 416
+    app.state.db.close()
 
 
 def test_upload_rollback_removes_files_if_stage_transition_fails(stack, monkeypatch):
