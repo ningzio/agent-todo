@@ -663,7 +663,8 @@ function renderAnalyticsPage() {
       <section class="analytics-card analytics-card-wide"><header><div><p class="eyebrow">负载</p><h2>Worker 当前负载</h2></div></header><div class="analytics-worker-grid">${data.workers.length ? data.workers.map(worker => `<article class="analytics-worker"><header><strong>${esc(worker.name || worker.id)}</strong><span class="worker-state">${workerDot(worker)}${worker.online ? "在线" : "离线"}</span></header><div class="analytics-worker-capacity"><span>${worker.running} / ${worker.max_concurrency}</span><div class="analytics-track"><i style="width:${Math.min(100, worker.max_concurrency ? worker.running / worker.max_concurrency * 100 : 0).toFixed(1)}%"></i></div></div><small>最近心跳 ${esc(relativeTime(worker.last_heartbeat_at))}</small></article>`).join("") : `<p class="analytics-empty">暂无 Worker 心跳</p>`}</div></section>
     </div><footer class="page-footer"><span>数据由 Hub SQLite 服务端聚合</span><span>生成于 ${esc(formatTime(data.generated_at))}</span></footer></section>`;
 }
-function renderBoard({ revealMatches = false } = {}) {  // Shell navigation also retires the detail timer and any in-flight response.
+function renderBoard({ revealMatches = false } = {}) {
+  // Shell navigation also retires the detail timer and any in-flight response.
   if (state.dialogOpen) closeModal(false);
   const savedScroll = [".task-table-wrap", ".kanban-scroll", ".app-sidebar"].map(selector => ({ selector, top: $(selector)?.scrollTop || 0, left: $(selector)?.scrollLeft || 0 }));
   const focused = document.activeElement;
@@ -697,7 +698,8 @@ function renderBoard({ revealMatches = false } = {}) {  // Shell navigation also
     renderBoard({ revealMatches: true });
     if (state.view === "analytics" && !state.analytics) void loadAnalytics();
   });
-  root.querySelectorAll("[data-analytics-range]").forEach(el => el.onclick = () => { state.analyticsRange = el.dataset.analyticsRange; void loadAnalytics(); });  root.querySelectorAll("[data-status-filter]").forEach(el => el.onclick = () => selectTaskStatus(el.dataset.statusFilter));
+  root.querySelectorAll("[data-analytics-range]").forEach(el => el.onclick = () => { state.analyticsRange = el.dataset.analyticsRange; void loadAnalytics(); });
+  root.querySelectorAll("[data-status-filter]").forEach(el => el.onclick = () => selectTaskStatus(el.dataset.statusFilter));
   root.querySelectorAll("[data-executor]").forEach(el => el.onclick = () => { state.executors = state.executors.includes(el.dataset.executor) ? state.executors.filter(value => value !== el.dataset.executor) : [...state.executors, el.dataset.executor]; if (state.view === "workers") state.view = "list"; renderBoard({ revealMatches: true }); });
   root.querySelectorAll("[data-filter]").forEach(el => el.onclick = () => selectTaskStatus(el.dataset.filter));
   root.querySelectorAll("[data-open]").forEach(el => { if (el.dataset.open) el.onclick = guard(() => showDetail(el.dataset.open)); });
