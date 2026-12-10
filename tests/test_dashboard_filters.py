@@ -39,3 +39,80 @@ def test_dashboard_snapshot_totals_history_and_terminal_timestamp(settings):
         historical = next(task for task in snapshot["tasks"] if task["id"] == old["id"])
         assert historical["finished_at"] == finished_at
         assert historical["updated_at"] > finished_at
+
+
+def test_dashboard_space_snapshot_filters_by_fixed_repo_mapping(settings):
+    app = create_app(settings)
+    with TestClient(app) as client:
+        engine = app.state.engine
+        headers = {"Authorization": "Bearer adm"}
+        expected = {
+            "agenthub": engine.create_task(TaskCreate(title="AgentHub", repo="agent-todo")),
+            "mandou": engine.create_task(TaskCreate(title="漫读", repo="rss-pipeline")),
+            "testbox": engine.create_task(TaskCreate(title="测试", repo="testbox")),
+            "inbox-null": engine.create_task(TaskCreate(title="未归类无仓库")),
+            "inbox-other": engine.create_task(TaskCreate(title="未归类其他仓库", repo="legacy-repo")),
+        }
+
+        for space_id, task in (("agenthub", expected["agenthub"]), ("mandou", expected["mandou"]), ("testbox", expected["testbox"])):
+            snapshot = client.get(f"/api/ui/overview?space_id={space_id}", headers=headers)
+            assert snapshot.status_code == 200
+            payload = snapshot.json()
+            assert payload["space_id"] == space_id
+            assert payload["total"] == 1
+            assert [row["id"] for row in payload["tasks"]] == [task["id"]]
+            assert sum(payload["by_status"].values()) == payload["total"]
+            assert {space["id"] for space in payload["spaces"]} == {"agenthub", "mandou", "testbox", "inbox"}
+
+        inbox = client.get("/api/ui/overview?space_id=inbox", headers=headers).json()
+        assert inbox["total"] == 2
+        assert {row["id"] for row in inbox["tasks"]} == {expected["inbox-null"]["id"], expected["inbox-other"]["id"]}
+        assert client.get("/api/ui/overview?space_id=all", headers=headers).status_code == 422
+
+
+def test_dashboard_space_scopes_workers_details_and_live_events(settings):
+    app = create_app(settings)
+    with TestClient(app) as client:
+        db, engine = app.state.db, app.state.engine
+        headers = {"Authorization": "Bearer adm"}
+        agenthub = engine.create_task(TaskCreate(title="AgentHub running", repo="agent-todo"))
+        mandou = engine.create_task(TaskCreate(title="漫读 running", repo="rss-pipeline"))
+        for task in (agenthub, mandou):
+            db.update_task(task["id"], status="running", locked_by_worker_id="shared-worker",
+                           stage_executor="codex", session_refs={"execute": {"worker_id": "shared-worker"}})
+        db.heartbeat("shared-worker", "Shared", ["codex"], 4, [agenthub["id"], mandou["id"]], {}, 90,
+                     running_by_executor={"codex": 2})
+        db.heartbeat("mandou-only", "Mandou only", ["codex"], 2, [], {}, 90)
+        db.add_event(agenthub["id"], "executor:fixture", "progress", "agenthub-only")
+        db.add_event(mandou["id"], "executor:fixture", "progress", "mandou-only")
+
+        overview = client.get("/api/ui/overview?space_id=agenthub", headers=headers).json()
+        assert overview["total"] == 1
+        assert [worker["id"] for worker in overview["workers"]] == ["shared-worker"]
+        assert overview["workers"][0]["running_count"] == 1
+        assert overview["workers"][0]["running_by_executor"] == {"codex": 1}
+        assert overview["event_cursor"] == db.global_event_page(0, 500, "agenthub")["head_id"]
+
+        assert client.get(f"/api/ui/tasks/{agenthub['id']}?space_id=agenthub", headers=headers).status_code == 200
+        assert client.get(f"/api/ui/tasks/{agenthub['id']}?space_id=mandou", headers=headers).status_code == 404
+        assert client.get(f"/api/ui/tasks/{agenthub['id']}?space_id=unknown", headers=headers).status_code == 422
+        assert client.post(
+            f"/api/ui/tasks/{agenthub['id']}/cancel?space_id=mandou",
+            headers=headers,
+            json={"reason": "wrong space"},
+        ).status_code == 404
+
+        created = client.post(
+            "/api/ui/tasks?space_id=mandou", headers=headers,
+            json={"title": "Created in Mandou"},
+        )
+        assert created.status_code == 200
+        assert db.get_task(created.json()["id"])["repo"] == "rss-pipeline"
+        assert client.post(
+            "/api/ui/tasks?space_id=inbox", headers=headers,
+            json={"title": "Cross-space repo", "repo": "agent-todo"},
+        ).status_code == 422
+
+        events = client.get("/api/ui/events?space_id=agenthub&after_id=0", headers=headers).json()
+        assert {event["task_id"] for event in events["events"]} == {agenthub["id"]}
+        assert all("mandou-only" not in str(event) for event in events["events"])
