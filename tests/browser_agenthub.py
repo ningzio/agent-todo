@@ -27,7 +27,7 @@ def check_groups(page, width):
         page.locator('[data-executor="antigravity"]').click()
         expect(page.locator('.task-row')).to_have_count(4)
         expect(page.locator('#executor-filter')).to_have_value('selected')
-        page.locator('#status-filter').select_option('running')
+        page.locator('#status-chip-running').click()
         expect(page.locator('.task-row')).to_have_count(1)
         page.locator('#board-search').fill('T-12')
         expect(page.locator('.task-row')).to_have_count(1)
@@ -89,7 +89,7 @@ def contrast(page, width):
     if width>700:
         navigate(page,'workers');page.locator('[data-status-filter="running"]').click()
         expect(page.locator('.task-row')).to_have_count(2)
-        page.locator('#status-filter').select_option('all')
+        page.locator('#status-chip-all').click()
         navigate(page,'workers');page.locator('#board-search').fill('T-8')
         expect(page.locator('.task-row')).to_have_count(1)
         page.locator('#board-search').fill('')

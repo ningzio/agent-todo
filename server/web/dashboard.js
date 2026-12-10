@@ -3,11 +3,10 @@
 const $ = (selector, scope = document) => scope.querySelector(selector);
 const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const root = $("#app");
-const state = { workers: [], tasks: [], loadedAt: null, authenticated: false, dialogOpen: false,
-  status: "all", search: "", column: "in_review", menuOpen: false,
+const state = { workers: [], tasks: [], total: 0, byStatus: {}, loadedAt: null, authenticated: false, dialogOpen: false,
+  statuses: [], terminalHours: "48", search: "", column: "in_review", menuOpen: false,
   workerPanel: null, workerTrigger: null, hubVersion: null, view: "list", theme: "light", executors: [], group: "attention", collapsed: new Set(), boardDragging: null, worker: "all", selectedWorker: null, upgradesOnly: false,
-  analytics: null, analyticsRange: "7d", analyticsLoading: false };
-try { if (localStorage.getItem("agenthub-theme") === "dark") state.theme = "dark"; } catch {}
+  analytics: null, analyticsRange: "7d", analyticsLoading: false };try { if (localStorage.getItem("agenthub-theme") === "dark") state.theme = "dark"; } catch {}
 document.documentElement.dataset.theme = state.theme;
 let noticeTimer, detailTimer, returnFocus, detailRequest = 0;
 let previewReturnId, previewCleanup, workerResizeObserver, currentDetailView;
@@ -481,15 +480,39 @@ function bindBoardMoves(host) {
     };
   });
 }
+const TERMINAL_STATUSES = new Set(["done", "failed", "cancelled"]);
+function taskStatusPreset() {
+  if (!state.statuses.length) return "all";
+  if (state.statuses.length === 1) return state.statuses[0];
+  if (state.statuses.length === 2 && state.statuses.includes("blocked") && state.statuses.includes("in_review")) return "attention";
+  return "custom";
+}
+const taskCount = status => status === "all" ? state.total : status === "attention"
+  ? (state.byStatus.blocked || 0) + (state.byStatus.in_review || 0) : state.byStatus[status] || 0;
+function resetTaskFilters() {
+  state.statuses = []; state.terminalHours = "48"; state.search = "";
+  state.executors = []; state.worker = "all";
+  renderBoard({ revealMatches: true });
+}
+function renderTaskFilters() {
+  const searching = Boolean(state.search.trim());
+  return `<section class="task-filters" aria-label="任务筛选">
+    <div class="status-chips" role="group" aria-label="任务状态，可多选">${[["all", "全部状态"], ...BUCKETS.map(bucket => [bucket.id, STATUS[bucket.id]])].map(([id, label]) => `<button id="status-chip-${id}" type="button" data-status-chip="${id}" aria-pressed="${id === "all" ? !state.statuses.length : state.statuses.includes(id)}" title="${label} · 全部历史 ${taskCount(id)} 项">${id === "all" ? "" : `<span class="state-mark state-${id}" aria-hidden="true"></span>`}${label}<span class="filter-count">${taskCount(id)}</span></button>`).join("")}</div>
+    <div class="terminal-controls"><label for="terminal-range">已结束<select id="terminal-range" aria-label="终态任务时间范围" aria-describedby="task-filter-hint"${searching ? " disabled" : ""}>${[["48", "近 48 小时（默认）"], ["24", "近 24 小时"], ["168", "近 7 天"], ["720", "近 30 天"], ["all", "全部时间"]].map(([value, label]) => `<option value="${value}"${state.terminalHours === value ? " selected" : ""}>${label}</option>`).join("")}</select></label><button id="reset-task-filters" type="button" class="btn btn-quiet">恢复默认</button></div>
+    <p id="task-filter-hint" class="filter-hint">${searching ? "搜索全部历史，已忽略结束时间范围；其余筛选仍生效。" : "时间范围只限制已结束任务；状态可多选，徽标统计全部历史。"}</p>
+  </section>`;
+}
 function filteredTasks() {
   const query = state.search.trim().toLocaleLowerCase();
-  return state.tasks.filter(t => (state.status === "all" || t.status === state.status
-      || (state.status === "attention" && ["blocked", "in_review"].includes(t.status)))
+  const cutoff = Date.now() - Number(state.terminalHours) * 3600000;
+  return state.tasks.filter(t => (!state.statuses.length || state.statuses.includes(t.status))
     && (!state.executors.length || state.executors.includes(t.executor || t.stage_executor || "unassigned"))
     && (state.worker === "all" || taskWorker(t) === state.worker)
-    && (!query || [t.id, t.title, t.executor, t.repo, t.priority, taskWorker(t), taskStatusLabel(t), t.status,
-      WORKFLOW[t.workflow_type], STAGE[t.stage], t.stage,
-      t.last_progress_message, t.result_summary].join(" ").toLocaleLowerCase().includes(query))).sort((a, b) => (Date.parse(b.updated_at) || 0) - (Date.parse(a.updated_at) || 0));
+    // Search always reaches history. Metadata/progress updates must never renew
+    // a terminal task's window: only its actual finished_at qualifies it.
+    && (query || !TERMINAL_STATUSES.has(t.status) || state.terminalHours === "all" || Date.parse(t.finished_at) >= cutoff)
+    && (!query || [t.id, t.title].some(value => String(value || "").toLocaleLowerCase().includes(query))))
+    .sort((a, b) => (Date.parse(b.updated_at) || 0) - (Date.parse(a.updated_at) || 0));
 }
 function renderBoardTasks() {
   const focusedTask = document.activeElement?.closest(".card")?.dataset.id;
@@ -500,17 +523,16 @@ function renderBoardTasks() {
       <div class="column-list">${group.items.map(card).join("") || '<p class="column-empty">暂无任务</p>'}</div>
       ${group.id === "queued" ? `<button class="add-card" id="add-task">${icon("plus")}添加任务</button>` : ""}
       </section>`).join("");
-  $("#board-content").innerHTML = `${!tasks.length ? `<div class="empty-state">${icon("inbox")}<p class="empty-title">${state.tasks.length ? "没有匹配的任务" : "暂无任务"}</p><p>${state.tasks.length ? "试试其他关键词或筛选条件。" : "点击「新建任务」，开始安排工作。"}</p>${state.tasks.length ? '<button id="clear-filters" class="btn">清除筛选</button>' : ""}</div>` : ""}
+  $("#board-content").innerHTML = `${!tasks.length ? `<div class="empty-state">${icon("inbox")}<p class="empty-title">${state.total ? "没有匹配的任务" : "暂无任务"}</p><p>${state.total ? "试试其他关键词或筛选条件。" : "点击「新建任务」，开始安排工作。"}</p>${state.total ? '<button id="clear-filters" class="btn">清除筛选</button>' : ""}</div>` : ""}
     <nav class="mobile-columns" aria-label="切换状态列">${groups.map(group => `<button data-column="${group.id}" aria-pressed="${state.column === group.id}">${group.name}<span>${group.items.length}</span></button>`).join("")}</nav>
     <div class="kanban-scroll"><div class="board-grid">${columns}</div></div>`;
-  $("#board-count").textContent = `${tasks.length} / ${state.tasks.length} 个任务`;
+  $("#board-count").textContent = `显示 ${tasks.length} / 共 ${state.total} 个任务`;
   $("#board-content").querySelectorAll(".card").forEach(el => {
     el.onclick = guard(() => showDetail(el.dataset.id));
     el.onkeydown = guard(async event => { if (event.target === el && ["Enter", " "].includes(event.key)) { event.preventDefault(); await showDetail(el.dataset.id); } });
   });
   bindBoardMoves($("#board-content"));
   $("#add-task")?.addEventListener("click", showCreate);
-  $("#clear-filters")?.addEventListener("click", () => { state.status = "all"; state.search = ""; renderBoard(); $("#board-search").focus(); });
   $("#board-content").querySelectorAll("[data-column]").forEach(el => el.onclick = () => {
     state.column = el.dataset.column;
     $("#board-content").querySelectorAll("[data-column]").forEach(tab => tab.setAttribute("aria-pressed", String(tab.dataset.column === state.column)));
@@ -518,14 +540,14 @@ function renderBoardTasks() {
   });
   if (focusedTask) [...$("#board-content").querySelectorAll(".card")].find(el => el.dataset.id === focusedTask)?.focus({ preventScroll: true });
 }
-// Shortcuts and the select share one status value; only search is additive.
+// Shortcuts replace the status selection; chips add/remove individual states.
 function selectTaskStatus(status) {
-  state.status = status;
+  state.statuses = status === "all" ? [] : status === "attention" ? ["blocked", "in_review"] : [status];
   if (state.view === "workers") state.view = "list";
   const bucket = BUCKETS.find(g => g.statuses.includes(status));
   if (bucket) state.column = bucket.id;
   if (status === "attention") state.column = "in_review";
-  renderBoard();
+  renderBoard({ revealMatches: true });
 }
 function listRow(t) {
   const updated = t.updated_at || t.last_progress_at;
@@ -587,20 +609,18 @@ function renderListPage() {
   const rows = groups.filter(group => group.items.length).map(group => `<tbody class="task-group">
     ${state.group !== "none" ? `<tr class="task-group-heading"><th colspan="9"><button type="button" data-group="${group.id}" aria-expanded="${!state.collapsed.has(group.id)}">${icon("chevron")}<strong>${esc(group.name)}</strong><span>${group.items.length}</span><small>${esc(group.note || "")}</small></button></th></tr>` : ""}
     ${state.group !== "none" && state.collapsed.has(group.id) ? "" : group.items.map(listRow).join("")}</tbody>`).join("");
-  return `<section class="tasks-page" aria-labelledby="board-title"><header class="page-heading"><div><p class="eyebrow">任务空间 · ${state.tasks.length} 项</p><h1 id="board-title" tabindex="-1">${state.status === "attention" ? "需要处理" : "全部任务"}<span class="total-count">${tasks.length}</span></h1></div><div class="page-heading-actions"><button id="list-view" class="view-toggle selected" aria-pressed="true">${icon("queue")}列表</button><button id="board-view" class="view-toggle" aria-pressed="false">${icon("board")}看板</button><button type="button" class="view-toggle" data-theme-toggle>${state.theme === "dark" ? "浅色" : "深色"}</button></div></header>
-    <div class="list-toolbar"><div class="filter-tabs" role="group" aria-label="快捷筛选">${[["all", "全部", state.tasks.length], ["attention", "需要处理", state.tasks.filter(t => ["blocked", "in_review"].includes(t.status)).length], ["running", "运行中", state.tasks.filter(t => t.status === "running").length]].map(([id, label, count]) => `<button id="filter-${id}" data-filter="${id}" aria-pressed="${state.status === id}">${label}<span class="filter-count">${count}</span></button>`).join("")}</div>
-      <div class="list-selects"><label><span>分组</span><select id="group-by" aria-label="任务分组">${[["attention", "关注优先"], ["status", "按状态分组"], ["none", "不分组"]].map(([id, label]) => `<option value="${id}"${state.group === id ? " selected" : ""}>${label}</option>`).join("")}</select></label><label><span>状态</span><select id="status-filter" aria-label="筛选任务状态">${[["all", "全部状态"], ["attention", "需要处理"], ...Object.entries(STATUS)].map(([value, label]) => `<option value="${value}"${state.status === value ? " selected" : ""}>${label}</option>`).join("")}</select></label>
+  return `<section class="tasks-page" aria-labelledby="board-title"><header class="page-heading"><div><h1 id="board-title" tabindex="-1">${taskStatusPreset() === "attention" ? "需要处理" : state.search.trim() ? "搜索结果" : state.terminalHours === "all" ? "全部任务" : "近期任务"}<span class="total-count">${tasks.length}</span></h1></div><div class="page-heading-actions"><button id="list-view" class="view-toggle selected" aria-pressed="true">${icon("queue")}列表</button><button id="board-view" class="view-toggle" aria-pressed="false">${icon("board")}看板</button><button type="button" class="view-toggle" data-theme-toggle>${state.theme === "dark" ? "浅色" : "深色"}</button></div></header>
+    <div class="list-toolbar"><div class="filter-tabs" role="group" aria-label="快捷筛选">${[["all", "全部状态", state.total], ["attention", "需要处理", taskCount("attention")], ["running", "运行中", taskCount("running")]].map(([id, label, count]) => `<button id="filter-${id}" data-filter="${id}" aria-pressed="${taskStatusPreset() === id}">${label}<span class="filter-count">${count}</span></button>`).join("")}</div>
+      <div class="list-selects"><label><span>分组</span><select id="group-by" aria-label="任务分组">${[["attention", "关注优先"], ["status", "按状态分组"], ["none", "不分组"]].map(([id, label]) => `<option value="${id}"${state.group === id ? " selected" : ""}>${label}</option>`).join("")}</select></label>
       <label><span>执行者</span><select id="executor-filter" aria-label="筛选执行者"><option value="all">全部</option>${state.executors.length > 1 ? `<option value="selected" selected>已选 ${state.executors.length} 项</option>` : ""}${[...new Set(state.tasks.map(t => t.executor || t.stage_executor).filter(Boolean))].sort().map(value => `<option value="${esc(value)}"${state.executors.length === 1 && state.executors.includes(value) ? " selected" : ""}>${esc(value)}</option>`).join("")}<option value="unassigned"${state.executors.length === 1 && state.executors.includes("unassigned") ? " selected" : ""}>未分配</option></select></label>
-      <label><span>Worker</span><select id="worker-filter" aria-label="筛选 Worker"><option value="all">全部</option>${[...new Set(state.tasks.map(taskWorker).filter(value => value !== "待分配" && value !== "等待设计决策"))].sort().map(value => { const worker = state.workers.find(item => item.id === value); return `<option value="${esc(value)}"${state.worker === value ? " selected" : ""}>${esc(worker?.name ? `${worker.name} · ${value}` : value)}</option>`; }).join("")}<option value="待分配"${state.worker === "待分配" ? " selected" : ""}>未分配</option></select></label></div></div>
+      <label><span>Worker</span><select id="worker-filter" aria-label="筛选 Worker"><option value="all">全部</option>${[...new Set(state.tasks.map(taskWorker).filter(value => value !== "待分配" && value !== "等待设计决策"))].sort().map(value => { const worker = state.workers.find(item => item.id === value); return `<option value="${esc(value)}"${state.worker === value ? " selected" : ""}>${esc(worker?.name ? `${worker.name} · ${value}` : value)}</option>`; }).join("")}<option value="待分配"${state.worker === "待分配" ? " selected" : ""}>未分配</option></select></label></div></div>${renderTaskFilters()}
     <div class="task-table-wrap"><table class="task-table"><colgroup><col class="col-id"><col class="col-title"><col class="col-status"><col class="col-workflow"><col class="col-executor"><col class="col-worker"><col class="col-priority"><col class="col-progress"><col class="col-updated"></colgroup><thead><tr><th>任务号</th><th>标题</th><th>状态</th><th>工作流</th><th>执行者</th><th>所在 Worker</th><th>优先级</th><th>最近进度</th><th>更新时间</th></tr></thead>${rows || ""}</table>
-      ${!tasks.length ? `<div class="empty-state">${icon("inbox")}<p class="empty-title">${state.tasks.length ? "没有匹配的任务" : "暂无任务"}</p><p>${state.tasks.length ? "试试其他关键词或筛选条件。" : "新建任务后会显示在这里。"}</p>${state.tasks.length ? '<button id="clear-filters" class="btn">清除筛选</button>' : ""}</div>` : ""}</div>
-    <footer class="page-footer"><span id="board-count" role="status">${tasks.length} / ${state.tasks.length} 个已载入任务${state.tasks.length >= 300 ? " · 最近 300 项" : ""}</span><span>${state.workers.filter(workerOnline).length} 个执行节点在线</span><span class="hub-version">Hub ${esc(versionText(state.hubVersion))}</span><span>最近同步 ${esc(formatTime(state.loadedAt))}</span></footer></section>`;
+      ${!tasks.length ? `<div class="empty-state">${icon("inbox")}<p class="empty-title">${state.total ? "没有匹配的任务" : "暂无任务"}</p><p>${state.total ? "试试其他关键词或筛选条件。" : "新建任务后会显示在这里。"}</p>${state.total ? '<button id="clear-filters" class="btn">清除筛选</button>' : ""}</div>` : ""}</div>
+    <footer class="page-footer"><span id="board-count" role="status">显示 ${tasks.length} / 共 ${state.total} 个任务</span><span>${state.workers.filter(workerOnline).length} 个执行节点在线</span><span class="hub-version">Hub ${esc(versionText(state.hubVersion))}</span><span>最近同步 ${esc(formatTime(state.loadedAt))}</span></footer></section>`;
 }
 function renderKanbanPage() {
-  const attention = state.tasks.filter(t => ["blocked", "in_review"].includes(t.status)).length;
-  const running = state.tasks.filter(t => t.status === "running").length;
-  return `<section class="kanban-page" aria-labelledby="board-title"><header class="page-heading"><div><p class="eyebrow">任务空间 · ${state.tasks.length} 项</p><h1 id="board-title" tabindex="-1">任务看板 <span class="total-count">${state.tasks.length}</span></h1></div><div class="page-heading-actions"><button id="list-view" class="view-toggle">${icon("queue")}列表</button><button id="board-view" class="view-toggle selected" aria-pressed="true">${icon("board")}看板</button><button type="button" class="view-toggle" data-theme-toggle>${state.theme === "dark" ? "浅色" : "深色"}</button></div></header>
-    <div class="board-toolbar"><div class="filter-tabs" role="group" aria-label="快捷筛选"><button id="filter-all" data-filter="all" aria-pressed="${state.status === "all"}">全部<span class="filter-count">${state.tasks.length}</span></button><button id="filter-attention" data-filter="attention" aria-pressed="${state.status === "attention"}">需要处理<span class="filter-count">${attention}</span></button><button id="filter-running" data-filter="running" aria-pressed="${state.status === "running"}">运行中<span class="filter-count">${running}</span></button></div><div class="board-filters"><select id="status-filter" aria-label="筛选任务状态">${[["all", "全部状态"], ["attention", "需要处理"], ...Object.entries(STATUS)].map(([value, label]) => `<option value="${value}"${state.status === value ? " selected" : ""}>${label}</option>`).join("")}</select></div></div>
+  return `<section class="kanban-page" aria-labelledby="board-title"><header class="page-heading"><div><h1 id="board-title" tabindex="-1">任务看板 <span class="total-count">${filteredTasks().length}</span></h1></div><div class="page-heading-actions"><button id="list-view" class="view-toggle">${icon("queue")}列表</button><button id="board-view" class="view-toggle selected" aria-pressed="true">${icon("board")}看板</button><button type="button" class="view-toggle" data-theme-toggle>${state.theme === "dark" ? "浅色" : "深色"}</button></div></header>
+    <div class="board-toolbar"><div class="filter-tabs" role="group" aria-label="快捷筛选"><button id="filter-all" data-filter="all" aria-pressed="${taskStatusPreset() === "all"}">全部状态<span class="filter-count">${state.total}</span></button><button id="filter-attention" data-filter="attention" aria-pressed="${taskStatusPreset() === "attention"}">需要处理<span class="filter-count">${taskCount("attention")}</span></button><button id="filter-running" data-filter="running" aria-pressed="${taskStatusPreset() === "running"}">运行中<span class="filter-count">${taskCount("running")}</span></button></div></div>${renderTaskFilters()}
     <div id="board-content"></div><footer class="page-footer"><span id="board-count" role="status"></span><span>${state.workers.filter(workerOnline).length} 个执行节点在线</span><span class="hub-version">Hub ${esc(versionText(state.hubVersion))}</span><span>最近同步 ${esc(formatTime(state.loadedAt))}</span></footer></section>`;
 }
 function formatMetricDuration(seconds) {
@@ -643,7 +663,7 @@ function renderAnalyticsPage() {
       <section class="analytics-card analytics-card-wide"><header><div><p class="eyebrow">负载</p><h2>Worker 当前负载</h2></div></header><div class="analytics-worker-grid">${data.workers.length ? data.workers.map(worker => `<article class="analytics-worker"><header><strong>${esc(worker.name || worker.id)}</strong><span class="worker-state">${workerDot(worker)}${worker.online ? "在线" : "离线"}</span></header><div class="analytics-worker-capacity"><span>${worker.running} / ${worker.max_concurrency}</span><div class="analytics-track"><i style="width:${Math.min(100, worker.max_concurrency ? worker.running / worker.max_concurrency * 100 : 0).toFixed(1)}%"></i></div></div><small>最近心跳 ${esc(relativeTime(worker.last_heartbeat_at))}</small></article>`).join("") : `<p class="analytics-empty">暂无 Worker 心跳</p>`}</div></section>
     </div><footer class="page-footer"><span>数据由 Hub SQLite 服务端聚合</span><span>生成于 ${esc(formatTime(data.generated_at))}</span></footer></section>`;
 }
-function renderBoard() {
+function renderBoard({ revealMatches = false } = {}) {
   // Shell navigation also retires the detail timer and any in-flight response.
   if (state.dialogOpen) closeModal(false);
   const savedScroll = [".task-table-wrap", ".kanban-scroll", ".app-sidebar"].map(selector => ({ selector, top: $(selector)?.scrollTop || 0, left: $(selector)?.scrollLeft || 0 }));
@@ -658,11 +678,11 @@ function renderBoard() {
   document.documentElement.dataset.theme = state.theme;
   root.innerHTML = `<div class="agent-shell" data-theme="${state.theme}" data-view="${state.view}">
     <aside class="app-sidebar" data-background aria-label="任务空间"><div class="sidebar-brand">${brand(false)}</div><div class="workspace-switch"><span class="workspace-avatar">A</span><span><strong>个人工作空间</strong><small>AgentHub</small></span></div>
-      <nav class="primary-nav" aria-label="主导航">${navItems.map(([id, label, glyph]) => `<button class="nav-item ${((id === "list" && state.view === "list" && state.status !== "attention") || (id === "attention" && state.view === "list" && state.status === "attention") || (id !== "list" && id !== "attention" && state.view === id)) ? "active" : ""}" data-view="${id}"${(((id === "list" && state.view === "list" && state.status !== "attention") || (id === "attention" && state.view === "list" && state.status === "attention") || (id !== "list" && id !== "attention" && state.view === id))) ? ' aria-current="page"' : ""}>${icon(glyph)}<span>${label}</span>${id === "list" ? `<small>${state.tasks.length}</small>` : id === "attention" ? `<small>${state.tasks.filter(t => ["blocked", "in_review"].includes(t.status)).length}</small>` : id === "workers" ? `<small>${state.workers.length}</small>` : ""}</button>`).join("")}</nav>
-      <section class="sidebar-section"><h2>状态 <button id="sidebar-reset" aria-label="清除状态筛选">${icon("refresh")}</button></h2><nav class="status-nav" aria-label="按状态筛选"><button data-status-filter="all" class="${state.status === "all" ? "selected" : ""}"><span class="state-mark all-mark"></span><span>全部</span><small>${state.tasks.length}</small></button>${statusItems.map(([id, label]) => `<button data-status-filter="${id}" class="${state.status === id ? "selected" : ""}"><span class="state-mark state-${id}"></span><span>${label}</span><small>${state.tasks.filter(task => task.status === id).length}</small></button>`).join("")}</nav></section>
+      <nav class="primary-nav" aria-label="主导航">${navItems.map(([id, label, glyph]) => `<button class="nav-item ${((id === "list" && state.view === "list" && taskStatusPreset() !== "attention") || (id === "attention" && state.view === "list" && taskStatusPreset() === "attention") || (id !== "list" && id !== "attention" && state.view === id)) ? "active" : ""}" data-view="${id}"${(((id === "list" && state.view === "list" && taskStatusPreset() !== "attention") || (id === "attention" && state.view === "list" && taskStatusPreset() === "attention") || (id !== "list" && id !== "attention" && state.view === id))) ? ' aria-current="page"' : ""}>${icon(glyph)}<span>${label}</span>${id === "list" ? `<small>${state.total}</small>` : id === "attention" ? `<small>${taskCount("attention")}</small>` : id === "workers" ? `<small>${state.workers.length}</small>` : ""}</button>`).join("")}</nav>
+      <section class="sidebar-section"><h2>状态 <button id="sidebar-reset" aria-label="清除状态筛选">${icon("refresh")}</button></h2><nav class="status-nav" aria-label="按状态筛选"><button data-status-filter="all" class="${taskStatusPreset() === "all" ? "selected" : ""}"><span class="state-mark all-mark"></span><span>全部</span><small>${state.total}</small></button>${statusItems.map(([id, label]) => `<button data-status-filter="${id}" class="${state.statuses.includes(id) ? "selected" : ""}"><span class="state-mark state-${id}"></span><span>${label}</span><small>${taskCount(id)}</small></button>`).join("")}</nav></section>
       <section class="sidebar-section executor-section"><h2>执行者 <small>${new Set(state.tasks.map(t => t.executor || t.stage_executor).filter(Boolean)).size}</small></h2><nav aria-label="按执行者筛选">${[...new Set(state.tasks.map(t => t.executor || t.stage_executor).filter(Boolean))].sort().map(value => `<button data-executor="${esc(value)}" aria-pressed="${state.executors.includes(value)}"><span class="check-mark">${state.executors.includes(value) ? icon("check") : ""}</span><span>${esc(value)}</span><small>${state.tasks.filter(t => (t.executor || t.stage_executor) === value).length}</small></button>`).join("")}<button data-executor="unassigned" aria-pressed="${state.executors.includes("unassigned")}"><span class="check-mark">${state.executors.includes("unassigned") ? icon("check") : ""}</span><span>未分配</span><small>${state.tasks.filter(t => !(t.executor || t.stage_executor)).length}</small></button></nav></section>
       <div class="sidebar-bottom"><button id="rail-ob" class="nav-item">${icon("inbox")}<span>通知发件箱</span></button><div class="sidebar-version"><i></i><span>Hub <code>${esc(state.hubVersion?.sha || "未知")}</code></span><small>v${esc(state.hubVersion?.package_version || "—")}</small></div></div></aside>
-    <div class="app-main"><header class="app-topbar" data-background><div class="breadcrumb">工作空间 <span>›</span> <strong>${pageLabel}</strong></div><label class="global-search">${icon("search")}<input type="search" id="board-search" value="${esc(state.search)}" placeholder="搜索任务号、标题、Worker…" aria-label="搜索任务"><kbd>/</kbd></label>${workerBar()}<button id="new" class="btn btn-primary" aria-label="新建任务">${icon("plus")}<span>新建任务</span></button><button id="menu" class="btn icon-btn" aria-label="更多操作" aria-expanded="${state.menuOpen}">${icon("menu")}</button><nav class="actions ${state.menuOpen ? "menu-open" : ""}" aria-label="工作台操作">${navItems.map(([id, label, glyph]) => `<button class="btn btn-quiet mobile-nav" data-view="${id}">${icon(glyph)}${label}</button>`).join("")}<button id="theme-toggle" class="btn btn-quiet" aria-label="${state.theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}" title="切换明暗主题">${icon(state.theme === "dark" ? "sun" : "moon")}</button><button id="ob" class="btn btn-quiet">${icon("inbox")}发件箱</button><button id="refresh" class="btn btn-quiet">${icon("refresh")}刷新</button><button id="out" class="btn btn-quiet">${icon("logout")}退出</button></nav></header><main class="workspace" data-background>${page}</main></div><div id="modal"></div></div>`;
+    <div class="app-main"><header class="app-topbar" data-background><div class="breadcrumb">工作空间 <span>›</span> <strong>${pageLabel}</strong></div><label class="global-search">${icon("search")}<input type="search" id="board-search" value="${esc(state.search)}" placeholder="搜索全部历史：任务号、标题" aria-label="搜索全部历史任务号或标题"><kbd>/</kbd></label>${workerBar()}<button id="new" class="btn btn-primary" aria-label="新建任务">${icon("plus")}<span>新建任务</span></button><button id="menu" class="btn icon-btn" aria-label="更多操作" aria-expanded="${state.menuOpen}">${icon("menu")}</button><nav class="actions ${state.menuOpen ? "menu-open" : ""}" aria-label="工作台操作">${navItems.map(([id, label, glyph]) => `<button class="btn btn-quiet mobile-nav" data-view="${id}">${icon(glyph)}${label}</button>`).join("")}<button id="theme-toggle" class="btn btn-quiet" aria-label="${state.theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}" title="切换明暗主题">${icon(state.theme === "dark" ? "sun" : "moon")}</button><button id="ob" class="btn btn-quiet">${icon("inbox")}发件箱</button><button id="refresh" class="btn btn-quiet">${icon("refresh")}刷新</button><button id="out" class="btn btn-quiet">${icon("logout")}退出</button></nav></header><main class="workspace" data-background>${page}</main></div><div id="modal"></div></div>`;
   if (state.view === "board") renderBoardTasks();
   $("#group-by")?.addEventListener("change", event => { state.group = event.target.value; state.collapsed.clear(); renderBoard(); $("#group-by")?.focus({ preventScroll: true }); });
   root.querySelectorAll("[data-group]").forEach(button => button.onclick = () => {
@@ -670,10 +690,17 @@ function renderBoard() {
     renderBoard(); root.querySelector(`[data-group="${button.dataset.group}"]`)?.focus({ preventScroll: true });
   });
   bindWorkerBar();
-  root.querySelectorAll("button[data-view]").forEach(el => el.onclick = () => { state.view = el.dataset.view; if (state.view === "attention") { state.view = "list"; state.status = "attention"; } else if (state.view === "list") state.status = "all"; state.menuOpen = false; renderBoard(); if (state.view === "analytics" && !state.analytics) void loadAnalytics(); });
+  root.querySelectorAll("button[data-view]").forEach(el => el.onclick = () => {
+    state.view = el.dataset.view;
+    if (state.view === "attention") { state.view = "list"; state.statuses = ["blocked", "in_review"]; }
+    else if (state.view === "list") state.statuses = [];
+    state.menuOpen = false;
+    renderBoard({ revealMatches: true });
+    if (state.view === "analytics" && !state.analytics) void loadAnalytics();
+  });
   root.querySelectorAll("[data-analytics-range]").forEach(el => el.onclick = () => { state.analyticsRange = el.dataset.analyticsRange; void loadAnalytics(); });
   root.querySelectorAll("[data-status-filter]").forEach(el => el.onclick = () => selectTaskStatus(el.dataset.statusFilter));
-  root.querySelectorAll("[data-executor]").forEach(el => el.onclick = () => { state.executors = state.executors.includes(el.dataset.executor) ? state.executors.filter(value => value !== el.dataset.executor) : [...state.executors, el.dataset.executor]; if (state.view === "workers") state.view = "list"; renderBoard(); });
+  root.querySelectorAll("[data-executor]").forEach(el => el.onclick = () => { state.executors = state.executors.includes(el.dataset.executor) ? state.executors.filter(value => value !== el.dataset.executor) : [...state.executors, el.dataset.executor]; if (state.view === "workers") state.view = "list"; renderBoard({ revealMatches: true }); });
   root.querySelectorAll("[data-filter]").forEach(el => el.onclick = () => selectTaskStatus(el.dataset.filter));
   root.querySelectorAll("[data-open]").forEach(el => { if (el.dataset.open) el.onclick = guard(() => showDetail(el.dataset.open)); });
   root.querySelectorAll(".task-row").forEach(el => {
@@ -704,21 +731,36 @@ function renderBoard() {
         state.column = BUCKETS.find(group => matches.some(task => group.statuses.includes(task.status)))?.id || state.column;
       }
     }
-    renderBoard();
+    renderBoard({ revealMatches: true });
   };
-  $("#status-filter")?.addEventListener("change", event => selectTaskStatus(event.target.value));
-  $("#executor-filter")?.addEventListener("change", event => { state.executors = event.target.value === "all" ? [] : event.target.value === "selected" ? state.executors : [event.target.value]; renderBoard(); });
-  $("#worker-filter")?.addEventListener("change", event => { state.worker = event.target.value; renderBoard(); });
+  root.querySelectorAll("[data-status-chip]").forEach(button => button.onclick = () => {
+    const status = button.dataset.statusChip;
+    if (status === "all") state.statuses = [];
+    else state.statuses = state.statuses.includes(status) ? state.statuses.filter(value => value !== status) : [...state.statuses, status];
+    renderBoard({ revealMatches: true });
+  });
+  $("#terminal-range")?.addEventListener("change", event => { state.terminalHours = event.target.value; renderBoard({ revealMatches: true }); });
+  $("#reset-task-filters")?.addEventListener("click", resetTaskFilters);
+  $("#executor-filter")?.addEventListener("change", event => { state.executors = event.target.value === "all" ? [] : event.target.value === "selected" ? state.executors : [event.target.value]; renderBoard({ revealMatches: true }); });
+  $("#worker-filter")?.addEventListener("change", event => { state.worker = event.target.value; renderBoard({ revealMatches: true }); });
   if ($("#list-view")) $("#list-view").onclick = () => { state.view = "list"; renderBoard(); };
-  if ($("#board-view")) $("#board-view").onclick = () => { state.view = "board"; renderBoard(); };
-  $("#sidebar-reset").onclick = () => { state.status = "all"; state.executors = []; state.worker = "all"; renderBoard(); };
-  $("#clear-filters")?.addEventListener("click", () => { state.status = "all"; state.search = ""; state.executors = []; state.worker = "all"; renderBoard(); $("#board-search")?.focus(); });
+  if ($("#board-view")) $("#board-view").onclick = () => { state.view = "board"; renderBoard({ revealMatches: true }); };
+  $("#sidebar-reset").onclick = () => { state.statuses = []; state.executors = []; state.worker = "all"; renderBoard({ revealMatches: true }); };
+  $("#clear-filters")?.addEventListener("click", () => { resetTaskFilters(); $("#board-search")?.focus(); });
   if (focusedId && document.getElementById(focusedId)) {
     const target = document.getElementById(focusedId);
     target.focus({ preventScroll: true });
     if (selection && target.setSelectionRange) target.setSelectionRange(...selection);
   } else if (focusedTask) [...root.querySelectorAll(".card, .task-row, .worker-row")].find(el => (el.dataset.id || el.dataset.workerId) === focusedTask)?.focus({ preventScroll: true });
   savedScroll.forEach(({ selector, top, left }) => { const host = $(selector); if (host) { host.scrollTop = top; host.scrollLeft = left; } });
+  // Reveal results after an explicit filter/view change. Background snapshots
+  // preserve the user's horizontal reading position, including empty columns.
+  if (revealMatches && state.view === "board") {
+    const host = $(".kanban-scroll"), bounds = host.getBoundingClientRect();
+    const cards = [...host.querySelectorAll(".card")];
+    const visible = cards.some(card => { const box = card.getBoundingClientRect(); return box.right > bounds.left + 16 && box.left < bounds.right - 16; });
+    if (!visible && cards.length) host.scrollLeft += cards[0].closest(".column").getBoundingClientRect().left - bounds.left;
+  }
 }
 function focusTask(id) {
   const task = state.tasks.find(t => t.id === id);
@@ -1367,7 +1409,11 @@ async function load({ background = false } = {}) {
     throw error;
   }
   if (generation !== live.authGeneration) return;
-  state.workers = data.workers; state.tasks = data.tasks; state.hubVersion = data.hub_version ?? null; state.loadedAt = new Date(); state.authenticated = true;
+  state.workers = data.workers; state.tasks = data.tasks;
+  // Legacy overview compatibility; current servers provide authoritative totals.
+  state.total = data.total ?? data.tasks.length;
+  state.byStatus = data.by_status ?? Object.fromEntries(Object.keys(STATUS).map(status => [status, data.tasks.filter(task => task.status === status).length]));
+  state.hubVersion = data.hub_version ?? null; state.loadedAt = new Date(); state.authenticated = true;
   if (!state.dialogOpen && (!background || !liveRefreshBlocked())) {
     live.repaintPending = false;
     renderBoard();
