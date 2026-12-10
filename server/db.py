@@ -654,12 +654,13 @@ class Database:
                     (lease, iso(now), tid, worker_id),
                 )
 
-    def list_workers(self, online_within_seconds: int = 60) -> list[dict[str, Any]]:
+    def list_workers(self, online_within_seconds: int = 90) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM workers ORDER BY id"
             ).fetchall()
-        cutoff = iso(now_dt() - timedelta(seconds=online_within_seconds))
+        now = now_dt()
+        cutoff = iso(now - timedelta(seconds=online_within_seconds))
         out = []
         for r in rows:
             d = dict(r)
@@ -669,10 +670,12 @@ class Database:
             d["executor_concurrency"] = json.loads(d.pop("executor_concurrency_json"))
             d["running_by_executor"] = json.loads(d.pop("running_by_executor_json"))
             d["online"] = (
-                bool(d["liveness_until"] and d["liveness_until"] > now_iso())
+                bool(d["liveness_until"] and d["liveness_until"] > iso(now))
                 if d["node_kind"] == "push_mcp" else
-                bool(d["last_heartbeat_at"] and d["last_heartbeat_at"] >= cutoff)
+                bool(d["last_heartbeat_at"] and d["last_heartbeat_at"] > cutoff)
             )
+            # Keep the legacy column for compatibility; public status is live.
+            d["status"] = "online" if d["online"] else "offline"
             out.append(d)
         return out
 

@@ -29,7 +29,7 @@ from shared.workflows import (
 
 from .config import Settings
 from .attachments import AttachmentStore
-from .cleanup import ArtifactCleanup
+from .cleanup import ArtifactCleanup, SYSTEM_EVENTS
 from .db import Database, now_iso, now_dt, iso
 from .dot.store import DotStore
 from .github import GitHubClient, GitHubError, PullRequest, code_branch, target_base
@@ -40,6 +40,10 @@ MAX_SUBTASKS = 3
 
 class EngineError(ValueError):
     """Raised for invalid transitions / guardrail violations."""
+
+
+class WorkerBusyError(EngineError):
+    """A worker cannot be deregistered while it still owns running work."""
 
 
 def _normalize_progress(text: str, max_len: int = 300) -> str:
@@ -478,6 +482,28 @@ class TaskEngine:
         return self._get(task_id)
 
     # ------------------------------------------------------------- worker
+
+    def deregister_worker(self, worker_id: str) -> bool:
+        # Serialize with heartbeat upserts and claims. Audit and deletion must
+        # commit together, without changing any task or its historical affinity.
+        with self.db.transaction() as conn:
+            worker = conn.execute("SELECT * FROM workers WHERE id=?", (worker_id,)).fetchone()
+            if worker is None:
+                return False
+            running = conn.execute(
+                "SELECT 1 FROM tasks WHERE locked_by_worker_id=? AND status='running' LIMIT 1",
+                (worker_id,),
+            ).fetchone()
+            if worker["running_count"] > 0 or running:
+                raise WorkerBusyError("该 Worker 仍有运行中的任务，无法注销。请等待任务结束后重试。")
+            conn.execute("DELETE FROM workers WHERE id=?", (worker_id,))
+            self.db.add_event(
+                SYSTEM_EVENTS, "admin", EventType.WORKER_DEREGISTERED,
+                f"Worker {worker_id} deregistered",
+                {"worker_id": worker_id, "name": worker["name"],
+                 "last_heartbeat_at": worker["last_heartbeat_at"]},
+            )
+        return True
 
     @staticmethod
     def _claimable_stage(task: dict[str, Any]) -> bool:

@@ -45,7 +45,7 @@ from .cleanup import SYSTEM_EVENTS
 from .db import Database
 from .dot.dispatcher import DotEventDispatcher
 from .dot.protocol import create_dot_router
-from .engine import EngineError, TaskEngine, summarize
+from .engine import EngineError, TaskEngine, WorkerBusyError, summarize
 from .event_bus import ConnectionLimit, EventBus, EventStreamResponse, event_page
 from .mcp_agent import create_agent_mcp
 from .mcp_muse import create_muse_mcp
@@ -322,7 +322,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     VersionInfo.model_validate(w["version"]) if w["version"] is not None else None,
                     hub_version,
                 )}
-                for w in db.list_workers()
+                for w in db.list_workers(settings.lease_seconds)
             ],
             "tasks": [
                 {**summarize(t), "finished_at": t["finished_at"],
@@ -337,6 +337,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if range_name not in RANGES:
             raise HTTPException(status_code=422, detail="range must be one of 7d, 30d, all")
         return build_stats(db, range_name)
+
+    @app.delete("/api/ui/workers/{worker_id}", dependencies=admin)
+    def ui_deregister_worker(worker_id: str) -> dict[str, Any]:
+        try:
+            removed = engine.deregister_worker(worker_id)
+        except WorkerBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if not removed:
+            raise HTTPException(status_code=404, detail="worker not found")
+        return {"id": worker_id, "deregistered": True}
 
     @app.get("/api/ui/events", dependencies=admin)
     def ui_events(
