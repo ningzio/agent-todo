@@ -45,11 +45,21 @@ IDENTIFIER = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 
 
 def public_event(row: dict[str, Any]) -> dict[str, Any] | None:
-    if row["task_id"] == "_system":
-        return None
     source = row["event_type"]
     data = row.get("payload")
     data = data if isinstance(data, dict) else {}
+    if row["task_id"] == "_system":
+        if source != "worker_drain_timeout":
+            return None
+        worker_id = data.get("worker_id")
+        if not isinstance(worker_id, str) or not worker_id or len(worker_id) > 128:
+            return None
+        payload = {"worker_id": worker_id}
+        timeout = data.get("drain_timeout_sec")
+        if isinstance(timeout, int) and not isinstance(timeout, bool) and timeout >= 0:
+            payload["drain_timeout_sec"] = timeout
+        return {"id": row["id"], "type": "worker.drain.timeout",
+                "task_id": "_system", "payload": payload}
     payload: dict[str, Any] = {}
     if source in EVENT_TYPES:
         payload["source_event_type"] = source

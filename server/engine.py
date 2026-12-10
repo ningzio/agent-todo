@@ -681,6 +681,10 @@ class TaskEngine(MergeQueueMixin):
             version=req.version.model_dump() if req.version is not None else None,
             executor_concurrency=req.executor_concurrency,
             running_by_executor=req.running_by_executor,
+            draining=req.draining,
+            drain_started_at=req.drain_started_at,
+            drain_timed_out=req.drain_timed_out,
+            drain_timeout_sec=req.drain_timeout_sec,
         )
         cancel: list[str] = []
         settled: list[str] = []

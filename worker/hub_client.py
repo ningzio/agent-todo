@@ -48,6 +48,10 @@ class HubClient:
         executor_concurrency: dict[str, int] | None = None,
         running_by_executor: dict[str, int] | None = None,
         metadata: dict[str, Any] | None = None,
+        draining: bool = False,
+        drain_started_at: str | None = None,
+        drain_timed_out: bool = False,
+        drain_timeout_sec: int | None = None,
     ) -> HeartbeatResult:
         resp = await self._client.post(
             "/api/workers/heartbeat",
@@ -62,6 +66,10 @@ class HubClient:
                 "running_by_executor": running_by_executor or {},
                 "metadata": metadata or {},
                 "version": self.version.model_dump(),
+                "draining": draining,
+                "drain_started_at": drain_started_at,
+                "drain_timed_out": drain_timed_out,
+                "drain_timeout_sec": drain_timeout_sec,
             },
         )
         resp.raise_for_status()
