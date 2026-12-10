@@ -103,14 +103,47 @@ def no_overflow(page):
     assert page.locator(".task-filters").evaluate("el => el.scrollWidth <= el.clientWidth"), "Filters overflow"
 
 
-def matching_card_visible(page):
-    assert page.locator(".kanban-scroll").evaluate("""host => {
+def board_snapshot(page):
+    return page.locator(".kanban-scroll").evaluate("""host => {
       const bounds = host.getBoundingClientRect();
-      return [...host.querySelectorAll('.card')].some(card => {
+      const visibleCards = [...host.querySelectorAll('.card')].filter(card => {
         const box = card.getBoundingClientRect();
-        return box.left < bounds.right - 16 && box.right > bounds.left + 16 && box.top < innerHeight;
+        return box.width > 0 && box.height > 0 && box.left < bounds.right - 16
+          && box.right > bounds.left + 16 && box.top < innerHeight && box.bottom > 0;
       });
-    }"""), "Filtered board has no visible matching card"
+      const tabs = document.querySelector('.mobile-columns');
+      return {visible_cards: visibleCards.map(card => card.dataset.id), scroll_left: host.scrollLeft,
+        tab_scroll_left: tabs.scrollLeft,
+        mobile: getComputedStyle(tabs).display !== 'none',
+        selected_columns: [...tabs.querySelectorAll('[aria-pressed="true"]')].map(tab => tab.dataset.column),
+        visible_columns: [...host.querySelectorAll('.column')].filter(column => column.getClientRects().length)
+          .map(column => column.dataset.columnSection),
+        tab_min_height: Math.min(...[...tabs.querySelectorAll('button')].map(tab => tab.getBoundingClientRect().height))};
+    }""")
+
+
+def matching_card_visible(page):
+    snapshot = board_snapshot(page)
+    assert snapshot["visible_cards"], ("Filtered board has no visible matching card", snapshot)
+    if snapshot["mobile"]:
+        assert len(snapshot["visible_columns"]) == 1
+        assert snapshot["selected_columns"] == snapshot["visible_columns"]
+        assert snapshot["tab_min_height"] >= 44
+    return snapshot
+
+
+def manual_board_position(page):
+    if page.locator(".mobile-columns").is_visible():
+        page.locator('[data-column="in_review"]').click()
+        expect(page.locator('[data-column-section="in_review"]')).to_be_visible()
+    else:
+        page.locator(".kanban-scroll").hover()
+        page.mouse.wheel(-10000, 0)
+        page.wait_for_function("document.querySelector('.kanban-scroll').scrollLeft === 0")
+    snapshot = board_snapshot(page)
+    if snapshot["mobile"]:
+        assert not snapshot["visible_cards"], snapshot
+    return snapshot
 
 
 def badge_contrast(page, output, width):
@@ -141,8 +174,11 @@ def check(browser, output, width):
         with browser.new_context(viewport={"width": width, "height": 960}) as context:
             page = context.new_page()
             page.set_default_timeout(10000)
-            errors = []
+            errors, console_errors, http_errors = [], [], []
             page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: console_errors.append(message.text) if message.type == "error" else None)
+            page.on("response", lambda response: http_errors.append({"url": response.url, "status": response.status})
+                    if response.status >= 400 else None)
             assert page.request.post(url + "/api/auth/login", data={"token": "pagination-fixture"}).ok
             page.goto(url)
             page.wait_for_function("live.connected")
@@ -217,23 +253,57 @@ def check(browser, output, width):
             search.fill("")
             page.locator("#board-view").click()
             assert row_ids(page, ".card") == sql_ids(db, "168", ("done", "failed"))
-            matching_card_visible(page)
-            # Explicit filters reveal matches; a later background event keeps a
-            # deliberately chosen empty part of the horizontal board in place.
-            page.locator(".kanban-scroll").evaluate("el => el.scrollLeft = 0")
+            board_checks = {"enter_board": matching_card_visible(page)}
+            page.screenshot(path=str(output / f"board-enter-{width}.png"), full_page=True)
+            # Exercise the actual mobile tabs or desktop horizontal scrolling.
+            # A background snapshot must keep even a deliberately empty mobile column.
+            before = manual_board_position(page)
+            focus = '[data-column="in_review"]' if before["mobile"] else "#terminal-range"
+            page.locator(focus).focus()
             event = db.add_event(old, "fixture", "progress", "看板仍须遵守时间范围。")
             idle(page, event)
-            assert page.locator(".kanban-scroll").evaluate("el => el.scrollLeft") == 0
+            after = board_snapshot(page)
+            assert after == before, (before, after)
+            expect(page.locator(focus)).to_be_focused()
+            board_checks["sse_preserves_manual_position"] = after
+            page.screenshot(path=str(output / f"board-manual-sse-{width}.png"), full_page=True)
             assert old not in row_ids(page, ".card")
             page.locator("#terminal-range").focus()
             page.locator("#terminal-range").select_option("24")
-            matching_card_visible(page)
+            board_checks["change_time"] = matching_card_visible(page)
             expect(page.locator("#terminal-range")).to_be_focused()
             page.locator("#terminal-range").select_option("168")
             matching_card_visible(page)
-            search.fill("archive receipt")
+            page.locator("#status-chip-done").click()
+            assert row_ids(page, ".card") == sql_ids(db, "168", ("failed",))
+            board_checks["change_status"] = matching_card_visible(page)
+            expect(page.locator("#status-chip-done")).to_be_focused()
+            page.locator("#status-chip-done").click()
+            if after["mobile"]:
+                expect(page.locator('[data-column="failed"]')).to_have_attribute("aria-pressed", "true")
+            # Keep a matching chosen column even when an earlier column also matches.
+            page.locator("#terminal-range").select_option("720")
             matching_card_visible(page)
+            if after["mobile"]:
+                expect(page.locator('[data-column="failed"]')).to_have_attribute("aria-pressed", "true")
+            page.locator("#terminal-range").select_option("168")
+            if after["mobile"]:
+                page.locator('[data-column="failed"]').click()
+            matching_before = board_snapshot(page)
+            event = db.add_event(old, "fixture", "progress", "保留手动浏览的匹配状态列。")
+            idle(page, event)
+            board_checks["sse_preserves_matching_column"] = matching_card_visible(page)
+            assert board_checks["sse_preserves_matching_column"] == matching_before
+            if after["mobile"]:
+                expect(page.locator('[data-column="failed"]')).to_have_attribute("aria-pressed", "true")
+                expect(page.locator('[data-column="failed"]')).to_be_focused()
+            search.fill("archive receipt")
+            board_checks["historical_search"] = matching_card_visible(page)
             assert row_ids(page, ".card") == {old}
+            search.fill("不存在的看板关键词")
+            expect(page.locator(".empty-title")).to_have_text("没有匹配的任务")
+            assert row_ids(page, ".card") == set()
+            board_checks["no_matches"] = board_snapshot(page)
             search.fill("")
             counts(page, db)
             no_overflow(page)
@@ -254,6 +324,8 @@ def check(browser, output, width):
             assert row_ids(page) == sql_ids(db)
             no_overflow(page)
             assert not errors, errors
+            assert not console_errors, console_errors
+            assert not http_errors, http_errors
             page.close()
             return {"width": width, "initial": initial_counts, "final": final_counts,
                     "default_rows": len(expected), "sql_comparison": True, "all_history_search": True,
@@ -261,7 +333,8 @@ def check(browser, output, width):
                     "sse_filter_and_badges": True, "list_and_board": True, "no_overflow": True,
                     "badge_contrast_min": contrast, "board_reveals_matches": True,
                     "sse_preserves_manual_board_position": True,
-                    "console_errors": errors}
+                    "board_checks": board_checks, "page_errors": errors,
+                    "console_errors": console_errors, "http_errors": http_errors}
 
 
 def run(output, widths):
