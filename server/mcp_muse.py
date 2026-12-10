@@ -130,6 +130,22 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         ]
 
     @mcp.tool()
+    def list_merge_jobs(task_id: str | None = None, status: str | None = None,
+                        limit: int = 50) -> list[dict[str, Any]]:
+        """List the serialized merge queue, optionally scoped to one task."""
+        return engine.list_merge_jobs(task_id, status, limit)
+
+    @mcp.tool()
+    def enqueue_merge(task_id: str, source_sha: str | None = None) -> dict[str, Any]:
+        """Queue a published branch; pass its pushed SHA after resolving a conflict."""
+        return engine.enqueue_merge(task_id, actor="muse", source_sha=source_sha)
+
+    @mcp.tool()
+    def retry_merge(job_id: int, source_sha: str | None = None) -> dict[str, Any]:
+        """Retry the latest failed or conflicting merge job after repair."""
+        return engine.retry_merge_job(job_id, actor="muse", source_sha=source_sha)
+
+    @mcp.tool()
     def get_task_detail(
         task_id: str,
         events_limit: int = 20,

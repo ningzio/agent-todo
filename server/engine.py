@@ -33,6 +33,7 @@ from .cleanup import ArtifactCleanup
 from .db import Database, now_iso, now_dt, iso
 from .dot.store import DotStore
 from .github import GitHubClient, GitHubError, PullRequest, code_branch, target_base
+from .merge_queue import MergeQueueMixin, public_job
 from .notifier.dispatcher import NotificationDispatcher
 
 MAX_SUBTASKS = 3
@@ -68,6 +69,9 @@ def summarize(task: dict[str, Any]) -> dict[str, Any]:
         "pr_url": task["pr_url"],
         "pr_state": task["pr_state"],
         "pr_base": task["pr_base"],
+        "merge_job_id": task.get("merge_job_id"),
+        "merge_status": task.get("merge_status", "none"),
+        "merge_commit_sha": task.get("merge_commit_sha"),
         "parent_id": task["parent_id"],
         "source_task_id": task["source_task_id"],
         "needs_human": task["needs_human"],
@@ -79,7 +83,7 @@ def summarize(task: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-class TaskEngine:
+class TaskEngine(MergeQueueMixin):
     def __init__(
         self, db: Database, settings: Settings, notifier: NotificationDispatcher
     ):
@@ -108,6 +112,7 @@ class TaskEngine:
             )
 
     def _release(self, task: dict[str, Any], **fields: Any) -> dict[str, Any]:
+        self._ensure_no_running_merge(task)
         old_worker = task.get("locked_by_worker_id")
         # Final review visits have their own durable identity. Human gates are
         # intermediate decisions and must never masquerade as final review.
@@ -128,6 +133,7 @@ class TaskEngine:
 
     def _notify(self, task_id: str, trigger: str) -> None:
         self._ensure_review_pr(task_id)
+        self._ensure_review_merge_job(task_id)
         task = self._get(task_id)
         self.notifier.maybe_enqueue_for_task(task, trigger)
         if trigger == "in_review" and task.get("review_entry_id"):
@@ -136,6 +142,11 @@ class TaskEngine:
     # ------------------------------------------------------ pull requests
 
     def _record_pr(self, task: dict[str, Any], pr: PullRequest, actor: str = "system") -> dict[str, Any]:
+        if pr.state == PRState.MERGED:
+            self.invalidate_pending_merge_jobs(
+                task["id"], "Pull request was merged outside the Hub merge queue",
+                reject_running=False,
+            )
         fields = {"pr_number": pr.number, "pr_url": pr.url, "pr_state": pr.state.value, "pr_base": pr.base}
         changed = any(task[key] != value for key, value in fields.items())
         if not changed:
@@ -170,7 +181,8 @@ class TaskEngine:
     def _ensure_review_pr(self, task_id: str) -> dict[str, Any]:
         task = self._get(task_id)
         branch = code_branch(task)
-        if task["status"] != TaskStatus.IN_REVIEW.value or not branch or task["pr_number"]:
+        if (task["status"] != TaskStatus.IN_REVIEW.value or not branch
+                or task["pr_number"] or task["pr_state"] == PRState.MERGED.value):
             return task
         base = target_base(task)
         try:
@@ -196,6 +208,18 @@ class TaskEngine:
         not roll back the refreshed state or its pr_closed/pr_merged event.
         """
         with self.db.transaction():
+            task = self._get(task_id)
+            job = self.db.get_merge_job(task["merge_job_id"]) if task.get("merge_job_id") else None
+            if job and job["status"] == "succeeded" and self._current_merge(job):
+                # A verified normal Git push is authoritative even if GitHub's
+                # PR view has not caught up or no API credential is configured.
+                updated = self.db.update_task(task_id, pr_state=PRState.MERGED.value)
+                if task["pr_state"] != PRState.MERGED.value:
+                    self.db.add_event(task_id, "system", EventType.PR_MERGED,
+                                      f"Merge queue verified commit {job['merge_commit_sha']}",
+                                      {"merge_job_id": job["id"],
+                                       "merge_commit_sha": job["merge_commit_sha"]})
+                return updated
             task = self._ensure_review_pr(task_id)
             branch = code_branch(task)
             if not branch or not task["pr_number"] or not self.github.enabled:
@@ -1240,6 +1264,7 @@ class TaskEngine:
                 # Legacy workers can publish the branch after MCP has already
                 # advanced the stage. Keep their task PR reference discoverable.
                 self._ensure_review_pr(task_id)
+                self._ensure_review_merge_job(task_id)
                 return self._get(task_id)
             if task["locked_by_worker_id"] != req.worker_id:
                 raise EngineError(
@@ -1274,6 +1299,9 @@ class TaskEngine:
                     )
                     self._notify(task_id, "blocked")
                     return self._get(task_id)
+                verified_artifacts = self._merge_artifacts(task["artifacts"], req.artifacts or {})
+                verified_artifacts["pushed"] = True
+                task = self.db.update_task(task_id, artifacts=verified_artifacts)
             if check_required and pending:
                 # A complete MCP report remains authoritative even when the
                 # executor exits nonzero after submitting it.
@@ -1453,6 +1481,8 @@ class TaskEngine:
                     f"task {task_id} requires pr_state=merged; PR is {task['pr_state']}. "
                     f"Task remains in_review. {guidance}"
                 )
+            if code_branch(task):
+                self._ensure_no_active_merge(task)
             self.db.update_task(
                 task_id, status=TaskStatus.DONE.value, finished_at=now_iso(),
                 needs_human=False,
@@ -1466,6 +1496,8 @@ class TaskEngine:
         with self.db.transaction():
             task = self._get(task_id)
             self._require_status(task, TaskStatus.IN_REVIEW, TaskStatus.FAILED)
+            self._ensure_no_running_merge(task)
+            self.invalidate_pending_merge_jobs(task_id, "Task sent to rework before the merge completed")
             if task["current_stage"] == "design_review":
                 raise EngineError("use request_design_rework with feedback at the design gate")
             if self.db.cleanup_reservation(task_id):
@@ -1486,6 +1518,7 @@ class TaskEngine:
                 needs_human=False,
                 retry_count=0,
                 finished_at=None,
+                merge_job_id=None, merge_status="none", merge_commit_sha=None,
             )
             if task["pr_state"] == PRState.MERGED.value:
                 # Rework may publish more commits on the same branch. Its old
@@ -1627,6 +1660,7 @@ class TaskEngine:
             task = self._get(task_id)
             if TaskStatus(task["status"]) in TERMINAL_STATUSES:
                 raise EngineError(f"task {task_id} is already {task['status']}")
+            self.invalidate_pending_merge_jobs(task_id, reason or "Task cancelled before the merge completed")
             if task["status"] == TaskStatus.RUNNING.value:
                 self._finish_attempt(task, "cancelled", reason or "cancelled")
             self._release(
@@ -1709,6 +1743,7 @@ class TaskEngine:
         page = self.db.event_page(task_id, events_limit, before_id=cursor, offset=events_offset)
         return {
             "task": task,
+            "merge_jobs": self.list_merge_jobs(task_id),
             "attachments": self.list_attachments(task_id),
             "cleanup_reservation": self.db.cleanup_reservation(task_id),
             **page,
@@ -1763,6 +1798,10 @@ class TaskEngine:
             "pr_url": task["pr_url"],
             "pr_state": task["pr_state"],
             "pr_base": task["pr_base"],
+            "merge_job_id": task.get("merge_job_id"),
+            "merge_status": task.get("merge_status", "none"),
+            "merge_commit_sha": task.get("merge_commit_sha"),
+            "merge_job": public_job(self.db.get_merge_job(task["merge_job_id"])) if task.get("merge_job_id") else None,
             "branch": f"agent/{task['id']}",
             "workflow_type": task["workflow_type"],
             "include_review": task["include_review"],

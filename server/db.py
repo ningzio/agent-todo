@@ -42,6 +42,9 @@ TASK_COLUMNS: dict[str, str] = {
     "pr_url": "TEXT",
     "pr_state": "TEXT NOT NULL DEFAULT 'none' CHECK(pr_state IN ('none','pending','open','merged','closed'))",
     "pr_base": "TEXT",
+    "merge_job_id": "INTEGER",
+    "merge_status": "TEXT NOT NULL DEFAULT 'none'",
+    "merge_commit_sha": "TEXT",
     "context_refs_json": "TEXT NOT NULL DEFAULT '[]'",
     "workflow_type": "TEXT NOT NULL",
     "include_review": "INTEGER NOT NULL DEFAULT 0",
@@ -238,6 +241,26 @@ class Database:
                           (json.dumps(legacy_plan(task), ensure_ascii=False), task["id"]))
             c.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id)")
+            c.execute(
+                "CREATE TABLE IF NOT EXISTS merge_jobs ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL REFERENCES tasks(id),"
+                "repo TEXT NOT NULL, source_branch TEXT NOT NULL, target_branch TEXT NOT NULL,"
+                "source_sha TEXT, target_sha TEXT, review_entry_id TEXT,"
+                "status TEXT NOT NULL CHECK(status IN "
+                "('pending','prechecking','queued','running','succeeded','failed','conflict')),"
+                "precheck_json TEXT NOT NULL DEFAULT '{}', merge_commit_sha TEXT, error TEXT,"
+                "worker_id TEXT, claim_token TEXT, lease_expires_at TEXT, retry_of_id INTEGER,"
+                "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT)"
+            )
+            c.execute("CREATE INDEX IF NOT EXISTS idx_merge_jobs_task ON merge_jobs(task_id, id)")
+            c.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_merge_single_running ON merge_jobs(status) "
+                "WHERE status='running'"
+            )
+            c.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_merge_task_active ON merge_jobs(task_id) "
+                "WHERE status IN ('pending','prechecking','queued','running')"
+            )
             from .dot.store import init_schema
             init_schema(c)
             c.execute(
@@ -366,7 +389,7 @@ class Database:
         """Compact title-substring search; %, _ and backslash are literal text."""
         sql = (
             "SELECT id, title, status, workflow_type, current_stage AS stage, repo, updated_at, "
-            "pr_number, pr_url, pr_state, pr_base "
+            "pr_number, pr_url, pr_state, pr_base, merge_job_id, merge_status, merge_commit_sha "
             "FROM tasks WHERE 1=1"
         )
         args: list[Any] = []
@@ -407,6 +430,43 @@ class Database:
         return [_decode_task(r) for r in rows]  # type: ignore[misc]
 
     # ----------------------------------------------------------- artifacts
+
+    @staticmethod
+    def _decode_merge_job(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        job = dict(row)
+        job["precheck"] = json.loads(job.pop("precheck_json"))
+        return job
+
+    def get_merge_job(self, job_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            return self._decode_merge_job(self._conn.execute(
+                "SELECT * FROM merge_jobs WHERE id=?", (job_id,),
+            ).fetchone())
+
+    def list_merge_jobs(self, task_id: str | None = None, status: str | None = None,
+                        limit: int = 100) -> list[dict[str, Any]]:
+        sql, args = "SELECT * FROM merge_jobs WHERE 1=1", []
+        if task_id:
+            sql += " AND task_id=?"
+            args.append(task_id)
+        if status:
+            sql += " AND status=?"
+            args.append(status)
+        sql += " ORDER BY id DESC LIMIT ?"
+        args.append(limit)
+        with self._lock:
+            return [self._decode_merge_job(r) for r in self._conn.execute(sql, args).fetchall()]
+
+    def update_merge_job(self, job_id: int, **fields: Any) -> dict[str, Any]:
+        if "precheck" in fields:
+            fields["precheck_json"] = json.dumps(fields.pop("precheck"), ensure_ascii=False)
+        fields["updated_at"] = now_iso()
+        with self.transaction() as c:
+            c.execute(f"UPDATE merge_jobs SET {', '.join(f'{k}=?' for k in fields)} WHERE id=?",
+                      (*fields.values(), job_id))
+        return self.get_merge_job(job_id)
 
     def insert_attachment(self, fields: dict[str, Any]) -> None:
         with self.transaction() as c:

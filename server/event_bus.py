@@ -34,6 +34,9 @@ EVENT_TYPES = {
                      "notification_suppressed"), "task.attention.changed"),
     "attachment_added": "task.attachment.changed",
     "artifact_cleanup": "task.attachment.changed",
+    **dict.fromkeys(("merge_pending", "merge_prechecking", "merge_queued",
+                     "merge_running", "merge_succeeded", "merge_conflict", "merge_failed"),
+                    "task.merge.changed"),
     "notified": "task.notification.changed",
 }
 STATUSES = frozenset(("draft", "queued", "running", "blocked", "in_review", "done", "failed", "cancelled"))
