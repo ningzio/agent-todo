@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from shared.models import PRIORITY_RANK, TaskStatus
+from shared.spaces import SPACES, is_space_id
 from shared.workflows import effective_capabilities, legacy_plan
 
 JSON_FIELDS = (
@@ -25,6 +26,20 @@ JSON_FIELDS = (
     "stage_routes",
     "stage_history",
 )
+
+
+def _space_event_filter(space_id: str | None) -> tuple[str, str, list[str]]:
+    if space_id is None:
+        return "", "", []
+    if not is_space_id(space_id):
+        raise ValueError(f"unknown space id: {space_id}")
+    join = " JOIN tasks AS scoped_task ON scoped_task.id=event.task_id"
+    if space_id == "inbox":
+        known_repos = [space["source"] for space in SPACES if space["id"] != "inbox"]
+        placeholders = ", ".join("?" for _ in known_repos)
+        return join, f"(scoped_task.repo IS NULL OR scoped_task.repo NOT IN ({placeholders}))", known_repos
+    source = next(space["source"] for space in SPACES if space["id"] == space_id)
+    return join, "scoped_task.repo=?", [source]
 
 TASK_COLUMNS: dict[str, str] = {
     "id": "TEXT PRIMARY KEY",
@@ -571,23 +586,38 @@ class Database:
             self._event_ids.append(event_id)
         return event_id
 
-    def event_head(self) -> int:
+    def event_head(self, space_id: str | None = None) -> int:
+        join, scope, arguments = _space_event_filter(space_id)
+        where = f" WHERE {scope}" if scope else ""
         with self._lock:
-            return int(self._conn.execute("SELECT COALESCE(MAX(id), 0) FROM task_events").fetchone()[0])
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(event.id), 0) FROM task_events AS event" + join + where,
+                arguments,
+            ).fetchone()
+        return int(row[0])
 
-    def global_event_page(self, after_id: int, limit: int = 100) -> dict[str, Any]:
-        """Scan committed global IDs, including internal rows for cursor progress.
+    def global_event_page(
+        self, after_id: int, limit: int = 100, space_id: str | None = None
+    ) -> dict[str, Any]:
+        """Scan committed event IDs, optionally limited to one fixed space.
 
         Content and actor are deliberately never read into the public event path.
         The caller applies the public metadata contract before serialization.
         """
         if not 0 <= after_id <= 2**63 - 1 or not 1 <= limit <= 500:
             raise ValueError("invalid global event cursor or limit")
+        join, scope, scope_arguments = _space_event_filter(space_id)
+        conditions = ["event.id>?"]
+        if scope:
+            conditions.append(scope)
+        where = " WHERE " + " AND ".join(conditions)
+        arguments = [after_id, *scope_arguments]
         with self._lock:
-            head = self.event_head()
+            head = self.event_head(space_id)
             rows = self._conn.execute(
-                "SELECT id, task_id, event_type, payload_json FROM task_events "
-                "WHERE id>? ORDER BY id LIMIT ?", (after_id, limit + 1),
+                "SELECT event.id, event.task_id, event.event_type, event.payload_json "
+                "FROM task_events AS event" + join + where + " ORDER BY event.id LIMIT ?",
+                (*arguments, limit + 1),
             ).fetchall()
         page = rows[:limit]
         return {"events": [self._decode_event(row) for row in page],
