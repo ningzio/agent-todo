@@ -10,7 +10,7 @@ from pydantic import SecretStr
 
 from server.db import TASK_COLUMNS, Database
 from server.engine import EngineError
-from server.github import BranchComparison, GitHubClient
+from server.github import BranchComparison, GitHubClient, GitHubError
 from shared.models import TaskCreate, WorkerFinalizeRequest, PushCheckpoint
 
 ORIGINAL_COMPARE = GitHubClient.compare_branches
@@ -62,7 +62,7 @@ def mock_github(stack, monkeypatch, handler):
             })
         if "/compare/" in request.url.path:
             return httpx.Response(200, json={
-                "base_commit": {"sha": "a" * 40}, "head_commit": {"sha": "b" * 40},
+                "base_commit": {"sha": "a" * 40}, "merge_base_commit": {"sha": "a" * 40},
                 "ahead_by": 1, "status": "ahead",
             })
         return handler(request)
@@ -117,8 +117,10 @@ def test_no_token_pending_does_not_block_review(stack):
 def test_empty_published_branch_is_exempt_and_can_complete(stack, monkeypatch):
     with stack.db.transaction() as c:
         c.execute("INSERT INTO sequences(name, value) VALUES('task', 321)")
-    monkeypatch.setattr(stack.engine.github, "compare_branches",
-                        lambda repo, base, head: BranchComparison(False, "a" * 40, "a" * 40))
+    stack.engine.github, _ = mock_branch_comparison(stack, monkeypatch, {
+        "base_commit": {"sha": "a" * 40}, "merge_base_commit": {"sha": "b" * 40},
+        "ahead_by": 0, "status": "behind",
+    })
     result = submit_code(stack, code_task(stack))
     assert result["id"] == "T-322"
     assert result["pr_state"] == "not_required"
@@ -218,7 +220,7 @@ def test_merged_pr_remains_valid_when_current_branch_still_differs(stack, monkey
     assert stack.engine.complete_task(task_id)["status"] == "done"
 
 
-def test_github_branch_comparison_reads_remote_tree_and_ancestry(stack, monkeypatch):
+def mock_branch_comparison(stack, monkeypatch, comparison_response):
     calls = []
 
     def github(request):
@@ -229,14 +231,11 @@ def test_github_branch_comparison_reads_remote_tree_and_ancestry(stack, monkeypa
                             else ("b" * 40, "2" * 40))
             return httpx.Response(200, json={"name": branch,
                 "commit": {"sha": commit, "commit": {"tree": {"sha": tree}}}})
-        return httpx.Response(200, json={
-            "base_commit": {"sha": "a" * 40}, "head_commit": {"sha": "b" * 40},
-            "ahead_by": 2, "status": "ahead",
-        })
+        assert request.url.path == f"/repos/ningzio/agent-todo/compare/{'a' * 40}...{'b' * 40}"
+        return httpx.Response(200, json=comparison_response)
 
-    # Use a standalone client here so this test observes the three comparison
-    # requests directly; mock_github's transport intentionally consumes branch
-    # requests before handing legacy PR handlers their response.
+    # Observe branch/comparison requests directly; mock_github consumes them
+    # before handing requests to the PR handlers.
     stack.settings.github_token = SecretStr("test-pat-never-log")
     original_client = httpx.Client
     monkeypatch.setattr("server.github.httpx.Client", lambda **kw: original_client(
@@ -244,10 +243,42 @@ def test_github_branch_comparison_reads_remote_tree_and_ancestry(stack, monkeypa
     ))
     client = GitHubClient(stack.settings)
     monkeypatch.setattr(client, "compare_branches", ORIGINAL_COMPARE.__get__(client))
+    return client, calls
+
+
+@pytest.mark.parametrize(("status", "ahead", "merge_base", "has_diff"), [
+    ("behind", 0, "b" * 40, False),
+    ("ahead", 2, "a" * 40, True),
+    ("diverged", 1, "c" * 40, True),
+])
+def test_github_branch_comparison_reads_remote_tree_and_ancestry(
+    stack, monkeypatch, status, ahead, merge_base, has_diff,
+):
+    client, calls = mock_branch_comparison(stack, monkeypatch, {
+        "base_commit": {"sha": "a" * 40}, "merge_base_commit": {"sha": merge_base},
+        "ahead_by": ahead, "status": status,
+    })
     comparison = client.compare_branches("ningzio/agent-todo", "main", "agent/T-322")
-    assert comparison == BranchComparison(True, "a" * 40, "b" * 40)
+    assert comparison == BranchComparison(has_diff, "a" * 40, "b" * 40)
     assert len(calls) == 3 and "/compare/" in calls[-1].url.path
     assert calls[-1].url.params["per_page"] == "1"
+
+
+@pytest.mark.parametrize("invalid_fields", [
+    pytest.param({"base_commit": {"sha": "c" * 40}}, id="base-mismatch"),
+    pytest.param({"status": "unknown"}, id="invalid-status"),
+    pytest.param({"ahead_by": -1}, id="negative-ahead"),
+    pytest.param({"ahead_by": True}, id="boolean-ahead"),
+    pytest.param({"ahead_by": 0.0}, id="float-ahead"),
+    pytest.param({"ahead_by": "0"}, id="string-ahead"),
+])
+def test_github_branch_comparison_rejects_invalid_ancestry(stack, monkeypatch, invalid_fields):
+    client, _ = mock_branch_comparison(stack, monkeypatch, {
+        "base_commit": {"sha": "a" * 40}, "merge_base_commit": {"sha": "b" * 40},
+        "ahead_by": 0, "status": "behind", **invalid_fields,
+    })
+    with pytest.raises(GitHubError, match="does not contain valid ancestry"):
+        client.compare_branches("ningzio/agent-todo", "main", "agent/T-322")
 
 
 def test_legacy_tasks_table_migrates_to_allow_not_required(tmp_path):
