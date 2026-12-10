@@ -12,6 +12,7 @@ from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
 
+from browser_dashboard import navigate, theme as set_theme
 from browser_event_pagination import local_hub
 from shared.models import TaskCreate, WorkerFinalizeRequest
 
@@ -25,7 +26,7 @@ def seed(app):
     def task(status, title, hours=0):
         capability = f"filter-{db.event_head()}"
         created = engine.create_task(TaskCreate(
-            title=title, draft=status == "draft", required_capabilities=[capability], max_retries=0,
+            title=title, repo="agent-todo", draft=status == "draft", required_capabilities=[capability], max_retries=0,
         ))
         tid = created["id"]
         if status in {"running", "blocked", "in_review", "done", "failed"}:
@@ -77,6 +78,10 @@ def sql_ids(db, hours="48", statuses=(), query=""):
 
 
 def row_ids(page, selector=".task-row"):
+    # The space task list loads a page at a time; compare the complete match set.
+    if selector == ".task-row":
+        while page.locator("#load-more-tasks").count():
+            page.locator("#load-more-tasks").click()
     return set(page.locator(selector).evaluate_all("rows => rows.map(row => row.dataset.id)"))
 
 
@@ -137,7 +142,7 @@ def assert_active_column_has_matches(page):
 def badge_contrast(page, output, width):
     measurements = {}
     for theme in ("dark", "light"):
-        page.locator("[data-theme-toggle]").click()
+        set_theme(page, theme)
         expect(page.locator("html")).to_have_attribute("data-theme", theme)
         ratios = page.locator(".status-chips .filter-count").evaluate_all("""elements => {
           const lum = value => value.match(/[\\d.]+/g).slice(0, 3).map(Number)
@@ -170,12 +175,15 @@ def check(browser, output, width):
             page.goto(url)
             page.wait_for_function("live.connected")
             idle(page)
+            navigate(page, "list")
             expected = sql_ids(db)
             assert row_ids(page) == expected
             assert set(active) <= expected and old not in expected
             initial_counts = counts(page, db)
             expect(page.locator("#terminal-range")).to_have_value("48")
-            expect(page.locator("#board-count")).to_have_text(f"显示 {len(expected)} / 共 {initial_counts['total']} 个任务")
+            expect(page.locator("#board-count")).to_have_text(
+                f"显示 {len(expected)} / {len(expected)} 条匹配 · 共 {initial_counts['total']} 条需求",
+            )
             no_overflow(page)
             page.screenshot(path=str(output / f"default-{width}.png"), full_page=True)
             contrast = badge_contrast(page, output, width)
@@ -217,7 +225,7 @@ def check(browser, output, width):
             expect(page.locator("#terminal-range")).to_have_value("168")
 
             # Non-matching creation and transitions change authoritative badges only.
-            queued = engine.create_task(TaskCreate(title="SSE 被状态过滤的排队任务"))["id"]
+            queued = engine.create_task(TaskCreate(title="SSE 被状态过滤的排队任务", repo="agent-todo"))["id"]
             idle(page, db.last_event_id(queued))
             assert queued not in row_ids(page)
             counts(page, db)
