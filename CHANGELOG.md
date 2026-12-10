@@ -15,6 +15,7 @@
 ### 新功能
 
 - Hub 支持从服务器配置目录热加载工作流预设；无文件时使用默认模板，配置错误时保留上一版并报告原因，无需为预设变更重新发版。
+- Dot 事件订阅支持经过签名挑战验证的 MCP Events webhook 投递，并记录退避重试和失败结果。
 - 工作台新增基于仓库映射的空间切换、空间隔离总览与需求列表/看板；任务详情增加五个横向标签页，并支持常驻 Workers 侧栏调宽与记忆。
 - Dot 端点新增最小 OAuth 门面，提供发现、授权码 + PKCE 和令牌端点；ChatGPT 自定义连接器可通过 OAuth 连接只读 Dot adviser，原有静态 Bearer 连接方式继续可用。
 - Workers can drain before a restart: create `~/.agent-todo/worker.drain` to stop new claims, let active tasks finish, and exit for the configured service manager to restart. The dashboard and `list_workers` show draining state; a configurable timeout emits a dashboard event without interrupting sessions.
