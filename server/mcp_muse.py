@@ -113,8 +113,9 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         """Read configured roles and preset stages/options before creating a task.
 
         New tasks freeze this configuration; edits do not affect existing plans.
+        config_status reports the active source and any rejected reload error.
         """
-        return engine.catalog.model_dump()
+        return engine.workflow_presets()
 
     @mcp.tool()
     def list_tasks(

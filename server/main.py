@@ -601,7 +601,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/ui/workflows", dependencies=admin)
     def ui_workflows() -> dict[str, Any]:
-        return engine.catalog.model_dump()
+        return engine.workflow_presets()
 
     @app.post("/api/ui/tasks/{task_id}/cancel", dependencies=task_admin)
     def ui_cancel(task_id: str, body: ReasonBody) -> dict[str, Any]:
