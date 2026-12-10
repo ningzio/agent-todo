@@ -265,7 +265,7 @@ async def test_rework_retires_old_queue_entry_and_enqueues_new_review_round(tmp_
 
 
 @pytest.mark.asyncio
-async def test_expired_merge_lease_is_fenced_and_reclaimed_in_order(tmp_path, settings):
+async def test_expired_merge_lease_remains_reserved_for_owner(tmp_path, settings):
     repo, _ = _repo(tmp_path)
     app = create_app(settings)
     async with app.router.lifespan_context(app):
@@ -282,17 +282,56 @@ async def test_expired_merge_lease_is_fenced_and_reclaimed_in_order(tmp_path, se
             worker_id="old-owner", repos=["fixture"], phase="merge",
         ))
         app.state.db.update_merge_job(old["id"], lease_expires_at="2000-01-01T00:00:00+00:00")
-        new = engine.claim_merge_job(WorkerMergeClaimRequest(
+        other = engine.claim_merge_job(WorkerMergeClaimRequest(
             worker_id="new-owner", repos=["fixture"], phase="merge",
         ))
-        assert new["id"] == old["id"] and new["claim_token"] != old["claim_token"]
+        assert other is None
+        resumed = engine.claim_merge_job(WorkerMergeClaimRequest(
+            worker_id="old-owner", repos=["fixture"], phase="merge",
+        ))
+        assert resumed["id"] == old["id"] and resumed["claim_token"] == old["claim_token"]
         with pytest.raises(ValueError, match="stale or foreign"):
             engine.report_merge_job(old["id"], WorkerMergeResult(
-                worker_id="old-owner", claim_token=old["claim_token"], status="failed",
+                worker_id="new-owner", claim_token=old["claim_token"], status="failed",
                 error="late response",
             ))
-        renewed = engine.renew_merge_job(new["id"], WorkerMergeLease(
-            worker_id="new-owner", claim_token=new["claim_token"],
+        renewed = engine.renew_merge_job(resumed["id"], WorkerMergeLease(
+            worker_id="old-owner", claim_token=resumed["claim_token"],
         ))
         assert renewed["status"] == "running"
         assert app.state.db.get_task(task["id"])["merge_status"] == "running"
+
+
+async def test_lost_push_reply_keeps_reservation_then_reconciles_without_source_branch(tmp_path, settings, monkeypatch):
+    from worker.merger import MergeCoordinator, MergeError, MergeUncertain
+
+    repo, _ = _repo(tmp_path)
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        task, branch, source = await _review_task(app, repo)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://hub.test") as client:
+            hub = HubClient("http://hub.test", settings.worker_token, client=client)
+            merger = MergeCoordinator({"fixture": repo}, tmp_path / "wt", hub, "owner")
+            assert await merger.run_once("precheck")
+            git = merger._git
+
+            async def lose_push_reply(cwd, *args, check=True):
+                rc, out = await git(cwd, *args, check=check)
+                if args[0] == "push":
+                    return 1, ""
+                if args[0] == "fetch" and "refs/merge-queue/verify" in args[-1]:
+                    raise MergeError("network disconnected after push")
+                return rc, out
+
+            monkeypatch.setattr(merger, "_git", lose_push_reply)
+            with pytest.raises(MergeUncertain):
+                await merger.run_once("merge")
+            assert app.state.db.get_merge_job(task["merge_job_id"])["status"] == "running"
+            pushed = _git(repo, "ls-remote", "origin", "refs/heads/main").split()[0]
+            _git(repo, "push", "origin", "--delete", branch)
+            monkeypatch.setattr(merger, "_git", git)
+            assert await merger.run_once("merge")
+            job = app.state.db.get_merge_job(task["merge_job_id"])
+            assert job["status"] == "succeeded" and job["merge_commit_sha"] == pushed
+            assert job["source_sha"] == source
+            assert _git(repo, "ls-remote", "origin", "refs/heads/main").split()[0] == pushed

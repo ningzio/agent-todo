@@ -22,6 +22,10 @@ class MergeError(RuntimeError):
     pass
 
 
+class MergeUncertain(RuntimeError):
+    """Keep the mutating claim reserved until its owner reconciles origin."""
+
+
 class MergeCoordinator:
     def __init__(self, repos: dict[str, str | Path], root: str | Path,
                  hub, worker_id: str) -> None:
@@ -82,11 +86,19 @@ class MergeCoordinator:
         if job["source_branch"] == job["target_branch"]:
             raise MergeError("source and target branches must differ")
         await self._git(cwd, "fetch", "--no-tags", "origin",
-                        f"+refs/heads/{job['source_branch']}:refs/merge-queue/source",
                         f"+refs/heads/{job['target_branch']}:refs/merge-queue/target")
-        _, source = await self._git(cwd, "rev-parse", "refs/merge-queue/source^{commit}")
         _, target = await self._git(cwd, "rev-parse", "refs/merge-queue/target^{commit}")
-        source, target = source.strip(), target.strip()
+        target = target.strip()
+        if job["status"] == "running" and job.get("source_sha"):
+            rc, _ = await self._git(cwd, "merge-base", "--is-ancestor", job["source_sha"], target, check=False)
+            if rc == 0:
+                # Also recovers a lost reply after the merged source branch was
+                # deleted or advanced. Its reviewed SHA is already on target.
+                return job["source_sha"], target
+        await self._git(cwd, "fetch", "--no-tags", "origin",
+                        f"+refs/heads/{job['source_branch']}:refs/merge-queue/source")
+        _, source = await self._git(cwd, "rev-parse", "refs/merge-queue/source^{commit}")
+        source = source.strip()
         if job.get("source_sha") and job["source_sha"] != source:
             raise MergeError("published source branch changed; publish its task commit and retry")
         return source, target
@@ -119,6 +131,7 @@ class MergeCoordinator:
         with tempfile.TemporaryDirectory(prefix=f"job-{job['id']}-", dir=self.root) as tmp:
             cwd = Path(tmp)
             original = None
+            push_started = False
             try:
                 _, remote = await self._git(repo_path, "remote", "get-url", "origin")
                 await self._git(cwd, "init", "-q")
@@ -148,6 +161,7 @@ class MergeCoordinator:
                 merged = merged.strip()
                 # Ordinary push only. A concurrently advanced target rejects
                 # the push, leaving the remote untouched and the job failed.
+                push_started = True
                 rc, _ = await self._git(cwd, "push", "origin",
                                        f"{merged}:refs/heads/{job['target_branch']}", check=False)
                 if rc:
@@ -157,8 +171,11 @@ class MergeCoordinator:
                                     f"+refs/heads/{job['target_branch']}:refs/merge-queue/verify")
                     rc_ancestor, _ = await self._git(cwd, "merge-base", "--is-ancestor",
                                                     merged, "refs/merge-queue/verify", check=False)
-                    if rc_ancestor:
+                    if rc_ancestor == 1:
+                        push_started = False
                         raise MergeError("target push rejected or failed; remote target was not overwritten")
+                    if rc_ancestor:
+                        raise MergeUncertain("cannot verify target after push")
                 return WorkerMergeResult(**result, status="succeeded", merge_commit_sha=merged)
             except asyncio.CancelledError:
                 raise
@@ -166,6 +183,8 @@ class MergeCoordinator:
                 if original:
                     await self._git(cwd, "merge", "--abort", check=False)
                     await self._git(cwd, "reset", "--hard", original, check=False)
+                if push_started:
+                    raise MergeUncertain("push outcome is unconfirmed; owner must reconcile origin") from None
                 reason = str(exc) if isinstance(exc, MergeError) else f"merge operation failed ({type(exc).__name__})"
                 return WorkerMergeResult(**result, status="failed", error=reason)
 
@@ -199,10 +218,9 @@ class MergeCoordinator:
                     except Exception:
                         execute_task.cancel()
                         await asyncio.gather(execute_task, return_exceptions=True)
-                        result = WorkerMergeResult(
-                            worker_id=self.worker_id, claim_token=job["claim_token"],
-                            status="failed", error="merge job lease could not be renewed",
-                        )
+                        # A cancelled push may have reached origin. Never
+                        # release its reservation as failed before reconciling.
+                        raise MergeUncertain("merge interrupted; owner must reconcile origin") from None
                     finally:
                         lease_task.cancel()
                         await asyncio.gather(lease_task, return_exceptions=True)

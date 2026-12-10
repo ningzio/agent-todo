@@ -1,7 +1,7 @@
 """Hub-owned queue protocol; all mutations run as methods of TaskEngine.
 
-Git runs only on allowlisted workers. A merge claim has a renewable lease;
-expired owners are fenced off before the queue can hand that job to a worker.
+Git runs only on allowlisted workers. A mutating claim stays with its owner
+across disconnects and restarts: time alone cannot prove that Git has stopped.
 """
 from __future__ import annotations
 
@@ -67,7 +67,8 @@ class MergeQueueMixin:
                 and code_branch(task) == job["source_branch"]
                 and target_base(task) == job["target_branch"]
                 and task.get("review_entry_id") == job["review_entry_id"]
-                and (bool(job.get("retry_of_id")) or not job.get("source_sha")
+                and ((bool(job.get("retry_of_id")) and job["status"] in {"pending", "prechecking"})
+                     or not job.get("source_sha")
                      or not task["artifacts"].get("commit_sha")
                      or task["artifacts"]["commit_sha"] == job["source_sha"]))
 
@@ -181,20 +182,13 @@ class MergeQueueMixin:
         if not req.repos:
             return None
         with self.db.transaction() as c:
-            # Both phases are fenced by claim tokens. Read-only prechecks have a
-            # short lease; merge workers renew their longer lease while Git runs.
-            # Expired workers may be recovered because pushes are ordinary
-            # fast-forward updates and every callback is token-fenced.
+            # Read-only prechecks can expire. Never reassign a running merge on
+            # a timer: a suspended/partitioned owner may still have Git running.
+            # The same owner resumes under its host lock and reconciles origin.
             for row in c.execute("SELECT id FROM merge_jobs WHERE status='prechecking' AND lease_expires_at<?",
                                  (now_iso(),)).fetchall():
                 job = self.db.update_merge_job(row["id"], status="pending", worker_id=None,
                                                claim_token=None, lease_expires_at=None)
-                self._merge_event(job)
-            for row in c.execute("SELECT id FROM merge_jobs WHERE status='running' AND lease_expires_at<?",
-                                 (now_iso(),)).fetchall():
-                job = self.db.update_merge_job(row["id"], status="queued", worker_id=None,
-                                               claim_token=None, lease_expires_at=None, error=None,
-                                               finished_at=None)
                 self._merge_event(job)
             state = "prechecking" if req.phase == "precheck" else "running"
             owned = c.execute("SELECT id FROM merge_jobs WHERE status=? AND worker_id=? ORDER BY id LIMIT 1",
