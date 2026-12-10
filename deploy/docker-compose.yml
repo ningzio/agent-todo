@@ -17,6 +17,9 @@ services:
       - "127.0.0.1:8080:8080"
     volumes:
       - ../data:/app/data
+      # Mount the directory so atomic file replacements are visible to the Hub.
+      # Hub default ./config/workflows.toml resolves under /app.
+      - ../config:/app/config:ro
       - agent-todo-attachments:/app/attachments
 
 volumes:

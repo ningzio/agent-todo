@@ -1,6 +1,7 @@
 .venv/
 data/
 .env
+config/
 .git/
 tests/
 .pytest_cache/
