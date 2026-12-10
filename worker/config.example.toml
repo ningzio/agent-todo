@@ -11,6 +11,10 @@ capabilities = ["codex", "antigravity", "macos", "local-dev"]
 max_concurrency = 2
 poll_interval_sec = 5.0
 heartbeat_interval_sec = 20.0
+# Create this marker to stop new claims, finish active tasks, then exit cleanly
+# for systemd/LaunchAgent to restart the worker.
+drain_marker_path = "~/.agent-todo/worker.drain"
+drain_timeout_sec = 3600 # Warn after this long but never kill a running session.
 worktree_root = "~/.agent-todo/worktrees"
 scratch_root = "~/.agent-todo/scratch"
 auto_push_branch = true # Finalize always verifies/pushes code branches, even when false.

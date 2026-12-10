@@ -58,6 +58,10 @@ class WorkerConfig(BaseModel):
     poll_interval_sec: float = 5.0
     heartbeat_interval_sec: float = 20.0
     progress_interval_sec: float = 15.0
+    drain_marker_path: str | None = Field(
+        default="~/.agent-todo/worker.drain", validate_default=True
+    )
+    drain_timeout_sec: int = Field(default=3600, ge=0)
     worktree_root: str = "~/.agent-todo/worktrees"
     scratch_root: str = "~/.agent-todo/scratch"
     auto_push_branch: bool = True
@@ -106,6 +110,11 @@ class WorkerConfig(BaseModel):
     @classmethod
     def _expand_root(cls, v: str) -> str:
         return str(Path(v).expanduser())
+
+    @field_validator("drain_marker_path")
+    @classmethod
+    def _expand_drain_marker_path(cls, v: str | None) -> str | None:
+        return str(Path(v).expanduser()) if v else None
 
     @field_validator("cue_webhook_token")
     @classmethod

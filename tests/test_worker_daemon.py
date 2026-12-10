@@ -573,6 +573,97 @@ async def _run_fallback(tmp_path, settings, app, hub):
     assert final["status"] == "failed" and final["result_summary"] == "boom"
 
 
+@pytest.mark.parametrize(
+    ("failure_summary", "should_resume"),
+    [
+        (
+            '{"error":{"code":"session_turn_limit_exceeded"}}',
+            False,
+        ),
+        ("The conversation reached the maximum number of turns.", False),
+        ("temporary connection reset", True),
+    ],
+)
+async def test_daemon_turn_limit_retry_starts_new_thread_but_other_failures_resume(
+    tmp_path, settings, failure_summary, should_resume
+):
+    async with open_hub(settings) as (app, hub, _async_client):
+        class RetryCodex:
+            name = "codex"
+
+            def __init__(self):
+                self.calls = []
+
+            async def run(self, task, handle, prompt, *, is_resume, session_ref, on_progress=None):
+                self.calls.append((is_resume, dict(session_ref)))
+                if len(self.calls) == 1:
+                    return ExecutionResult(
+                        exit_code=1,
+                        summary=failure_summary,
+                        session_ref={"executor": "codex", "thread_id": "exhausted-thread"},
+                    )
+                return ExecutionResult(
+                    exit_code=0,
+                    summary="retry succeeded",
+                    session_ref={"executor": "codex", "thread_id": "fresh-thread"},
+                )
+
+            async def close(self):
+                pass
+
+        adapter = RetryCodex()
+        cfg = WorkerConfig(
+            worker_id="retry-test",
+            hub_url="http://hub.test",
+            worker_token=settings.worker_token,
+            agent_mcp_token=settings.agent_mcp_token,
+            capabilities=["codex"],
+            worktree_root=str(tmp_path / "wt"),
+            scratch_root=str(tmp_path / "sc"),
+        )
+        daemon = WorkerDaemon(
+            cfg,
+            hub,
+            WorktreeManager({}, cfg.worktree_root, cfg.scratch_root),
+            {"codex": adapter},
+        )
+        task = app.state.engine.create_task(
+            TaskCreate(title="retry session", max_retries=1)
+        )
+
+        assert await daemon.poll_once()
+        await asyncio.gather(*list(daemon._running.values()))
+        queued = app.state.db.get_task(task["id"])
+        assert queued["status"] == "queued"
+        if should_resume:
+            assert queued["session_refs"]["execute"]["thread_id"] == "exhausted-thread"
+        else:
+            assert "thread_id" not in queued["session_refs"]["execute"]
+            retry_event = next(
+                event for event in app.state.db.list_events(task["id"])
+                if event["event_type"] == "retry"
+            )
+            assert "session turn limit detected" in retry_event["content"]
+            assert retry_event["payload"]["cleared_session_keys"] == ["thread_id"]
+            assert retry_event["payload"]["retry_starts_new_thread"] is True
+        if should_resume:
+            retry_event = next(
+                event for event in app.state.db.list_events(task["id"])
+                if event["event_type"] == "retry"
+            )
+            assert "session turn limit detected" not in retry_event["content"]
+            assert retry_event["payload"] == {}
+
+        assert await daemon.poll_once()
+        await asyncio.gather(*list(daemon._running.values()))
+        assert app.state.db.get_task(task["id"])["status"] == "in_review"
+        assert adapter.calls[0][0] is False
+        assert adapter.calls[1][0] is should_resume
+        assert adapter.calls[1][1].get("thread_id") == (
+            "exhausted-thread" if should_resume else None
+        )
+
+
 async def test_daemon_review_retry_uses_published_dev_and_fresh_review_session(tmp_path, settings):
     repo = _make_repo(tmp_path)
     async with open_hub(settings) as (app, hub, async_client):
