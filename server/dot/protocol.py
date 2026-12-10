@@ -234,7 +234,7 @@ def create_dot_router(engine) -> APIRouter:
                 return rpc_result(rid, {"tools": [{"name": name, "description": desc,
                     "inputSchema": model.model_json_schema(), "annotations": {
                         "readOnlyHint": read, "destructiveHint": False,
-                        "idempotentHint": read or name in {"fetch_assigned_task", "submit_stage_result", "request_clarification"},
+                        "idempotentHint": read or name in {"list_assigned_tasks", "fetch_assigned_task", "submit_stage_result", "request_clarification"},
                         "openWorldHint": False,
                     }} for name, (model, read, desc) in TOOLS.items()]})
             if method == "tools/call":

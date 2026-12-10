@@ -166,8 +166,9 @@ ChatGPT wake-up mechanism.
 `list_assigned_tasks` returns task and dispatch IDs. Dot passes both to
 `fetch_assigned_task`, then submits its own report and verdict with
 `submit_stage_result` using the returned `dispatch_id` as `attempt_id`. Fetch
-changes `queued` to `running`; the final report changes it to `in_review` for
-human acceptance. Project grant, active subscription, dependency, capability
+changes `queued` to `running`; an `approved` verdict changes it to `in_review`
+for human acceptance. A `changes_requested` verdict on the standalone advice
+stage blocks it for a human retry/reassignment decision. Project grant, active subscription, dependency, capability
 and readonly stage checks still apply. Dispatch is serialized to one active
 Dot assignment. Do not pin worker capabilities such as `server-ops` or `macos`
 on a Dot task; Dot's capabilities are `dot`, `adviser`, `readonly`.

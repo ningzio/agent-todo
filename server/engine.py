@@ -873,6 +873,7 @@ class TaskEngine(MergeQueueMixin):
         """
         principal, worker = self.settings.dot_principal_id, self.settings.dot_worker_id
         with self.db.transaction():
+            self.dot.expire_subscriptions()
             expires = iso(now_dt() + timedelta(seconds=self.settings.dot_subscription_seconds))
             for project in self.dot.projects(principal):
                 for name in ("task.assigned", "task.resumed"):

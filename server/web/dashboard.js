@@ -176,8 +176,8 @@ const ICONS = {
 };
 const icon = name => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ICONS.clock}</svg>`;
 const STATUS = { draft: "待提议", blocked: "阻塞", in_review: "待验收", queued: "排队中", running: "运行中", done: "已完成", failed: "失败", cancelled: "已取消" };
-const WORKFLOW = { simple: "直接执行", research: "调研", dev_review: "开发与审查", design_first: "设计先行" };
-const STAGE = { execute: "执行", research: "调研", dev: "开发", review: "审查", design: "UI 设计", design_review: "待设计审批", develop: "开发" };
+const WORKFLOW = { simple: "直接执行", research: "调研", adviser: "只读咨询", dev_review: "开发与审查", design_first: "设计先行" };
+const STAGE = { execute: "执行", research: "调研", advice: "只读咨询", dev: "开发", review: "审查", design: "UI 设计", design_review: "待设计审批", develop: "开发" };
 const isDesignGate = t => t.workflow_type === "design_first" && (t.current_stage || t.stage) === "design_review" && t.status === "in_review";
 const taskStatusLabel = t => isDesignGate(t) ? "待设计审批" : STATUS[t.status];
 const PRIORITY = { P0: "紧急", P1: "常规", P2: "低优先级" };
@@ -299,9 +299,12 @@ function renderLoadError(message) {
   });
   $("#startup-retry").focus();
 }
-const workerOnline = worker => Boolean(worker?.online);
-const workerStatusText = worker => worker?.draining ? (worker.drain_timed_out ? "排空超时" : "排空中") : workerOnline(worker) ? "在线" : "离线";
-const workerDot = w => `<span class="dot ${w?.draining ? "draining" : workerOnline(w) ? "online" : "offline"}" aria-hidden="true"></span>`;
+const isMcpNode = worker => worker?.node_kind === "push_mcp";
+const workerOnline = worker => !isMcpNode(worker) && Boolean(worker?.online);
+const workerActivityText = worker => isMcpNode(worker) ? (worker.last_seen_at ? relativeTime(worker.last_seen_at) : "未连接") : relativeTime(worker?.last_heartbeat_at);
+const workerStatusText = worker => isMcpNode(worker) ? (worker.last_seen_at ? `最近活跃 ${workerActivityText(worker)}` : "未连接") : worker?.draining ? (worker.drain_timed_out ? "排空超时" : "排空中") : workerOnline(worker) ? "在线" : "离线";
+const workerVersionText = worker => isMcpNode(worker) ? worker.connection_method || "MCP（按需接入）" : versionText(worker.version, true);
+const workerDot = w => `<span class="dot ${isMcpNode(w) && w.last_seen_at ? "mcp" : w?.draining ? "draining" : workerOnline(w) ? "online" : "offline"}" aria-hidden="true"></span>`;
 function workerExecutorOccupancy(worker) {
   const limits = worker?.executor_concurrency || {};
   const running = worker?.running_by_executor || {};
@@ -315,13 +318,13 @@ function versionText(version, legacy = false) {
   const parts = [known(version.sha) ? version.sha : null, known(version.package_version) ? `v${version.package_version}` : null];
   return parts.filter(Boolean).join(" · ") || "未知";
 }
-const upgradeBadge = worker => worker.version_mismatch === true ? '<span class="version-upgrade">待升级</span>' : "";
+const upgradeBadge = worker => !isMcpNode(worker) && worker.version_mismatch === true ? '<span class="version-upgrade">待升级</span>' : "";
 function workerBar() {
-  const labels = state.workers.map(w => `${w.id}，${workerStatusText(w)}，版本 ${versionText(w.version, true)}${w.version_mismatch === true ? "，待升级" : ""}`).join("；");
+  const labels = state.workers.map(w => `${w.id}，${workerStatusText(w)}，${isMcpNode(w) ? "接入方式" : "版本"} ${workerVersionText(w)}${w.version_mismatch === true ? "，待升级" : ""}`).join("；");
   const upgrades = state.workers.filter(w => w.version_mismatch === true).length;
   return `<div class="worker-status" role="group" aria-label="执行节点">
-    <div class="worker-indicators">${state.workers.map(w => `<button id="worker-${esc(encodeURIComponent(w.id))}" class="btn btn-quiet worker-indicator" data-worker="${esc(w.id)}" aria-label="${esc(w.id)}，${workerStatusText(w)}，版本 ${esc(versionText(w.version, true))}${w.version_mismatch === true ? "，待升级" : ""}，查看节点详情" aria-expanded="false" aria-controls="worker-popover"><span class="worker-name">${esc(w.id)}</span>${workerDot(w)}<span class="worker-version">${esc(versionText(w.version, true))}</span>${upgradeBadge(w)}</button>`).join("")}</div>
-    <button id="worker-group" class="btn btn-quiet worker-group" aria-label="Hub ${esc(versionText(state.hubVersion))}；${esc(labels || "暂无执行节点")}，查看节点详情" aria-expanded="false" aria-controls="worker-popover"><span class="worker-dots">${state.workers.slice(0, 3).map(workerDot).join("") || '<span class="dot offline" aria-hidden="true"></span>'}</span><span class="worker-online-count">${state.workers.filter(workerOnline).length} / ${state.workers.length} 在线</span><code class="worker-hub-sha">${esc(state.hubVersion?.sha || "未知")}</code>${upgrades ? `<span class="version-upgrade">待升级 ${upgrades}</span>` : ""}</button>
+    <div class="worker-indicators">${state.workers.map(w => `<button id="worker-${esc(encodeURIComponent(w.id))}" class="btn btn-quiet worker-indicator" data-worker="${esc(w.id)}" aria-label="${esc(w.id)}，${workerStatusText(w)}，${isMcpNode(w) ? "接入方式" : "版本"} ${esc(workerVersionText(w))}${w.version_mismatch === true ? "，待升级" : ""}，查看节点详情" aria-expanded="false" aria-controls="worker-popover"><span class="worker-name">${esc(w.id)}</span>${workerDot(w)}<span class="worker-version">${esc(workerVersionText(w))}</span>${upgradeBadge(w)}</button>`).join("")}</div>
+    <button id="worker-group" class="btn btn-quiet worker-group" aria-label="Hub ${esc(versionText(state.hubVersion))}；${esc(labels || "暂无执行节点")}，查看节点详情" aria-expanded="false" aria-controls="worker-popover"><span class="worker-dots">${state.workers.slice(0, 3).map(workerDot).join("") || '<span class="dot offline" aria-hidden="true"></span>'}</span><span class="worker-online-count">${state.workers.filter(workerOnline).length} / ${state.workers.filter(w => !isMcpNode(w)).length} 在线${state.workers.some(isMcpNode) ? " · MCP 按需接入" : ""}</span><code class="worker-hub-sha">${esc(state.hubVersion?.sha || "未知")}</code>${upgrades ? `<span class="version-upgrade">待升级 ${upgrades}</span>` : ""}</button>
     <section id="worker-popover" class="worker-panel worker-popover" aria-label="执行节点详情" hidden></section></div>`;
 }
 function renderWorkerPanel() {
@@ -338,8 +341,8 @@ function renderWorkerPanel() {
   panel.innerHTML = `<header class="worker-popover-heading"><h2>执行节点</h2><button id="worker-close" class="btn btn-quiet icon-btn" aria-label="关闭节点详情">${icon("close")}</button></header>
     <p class="worker-hub-version">Hub 版本 ${esc(versionText(state.hubVersion))}</p>
     ${workers.length ? workers.map(w => `<article class="worker-detail"><h3>${esc(w.id)}<span class="worker-detail-status">${workerDot(w)}${workerStatusText(w)}</span></h3><dl>
-      <div><dt>版本</dt><dd class="worker-version-detail">${esc(versionText(w.version, true))}${upgradeBadge(w)}</dd></div>
-      <div data-heartbeat="${esc(w.last_heartbeat_at)}"><dt>心跳</dt><dd><time datetime="${esc(w.last_heartbeat_at)}" title="${esc(formatTime(w.last_heartbeat_at))}">${esc(relativeTime(w.last_heartbeat_at))}</time></dd></div>
+      <div><dt>${isMcpNode(w) ? "接入方式" : "版本"}</dt><dd class="worker-version-detail">${esc(workerVersionText(w))}${upgradeBadge(w)}</dd></div>
+      <div><dt>${isMcpNode(w) ? "最近活跃" : "心跳"}</dt><dd><time datetime="${esc(isMcpNode(w) ? w.last_seen_at : w.last_heartbeat_at)}" title="${esc(formatTime(isMcpNode(w) ? w.last_seen_at : w.last_heartbeat_at))}">${esc(workerActivityText(w))}</time></dd></div>
       <div><dt>能力</dt><dd>${esc((w.capabilities || []).join(" · ") || "暂无能力信息")}</dd></div>
       <div><dt>并发</dt><dd>${esc(w.running_count)}/${esc(w.max_concurrency)}</dd></div>${workerExecutorOccupancy(w) ? `<div><dt>执行者</dt><dd>${esc(workerExecutorOccupancy(w))}</dd></div>` : ""}</dl></article>`).join("") : '<p class="muted">暂无执行节点，等待节点连接。</p>'}`;
   $("#worker-close").onclick = () => closeWorkerPanel(true);
@@ -578,6 +581,7 @@ function listGroups(tasks) {
   ].map(g => ({ ...g, items: tasks.filter(t => g.statuses.includes(t.status)) }));
 }
 function renderWorkersPage() {
+  const pullWorkers = state.workers.filter(worker => !isMcpNode(worker));
   if (!state.selectedWorker || !state.workers.some(w => w.id === state.selectedWorker)) state.selectedWorker = state.workers[0]?.id || null;
   const online = state.workers.filter(workerOnline).length;
   const running = state.workers.reduce((sum, worker) => sum + Number(worker.running_count || 0), 0);
@@ -587,26 +591,26 @@ function renderWorkersPage() {
   if (!visibleWorkers.some(worker => worker.id === state.selectedWorker)) state.selectedWorker = visibleWorkers[0]?.id || null;
   const selected = visibleWorkers.find(worker => worker.id === state.selectedWorker);
   const currentTasks = selected ? state.tasks.filter(task => taskWorker(task) === selected.id && task.status === "running") : [];
-  const unknown = state.workers.filter(worker => worker.version_mismatch == null).length;
+  const unknown = pullWorkers.filter(worker => worker.version_mismatch == null).length;
   const rows = [...state.workers].sort((a, b) => a.id.localeCompare(b.id)).filter(worker => !state.upgradesOnly || worker.version_mismatch === true).map(worker => `<tr class="worker-row" data-worker-id="${esc(worker.id)}" tabindex="0" role="button" aria-label="查看 ${esc(worker.id)}" aria-pressed="${worker.id === state.selectedWorker}">
     <td><strong>${esc(worker.id)}</strong>${worker.name ? `<small>${esc(worker.name)}</small>` : ""}</td>
-    <td><span class="worker-state">${workerDot(worker)}${workerStatusText(worker)}</span><small>${esc(relativeTime(worker.last_heartbeat_at))}</small></td>
-    <td><code>${esc(versionText(worker.version, true))}</code>${upgradeBadge(worker)}${!worker.version && worker.version_mismatch == null ? '<small>未上报版本</small>' : ""}</td>
-    <td><span class="concurrency-value">${esc(worker.running_count || 0)} / ${esc(worker.max_concurrency || 0)}</span><small>${workerOnline(worker) ? Number(worker.running_count) >= Number(worker.max_concurrency) ? "已满载" : `${Math.max(0, worker.max_concurrency - worker.running_count)} 个空闲槽位` : "离线"}</small>${workerExecutorOccupancy(worker) ? `<small class="executor-occupancy">${esc(workerExecutorOccupancy(worker))}</small>` : ""}<span class="capacity-bars" aria-hidden="true">${Array.from({ length: Math.min(Number(worker.max_concurrency) || 0, 12) }, (_, i) => `<i class="${i < worker.running_count ? "occupied" : ""}"></i>`).join("")}</span></td>
+    <td><span class="worker-state">${workerDot(worker)}${workerStatusText(worker)}</span>${isMcpNode(worker) ? "" : `<small>${esc(workerActivityText(worker))}</small>`}</td>
+    <td><code>${esc(workerVersionText(worker))}</code>${upgradeBadge(worker)}${!isMcpNode(worker) && !worker.version && worker.version_mismatch == null ? '<small>未上报版本</small>' : ""}</td>
+    <td><span class="concurrency-value">${esc(worker.running_count || 0)} / ${esc(worker.max_concurrency || 0)}</span><small>${isMcpNode(worker) ? "按需领取" : workerOnline(worker) ? Number(worker.running_count) >= Number(worker.max_concurrency) ? "已满载" : `${Math.max(0, worker.max_concurrency - worker.running_count)} 个空闲槽位` : "离线"}</small>${workerExecutorOccupancy(worker) ? `<small class="executor-occupancy">${esc(workerExecutorOccupancy(worker))}</small>` : ""}<span class="capacity-bars" aria-hidden="true">${Array.from({ length: Math.min(Number(worker.max_concurrency) || 0, 12) }, (_, i) => `<i class="${i < worker.running_count ? "occupied" : ""}"></i>`).join("")}</span></td>
     <td><span class="capability-list">${(worker.capabilities || []).map(capability => `<span class="capability">${esc(capability)}</span>`).join("") || '<span class="muted">暂无能力</span>'}</span></td>
     <td class="worker-row-arrow">${icon("chevron")}</td>
   </tr>`).join("");
-  const alignment = `<section class="version-alignment" aria-labelledby="alignment-title"><header><div><h2 id="alignment-title">版本对齐</h2><p class="muted">Hub 与 Worker 的运行版本</p></div><span class="alignment-count">${state.workers.filter(w => w.version_mismatch === false).length + 1} / ${state.workers.length + 1}</span></header>
+  const alignment = `<section class="version-alignment" aria-labelledby="alignment-title"><header><div><h2 id="alignment-title">版本对齐</h2><p class="muted">Hub 与 Worker 的运行版本</p></div><span class="alignment-count">${pullWorkers.filter(w => w.version_mismatch === false).length + 1} / ${pullWorkers.length + 1}</span></header>
     <div class="alignment-row hub-row"><span>Hub</span><code>${esc(versionText(state.hubVersion))}</code><small>基准版本</small></div>
-    ${state.workers.map(worker => `<div class="alignment-row"><span>${esc(worker.id)}</span><code>${esc(versionText(worker.version, true))}</code>${worker.version_mismatch === true ? upgradeBadge(worker) : `<small>${worker.version_mismatch === false ? "一致" : "未知"}</small>`}</div>`).join("")}
+    ${pullWorkers.map(worker => `<div class="alignment-row"><span>${esc(worker.id)}</span><code>${esc(workerVersionText(worker))}</code>${worker.version_mismatch === true ? upgradeBadge(worker) : `<small>${worker.version_mismatch === false ? "一致" : "未知"}</small>`}</div>`).join("")}
     <p class="alignment-note">版本未上报时显示未知，不推断升级状态。</p></section>`;
   return `<section class="workers-page" aria-labelledby="board-title"><header class="page-heading"><div><p class="eyebrow">执行环境</p><h1 id="board-title" tabindex="-1">Workers <span class="total-count">${state.workers.length}</span></h1></div><button id="worker-refresh" class="btn">${icon("refresh")}刷新状态</button></header>
-    <div class="worker-summary"><span>${workerDot({ online: online > 0, last_heartbeat_at: new Date().toISOString() })}${online} / ${state.workers.length} 在线</span><span><strong>${running} / ${capacity}</strong> 并发已占用</span><span class="summary-warning">${upgrades ? `${icon("alert")}${upgrades} 个节点待升级` : `${icon("check")}${unknown ? `${unknown} 个节点版本未知` : "已上报版本一致"}`}</span><span class="summary-spacer"></span><span>Hub <code>${esc(versionText(state.hubVersion))}</code></span></div>
-    <div class="worker-table-toolbar"><span>节点按名称排列</span><label><input id="upgrade-filter" type="checkbox"${state.upgradesOnly ? " checked" : ""}>只看待升级</label></div><div class="worker-table-wrap"><table class="worker-table"><colgroup><col style="width:23%"><col style="width:12%"><col style="width:21%"><col style="width:13%"><col style="width:28%"><col style="width:3%"></colgroup><thead><tr><th>Worker</th><th>状态 / 心跳</th><th>运行版本</th><th>并发占用</th><th>能力标签</th><th></th></tr></thead><tbody>${rows || `<tr><td colspan="6" class="empty-inline">${state.upgradesOnly && state.workers.length ? "没有待升级的节点" : "暂无执行节点"}</td></tr>`}</tbody></table></div>
+    <div class="worker-summary"><span>${workerDot({ online: online > 0, last_heartbeat_at: new Date().toISOString() })}${online} / ${pullWorkers.length} 在线${state.workers.some(isMcpNode) ? " · MCP 按需接入" : ""}</span><span><strong>${running} / ${capacity}</strong> 并发已占用</span><span class="summary-warning">${upgrades ? `${icon("alert")}${upgrades} 个节点待升级` : `${icon("check")}${unknown ? `${unknown} 个节点版本未知` : "已上报版本一致"}`}</span><span class="summary-spacer"></span><span>Hub <code>${esc(versionText(state.hubVersion))}</code></span></div>
+    <div class="worker-table-toolbar"><span>节点按名称排列</span><label><input id="upgrade-filter" type="checkbox"${state.upgradesOnly ? " checked" : ""}>只看待升级</label></div><div class="worker-table-wrap"><table class="worker-table"><colgroup><col style="width:23%"><col style="width:12%"><col style="width:21%"><col style="width:13%"><col style="width:28%"><col style="width:3%"></colgroup><thead><tr><th>Worker</th><th>状态 / 活动</th><th>版本 / 接入方式</th><th>并发占用</th><th>能力标签</th><th></th></tr></thead><tbody>${rows || `<tr><td colspan="6" class="empty-inline">${state.upgradesOnly && state.workers.length ? "没有待升级的节点" : "暂无执行节点"}</td></tr>`}</tbody></table></div>
     <div class="worker-lower"><section class="worker-current"><header><div><p class="eyebrow">当前执行节点</p><h2>${selected ? esc(selected.name || selected.id) : "执行节点详情"}</h2></div><span class="worker-state">${selected ? `${workerDot(selected)}${workerStatusText(selected)}` : "等待节点连接"}</span></header>
-      ${selected ? `<div class="worker-detail-grid"><div><span>最近心跳</span><strong title="${esc(formatTime(selected.last_heartbeat_at))}">${esc(relativeTime(selected.last_heartbeat_at))}</strong></div><div><span>领取条件</span><strong>任务执行者与能力标签匹配</strong></div><div><span>并发</span><strong>${esc(selected.running_count || 0)} 个任务执行中，${Math.max(0, Number(selected.max_concurrency || 0) - Number(selected.running_count || 0))} 个槽位空闲</strong></div>${workerExecutorOccupancy(selected) ? `<div><span>Agent 占用</span><strong>${esc(workerExecutorOccupancy(selected))}</strong></div>` : ""}</div>
+      ${selected ? `<div class="worker-detail-grid"><div><span>${isMcpNode(selected) ? "最近活跃" : "最近心跳"}</span><strong title="${esc(formatTime(isMcpNode(selected) ? selected.last_seen_at : selected.last_heartbeat_at))}">${esc(workerActivityText(selected))}</strong></div><div><span>领取条件</span><strong>${isMcpNode(selected) ? "已授权项目的只读任务，MCP 按需领取" : "任务执行者与能力标签匹配"}</strong></div><div><span>并发</span><strong>${esc(selected.running_count || 0)} 个任务执行中，${Math.max(0, Number(selected.max_concurrency || 0) - Number(selected.running_count || 0))} 个槽位空闲</strong></div>${workerExecutorOccupancy(selected) ? `<div><span>Agent 占用</span><strong>${esc(workerExecutorOccupancy(selected))}</strong></div>` : ""}</div>
       <section class="worker-task-list"><h3>当前执行 · ${currentTasks.length}</h3>${currentTasks.length ? currentTasks.map(task => `<button class="worker-task-link" data-open="${esc(task.id)}"><span class="task-id">${esc(task.id)}</span><strong>${esc(task.title)}</strong>${statusBadge(task.status, taskStatusLabel(task))}</button>`).join("") : '<p class="muted">当前没有运行中的任务。</p>'}</section>
-      <div class="worker-management"><p class="muted">注销仅用于已下线的 worker。</p><button id="worker-deregister" class="btn btn-danger" data-worker-id="${esc(selected.id)}">注销</button></div>` : '<p class="muted">暂无执行节点，等待节点连接。</p>'}</section>${alignment}</div>
+      <div class="worker-management">${isMcpNode(selected) ? '<p class="muted">Dot 是 Hub 配置的按需 MCP 顾问，没有常驻进程可注销。</p>' : '<p class="muted">注销仅用于已下线的 worker。</p><button id="worker-deregister" class="btn btn-danger" data-worker-id="${esc(selected.id)}">注销</button>'}</div>` : '<p class="muted">暂无执行节点，等待节点连接。</p>'}</section>${alignment}</div>
     <footer class="page-footer"><span>${state.workers.length} 个 Worker</span><span>最近同步 ${esc(formatTime(state.loadedAt))}</span></footer></section>`;
 }
 function renderListPage() {
@@ -622,12 +626,12 @@ function renderListPage() {
       <label><span>Worker</span><select id="worker-filter" aria-label="筛选 Worker"><option value="all">全部</option>${[...new Set(state.tasks.map(taskWorker).filter(value => value !== "待分配" && value !== "等待设计决策"))].sort().map(value => { const worker = state.workers.find(item => item.id === value); return `<option value="${esc(value)}"${state.worker === value ? " selected" : ""}>${esc(worker?.name ? `${worker.name} · ${value}` : value)}</option>`; }).join("")}<option value="待分配"${state.worker === "待分配" ? " selected" : ""}>未分配</option></select></label></div></div>${renderTaskFilters()}
     <div class="task-table-wrap"><table class="task-table"><colgroup><col class="col-id"><col class="col-title"><col class="col-status"><col class="col-workflow"><col class="col-executor"><col class="col-worker"><col class="col-priority"><col class="col-progress"><col class="col-updated"></colgroup><thead><tr><th>任务号</th><th>标题</th><th>状态</th><th>工作流</th><th>执行者</th><th>所在 Worker</th><th>优先级</th><th>最近进度</th><th>更新时间</th></tr></thead>${rows || ""}</table>
       ${!tasks.length ? `<div class="empty-state">${icon("inbox")}<p class="empty-title">${state.total ? "没有匹配的任务" : "暂无任务"}</p><p>${state.total ? "试试其他关键词或筛选条件。" : "新建任务后会显示在这里。"}</p>${state.total ? '<button id="clear-filters" class="btn">清除筛选</button>' : ""}</div>` : ""}</div>
-    <footer class="page-footer"><span id="board-count" role="status">显示 ${tasks.length} / 共 ${state.total} 个任务</span><span>${state.workers.filter(workerOnline).length} 个执行节点在线</span><span class="hub-version">Hub ${esc(versionText(state.hubVersion))}</span><span>最近同步 ${esc(formatTime(state.loadedAt))}</span></footer></section>`;
+    <footer class="page-footer"><span id="board-count" role="status">显示 ${tasks.length} / 共 ${state.total} 个任务</span><span>${state.workers.filter(workerOnline).length} 个 Worker 在线${state.workers.some(isMcpNode) ? " · Dot MCP 按需接入" : ""}</span><span class="hub-version">Hub ${esc(versionText(state.hubVersion))}</span><span>最近同步 ${esc(formatTime(state.loadedAt))}</span></footer></section>`;
 }
 function renderKanbanPage() {
   return `<section class="kanban-page" aria-labelledby="board-title"><header class="page-heading"><div><h1 id="board-title" tabindex="-1">任务看板 <span class="total-count">${filteredTasks().length}</span></h1></div><div class="page-heading-actions"><button id="list-view" class="view-toggle">${icon("queue")}列表</button><button id="board-view" class="view-toggle selected" aria-pressed="true">${icon("board")}看板</button><button type="button" class="view-toggle" data-theme-toggle>${state.theme === "dark" ? "浅色" : "深色"}</button></div></header>
     <div class="board-toolbar"><div class="filter-tabs" role="group" aria-label="快捷筛选"><button id="filter-all" data-filter="all" aria-pressed="${taskStatusPreset() === "all"}">全部状态<span class="filter-count">${state.total}</span></button><button id="filter-attention" data-filter="attention" aria-pressed="${taskStatusPreset() === "attention"}">需要处理<span class="filter-count">${taskCount("attention")}</span></button><button id="filter-running" data-filter="running" aria-pressed="${taskStatusPreset() === "running"}">运行中<span class="filter-count">${taskCount("running")}</span></button></div></div>${renderTaskFilters()}
-    <div id="board-content"></div><footer class="page-footer"><span id="board-count" role="status"></span><span>${state.workers.filter(workerOnline).length} 个执行节点在线</span><span class="hub-version">Hub ${esc(versionText(state.hubVersion))}</span><span>最近同步 ${esc(formatTime(state.loadedAt))}</span></footer></section>`;
+    <div id="board-content"></div><footer class="page-footer"><span id="board-count" role="status"></span><span>${state.workers.filter(workerOnline).length} 个 Worker 在线${state.workers.some(isMcpNode) ? " · Dot MCP 按需接入" : ""}</span><span class="hub-version">Hub ${esc(versionText(state.hubVersion))}</span><span>最近同步 ${esc(formatTime(state.loadedAt))}</span></footer></section>`;
 }
 function formatMetricDuration(seconds) {
   const value = Number(seconds || 0);
@@ -666,7 +670,7 @@ function renderAnalyticsPage() {
       <section class="analytics-card"><header><div><p class="eyebrow">时效</p><h2>按工作流</h2></div></header><div class="analytics-timing-table"><div class="analytics-timing-head"><span>工作流</span><span>平均完成</span><span>中位完成</span><span>平均排队</span></div>${timing.length ? timing.map(row => `<div class="analytics-timing-row"><code>${esc(row.workflow_type)}</code><span>${formatMetricDuration(row.average_completion_seconds)}</span><span>${formatMetricDuration(row.median_completion_seconds)}</span><span>${formatMetricDuration(row.average_queue_seconds)}</span></div>`).join("") : `<p class="analytics-empty">暂无完成任务</p>`}</div></section>
       <section class="analytics-card"><header><div><p class="eyebrow">积压快照</p><h2>需要关注的队列</h2></div></header><div class="analytics-backlog">${data.backlog.map(row => `<button class="analytics-backlog-row" data-open="${esc(row.oldest_task_id || "")}"${row.oldest_task_id ? "" : " disabled"}><span class="status-cell"><i class="state-mark state-${esc(row.status)}"></i>${esc(STATUS[row.status] || row.status)}</span><strong>${row.count}</strong><small>${row.oldest_created_at ? `最老 ${formatMetricDuration(row.oldest_age_seconds)}` : "暂无任务"}</small></button>`).join("")}</div></section>
       <section class="analytics-card analytics-card-wide"><header><div><p class="eyebrow">结构分布</p><h2>任务从哪里来</h2></div></header><div class="analytics-distributions">${analyticsDistribution(data.distribution.repo, "Repo")}${analyticsDistribution(data.distribution.executor, "Executor")}${analyticsDistribution(data.distribution.status, "Status")}</div></section>
-      <section class="analytics-card analytics-card-wide"><header><div><p class="eyebrow">负载</p><h2>Worker 当前负载</h2></div></header><div class="analytics-worker-grid">${data.workers.length ? data.workers.map(worker => `<article class="analytics-worker"><header><strong>${esc(worker.name || worker.id)}</strong><span class="worker-state">${workerDot(worker)}${worker.online ? "在线" : "离线"}</span></header><div class="analytics-worker-capacity"><span>${worker.running} / ${worker.max_concurrency}</span><div class="analytics-track"><i style="width:${Math.min(100, worker.max_concurrency ? worker.running / worker.max_concurrency * 100 : 0).toFixed(1)}%"></i></div></div><small>最近心跳 ${esc(relativeTime(worker.last_heartbeat_at))}</small></article>`).join("") : `<p class="analytics-empty">暂无 Worker 心跳</p>`}</div></section>
+      <section class="analytics-card analytics-card-wide"><header><div><p class="eyebrow">负载</p><h2>Worker 当前负载</h2></div></header><div class="analytics-worker-grid">${data.workers.length ? data.workers.map(worker => `<article class="analytics-worker"><header><strong>${esc(worker.name || worker.id)}</strong><span class="worker-state">${workerDot(worker)}${workerStatusText(worker)}</span></header><div class="analytics-worker-capacity"><span>${worker.running} / ${worker.max_concurrency}</span><div class="analytics-track"><i style="width:${Math.min(100, worker.max_concurrency ? worker.running / worker.max_concurrency * 100 : 0).toFixed(1)}%"></i></div></div><small>${isMcpNode(worker) ? esc(workerVersionText(worker)) : `最近心跳 ${esc(workerActivityText(worker))}`}</small></article>`).join("") : `<p class="analytics-empty">暂无 Worker 心跳</p>`}</div></section>
     </div><footer class="page-footer"><span>数据由 Hub SQLite 服务端聚合</span><span>生成于 ${esc(formatTime(data.generated_at))}</span></footer></section>`;
 }
 function renderBoard({ revealMatches = false } = {}) {
@@ -1164,7 +1168,7 @@ function showAttachmentPreview(attachments, index, attachmentUrl, trigger) {
   $("#preview-close").focus({ preventScroll: true });
 }
 
-const WORKFLOW_STAGES = { simple: ["execute"], research: ["research"], dev_review: ["dev", "review"],
+const WORKFLOW_STAGES = { simple: ["execute"], research: ["research"], adviser: ["advice"], dev_review: ["dev", "review"],
   design_first: ["design", "design_review", "develop", "review"] };
 
 function stageChain(task) {
@@ -1480,7 +1484,7 @@ function showCreate() {
     <label class="field" for="c-title">任务标题<input id="c-title" placeholder="这项任务需要完成什么？" required maxlength="500"></label>
     <label class="field" for="c-desc">描述<textarea id="c-desc" rows="5" placeholder="补充背景、范围与实现要求"></textarea><span class="field-hint">支持标题、列表、链接与代码等 Markdown 格式。</span></label>
     <label class="field" for="c-ac">验收标准<textarea id="c-ac" rows="3" placeholder="列出可验证的完成条件"></textarea></label>
-    <div class="form-grid"><label class="field" for="c-wf">工作流<select id="c-wf" aria-describedby="workflow-hint"><option value="simple">直接执行</option><option value="research">调研</option><option value="dev_review">开发与审查</option><option value="design_first">设计先行</option></select><span id="workflow-hint" class="field-hint">直接执行适合明确任务；调研用于收集信息；开发与审查包含独立审查阶段。</span></label>
+    <div class="form-grid"><label class="field" for="c-wf">工作流<select id="c-wf" aria-describedby="workflow-hint"><option value="simple">直接执行</option><option value="research">调研</option><option value="adviser">只读咨询（Dot）</option><option value="dev_review">开发与审查</option><option value="design_first">设计先行</option></select><span id="workflow-hint" class="field-hint">直接执行适合明确任务；调研用于收集信息；开发与审查包含独立审查阶段；只读咨询交给 Dot 并要求裁决。</span></label>
     <label class="field" for="c-pr">优先级<select id="c-pr"><option value="P1">常规</option><option value="P0">紧急</option><option value="P2">低优先级</option></select></label>
     <label class="field" for="c-repo">仓库<input id="c-repo" placeholder="例如 agent-todo"></label>
     <label class="field" for="c-caps">所需能力<input id="c-caps" placeholder="例如 codex, local-dev"><span class="field-hint">多项能力用英文逗号分隔，留空使用默认值。</span></label></div>

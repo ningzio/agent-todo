@@ -668,9 +668,8 @@ async def test_adviser_poll_expiry_resume_and_revocation(dot_app):
     async with connected(dot_app) as c:
         first = (await call(c, 'list_assigned_tasks'))['tasks'][0]['dispatch_id']
         engine.dot.subscribe('dot', 'dot', 'public', 'task.assigned', iso(now_dt() - timedelta(seconds=1)))
-        engine.dot.expire_subscriptions()
-        assert engine.dot.dispatch(first)['status'] == 'aborted'
         second = (await call(c, 'list_assigned_tasks'))['tasks'][0]['dispatch_id']
+        assert engine.dot.dispatch(first)['status'] == 'aborted'
         assert second != first
         await call(c, 'fetch_assigned_task', {'task_id': t['id'], 'dispatch_id': second})
         await call(c, 'request_clarification', {'task_id': t['id'], 'attempt_id': second, 'question': 'Which design?'})
@@ -716,3 +715,29 @@ async def test_dot_write_stage_rejection_guides_to_adviser_preset(dot_app):
         assert r.json()['result']['isError']
         assert "workflow_type='adviser'" in r.text and 'write stages cannot be assigned' in r.text
         assert dot_app.state.db.list_tasks() == []
+
+
+async def test_dot_write_override_is_rejected(dot_app):
+    with pytest.raises(EngineError, match='write stages cannot be assigned to dot'):
+        dot_app.state.engine.create_task(TaskCreate(
+            title='write override', workflow_type='dev_review', stage_overrides={'dev': {'executor': 'dot'}}))
+    assert dot_app.state.db.list_tasks() == []
+
+
+async def test_adviser_changes_requested_waits_for_human_retry(dot_app):
+    engine, db = dot_app.state.engine, dot_app.state.db
+    engine.grant_dot_project('public')
+    t = engine.create_task(TaskCreate(title='architecture advice', repo='public', workflow_type='adviser'))
+    async with connected(dot_app) as c:
+        did = (await call(c, 'list_assigned_tasks'))['tasks'][0]['dispatch_id']
+        await call(c, 'fetch_assigned_task', {'task_id': t['id'], 'dispatch_id': did})
+        result = await call(c, 'submit_stage_result', {
+            'task_id': t['id'], 'attempt_id': did, 'summary': 'Revise the architecture', 'verdict': 'changes_requested'})
+        assert result['status'] == 'blocked'
+        current = db.get_task(t['id'])
+        assert current['needs_human'] and current['permission_mode'] == 'readonly'
+        assert current['stage_history'][-1]['outcome'] == 'rejected'
+        assert (await call(c, 'list_assigned_tasks'))['tasks'] == []
+        engine.retry_stage(t['id'])
+        assigned = (await call(c, 'list_assigned_tasks'))['tasks'][0]
+        assert assigned['dispatch_id'] != did and assigned['stage'] == 'advice'
