@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Literal
+import re
 from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, model_validator
@@ -79,9 +80,12 @@ class Settings(BaseSettings):
         # Use configured public URLs, never Host/X-Forwarded-* supplied by a client.
         try:
             url = urlsplit(value)
+            safe_authority = bool(re.fullmatch(
+                r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?", url.netloc
+            ))
             valid = (url.scheme == "https" or (
                 url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}
-            )) and bool(url.hostname) and url.port != 0
+            )) and bool(url.hostname) and safe_authority and url.port != 0
             valid = (valid and url.username is None and url.password is None
                      and "#" not in value and not any(c.isspace() or ord(c) < 32 for c in value)
                      and not any(c in value for c in ('"', "\\", "<", ">", "*"))

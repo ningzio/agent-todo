@@ -74,8 +74,11 @@ redirecting the browser to an untrusted URL.
 Authorization codes expire after 10 minutes and can be exchanged once. Access
 tokens last one hour. Refresh tokens last 30 days and rotate on every use:
 the previous refresh **and access token** are retired atomically. The new pair
-receives fresh TTLs. A wrong client secret or PKCE verifier cannot exchange a
-code. Token responses use `Cache-Control: no-store` and `Pragma: no-cache`.
+receives fresh TTLs. Reuse of a spent authorization code or rotated refresh
+token also revokes every access/refresh descendant from that grant, following
+OAuth's replay-detection guidance. A wrong client secret or PKCE verifier
+cannot exchange a code. Token responses use `Cache-Control: no-store` and
+`Pragma: no-cache`.
 
 SQLite stores SHA-256 hashes of consent nonces, session bindings, authorization
 codes, access tokens and refresh tokens; it never stores these credentials in

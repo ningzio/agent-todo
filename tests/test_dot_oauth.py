@@ -174,6 +174,7 @@ async def test_discovery_login_consent_exchange_initialize_and_rotation(oauth_ap
         assert (await rpc(c, new["access_token"])).status_code == 200
         assert (await rpc(c, token["access_token"])).status_code == 401
         assert (await refresh(c, token["refresh_token"])).json()["error"] == "invalid_grant"
+        assert (await rpc(c, new["access_token"])).status_code == 401
         # Only hashes persist, including the one-use consent nonce and authorization code.
         with oauth_app.state.db.transaction() as db:
             persisted = json.dumps({table: [dict(row) for row in db.execute("SELECT * FROM " + table)]
@@ -234,12 +235,30 @@ async def test_replayed_and_expired_codes_and_redirect_binding(oauth_app):
         assert (await exchange(c, code)).status_code == 200
         r = await exchange(c, code)
         assert r.status_code == 400 and r.json()["error"] == "invalid_grant"
+        with oauth_app.state.db.transaction() as db:
+            token_rows = db.execute("SELECT COUNT(*) AS count FROM dot_oauth_tokens").fetchone()
+            assert token_rows["count"] == 1
+            family = db.execute("SELECT COUNT(*) AS count FROM dot_oauth_tokens WHERE revoked_at IS NOT NULL").fetchone()
+            assert family["count"] == 1  # Correctly bound code replay revokes its pair.
         expired = await issue_code(c)
         with oauth_app.state.db.transaction() as db:
             db.execute("UPDATE dot_oauth_codes SET expires_at=? WHERE code_hash=?",
                        (iso(now_dt() - timedelta(seconds=1)), digest(expired)))
         r = await exchange(c, expired)
         assert r.status_code == 400 and r.json()["error"] == "invalid_grant"
+
+
+async def test_code_replay_revokes_its_access_and_refreshed_token_family(oauth_app):
+    async with connected(oauth_app) as c:
+        code = await issue_code(c)
+        issued = (await exchange(c, code)).json()
+        rotated = (await refresh(c, issued["refresh_token"])).json()
+        assert (await rpc(c, rotated["access_token"])).status_code == 200
+        replay = await exchange(c, code)
+        assert replay.status_code == 400 and replay.json()["error"] == "invalid_grant"
+        for token in (issued["access_token"], rotated["access_token"]):
+            assert (await rpc(c, token)).status_code == 401
+        assert (await refresh(c, rotated["refresh_token"])).json()["error"] == "invalid_grant"
 
 
 async def test_client_secret_basic_is_required_for_exchange_and_refresh(oauth_app):
@@ -411,8 +430,15 @@ async def test_code_and_refresh_consumption_are_atomic_across_connections(oauth_
             exchanged = await asyncio.gather(*(asyncio.to_thread(s.exchange, code, REDIRECT, VERIFIER) for s in stores))
             assert sum(result is not None for result in exchanged) == 1
             issued = next(result for result in exchanged if result is not None)
+            # The second valid redemption signals replay and retires its family.
+            assert not stores[0].valid_access(issued["access_token"])
+            code = await issue_code(c)
+            issued = stores[0].exchange(code, REDIRECT, VERIFIER)
+            assert issued is not None
             rotated = await asyncio.gather(*(asyncio.to_thread(s.refresh, issued["refresh_token"]) for s in stores))
             assert sum(result is not None for result in rotated) == 1
+            pair = next(result for result in rotated if result is not None)
+            assert not stores[0].valid_access(pair["access_token"])
         finally:
             db2.close()
 

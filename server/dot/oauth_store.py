@@ -49,11 +49,15 @@ def init_schema(c) -> None:
         "created_at TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT)",
         "CREATE TABLE IF NOT EXISTS dot_oauth_tokens ("
         "access_hash TEXT PRIMARY KEY, refresh_hash TEXT UNIQUE NOT NULL, "
-        "principal_id TEXT NOT NULL, client_id TEXT NOT NULL, resource TEXT NOT NULL, "
+        "authorization_code_hash TEXT NOT NULL, principal_id TEXT NOT NULL, "
+        "client_id TEXT NOT NULL, resource TEXT NOT NULL, "
         "created_at TEXT NOT NULL, expires_at TEXT NOT NULL, refresh_expires_at TEXT NOT NULL, "
         "refresh_used_at TEXT, revoked_at TEXT)",
     ):
         c.execute(sql)
+    token_columns = {row["name"] for row in c.execute("PRAGMA table_info(dot_oauth_tokens)")}
+    if "authorization_code_hash" not in token_columns:
+        c.execute("ALTER TABLE dot_oauth_tokens ADD COLUMN authorization_code_hash TEXT NOT NULL DEFAULT ''")
 
 
 class DotOAuthStore:
@@ -94,11 +98,13 @@ class DotOAuthStore:
                 ))
             return dict(row), code
 
-    def _issue(self, c) -> dict:
+    def _issue(self, c, authorization_code_hash: str) -> dict:
         access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         ts = now_dt()
-        c.execute("INSERT INTO dot_oauth_tokens VALUES(?,?,?,?,?,?,?,?,NULL,NULL)", (
-            digest(access), digest(refresh), self.settings.dot_principal_id,
+        c.execute("INSERT INTO dot_oauth_tokens(access_hash,refresh_hash,authorization_code_hash,"
+                  "principal_id,client_id,resource,created_at,expires_at,refresh_expires_at) "
+                  "VALUES(?,?,?,?,?,?,?,?,?)", (
+            digest(access), digest(refresh), authorization_code_hash, self.settings.dot_principal_id,
             self.settings.dot_oauth_client_id, resource_url(self.settings), iso(ts),
             iso(ts + timedelta(seconds=ACCESS_TTL)), iso(ts + timedelta(seconds=REFRESH_TTL)),
         ))
@@ -110,25 +116,36 @@ class DotOAuthStore:
             return None
         with self.db.transaction() as c:
             row = c.execute("SELECT * FROM dot_oauth_codes WHERE code_hash=?", (digest(code),)).fetchone()
-            if (row is None or not self._bound(row) or row["used_at"] is not None
-                    or row["expires_at"] <= iso(now_dt()) or row["redirect_uri"] != redirect_uri
+            if (row is None or not self._bound(row) or row["expires_at"] <= iso(now_dt())
+                    or row["redirect_uri"] != redirect_uri
                     or redirect_uri not in self.settings.parsed_dot_oauth_redirect_uris()
                     or not tokens_equal(row["code_challenge"], challenge(verifier))):
                 return None
+            if row["used_at"] is not None:
+                # RFC 6749 §4.1.2: a replayed code should invalidate the token
+                # family minted from it, including pairs produced by refresh.
+                c.execute("UPDATE dot_oauth_tokens SET revoked_at=? WHERE authorization_code_hash=? "
+                          "AND revoked_at IS NULL", (iso(now_dt()), digest(code)))
+                return None
             c.execute("UPDATE dot_oauth_codes SET used_at=? WHERE code_hash=?", (iso(now_dt()), digest(code)))
-            return self._issue(c)
+            return self._issue(c, digest(code))
 
     def refresh(self, token: str) -> dict | None:
         with self.db.transaction() as c:
             row = c.execute("SELECT * FROM dot_oauth_tokens WHERE refresh_hash=?", (digest(token),)).fetchone()
-            if (row is None or not self._bound(row) or row["revoked_at"] is not None
-                    or row["refresh_used_at"] is not None or row["refresh_expires_at"] <= iso(now_dt())):
+            if (row is None or not self._bound(row)
+                    or row["refresh_expires_at"] <= iso(now_dt())):
+                return None
+            if row["revoked_at"] is not None or row["refresh_used_at"] is not None:
+                # Rotation reuse signals a replay; invalidate every descendant.
+                c.execute("UPDATE dot_oauth_tokens SET revoked_at=? WHERE authorization_code_hash=? "
+                          "AND revoked_at IS NULL", (iso(now_dt()), row["authorization_code_hash"]))
                 return None
             # Retire both credentials atomically with insertion of their replacements.
             ts = iso(now_dt())
             c.execute("UPDATE dot_oauth_tokens SET refresh_used_at=?,revoked_at=? WHERE refresh_hash=?",
                       (ts, ts, digest(token)))
-            return self._issue(c)
+            return self._issue(c, row["authorization_code_hash"])
 
     def valid_access(self, token: str) -> bool:
         if not self.settings.dot_oauth_enabled or not token:
