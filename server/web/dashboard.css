@@ -676,6 +676,9 @@ html[data-theme="dark"] body { background: var(--hub-canvas); color: var(--hub-i
 .priority { white-space: nowrap; }.priority.urgent { color: var(--hub-red); }
 .page-footer { min-height: 36px; display: flex; align-items: center; gap: 14px; color: var(--hub-muted); font-size: 10px; }
 .page-footer > span:first-child { margin-right: auto; }
+@media (min-width: 701px) {
+  .tasks-page .page-footer .hub-version, .kanban-page .page-footer .hub-version { display: none; }
+}
 .board-toolbar { min-height: 48px; margin: 0; padding: 0; border: 0; border-bottom: 1px solid var(--hub-line); border-radius: 0; background: transparent; }
 .board-toolbar .filter-tabs { margin-right: auto; }.board-filters { margin-left: 0; }
 .kanban-page .page-heading, .workers-page > .page-heading { min-height: 64px; }
@@ -769,6 +772,7 @@ html[data-theme="dark"] .task-detail { --stage-green: #7dcc9e; --stage-green-bg:
   .list-toolbar { align-items: flex-start; flex-direction: column; gap: 6px; padding: 6px 0; }
   .list-toolbar .filter-tabs { width: 100%; }.filter-tabs button { min-height: 34px; }
   .list-selects { width: 100%; gap: 6px; }.list-selects label { flex: 1; min-width: 0; flex-direction: column; align-items: stretch; gap: 2px; }
+  .list-selects select { min-height: 44px; }
   .list-selects select { width: 100%; }.task-table { min-width: 1060px; }
   .page-footer { flex-wrap: wrap; gap: 6px 12px; padding-top: 8px; }.page-footer > span:first-child { flex-basis: 100%; }
   .kanban-scroll .board-grid { min-width: 1120px; }.workers-page > .page-heading { min-height: 58px; }
@@ -1038,6 +1042,11 @@ html[data-theme="dark"] .task-detail { --stage-green: #7dcc9e; --stage-green-bg:
   .card-move { width: 44px; height: 44px; margin-block: -5px; }
 }
 @media (max-width: 700px) {
+  .kanban-page .mobile-columns { display: flex; gap: 4px; overflow-x: auto; overscroll-behavior-x: contain; }
+  .kanban-page .mobile-columns button { flex: 0 0 auto; min-height: 44px; padding-inline: 8px; white-space: nowrap; }
+  .kanban-scroll .board-grid { display: block; min-width: 0; }
+  .kanban-scroll .column { display: none; }
+  .kanban-scroll .column.mobile-active { display: block; }
   .detail-primary .attachment-list { grid-template-columns: minmax(0, 1fr); }
   .task-table { display: block; min-width: 0; width: 100%; }
   .task-table colgroup, .task-table thead { display: none; }
