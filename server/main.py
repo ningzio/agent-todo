@@ -336,7 +336,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "by_status": by_status,
             "hub_version": hub_version.model_dump(),
             "workers": [
-                {**w, "version_mismatch": versions_differ(
+                {**w, "version_mismatch": None if w["node_kind"] == "push_mcp" else versions_differ(
                     VersionInfo.model_validate(w["version"]) if w["version"] is not None else None,
                     hub_version,
                 )}

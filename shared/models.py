@@ -42,6 +42,7 @@ TERMINAL_STATUSES = {TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.CANCELLED}
 class WorkflowType(StrEnum):
     SIMPLE = "simple"
     RESEARCH = "research"
+    ADVISER = "adviser"
     DEV_REVIEW = "dev_review"
     DESIGN_FIRST = "design_first"
     BUG_UI = "bug_ui"

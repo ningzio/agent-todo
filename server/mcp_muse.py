@@ -72,7 +72,12 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         required_capabilities e.g. ["macos"] or ["server-ops"] picks the first-stage
         machine (also for rework); bug_ui pins development. stage_overrides adds
         per-stage executor/model/effort/required_capabilities routing.
-        executor optionally overrides the first stage's agent (codex|antigravity).
+        adviser = one readonly Dot consultation stage requiring an explicit verdict.
+        executor optionally overrides the first stage's agent. For Dot use
+        workflow_type="adviser" (executor="dot" optional); Dot cannot run write
+        stages. A dev_review review may use stage_overrides={"review":{"executor":"dot"}}.
+        Dot dispatch requires a project grant and an active subscription; Dot's
+        list_assigned_tasks renews local subscriptions for authorized projects.
         draft=true parks it until approve_proposal. bug_ui keeps acceptance at a
         human gate by default; set acceptance_executor=cue for important UI changes.
         stage_options and stage_overrides can only refer to stages in the preset.
@@ -306,6 +311,8 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
                 "drain_started_at": w["drain_started_at"],
                 "drain_timed_out": w["drain_timed_out"],
                 "last_heartbeat_at": w["last_heartbeat_at"],
+                "last_seen_at": w["last_seen_at"],
+                "connection_method": w["connection_method"],
                 "node_kind": w["node_kind"],
                 "capability_profile": w["capability_profile"],
                 "liveness_until": w["liveness_until"],

@@ -111,6 +111,36 @@ async def rpc(c, access="", *, path="/mcp/dot", method="initialize", params=None
     })
 
 
+async def test_oauth_adviser_poll_fetch_submit_without_events(oauth_app):
+    engine, db = oauth_app.state.engine, oauth_app.state.db
+    engine.grant_dot_project('agent-todo')
+    task = engine.create_task(TaskCreate(title='OAuth advice', workflow_type='adviser', repo='agent-todo'))
+    async with connected(oauth_app) as c:
+        pair = (await exchange(c, await issue_code(c))).json()
+        access = pair['access_token']
+
+        async def tool(name, args=None):
+            response = await rpc(c, access, method='tools/call', params={'name': name, 'arguments': args or {}})
+            assert response.status_code == 200 and 'error' not in response.json(), response.text
+            return response.json()['result']['structuredContent']
+
+        dispatch = (await tool('list_assigned_tasks'))['tasks'][0]['dispatch_id']
+        assert db.get_task(task['id'])['status'] == 'queued'
+        context = await tool('fetch_assigned_task', {'task_id': task['id'], 'dispatch_id': dispatch})
+        assert context['permission_mode'] == 'readonly' and context['role'] == 'adviser'
+        result = await tool('submit_stage_result', {
+            'task_id': task['id'], 'attempt_id': dispatch, 'summary': 'OAuth review passed', 'verdict': 'approved'})
+        assert result['status'] == 'in_review' and result['review_entry_id']
+        assert engine.dot.dispatch(dispatch)['status'] == 'submitted'
+        worker = db.list_workers()[0]
+        assert worker['last_seen_at'] and worker['connection_method'] == 'MCP/OAuth'
+        assert worker['last_heartbeat_at'] is None and worker['version'] is None
+        seen = worker['last_seen_at']
+        DotOAuthStore(db, oauth_app.state.settings).revoke(access)
+        assert (await rpc(c, access)).status_code == 401
+        assert db.list_workers()[0]['last_seen_at'] == seen
+
+
 async def tokens(c):
     r = await exchange(c, await issue_code(c))
     assert r.status_code == 200, r.text

@@ -199,6 +199,9 @@ def build_stats(db: Database, range_name: str = "7d") -> dict[str, Any]:
             "running_count": int(worker.get("running_count") or 0),
             "max_concurrency": int(worker.get("max_concurrency") or 0),
             "last_heartbeat_at": worker.get("last_heartbeat_at"),
+            "node_kind": worker["node_kind"],
+            "last_seen_at": worker["last_seen_at"],
+            "connection_method": worker["connection_method"],
             "online": bool(worker.get("online")),
             "running_by_executor": worker.get("running_by_executor") or {},
         })
