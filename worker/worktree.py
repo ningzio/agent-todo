@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from shared.models import PushCheckpoint
-from shared.workflows import task_stage
+from shared.workflows import development_task_stage, task_stage
 
 
 class WorktreeError(RuntimeError):
@@ -131,6 +131,41 @@ class WorktreeManager:
                 return ref
         raise WorktreeError(f"cannot resolve any base ref in {repo_path}")
 
+    async def _published_task_ref(
+        self, repo_path: Path, task: dict[str, Any], branch_name: str
+    ) -> str:
+        """Resolve a freshly fetched task branch to the submitted commit."""
+        remote_ref = f"refs/remotes/origin/{branch_name}"
+        label = f"origin/{branch_name}"
+        context = f"cannot prepare {task['id']} {task.get('current_stage')}: published branch {label}"
+        if not await self._has_origin(repo_path):
+            raise WorktreeError(f"{context} is unavailable (no origin remote); publish it before retrying")
+        # Fetch the exact branch, including on clones with a restricted refspec.
+        # A failed fetch must never authorize a cached or local branch checkout.
+        rc, out, err = await self._git(
+            repo_path, "fetch", "--no-tags", "origin",
+            f"refs/heads/{branch_name}:{remote_ref}", check=False,
+        )
+        if rc != 0:
+            raise WorktreeError(
+                f"{context} could not be fetched ({rc}): {err or out}; "
+                "publish it before retrying"
+            )
+        _, sha, _ = await self._git(repo_path, "rev-parse", "--verify", f"{remote_ref}^{{commit}}")
+        expected = (task.get("artifacts") or {}).get("commit_sha")
+        if not expected:
+            dev_stage = development_task_stage(task).name if task.get("plan") else (
+                "develop" if task.get("workflow_type") == "design_first" else "dev"
+            )
+            expected = ((task.get("session_refs") or {}).get(dev_stage) or {}).get("commit_sha")
+        if expected and sha != expected:
+            raise WorktreeError(
+                f"{context} is at {sha}, expected commit {expected}; "
+                "publish the expected commit before retrying"
+            )
+        # Pin checkout to the verified object even if another stage fetches later.
+        return sha
+
     async def _auto_commit_warnings(
         self, handle: WorktreeHandle, status: str, base_ref: str
     ) -> list[str]:
@@ -208,6 +243,13 @@ class WorktreeManager:
         base_branch = task.get("base_branch")
 
         has_origin = await self._fetch_origin(repo_path)
+        task_branch = readonly and (
+            policy.workspace_ref == "task_branch" if policy else stage == "review"
+        )
+        if task_branch:
+            target_ref = await self._published_task_ref(repo_path, task, branch_name)
+        elif readonly:
+            target_ref = await self._resolve_base_ref(repo_path, base_branch)
 
         if readonly:
             workdir = self.worktree_root / repo_name / f"{tid}-{stage}"
@@ -218,18 +260,6 @@ class WorktreeManager:
                 )
                 shutil.rmtree(workdir, ignore_errors=True)
             await self._git(repo_path, "worktree", "prune", check=False)
-
-            task_branch = policy.workspace_ref == "task_branch" if policy else stage == "review"
-            if task_branch:
-                target_ref = None
-                for cand in (f"origin/{branch_name}", branch_name):
-                    if await self._ref_exists(repo_path, cand):
-                        target_ref = cand
-                        break
-                if target_ref is None:
-                    target_ref = await self._resolve_base_ref(repo_path, base_branch)
-            else:
-                target_ref = await self._resolve_base_ref(repo_path, base_branch)
 
             await self._git(
                 repo_path, "worktree", "add", "--detach", str(workdir), target_ref

@@ -167,7 +167,11 @@ async def test_worker_cleanup_real_git_scratch_and_remote_audit(tmp_path, settin
             else [("execute", "workspace-write"), ("review", "readonly"), ("research", "readonly")]
         )
         for stage, permission in stages:
-            await cleaner.manager.prepare({**task, "current_stage": stage, "permission_mode": permission})
+            stage_task = {**task, "current_stage": stage, "permission_mode": permission}
+            handle = await cleaner.manager.prepare(stage_task)
+            if permission == "workspace-write":
+                # Review fixtures must represent a published development branch.
+                await cleaner.manager.publish(handle, stage_task, require_remote=True)
         scratch = Path(config.scratch_root) / tid
         (scratch / "report.log").write_text("report outside git")
         outside = tmp_path / "outside.txt"
