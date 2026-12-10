@@ -190,7 +190,8 @@ async def test_tools_have_honest_annotations_and_no_write_surface(dot_app):
                                 "request_clarification", "submit_stage_result"}
         for name, tool in by_name.items():
             assert tool["annotations"]["readOnlyHint"] == (name in {
-                "get_task_detail", "get_task_event", "search_tasks", "get_review_context", "list_assigned_tasks"})
+                "get_task_detail", "get_task_event", "search_tasks", "get_review_context"})
+        assert by_name["list_assigned_tasks"]["annotations"]["idempotentHint"]
         for name in ("workspace_apply_patch", "workspace_run_check", "create_subtask", "create_task",
                      "complete_task", "propose_followup_task", "upload_attachment", "get_attachment"):
             assert (await error(c, name, {}, "forbidden"))["code"] == -32003
@@ -527,6 +528,38 @@ async def test_expired_webhook_subscription_is_skipped_and_poll_can_renew(dot_ap
         assert refreshed["id"] == subscription_id
         renewed = engine.dot.subscription(subscription_id)
         assert renewed["status"] == "active" and renewed["delivery_mode"] == "webhook"
+
+
+async def test_list_assigned_tasks_renews_all_active_and_expired_webhooks(dot_app):
+    engine = dot_app.state.engine
+    secrets = [signing_secret(bytes(range(24))), signing_secret(bytes(reversed(range(24))))]
+    receiver = InProcessWebhookReceiver(secrets)
+    receiver.fail_next_event = False
+    dot_app.state.dot_webhook_client.transport = receiver
+
+    async with connected(dot_app) as c:
+        engine.grant_dot_project("public")
+        subscription_ids = []
+        for index, secret in enumerate(secrets):
+            response = await rpc(c, "events/subscribe", {
+                "name": "task.assigned", "arguments": {"project_key": "public"},
+                "delivery": {"mode": "webhook", "url": f"https://receiver.example.test/{index}",
+                             "secret": secret},
+            })
+            assert "error" not in response.json(), response.text
+            subscription_ids.append(response.json()["result"]["id"])
+
+        with engine.db.transaction() as sql:
+            sql.execute("UPDATE dot_subscriptions SET expires_at=? WHERE id=?",
+                        (iso(now_dt() - timedelta(seconds=1)), subscription_ids[1]))
+
+        assert (await call(c, "list_assigned_tasks"))["tasks"] == []
+        renewed = [engine.dot.subscription(sid) for sid in subscription_ids]
+        assert all(sub["status"] == "active" and sub["expires_at"] > iso(now_dt()) for sub in renewed)
+        assert [sub["callback_url"] for sub in renewed] == [
+            "https://receiver.example.test/0", "https://receiver.example.test/1",
+        ]
+        assert [sub["signing_secret"] for sub in renewed] == secrets
 
 
 async def test_webhook_url_validation_blocks_private_destinations_and_redirects(monkeypatch):

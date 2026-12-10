@@ -132,7 +132,7 @@ TOOLS = {
     "get_task_event": (EventArgs, True, "Read task history content without internal event payloads."),
     "search_tasks": (SearchArgs, True, "Search only explicitly authorized projects."),
     "get_review_context": (ReviewArgs, True, "Read a current final-review visit; stale visits are rejected."),
-    "list_assigned_tasks": (Arguments, True, "Recover this principal's active dispatch IDs without claiming."),
+    "list_assigned_tasks": (Arguments, False, "Renew authorized assignment subscriptions and recover active dispatch IDs without claiming."),
     "fetch_assigned_task": (FetchArgs, False, "Claim an explicit dispatch, or replay its task context."),
     "report_progress": (ProgressArgs, False, "Report progress on your own current attempt."),
     "request_clarification": (ClarifyArgs, False, "Block your own attempt and notify Muse; stop afterward."),
@@ -188,6 +188,7 @@ def create_dot_router(engine) -> APIRouter:
                     raise EngineError("stale_review")
                 return q.get_task_detail(args.task_id, args.result_offset, args.result_length)
             if name == "list_assigned_tasks":
+                engine.prepare_dot_poll()
                 tasks = store.rows("SELECT task_id,stage,dispatch_id,status FROM dot_dispatches "
                                    "WHERE principal_id=? AND worker_id=? AND status IN ('assigned','wake_accepted','claimed') "
                                    "ORDER BY assigned_at LIMIT 100", (principal, settings.dot_worker_id))
@@ -292,7 +293,7 @@ def create_dot_router(engine) -> APIRouter:
                 return rpc_result(rid, {"tools": [{"name": name, "description": desc,
                     "inputSchema": model.model_json_schema(), "annotations": {
                         "readOnlyHint": read, "destructiveHint": False,
-                        "idempotentHint": read or name in {"fetch_assigned_task", "submit_stage_result", "request_clarification"},
+                        "idempotentHint": read or name in {"list_assigned_tasks", "fetch_assigned_task", "submit_stage_result", "request_clarification"},
                         "openWorldHint": False,
                     }} for name, (model, read, desc) in TOOLS.items()]})
             if method == "tools/call":

@@ -153,17 +153,19 @@ class DotStore:
             if delivery_mode == "local":
                 # A Dot poll renews the current webhook subscription without
                 # replacing its registered callback or signing credential.
-                webhook = c.execute(
+                webhooks = c.execute(
                     "SELECT id FROM dot_subscriptions WHERE principal_id=? AND worker_id=? "
                     "AND project_key=? AND event_name=? AND delivery_mode='webhook' "
                     "AND status IN ('active','expired') "
-                    "ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END,created_at LIMIT 1",
+                    "ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END,created_at",
                     (principal, worker, project, name),
-                ).fetchone()
-                if webhook:
-                    sid = webhook["id"]
-                    c.execute("UPDATE dot_subscriptions SET status='active',expires_at=?,updated_at=? WHERE id=?",
-                              (expires, now, sid))
+                ).fetchall()
+                if webhooks:
+                    sid = webhooks[0]["id"]
+                    c.execute("UPDATE dot_subscriptions SET status='active',expires_at=?,updated_at=? "
+                              "WHERE principal_id=? AND worker_id=? AND project_key=? AND event_name=? "
+                              "AND delivery_mode='webhook' AND status IN ('active','expired')",
+                              (expires, now, principal, worker, project, name))
                 else:
                     c.execute(
                         "INSERT INTO dot_subscriptions(id,principal_id,worker_id,project_key,event_name,status,"
