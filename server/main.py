@@ -37,6 +37,7 @@ from .auth import (
     session_cookie_value,
     tokens_equal,
 )
+from .analytics import RANGES, build_stats
 from .config import Settings
 from .cleanup import SYSTEM_EVENTS
 from .db import Database
@@ -319,6 +320,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 for t in db.list_tasks(limit=300)
             ],
         }
+
+    @app.get("/api/ui/stats", dependencies=admin)
+    def ui_stats(range_name: str = Query(default="7d", alias="range")) -> dict[str, Any]:
+        if range_name not in RANGES:
+            raise HTTPException(status_code=422, detail="range must be one of 7d, 30d, all")
+        return build_stats(db, range_name)
 
     @app.get("/api/ui/events", dependencies=admin)
     def ui_events(
