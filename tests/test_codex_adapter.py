@@ -120,6 +120,38 @@ print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", 
     assert rec["cwd"] == str(workdir.resolve())
 
 
+@pytest.mark.parametrize("error_event", [
+    {"type": "turn.failed", "error": {
+        "code": "session_turn_limit_exceeded", "message": "Start a new session.",
+    }},
+    {"type": "error", "message": "session_turn_limit_exceeded"},
+    {"type": "error", "code": "session_turn_limit_exceeded", "message": "Start a new session."},
+    {"type": "turn.failed", "error": {"code": "session_turn_limit_exceeded"}},
+])
+async def test_codex_failed_turn_surfaces_final_error_over_stale_output(tmp_path, error_event):
+    stub = _write_stub(tmp_path, f"""
+import json, sys
+argv = sys.argv[1:]
+out_path = argv[argv.index("-o") + 1]
+with open(out_path, "w") as f:
+    f.write("stale assistant output before provider error")
+print(json.dumps({{"type": "thread.started", "thread_id": "exhausted-thread"}}))
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "still working"}}}}))
+print(json.dumps({error_event!r}))
+sys.exit(1)
+""")
+    handle = WorktreeHandle(workdir=tmp_path, repo_path=None, branch_name=None, is_git=False)
+    adapter = CodexAdapter(codex_bin=str(stub), hub_url="http://hub.test", agent_mcp_token="test-token")
+    result = await adapter.run(
+        {"id": "T-test", "permission_mode": "workspace-write"}, handle, "continue",
+        is_resume=False, session_ref={},
+    )
+    assert result.exit_code == 1
+    assert "session_turn_limit_exceeded" in result.summary
+    assert "stale assistant output" not in result.summary
+    assert result.session_ref["thread_id"] == "exhausted-thread"
+
+
 def test_codex_sandbox_modes_and_readonly(tmp_path):
     workdir = tmp_path / "wt"
     repo_path = tmp_path / "repo"

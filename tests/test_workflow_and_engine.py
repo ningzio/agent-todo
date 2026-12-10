@@ -417,6 +417,88 @@ def test_finalize_failure_retries_then_fails(stack):
     assert any("FAILED" in o["subject"] for o in stack.db.list_outbox())
 
 
+@pytest.mark.parametrize("failure_summary", [
+    '{"error":{"code":"session_turn_limit_exceeded","message":"Start a new session."}}',
+    "Turn limit exceeded",
+    "This conversation has reached 105 model turns. Run /compact to continue.",
+    "The maximum number of turns has been reached.",
+    "MAX_TURNS_REACHED",
+    "当前会话模型已回复 105 轮，达到上限。",
+    "会话轮次上限已达，请新建会话。",
+])
+def test_finalize_turn_limit_clears_only_failed_stage_session_and_keeps_history(
+    stack, failure_summary
+):
+    e = stack.engine
+    t = mk(e, workflow_type=WorkflowType.DEV_REVIEW, max_retries=1)
+    dev = claim(e)
+    e.submit_stage_result(t["id"], "dev complete", {"commit_sha": "dev-sha"})
+    e.finalize_from_worker(t["id"], WorkerFinalizeRequest(
+        worker_id="mac", stage="dev", exit_code=0,
+        stage_attempt_id=dev["session_refs"]["dev"]["claim_id"],
+        session_ref={"thread_id": "keep-dev-thread"},
+    ))
+    review = claim(e)
+    dev_ref = review["session_refs"]["dev"]
+    attempt_id = review["session_refs"]["review"]["claim_id"]
+    old_session = {
+        "executor": "antigravity", "thread_id": "old-thread",
+        "session_id": "old-session", "conversation_id": "old-conversation",
+    }
+    request = WorkerFinalizeRequest(
+        worker_id="mac", stage="review", stage_attempt_id=attempt_id,
+        exit_code=1, summary=failure_summary, session_ref=old_session,
+    )
+    queued = e.finalize_from_worker(t["id"], request)
+    assert queued["status"] == "queued" and queued["retry_count"] == 1
+    assert queued["review_round"] == 0
+    assert queued["session_refs"]["dev"] == dev_ref
+    assert queued["artifacts"] == review["artifacts"]
+    assert queued["session_refs"]["review"]["claim_id"] == attempt_id
+    assert not {"thread_id", "session_id", "conversation_id"} & queued["session_refs"]["review"].keys()
+    history = queued["stage_history"][-1]
+    assert history["outcome"] == "failed" and history["summary"] == failure_summary
+    assert history["session_ref"] == old_session
+    retry = stack.db.list_events(t["id"])[-1]
+    assert retry["event_type"] == "retry"
+    assert "new thread" in retry["content"]
+    assert retry["payload"]["reason"] == "session_turn_limit_exceeded"
+    assert retry["payload"]["cleared_session_keys"] == ["thread_id", "session_id", "conversation_id"]
+
+    # Transport replay must not restore an already exhausted provider session.
+    replayed = e.finalize_from_worker(t["id"], request)
+    assert replayed["session_refs"] == queued["session_refs"]
+    assert replayed["stage_history"] == queued["stage_history"]
+    next_claim = claim(e)
+    assert next_claim["session_refs"]["review"]["claim_id"] != attempt_id
+    assert not {"thread_id", "session_id", "conversation_id"} & next_claim["session_refs"]["review"].keys()
+    e.finalize_from_worker(t["id"], request)
+    assert stack.db.get_task(t["id"])["session_refs"] == next_claim["session_refs"]
+
+
+@pytest.mark.parametrize("failure_summary", [
+    "temporary connection reset",
+    "Rate limit exceeded during the API turn",
+    "Token limit exceeded",
+    "Context window exceeded",
+    "timed out after 3600s",
+])
+def test_finalize_other_failures_keep_resume_session(stack, failure_summary):
+    e = stack.engine
+    t = mk(e, max_retries=1)
+    claim(e)
+    session = {"executor": "codex", "thread_id": "resume-this-thread"}
+    queued = e.finalize_from_worker(t["id"], WorkerFinalizeRequest(
+        worker_id="mac", exit_code=1, summary=failure_summary, session_ref=session,
+    ))
+    assert queued["status"] == "queued"
+    assert queued["session_refs"]["execute"]["thread_id"] == "resume-this-thread"
+    next_claim = claim(e)
+    assert next_claim["session_refs"]["execute"]["thread_id"] == "resume-this-thread"
+    retry = next(event for event in stack.db.list_events(t["id"]) if event["event_type"] == "retry")
+    assert "new thread" not in retry["content"]
+
+
 def test_expired_lease_is_reclaimed(stack):
     e = stack.engine
     t = mk(e)

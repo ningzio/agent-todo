@@ -29,6 +29,22 @@ def _extract_thread_id(event: dict[str, Any]) -> str | None:
     return None
 
 
+def _extract_error_text(event: dict[str, Any]) -> str | None:
+    if event.get("type") in ("error", "turn.failed"):
+        error = event.get("error") or event
+        if isinstance(error, dict):
+            parts = [error.get("code"), error.get("message")]
+            text = ": ".join(part.strip() for part in parts if isinstance(part, str) and part.strip())
+            if text:
+                return text
+        elif isinstance(error, str) and error.strip():
+            return error.strip()
+        message = event.get("message")
+        if isinstance(message, str) and message.strip():
+            return message.strip()
+    return None
+
+
 def _extract_text(event: dict[str, Any]) -> str | None:
     item = event.get("item")
     if isinstance(item, dict):
@@ -261,13 +277,14 @@ class CodexAdapter:
 
             thread_id = existing_tid
             last_jsonl_text = ""
+            last_error_text = ""
             stdout_tail: deque[str] = deque()
             stdout_tail_chars = 0
             stderr_tail = bytearray()
             max_tail = 65536
 
             async def _read_stdout() -> None:
-                nonlocal thread_id, last_jsonl_text, stdout_tail_chars
+                nonlocal thread_id, last_jsonl_text, last_error_text, stdout_tail_chars
                 if proc.stdout is None:
                     return
                 async for raw_line in iter_stream_lines(proc.stdout):
@@ -292,6 +309,9 @@ class CodexAdapter:
                     txt = _extract_text(ev)
                     if txt:
                         last_jsonl_text = txt
+                    error_text = _extract_error_text(ev)
+                    if error_text:
+                        last_error_text = error_text
                     if on_progress is not None:
                         prog = _extract_progress(ev)
                         if prog is not None:
@@ -333,6 +353,10 @@ class CodexAdapter:
             summary = ""
             if out_file.exists():
                 summary = out_file.read_text(encoding="utf-8", errors="replace").strip()
+            if rc != 0 and last_error_text:
+                # A final provider error must survive stale assistant output
+                # and last_message.txt so the Hub can choose a safe retry.
+                summary = last_error_text
             if not summary:
                 summary = last_jsonl_text
             if not summary:
