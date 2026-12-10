@@ -103,14 +103,33 @@ def no_overflow(page):
     assert page.locator(".task-filters").evaluate("el => el.scrollWidth <= el.clientWidth"), "Filters overflow"
 
 
-def matching_card_visible(page):
-    assert page.locator(".kanban-scroll").evaluate("""host => {
+def board_geometry(page):
+    return page.locator(".kanban-scroll").evaluate("""host => {
       const bounds = host.getBoundingClientRect();
-      return [...host.querySelectorAll('.card')].some(card => {
+      const cards = [...host.querySelectorAll('.card')];
+      const visible = cards.filter(card => {
         const box = card.getBoundingClientRect();
-        return box.left < bounds.right - 16 && box.right > bounds.left + 16 && box.top < innerHeight;
+        return box.width > 0 && box.height > 0 && box.left < bounds.right - 16
+          && box.right > bounds.left + 16 && box.top < innerHeight && box.bottom > 0;
       });
-    }"""), "Filtered board has no visible matching card"
+      return {width: innerWidth, dpr: devicePixelRatio, column: state.column,
+        active_columns: [...host.querySelectorAll('.mobile-active')].map(el => el.dataset.columnSection),
+        selected_tabs: [...document.querySelectorAll('.mobile-columns [aria-pressed="true"]')].map(el => el.dataset.column),
+        scroll_left: host.scrollLeft, card_count: cards.length,
+        visible_cards: visible.map(card => ({id: card.dataset.id,
+          column: card.closest('.column').dataset.columnSection,
+          box: card.getBoundingClientRect().toJSON()}))};
+    }""")
+
+
+def matching_card_visible(page, mobile_column="done"):
+    geometry = board_geometry(page)
+    assert geometry["visible_cards"], ("Filtered board has no visible matching card", geometry)
+    if geometry["width"] <= 700:
+        assert geometry["column"] == mobile_column, geometry
+        assert geometry["active_columns"] == [mobile_column], geometry
+        assert geometry["selected_tabs"] == [mobile_column], geometry
+    return geometry
 
 
 def badge_contrast(page, output, width):
@@ -142,7 +161,11 @@ def check(browser, output, width):
             page = context.new_page()
             page.set_default_timeout(10000)
             errors = []
+            console_errors = []
+            failed_requests = []
             page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: console_errors.append(message.text) if message.type == "error" else None)
+            page.on("response", lambda response: failed_requests.append({"status": response.status, "url": response.url}) if response.status >= 400 else None)
             assert page.request.post(url + "/api/auth/login", data={"token": "pagination-fixture"}).ok
             page.goto(url)
             page.wait_for_function("live.connected")
@@ -217,24 +240,60 @@ def check(browser, output, width):
             search.fill("")
             page.locator("#board-view").click()
             assert row_ids(page, ".card") == sql_ids(db, "168", ("done", "failed"))
+            # Capture the exact failing state on the baseline before asserting.
+            (output / f"board-entry-{width}.json").write_text(json.dumps(board_geometry(page), ensure_ascii=False, indent=2) + "\n")
+            page.screenshot(path=str(output / f"board-entry-{width}.png"), full_page=True)
             matching_card_visible(page)
-            # Explicit filters reveal matches; a later background event keeps a
-            # deliberately chosen empty part of the horizontal board in place.
-            page.locator(".kanban-scroll").evaluate("el => el.scrollLeft = 0")
+            # Use a real mobile tab click to choose an empty column. Desktop
+            # retains its horizontal viewport and the existing scroll contract.
+            mobile = width <= 700
+            if mobile:
+                page.locator('.mobile-columns [data-column="in_review"]').click()
+                expect(page.locator('.column.mobile-active')).to_have_attribute("data-column-section", "in_review")
+                expect(page.locator('.column.mobile-active .card')).to_have_count(0)
+                page.locator("#terminal-range").focus()
+            else:
+                page.locator(".kanban-scroll").evaluate("el => el.scrollLeft = 0")
+            before_sse = board_geometry(page)
             event = db.add_event(old, "fixture", "progress", "看板仍须遵守时间范围。")
             idle(page, event)
-            assert page.locator(".kanban-scroll").evaluate("el => el.scrollLeft") == 0
+            after_sse = board_geometry(page)
+            assert after_sse["scroll_left"] == before_sse["scroll_left"] == 0
+            assert after_sse["column"] == before_sse["column"]
+            if mobile:
+                assert after_sse["active_columns"] == after_sse["selected_tabs"] == ["in_review"]
+                assert not after_sse["visible_cards"]
+                expect(page.locator("#terminal-range")).to_be_focused()
+            (output / f"board-sse-{width}.json").write_text(json.dumps({"before": before_sse, "after": after_sse}, ensure_ascii=False, indent=2) + "\n")
+            page.screenshot(path=str(output / f"board-sse-{width}.png"), full_page=True)
             assert old not in row_ids(page, ".card")
+            page.locator("#status-chip-failed").click()
+            assert row_ids(page, ".card") == sql_ids(db, "168", ("done",))
+            matching_card_visible(page)
+            page.locator("#status-chip-failed").click()
+            matching_card_visible(page)
+            if mobile:
+                page.locator('.mobile-columns [data-column="in_review"]').click()
             page.locator("#terminal-range").focus()
             page.locator("#terminal-range").select_option("24")
             matching_card_visible(page)
             expect(page.locator("#terminal-range")).to_be_focused()
+            if mobile:
+                page.locator('.mobile-columns [data-column="in_review"]').click()
             page.locator("#terminal-range").select_option("168")
             matching_card_visible(page)
+            if mobile:
+                page.locator('.mobile-columns [data-column="failed"]').click()
             search.fill("archive receipt")
-            matching_card_visible(page)
+            historical_board = matching_card_visible(page)
             assert row_ids(page, ".card") == {old}
+            (output / f"board-history-{width}.json").write_text(json.dumps(historical_board, ensure_ascii=False, indent=2) + "\n")
+            page.screenshot(path=str(output / f"board-history-{width}.png"), full_page=True)
+            search.fill("不存在的看板验收关键词")
+            expect(page.locator(".empty-title")).to_have_text("没有匹配的任务")
+            expect(page.locator(".card")).to_have_count(0)
             search.fill("")
+            matching_card_visible(page)
             counts(page, db)
             no_overflow(page)
             page.screenshot(path=str(output / f"board-{width}.png"), full_page=True)
@@ -254,6 +313,8 @@ def check(browser, output, width):
             assert row_ids(page) == sql_ids(db)
             no_overflow(page)
             assert not errors, errors
+            assert not console_errors, console_errors
+            assert not failed_requests, failed_requests
             page.close()
             return {"width": width, "initial": initial_counts, "final": final_counts,
                     "default_rows": len(expected), "sql_comparison": True, "all_history_search": True,
@@ -261,7 +322,10 @@ def check(browser, output, width):
                     "sse_filter_and_badges": True, "list_and_board": True, "no_overflow": True,
                     "badge_contrast_min": contrast, "board_reveals_matches": True,
                     "sse_preserves_manual_board_position": True,
-                    "console_errors": errors}
+                    "sse_manual_column": after_sse["column"],
+                    "board_history": historical_board,
+                    "page_errors": errors, "console_errors": console_errors,
+                    "failed_http_responses": failed_requests}
 
 
 def run(output, widths):

@@ -515,10 +515,15 @@ function filteredTasks() {
     && (!query || [t.id, t.title].some(value => String(value || "").toLocaleLowerCase().includes(query))))
     .sort((a, b) => (Date.parse(b.updated_at) || 0) - (Date.parse(a.updated_at) || 0));
 }
-function renderBoardTasks() {
+function renderBoardTasks({ revealMatches = false } = {}) {
   const focusedTask = document.activeElement?.closest(".card")?.dataset.id;
   const tasks = filteredTasks();
   const groups = BUCKETS.map(bucket => ({ ...bucket, items: tasks.filter(t => bucket.statuses.includes(t.status)) }));
+  // Mobile displays one status column. Explicit filters reveal the first match;
+  // background snapshots keep even an empty column chosen by the user.
+  if (revealMatches && window.matchMedia("(max-width: 700px)").matches) {
+    state.column = groups.find(group => group.items.length)?.id || state.column;
+  }
   const columns = groups.map(group => `<section class="column ${state.column === group.id ? "mobile-active" : ""}" data-column-section="${group.id}" aria-label="${group.name}">
       <div class="column-heading"><h2><span class="column-dot" aria-hidden="true"></span>${group.name}</h2><span class="column-count">${group.items.length}</span><code class="column-status">${group.id}</code></div>
       <div class="column-list">${group.items.map(card).join("") || '<p class="column-empty">暂无任务</p>'}</div>
@@ -685,7 +690,7 @@ function renderBoard({ revealMatches = false } = {}) {
       <section class="sidebar-section executor-section"><h2>执行者 <small>${new Set(state.tasks.map(t => t.executor || t.stage_executor).filter(Boolean)).size}</small></h2><nav aria-label="按执行者筛选">${[...new Set(state.tasks.map(t => t.executor || t.stage_executor).filter(Boolean))].sort().map(value => `<button data-executor="${esc(value)}" aria-pressed="${state.executors.includes(value)}"><span class="check-mark">${state.executors.includes(value) ? icon("check") : ""}</span><span>${esc(value)}</span><small>${state.tasks.filter(t => (t.executor || t.stage_executor) === value).length}</small></button>`).join("")}<button data-executor="unassigned" aria-pressed="${state.executors.includes("unassigned")}"><span class="check-mark">${state.executors.includes("unassigned") ? icon("check") : ""}</span><span>未分配</span><small>${state.tasks.filter(t => !(t.executor || t.stage_executor)).length}</small></button></nav></section>
       <div class="sidebar-bottom"><button id="rail-ob" class="nav-item">${icon("inbox")}<span>通知发件箱</span></button><div class="sidebar-version"><i></i><span>Hub <code>${esc(state.hubVersion?.sha || "未知")}</code></span><small>v${esc(state.hubVersion?.package_version || "—")}</small></div></div></aside>
     <div class="app-main"><header class="app-topbar" data-background><div class="breadcrumb">工作空间 <span>›</span> <strong>${pageLabel}</strong></div><label class="global-search">${icon("search")}<input type="search" id="board-search" value="${esc(state.search)}" placeholder="搜索全部历史：任务号、标题" aria-label="搜索全部历史任务号或标题"><kbd>/</kbd></label>${workerBar()}<button id="new" class="btn btn-primary" aria-label="新建任务">${icon("plus")}<span>新建任务</span></button><button id="menu" class="btn icon-btn" aria-label="更多操作" aria-expanded="${state.menuOpen}">${icon("menu")}</button><nav class="actions ${state.menuOpen ? "menu-open" : ""}" aria-label="工作台操作">${navItems.map(([id, label, glyph]) => `<button class="btn btn-quiet mobile-nav" data-view="${id}">${icon(glyph)}${label}</button>`).join("")}<button id="theme-toggle" class="btn btn-quiet" aria-label="${state.theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}" title="切换明暗主题">${icon(state.theme === "dark" ? "sun" : "moon")}</button><button id="ob" class="btn btn-quiet">${icon("inbox")}发件箱</button><button id="refresh" class="btn btn-quiet">${icon("refresh")}刷新</button><button id="out" class="btn btn-quiet">${icon("logout")}退出</button></nav></header><main class="workspace" data-background>${page}</main></div><div id="modal"></div></div>`;
-  if (state.view === "board") renderBoardTasks();
+  if (state.view === "board") renderBoardTasks({ revealMatches });
   $("#group-by")?.addEventListener("change", event => { state.group = event.target.value; state.collapsed.clear(); renderBoard(); $("#group-by")?.focus({ preventScroll: true }); });
   root.querySelectorAll("[data-group]").forEach(button => button.onclick = () => {
     state.collapsed.has(button.dataset.group) ? state.collapsed.delete(button.dataset.group) : state.collapsed.add(button.dataset.group);
