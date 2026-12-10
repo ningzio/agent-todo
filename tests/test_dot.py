@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import json
 import sqlite3
 from contextlib import asynccontextmanager
@@ -15,6 +18,8 @@ from server.config import Settings
 from server.db import Database, iso, now_dt
 from server.engine import EngineError
 from server.main import create_app
+from server.dot.store import init_schema as init_dot_schema
+from server.dot.webhook import DotWebhookClient, WebhookError, WebhookResponse
 from shared.models import TaskCreate, WorkerFinalizeRequest, WorkerHeartbeatRequest
 
 
@@ -60,6 +65,43 @@ async def subscribe(client, name="task.assigned", project="public"):
                                                 "delivery": {"mode": "local"}})
     assert "error" not in r.json(), r.text
     return r.json()["result"]
+
+
+def signing_secret(seed: bytes) -> str:
+    return "whsec_" + base64.b64encode(seed).decode("ascii")
+
+
+class InProcessWebhookReceiver:
+    def __init__(self, secrets):
+        self.secrets = secrets
+        self.requests = []
+        self.fail_next_event = True
+        self.next_event_status = None
+        self.wrong_challenge = False
+
+    async def __call__(self, url, body, headers):
+        request = {key.lower(): value for key, value in headers.items()}
+        event = json.loads(body)
+        signing_input = (request["webhook-id"] + "." + request["webhook-timestamp"] + ".").encode() + body
+        supplied_signatures = request["webhook-signature"].split()
+        expected = []
+        for secret in self.secrets:
+            key = base64.b64decode(secret[6:], validate=True)
+            expected.append("v1," + base64.b64encode(hmac.digest(key, signing_input, hashlib.sha256)).decode())
+        assert any(hmac.compare_digest(value, candidate)
+                   for value in supplied_signatures for candidate in expected)
+        self.requests.append((url, event, request))
+        if event.get("type") == "verification":
+            challenge = "invalid" if self.wrong_challenge else event["challenge"]
+            return WebhookResponse(200, json.dumps({"challenge": challenge}).encode())
+        if self.next_event_status is not None:
+            status = self.next_event_status
+            self.next_event_status = None
+            return WebhookResponse(status)
+        if self.fail_next_event:
+            self.fail_next_event = False
+            return WebhookResponse(503)
+        return WebhookResponse(204)
 
 
 def task(app, **kwargs):
@@ -120,7 +162,7 @@ async def test_disabled_endpoint_and_auth_separation(settings, dot_app):
             grant = "/api/ui/dot/projects/public"
             assert (await c.put(grant, json={"enabled": True}, headers={"Authorization": "Bearer dot-tok"})).status_code == 401
             assert (await c.put(grant, json={"enabled": True}, headers={"Authorization": "Bearer adm"})).status_code == 200
-            # No real callback or secret is accepted by this local-only skeleton.
+            # Invalid webhook secrets are rejected without echoing credentials.
             r = await rpc(c, "events/subscribe", {"name": "task.assigned", "arguments": {"project_key": "public"},
                                                  "delivery": {"mode": "webhook", "url": "https://example.com", "secret": "never-echo"}})
             assert r.json()["error"]["code"] == -32602
@@ -148,7 +190,8 @@ async def test_tools_have_honest_annotations_and_no_write_surface(dot_app):
                                 "request_clarification", "submit_stage_result"}
         for name, tool in by_name.items():
             assert tool["annotations"]["readOnlyHint"] == (name in {
-                "get_task_detail", "get_task_event", "search_tasks", "get_review_context", "list_assigned_tasks"})
+                "get_task_detail", "get_task_event", "search_tasks", "get_review_context"})
+        assert by_name["list_assigned_tasks"]["annotations"]["idempotentHint"]
         for name in ("workspace_apply_patch", "workspace_run_check", "create_subtask", "create_task",
                      "complete_task", "propose_followup_task", "upload_attachment", "get_attachment"):
             assert (await error(c, name, {}, "forbidden"))["code"] == -32003
@@ -347,6 +390,14 @@ async def test_local_delivery_retry_preserves_event_and_does_not_touch_email(dot
         dispatcher.deliver = fail
         assert await dispatcher.tick() == 0
         assert await dispatcher.tick() == 0
+        assert len(seen) == 1
+        outbox = engine.dot.rows("SELECT * FROM dot_event_outbox WHERE task_id=?", (t["id"],))[0]
+        assert outbox["attempt_count"] == 1 and outbox["last_error"] == "delivery_error"
+        assert outbox["next_attempt_at"]
+        with db.transaction() as sql:
+            sql.execute("UPDATE dot_event_outbox SET next_attempt_at=? WHERE id=?",
+                        (iso(now_dt() - timedelta(seconds=1)), outbox["id"]))
+        assert await dispatcher.tick() == 0
         assert seen[0] == seen[1]
         assert db.get_task(t["id"])["status"] == "queued"
         assert len(engine.dot.rows("SELECT * FROM dot_dispatches")) == 1
@@ -361,9 +412,267 @@ async def test_local_delivery_retry_preserves_event_and_does_not_touch_email(dot
             seen.append(event)
             return True
         dispatcher.deliver = accepted
+        with db.transaction() as sql:
+            sql.execute("UPDATE dot_event_outbox SET next_attempt_at=? WHERE id=?",
+                        (iso(now_dt() - timedelta(seconds=1)), outbox["id"]))
         assert await dispatcher.tick() == 1
         assert seen[-1] == seen[0]
         assert await dispatcher.tick() == 0
+
+
+async def test_webhook_subscription_signing_retry_and_secret_rotation(dot_app):
+    engine, db = dot_app.state.engine, dot_app.state.db
+    callback_url = "https://receiver.example.test/mcp-events/dot"
+    old_secret = signing_secret(bytes(range(32)))
+    new_secret = signing_secret(bytes(reversed(range(32))))
+    receiver = InProcessWebhookReceiver([old_secret, new_secret])
+    dot_app.state.dot_webhook_client.transport = receiver
+
+    async with connected(dot_app) as c:
+        engine.grant_dot_project("public")
+        params = {"name": "task.assigned", "arguments": {"project_key": "public"},
+                  "delivery": {"mode": "webhook", "url": callback_url, "secret": old_secret}}
+        result = await rpc(c, "events/subscribe", params)
+        assert "error" not in result.json(), result.text
+        subscription_id = result.json()["result"]["id"]
+        assert result.json()["result"]["refreshBefore"]
+        assert len(receiver.requests) == 1
+        verification_url, verification, verification_headers = receiver.requests[0]
+        assert verification_url == callback_url
+        assert verification["type"] == "verification"
+        assert verification_headers["x-mcp-subscription-id"] == subscription_id
+        assert verification_headers["webhook-id"].startswith("msg_verification_")
+
+        stored = engine.dot.rows("SELECT * FROM dot_subscriptions WHERE id=?", (subscription_id,))[0]
+        assert old_secret not in json.dumps(stored)
+        assert callback_url not in json.dumps(stored)
+        assert stored["delivery_mode"] == "webhook"
+
+        task(dot_app)
+        assert await dot_app.state.dot_dispatcher.tick() == 0
+        outbox = engine.dot.rows("SELECT * FROM dot_event_outbox")[0]
+        assert outbox["attempt_count"] == 1
+        assert outbox["last_attempt_at"]
+        assert outbox["last_error"] == "callback_http_error"
+        assert outbox["last_status_code"] == 503
+        assert outbox["next_attempt_at"]
+        assert db.get_task(outbox["task_id"])["status"] == "queued"
+        failure_events = [event for event in db.list_events(outbox["task_id"], 20)
+                          if event["event_type"] == "dot_delivery_retry"]
+        assert failure_events and failure_events[-1]["payload"]["reason"] == "callback_http_error"
+
+        with db.transaction() as sql:
+            sql.execute("UPDATE dot_event_outbox SET next_attempt_at=? WHERE id=?",
+                        (iso(now_dt() - timedelta(seconds=1)), outbox["id"]))
+        assert await dot_app.state.dot_dispatcher.tick() == 1
+        first_url, first_event, first_headers = receiver.requests[1]
+        second_url, second_event, second_headers = receiver.requests[2]
+        assert first_url == second_url == callback_url
+        assert first_event == second_event
+        assert first_event["eventId"] == outbox["event_id"]
+        assert set(first_event["data"]) == {"project_key", "task_id", "stage", "dispatch_id"}
+        assert "private task body" not in json.dumps(first_event)
+        assert "description" not in first_event["data"]
+        assert first_headers["webhook-id"] == second_headers["webhook-id"] == first_event["eventId"]
+        assert first_headers["x-mcp-subscription-id"] == second_headers["x-mcp-subscription-id"] == subscription_id
+        accepted = engine.dot.rows("SELECT * FROM dot_event_outbox WHERE id=?", (outbox["id"],))[0]
+        assert accepted["status"] == "accepted" and accepted["accepted_at"]
+        assert accepted["attempt_count"] == 2 and accepted["last_error"] is None
+        assert accepted["last_status_code"] == 204
+
+        params["delivery"]["secret"] = new_secret
+        refreshed = await rpc(c, "events/subscribe", params)
+        assert refreshed.json()["result"]["id"] == subscription_id
+        assert len(receiver.requests) == 3  # The callback verification cache suppressed a second challenge.
+        rotated = engine.dot.subscription(subscription_id)
+        assert rotated["signing_secret"] == new_secret
+        assert rotated["previous_signing_secret"] == old_secret
+        await dot_app.state.dot_webhook_client.deliver(rotated, {
+            "eventId": "evt_rotation_test", "name": "task.assigned", "timestamp": iso(now_dt()),
+            "data": {"task_id": "T-test", "dispatch_id": "dispatch-test"}, "cursor": None,
+        })
+        assert len(receiver.requests[-1][2]["webhook-signature"].split()) == 2
+
+
+async def test_expired_webhook_subscription_is_skipped_and_poll_can_renew(dot_app):
+    engine = dot_app.state.engine
+    callback_url = "https://receiver.example.test/expiry"
+    secret = signing_secret(bytes(range(24)))
+    receiver = InProcessWebhookReceiver([secret])
+    receiver.fail_next_event = False
+    dot_app.state.dot_webhook_client.transport = receiver
+
+    async with connected(dot_app) as c:
+        engine.grant_dot_project("public")
+        result = await rpc(c, "events/subscribe", {
+            "name": "task.assigned", "arguments": {"project_key": "public"},
+            "delivery": {"mode": "webhook", "url": callback_url, "secret": secret},
+        })
+        subscription_id = result.json()["result"]["id"]
+        task(dot_app)
+        assert engine.prepare_dot_dispatches() == 1
+        outbox = engine.dot.rows("SELECT * FROM dot_event_outbox")[0]
+        with engine.db.transaction() as sql:
+            sql.execute("UPDATE dot_subscriptions SET expires_at=? WHERE id=?",
+                        (iso(now_dt() - timedelta(seconds=1)), subscription_id))
+        assert await dot_app.state.dot_dispatcher.tick() == 0
+        expired = engine.dot.rows("SELECT * FROM dot_event_outbox WHERE id=?", (outbox["id"],))[0]
+        assert expired["status"] == "skipped"
+        assert expired["last_error"] == "subscription_expired"
+        assert expired["attempt_count"] == 0
+        assert len(receiver.requests) == 1  # Only the subscribe verification reached the receiver.
+
+        refreshed = engine.dot.subscribe(
+            "dot", "dot", "public", "task.assigned", iso(now_dt() + timedelta(hours=1)),
+        )
+        assert refreshed["id"] == subscription_id
+        renewed = engine.dot.subscription(subscription_id)
+        assert renewed["status"] == "active" and renewed["delivery_mode"] == "webhook"
+
+
+async def test_list_assigned_tasks_renews_all_active_and_expired_webhooks(dot_app):
+    engine = dot_app.state.engine
+    secrets = [signing_secret(bytes(range(24))), signing_secret(bytes(reversed(range(24))))]
+    receiver = InProcessWebhookReceiver(secrets)
+    receiver.fail_next_event = False
+    dot_app.state.dot_webhook_client.transport = receiver
+
+    async with connected(dot_app) as c:
+        engine.grant_dot_project("public")
+        subscription_ids = []
+        for index, secret in enumerate(secrets):
+            response = await rpc(c, "events/subscribe", {
+                "name": "task.assigned", "arguments": {"project_key": "public"},
+                "delivery": {"mode": "webhook", "url": f"https://receiver.example.test/{index}",
+                             "secret": secret},
+            })
+            assert "error" not in response.json(), response.text
+            subscription_ids.append(response.json()["result"]["id"])
+
+        with engine.db.transaction() as sql:
+            sql.execute("UPDATE dot_subscriptions SET expires_at=? WHERE id=?",
+                        (iso(now_dt() - timedelta(seconds=1)), subscription_ids[1]))
+
+        assert (await call(c, "list_assigned_tasks"))["tasks"] == []
+        renewed = [engine.dot.subscription(sid) for sid in subscription_ids]
+        assert all(sub["status"] == "active" and sub["expires_at"] > iso(now_dt()) for sub in renewed)
+        assert [sub["callback_url"] for sub in renewed] == [
+            "https://receiver.example.test/0", "https://receiver.example.test/1",
+        ]
+        assert [sub["signing_secret"] for sub in renewed] == secrets
+
+
+async def test_webhook_url_validation_blocks_private_destinations_and_redirects(monkeypatch):
+    from server.dot.webhook import _resolve_public_addresses, validate_callback_url
+
+    with pytest.raises(WebhookError, match="invalid_callback_url"):
+        validate_callback_url("http://127.0.0.1/callback")
+    with pytest.raises(WebhookError, match="invalid_callback_url"):
+        validate_callback_url("https://user:pass@example.com/callback")
+    with pytest.raises(WebhookError, match="invalid_callback_url"):
+        validate_callback_url("https://example.com/callback#fragment")
+
+    monkeypatch.setattr("server.dot.webhook.socket.getaddrinfo", lambda *_args, **_kwargs: [
+        (2, 1, 6, "", ("127.0.0.1", 443)),
+    ])
+    with pytest.raises(WebhookError, match="callback_destination_not_public"):
+        _resolve_public_addresses("receiver.example.test", 443)
+
+    client = DotWebhookClient(transport=lambda *_args: WebhookResponse(302))
+    subscription = {"id": "sub_test", "delivery_mode": "webhook", "callback_url": "https://receiver.example.test/cb",
+                    "signing_secret": signing_secret(bytes(range(24)))}
+    with pytest.raises(WebhookError, match="callback_redirect_blocked"):
+        await client.deliver(subscription, {"eventId": "evt_test", "name": "task.assigned",
+                                           "timestamp": iso(now_dt()), "data": {"task_id": "T-test"},
+                                           "cursor": None})
+
+
+async def test_webhook_verification_failure_is_categorized_and_not_stored(dot_app):
+    engine = dot_app.state.engine
+    secret = signing_secret(bytes(range(24)))
+    receiver = InProcessWebhookReceiver([secret])
+    receiver.wrong_challenge = True
+    dot_app.state.dot_webhook_client.transport = receiver
+
+    async with connected(dot_app) as c:
+        engine.grant_dot_project("public")
+        response = await rpc(c, "events/subscribe", {
+            "name": "task.assigned", "arguments": {"project_key": "public"},
+            "delivery": {"mode": "webhook", "url": "https://receiver.example.test/challenge", "secret": secret},
+        })
+        payload = response.json()
+        assert payload["error"]["code"] == -32015
+        assert payload["error"]["data"]["reason"] == "challenge_failed"
+        assert secret not in response.text
+        assert engine.dot.rows("SELECT * FROM dot_subscriptions WHERE delivery_mode='webhook'") == []
+
+
+@pytest.mark.parametrize("status_code,reason", [(410, "callback_gone"), (413, "payload_too_large")])
+async def test_permanent_webhook_responses_are_not_retried(dot_app, status_code, reason):
+    engine = dot_app.state.engine
+    secret = signing_secret(bytes(range(24)))
+    receiver = InProcessWebhookReceiver([secret])
+    receiver.fail_next_event = False
+    receiver.next_event_status = status_code
+    dot_app.state.dot_webhook_client.transport = receiver
+
+    async with connected(dot_app) as c:
+        engine.grant_dot_project("public")
+        await rpc(c, "events/subscribe", {
+            "name": "task.assigned", "arguments": {"project_key": "public"},
+            "delivery": {"mode": "webhook", "url": "https://receiver.example.test/permanent", "secret": secret},
+        })
+        task(dot_app)
+        assert await dot_app.state.dot_dispatcher.tick() == 0
+        outbox = engine.dot.rows("SELECT * FROM dot_event_outbox")[0]
+        assert outbox["status"] == "failed"
+        assert outbox["last_error"] == reason
+        assert outbox["last_status_code"] == status_code
+        assert outbox["attempt_count"] == 1 and outbox["next_attempt_at"] is None
+        assert await dot_app.state.dot_dispatcher.tick() == 0
+        assert len(receiver.requests) == 2
+
+
+def test_legacy_dot_schema_migrates_in_place():
+    db = Database(":memory:")
+    try:
+        with db.transaction() as c:
+            c.execute("DROP TABLE dot_callback_verifications")
+            c.execute("DROP TABLE dot_event_outbox")
+            c.execute("DROP TABLE dot_dispatches")
+            c.execute("DROP TABLE dot_subscriptions")
+            c.execute("DROP TABLE dot_project_grants")
+            c.execute("CREATE TABLE dot_project_grants(principal_id TEXT NOT NULL,project_key TEXT NOT NULL,"
+                      "max_profile TEXT NOT NULL DEFAULT 'readonly',enabled INTEGER NOT NULL DEFAULT 1,"
+                      "updated_at TEXT NOT NULL,PRIMARY KEY(principal_id,project_key))")
+            c.execute("CREATE TABLE dot_subscriptions(id TEXT PRIMARY KEY,principal_id TEXT NOT NULL,"
+                      "worker_id TEXT NOT NULL,project_key TEXT NOT NULL,event_name TEXT NOT NULL,"
+                      "status TEXT NOT NULL DEFAULT 'active',expires_at TEXT NOT NULL,created_at TEXT NOT NULL,"
+                      "updated_at TEXT NOT NULL)")
+            c.execute("CREATE TABLE dot_dispatches(dispatch_id TEXT PRIMARY KEY,task_id TEXT NOT NULL,stage TEXT NOT NULL,"
+                      "worker_id TEXT NOT NULL,principal_id TEXT NOT NULL,subscription_id TEXT NOT NULL,"
+                      "status TEXT NOT NULL DEFAULT 'assigned',assigned_at TEXT NOT NULL,claimed_at TEXT,"
+                      "settled_at TEXT,updated_at TEXT NOT NULL)")
+            c.execute("CREATE TABLE dot_event_outbox(id INTEGER PRIMARY KEY AUTOINCREMENT,event_id TEXT UNIQUE NOT NULL,"
+                      "dedup_key TEXT UNIQUE NOT NULL,subscription_id TEXT NOT NULL,task_id TEXT NOT NULL,"
+                      "dispatch_id TEXT,event_name TEXT NOT NULL,payload_json TEXT NOT NULL,"
+                      "status TEXT NOT NULL DEFAULT 'pending',attempt_count INTEGER NOT NULL DEFAULT 0,"
+                      "created_at TEXT NOT NULL,accepted_at TEXT)")
+            c.execute("CREATE INDEX idx_dot_outbox_pending ON dot_event_outbox(status,id)")
+            c.execute("INSERT INTO dot_subscriptions VALUES('sub_old','dot','dot','public','task.assigned',"
+                      "'active','2030-01-01T00:00:00+00:00','2029-01-01T00:00:00+00:00',"
+                      "'2029-01-01T00:00:00+00:00')")
+            c.execute("INSERT INTO dot_event_outbox(event_id,dedup_key,subscription_id,task_id,event_name,"
+                      "payload_json,status,attempt_count,created_at) VALUES('evt_old','old-key','sub_old','T-old',"
+                      "'task.assigned','{}','pending',2,'2029-01-01T00:00:00+00:00')")
+            init_dot_schema(c)
+        sub = db._conn.execute("SELECT * FROM dot_subscriptions WHERE id='sub_old'").fetchone()
+        outbox = db._conn.execute("SELECT * FROM dot_event_outbox WHERE event_id='evt_old'").fetchone()
+        assert sub["delivery_mode"] == "local"
+        assert outbox["status"] == "pending" and outbox["attempt_count"] == 2
+        assert outbox["last_attempt_at"] is None and outbox["last_error"] is None
+    finally:
+        db.close()
 
 
 def test_writable_dot_routing_rejected_and_dependencies_enforced(dot_app):

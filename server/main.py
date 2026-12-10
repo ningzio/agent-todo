@@ -50,6 +50,7 @@ from .cleanup import SYSTEM_EVENTS
 from .db import Database
 from .dot.dispatcher import DotEventDispatcher
 from .dot.protocol import create_dot_router
+from .dot.webhook import DotWebhookClient
 from .dot.oauth import create_dot_oauth_router
 from .engine import EngineError, TaskEngine, WorkerBusyError, summarize
 from .event_bus import ConnectionLimit, EventBus, EventStreamResponse, event_page
@@ -128,6 +129,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     provider = create_email_provider(settings, db)
     notifier = NotificationDispatcher(db, settings, provider)
     engine = TaskEngine(db, settings, notifier)
+    engine.dot_webhook_client = DotWebhookClient()
     if settings.dot_enabled:
         engine.register_dot_node()
 
@@ -160,6 +162,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.event_bus = event_bus
     app.state.engine = engine
     app.state.notifier = notifier
+    app.state.dot_webhook_client = engine.dot_webhook_client
     app.state.dot_dispatcher = DotEventDispatcher(engine)
     app.include_router(create_dot_router(engine))
     app.include_router(create_dot_oauth_router(db, settings))
