@@ -14,3 +14,7 @@
 ### 新功能
 
 - Workers can drain before a restart: create `~/.agent-todo/worker.drain` to stop new claims, let active tasks finish, and exit for the configured service manager to restart. The dashboard and `list_workers` show draining state; a configurable timeout emits a dashboard event without interrupting sessions.
+
+### 修复
+
+- 会话轮次上限导致执行失败时，自动重试会清除已耗尽的会话引用并新开 thread；普通失败仍续接原会话。

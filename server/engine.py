@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
@@ -45,6 +46,28 @@ class EngineError(ValueError):
 
 class WorkerBusyError(EngineError):
     """A worker cannot be deregistered while it still owns running work."""
+
+
+_TURN_LIMIT_PATTERNS = (
+    re.compile(r"\bturns? (?:limit|budget)\b"),
+    re.compile(r"\b(?:max(?:imum)?|too many)(?: number of)?(?: model|agent|session|conversation)? turns?\b"),
+    re.compile(r"\b(?:reached|exceeded|exhausted|hit)(?: the)?(?: limit of)? \d+(?: model|agent)? turns?\b"),
+    re.compile(r"\bturns? (?:count )?(?:has |have )?(?:exceeded|exceeds|exhausted|reached) (?:the )?(?:limit|maximum)\b"),
+)
+_REUSABLE_SESSION_KEYS = ("thread_id", "session_id", "conversation_id")
+
+
+def _is_turn_limit_failure(summary: str | None) -> bool:
+    """Recognize exhausted agent-session turn budgets from adapter failure text."""
+    text = (summary or "").casefold()
+    if "session_turn_limit_exceeded" in text:
+        return True
+    if any(marker in text for marker in (
+        "轮次上限", "轮数上限", "轮数限制", "会话轮次限制", "最大轮数",
+    )) or re.search(r"\d+\s*轮.{0,12}(?:上限|限制)", text):
+        return True
+    normalized = re.sub(r"[^a-z0-9]+", " ", text)
+    return any(pattern.search(normalized) for pattern in _TURN_LIMIT_PATTERNS)
 
 
 def _normalize_progress(text: str, max_len: int = 300) -> str:
@@ -264,6 +287,20 @@ class TaskEngine(MergeQueueMixin):
         refs = dict(task["session_refs"])
         refs[stage] = {**refs.get(stage, {}), **ref}
         return refs
+
+    def _clear_reusable_session_keys(
+        self, task: dict[str, Any], stage: str
+    ) -> list[str]:
+        """Remove provider session IDs so a retry cannot resume an exhausted thread."""
+        refs = dict(task["session_refs"])
+        stage_ref = dict(refs.get(stage) or {})
+        cleared = [key for key in _REUSABLE_SESSION_KEYS if key in stage_ref]
+        if cleared:
+            for key in cleared:
+                stage_ref.pop(key, None)
+            refs[stage] = stage_ref
+            self.db.update_task(task["id"], session_refs=refs)
+        return cleared
 
     def _design_attachment_ids(self, task: dict[str, Any]) -> list[str]:
         previous = set(task["session_refs"].get("design", {}).get("attachment_ids_before", []))
@@ -1238,6 +1275,20 @@ class TaskEngine(MergeQueueMixin):
                     {"stage": stage, "ignored": True},
                 )
                 return self._get(task_id)
+            previous_attempt = next((
+                attempt for attempt in reversed(task["stage_history"])
+                if attempt["stage"] == stage and attempt["attempt_id"] == expected
+            ), {})
+            if (previous_attempt.get("outcome") == "failed"
+                    and _is_turn_limit_failure(previous_attempt.get("summary"))):
+                # A transport replay after requeue must not restore IDs from
+                # the exhausted attempt before the next worker claims it.
+                self.db.add_event(
+                    task_id, f"worker:{req.worker_id}", EventType.FINALIZED,
+                    "ignored finalizer for exhausted session: turn limit already recorded",
+                    {"stage": stage, "attempt_id": expected, "ignored": True},
+                )
+                return task
             updates: dict[str, Any] = {}
             session_ref = dict(req.session_ref or {})
             for engine_owned in (
@@ -1386,9 +1437,27 @@ class TaskEngine(MergeQueueMixin):
                     self._finish_attempt(task, "failed", req.summary or f"exit code {req.exit_code}", artifacts=req.artifacts)
                     if req.summary:
                         self.db.update_task(task_id, result_summary=req.summary)
+                    retry_message = f"non-zero exit ({req.exit_code}); attempt {retries}"
+                    retry_payload: dict[str, Any] | None = None
+                    if _is_turn_limit_failure(req.summary):
+                        cleared_keys = self._clear_reusable_session_keys(
+                            self._get(task_id), stage
+                        )
+                        cleared_label = ", ".join(cleared_keys) if cleared_keys else "none"
+                        retry_message += (
+                            "; session turn limit detected; cleared reusable session "
+                            f"keys: {cleared_label}; next retry will start a new thread"
+                        )
+                        retry_payload = {
+                            "stage": stage,
+                            "reason": "session_turn_limit_exceeded",
+                            "cleared_session_keys": cleared_keys,
+                            "retry_starts_new_thread": True,
+                        }
                     self.db.add_event(
                         task_id, "system", EventType.RETRY,
-                        f"non-zero exit ({req.exit_code}); attempt {retries}",
+                        retry_message,
+                        retry_payload,
                     )
                     self._retry_or_fail(
                         self._get(task_id), retries, f"exit code {req.exit_code}"
