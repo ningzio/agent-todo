@@ -341,23 +341,21 @@ body:has(.workspace) { background: #f7f6f3; }
 .artifacts { display: flex; flex-direction: column; gap: var(--space-2); margin-top: var(--space-4); font-size: var(--text-sm); }
 .artifact { display: flex; align-items: baseline; gap: var(--space-3); min-width: 0; }
 .artifact > span { min-width: 32px; color: var(--muted); }
-.attachment-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; list-style: none; margin: 0; padding: 0; font-size: var(--text-sm); }
+.attachment-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; list-style: none; margin: 0; padding: 0; font-size: var(--text-sm); }
 .attachment-list li { border-bottom: 1px solid var(--border); background: var(--surface); overflow-wrap: anywhere; }
-.attachment-list li:not(.attachment-image) { grid-column: 1 / -1; }
-.attachment-list:has(> .attachment-image):not(:has(> .attachment-image ~ .attachment-image)) { grid-template-columns: minmax(0, 1fr); }
 .attachment-link, .attachment-preview { width: 100%; min-height: 72px; display: flex; align-items: center; gap: var(--space-3); padding: var(--space-3) var(--space-2); color: var(--text); text-decoration: none; text-align: start; }
 .attachment-preview { border: 0; background: transparent; font: inherit; }
 .attachment-list :is(a, button):hover, .attachment-list :is(a, button):focus-visible { background: var(--surface-subtle); }
 .attachment-image { position: relative; display: flex; align-items: center; }
 .attachment-image .attachment-preview { flex: 1; min-width: 0; padding: 12px 0; }
-.attachment-preview img, .thumbnail-error { width: 110px; height: 75px; object-fit: contain; flex: 0 0 auto; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: var(--radius-xs); }
-.attachment-type-icon { width: 44px; height: 44px; flex: 0 0 auto; display: grid; place-items: center; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: var(--radius-xs); color: var(--muted); }
+.attachment-preview img, .thumbnail-error, .attachment-type-icon { width: 110px; height: 75px; object-fit: contain; flex: 0 0 auto; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: var(--radius-xs); }
+.attachment-type-icon { display: grid; place-items: center; color: var(--muted); }
 .attachment-type-icon svg { width: 20px; height: 20px; }
 .thumbnail-error { display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: var(--text-xs); }
 .attachment-save { min-width: 44px; min-height: 44px; display: flex; justify-content: center; align-items: center; flex: 0 0 auto; color: var(--muted); }
 #attachments-more { margin-top: var(--space-3); }
 .attachment-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: var(--space-1); }
-.attachment-name { color: var(--blue); }
+.attachment-name { display: block; min-width: 0; overflow: hidden; color: var(--blue); text-overflow: ellipsis; white-space: nowrap; }
 .attachment-meta { font-size: var(--text-xs); }
 .attachment-download { display: flex; align-items: center; gap: var(--space-1); color: var(--muted); font-size: var(--text-xs); white-space: nowrap; }
 .lightbox { position: fixed; inset: 0; z-index: 40; display: flex; flex-direction: column; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; border: 0; min-width: 0; overflow: hidden; color: var(--text); background: var(--surface); padding: max(var(--space-4), env(safe-area-inset-top)) max(var(--space-4), env(safe-area-inset-right)) max(var(--space-4), env(safe-area-inset-bottom)) max(var(--space-4), env(safe-area-inset-left)); }
@@ -531,7 +529,7 @@ body:has(.overlay) #notice { left: auto; right: var(--space-6); transform: none;
   .detail-actions { width: 100%; }
   .detail-actions .btn { flex: 1; }
   .detail-actions .btn-primary { flex: 1.5; }
-  .attachment-preview img, .thumbnail-error { width: 78px; height: 64px; }
+  .attachment-preview img, .thumbnail-error, .attachment-type-icon { width: 78px; height: 64px; }
   .enum { margin-inline-start: var(--space-1); }
   .form-grid { grid-template-columns: minmax(0, 1fr); }
   .attachment-list { grid-template-columns: minmax(0, 1fr); }
@@ -855,7 +853,7 @@ html[data-theme="dark"] .task-detail { --stage-green: #7dcc9e; --stage-green-bg:
 .detail-primary .attachment-list { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
 .detail-primary .attachment-list li { border: 1px solid var(--hub-line); border-radius: 4px; }
 .detail-primary .attachment-link, .detail-primary .attachment-preview { min-height: 56px; padding: 6px; gap: 8px; font-size: 11px; }
-.detail-primary .attachment-preview img, .detail-primary .thumbnail-error { width: 58px; height: 46px; }
+.detail-primary .attachment-preview img, .detail-primary .thumbnail-error, .detail-primary .attachment-type-icon { width: 58px; height: 46px; }
 .detail-primary .attachment-meta { font-size: 10px; }
 .detail-primary #attachments-more { min-height: 30px; margin-top: 8px; font-size: 11px; }
 .detail-primary .detail-section .detail-section { margin-top: 10px; padding-top: 10px; }

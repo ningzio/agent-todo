@@ -1377,9 +1377,9 @@ async function showDetail(id, { background = false } = {}) {
     if (list) {
       const shown = attachments.slice(0, view.attachments);
       list.innerHTML = shown.map(attachment => {
-        const url = attachmentUrl(attachment), info = `<span class="attachment-info"><span class="attachment-name">${esc(attachment.name)}</span><span class="muted attachment-meta">${esc(attachment.size_bytes)} 字节 · ${esc(attachment.media_type)}</span></span>`;
+        const url = attachmentUrl(attachment), info = `<span class="attachment-info"><span class="attachment-name" title="${esc(attachment.name)}">${esc(attachment.name)}</span><span class="muted attachment-meta">${esc(attachment.size_bytes)} 字节 · ${esc(attachment.media_type)}</span></span>`;
         const type = attachmentPreviewType(attachment);
-        if (!type) return `<li><a class="attachment-link" download href="${esc(url)}">${icon("file")}${info}<span class="attachment-download">${icon("download")}下载</span></a></li>`;
+        if (!type) return `<li><a class="attachment-link" download href="${esc(url)}"><span class="attachment-type-icon" aria-hidden="true">${icon("file")}</span>${info}<span class="attachment-download">${icon("download")}下载</span></a></li>`;
         const thumbnail = type === "image" ? `<img src="${esc(url)}?preview=1" loading="lazy" decoding="async" width="110" height="75" alt="">` : `<span class="attachment-type-icon" aria-hidden="true">${icon(type === "pdf" ? "file" : type === "audio" || type === "video" ? "review" : "file")}</span>`;
         return `<li class="${type === "image" ? "attachment-image" : "attachment-previewable"}"><button type="button" id="preview-${esc(attachment.id)}" class="attachment-preview" aria-label="预览 ${esc(attachment.name)}">${thumbnail}${info}<span class="attachment-download">预览</span></button><a class="attachment-save" download href="${esc(url)}" aria-label="下载 ${esc(attachment.name)}">${icon("download")}</a></li>`;
       }).join("");
