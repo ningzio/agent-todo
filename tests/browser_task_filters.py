@@ -113,6 +113,27 @@ def matching_card_visible(page):
     }"""), "Filtered board has no visible matching card"
 
 
+def assert_active_column_has_matches(page):
+    selected = page.locator('.mobile-columns button[aria-pressed="true"]')
+    expect(selected).to_have_count(1)
+    status = selected.get_attribute("data-column")
+    active = page.locator(".column.mobile-active")
+    expect(active).to_have_count(1)
+    assert active.get_attribute("data-column-section") == status
+    count = int(active.locator(".column-count").inner_text())
+    assert count > 0
+    assert count == active.locator(".card").count()
+    assert count == int(selected.locator("span").inner_text())
+    expect(active).to_be_visible()
+    if page.viewport_size["width"] <= 700:
+        assert page.locator(".mobile-columns").evaluate("""nav => {
+            const bounds = nav.getBoundingClientRect();
+            const tab = nav.querySelector('[aria-pressed="true"]').getBoundingClientRect();
+            return tab.left >= bounds.left - 1 && tab.right <= bounds.right + 1;
+        }"""), "Selected status tab is outside the visible strip"
+    return status
+
+
 def badge_contrast(page, output, width):
     measurements = {}
     for theme in ("dark", "light"):
@@ -141,8 +162,10 @@ def check(browser, output, width):
         with browser.new_context(viewport={"width": width, "height": 960}) as context:
             page = context.new_page()
             page.set_default_timeout(10000)
-            errors = []
+            errors, console_errors, http_errors = [], [], []
             page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: console_errors.append(message.text) if message.type == "error" else None)
+            page.on("response", lambda response: http_errors.append([response.status, response.url]) if response.status >= 400 else None)
             assert page.request.post(url + "/api/auth/login", data={"token": "pagination-fixture"}).ok
             page.goto(url)
             page.wait_for_function("live.connected")
@@ -218,24 +241,88 @@ def check(browser, output, width):
             page.locator("#board-view").click()
             assert row_ids(page, ".card") == sql_ids(db, "168", ("done", "failed"))
             matching_card_visible(page)
+            assert assert_active_column_has_matches(page) == "done"
+            if width <= 700:
+                assert page.locator(".column:visible").count() == 1
+                tab_heights = page.locator(".mobile-columns button").evaluate_all(
+                    "buttons => buttons.map(button => button.getBoundingClientRect().height)",
+                )
+                assert min(tab_heights) >= 44, tab_heights
+
+            # Changing the status filter while already on the board updates the
+            # active label with its match; a still-matching manual column stays selected.
+            page.locator("#status-chip-done").click()
+            assert row_ids(page, ".card") == sql_ids(db, "168", ("failed",))
+            matching_card_visible(page)
+            assert assert_active_column_has_matches(page) == "failed"
+            page.locator("#status-chip-done").click()
+            assert row_ids(page, ".card") == sql_ids(db, "168", ("done", "failed"))
+            assert assert_active_column_has_matches(page) == "failed"
+
             # Explicit filters reveal matches; a later background event keeps a
             # deliberately chosen empty part of the horizontal board in place.
-            page.locator(".kanban-scroll").evaluate("el => el.scrollLeft = 0")
+            host = page.locator(".kanban-scroll")
+            if width <= 700:
+                empty_tab = page.locator("#mobile-column-in_review")
+                empty_tab.click()
+                expect(empty_tab).to_have_attribute("aria-pressed", "true")
+                expect(empty_tab).to_be_focused()
+                assert page.locator(".column.mobile-active").get_attribute("data-column-section") == "in_review"
+                assert page.locator('.column[data-column-section="in_review"] .card').count() == 0
+                position = host.evaluate("el => el.scrollLeft")
+                tab_position = page.locator(".mobile-columns").evaluate("el => el.scrollLeft")
+                if page.locator(".mobile-columns").evaluate("el => el.scrollWidth > el.clientWidth"):
+                    assert tab_position > 0, "SSE check needs a scrolled status strip"
+            else:
+                host.evaluate("el => el.scrollLeft = 0")
+                position = host.evaluate("el => el.scrollLeft")
+            sse_position_before = page.evaluate("""() => ({
+                column: state.column, focus: document.activeElement?.id,
+                board: document.querySelector('.kanban-scroll').scrollLeft,
+                tabs: document.querySelector('.mobile-columns').scrollLeft
+            })""")
             event = db.add_event(old, "fixture", "progress", "看板仍须遵守时间范围。")
             idle(page, event)
-            assert page.locator(".kanban-scroll").evaluate("el => el.scrollLeft") == 0
+            sse_position_after = page.evaluate("""() => ({
+                column: state.column, focus: document.activeElement?.id,
+                board: document.querySelector('.kanban-scroll').scrollLeft,
+                tabs: document.querySelector('.mobile-columns').scrollLeft
+            })""")
+            assert sse_position_after == sse_position_before
+            assert host.evaluate("el => el.scrollLeft") == position
+            if width <= 700:
+                expect(page.locator("#mobile-column-in_review")).to_have_attribute("aria-pressed", "true")
+                expect(page.locator("#mobile-column-in_review")).to_be_focused()
+                assert page.locator(".column.mobile-active").get_attribute("data-column-section") == "in_review"
+                assert page.locator(".mobile-columns").evaluate("el => el.scrollLeft") == tab_position
+                page.screenshot(path=str(output / f"sse-empty-column-{width}.png"), full_page=True)
             assert old not in row_ids(page, ".card")
             page.locator("#terminal-range").focus()
             page.locator("#terminal-range").select_option("24")
             matching_card_visible(page)
+            assert assert_active_column_has_matches(page) == "done"
             expect(page.locator("#terminal-range")).to_be_focused()
             page.locator("#terminal-range").select_option("168")
             matching_card_visible(page)
+            assert assert_active_column_has_matches(page) == "done"
+            if width <= 700:
+                page.locator("#mobile-column-failed").click()
+                assert assert_active_column_has_matches(page) == "failed"
             search.fill("archive receipt")
             matching_card_visible(page)
+            assert assert_active_column_has_matches(page) == "done"
             assert row_ids(page, ".card") == {old}
             search.fill("")
             counts(page, db)
+            no_overflow(page)
+            search.fill("no-such-task-matches-this-filter")
+            expect(page.locator(".empty-title")).to_have_text("没有匹配的任务")
+            assert page.locator(".column .card").count() == 0
+            assert all(int(value) == 0 for value in page.locator(".mobile-columns button span").all_inner_texts())
+            page.screenshot(path=str(output / f"empty-board-{width}.png"), full_page=True)
+            page.locator("#clear-filters").click()
+            assert row_ids(page, ".card") == sql_ids(db)
+            assert_active_column_has_matches(page)
             no_overflow(page)
             page.screenshot(path=str(output / f"board-{width}.png"), full_page=True)
 
@@ -254,6 +341,8 @@ def check(browser, output, width):
             assert row_ids(page) == sql_ids(db)
             no_overflow(page)
             assert not errors, errors
+            assert not console_errors, console_errors
+            assert not http_errors, http_errors
             page.close()
             return {"width": width, "initial": initial_counts, "final": final_counts,
                     "default_rows": len(expected), "sql_comparison": True, "all_history_search": True,
@@ -261,7 +350,12 @@ def check(browser, output, width):
                     "sse_filter_and_badges": True, "list_and_board": True, "no_overflow": True,
                     "badge_contrast_min": contrast, "board_reveals_matches": True,
                     "sse_preserves_manual_board_position": True,
-                    "console_errors": errors}
+                    "sse_position_before": sse_position_before, "sse_position_after": sse_position_after,
+                    "active_column_and_status_tab_match": True,
+                    "mobile_single_column_44px_tabs_and_sse_focus": width <= 700,
+                    "empty_board_and_clear": True,
+                    "page_errors": errors, "console_errors": console_errors,
+                    "http_errors": http_errors}
 
 
 def run(output, widths):
