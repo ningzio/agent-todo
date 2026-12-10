@@ -881,7 +881,7 @@ document.addEventListener("keydown", event => {
     return;
   }
   const lightbox = $("#lightbox");
-  if (lightbox && !event.altKey && !event.ctrlKey && !event.metaKey && ["ArrowLeft", "ArrowRight"].includes(event.key)) {
+  if (lightbox?.dataset.previewType === "image" && !event.altKey && !event.ctrlKey && !event.metaKey && ["ArrowLeft", "ArrowRight"].includes(event.key)) {
     event.preventDefault();
     $(event.key === "ArrowLeft" ? "#preview-prev" : "#preview-next", lightbox).click();
     return;
@@ -907,6 +907,7 @@ function closeImagePreview(restoreFocus = true) {
   if (!lightbox) return;
   previewCleanup?.();
   previewCleanup = null;
+  if (lightbox.open && typeof lightbox.close === "function") lightbox.close();
   lightbox.remove();
   const drawer = $(".drawer");
   if (drawer) { drawer.inert = false; drawer.setAttribute("aria-modal", String(!$("#ov").classList.contains("detail-route"))); }
@@ -915,30 +916,56 @@ function closeImagePreview(restoreFocus = true) {
   previewReturnId = null;
   scheduleLiveRefresh();
 }
-function showImagePreview(attachments, index, attachmentUrl, trigger) {
+// Extension-first, like server.attachments.preview_media_type; never promote
+// an unsupported extension based on uploader-controlled MIME metadata.
+function attachmentPreviewType(attachment) {
+  const extension = /\.[^.]+$/.exec(attachment.name)?.[0].toLowerCase();
+  if (!extension) return /^(image\/(png|jpeg|gif|webp|avif|bmp|x-icon|svg\+xml))$/i.test(attachment.media_type) ? "image" : null;
+  if ([".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".ico", ".svg"].includes(extension)) return "image";
+  if (extension === ".pdf") return "pdf";
+  if ([".html", ".htm"].includes(extension)) return "html";
+  if ([".mp3", ".wav", ".ogg", ".oga", ".m4a", ".aac", ".flac", ".opus"].includes(extension)) return "audio";
+  if ([".mp4", ".webm", ".ogv", ".mov", ".m4v"].includes(extension)) return "video";
+  return [".md", ".markdown", ".json", ".txt", ".log", ".csv", ".tsv", ".xml", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".css", ".scss", ".sh", ".bash", ".zsh", ".sql", ".c", ".h", ".cpp", ".hpp", ".cc", ".cs", ".java", ".go", ".rs", ".rb", ".php", ".swift", ".kt", ".diff", ".patch", ".rst"].includes(extension) ? "text" : null;
+}
+function showAttachmentPreview(attachments, index, attachmentUrl, trigger) {
   closeImagePreview(false);
   previewReturnId = trigger.id;
   const drawer = $(".drawer");
-  const host = document.createElement("div");
+  const host = document.createElement("dialog");
   host.id = "lightbox";
   host.className = "lightbox";
   host.setAttribute("role", "dialog");
   host.setAttribute("aria-modal", "true");
   host.setAttribute("aria-labelledby", "lightbox-title");
-  host.innerHTML = `<header class="lightbox-header"><div class="lightbox-heading"><h2 id="lightbox-title"></h2><p id="preview-counter" class="muted" aria-live="polite"></p></div><a id="preview-download" class="btn" download>${icon("download")}下载</a><button id="preview-close" class="btn icon-btn" aria-label="关闭图片预览" title="关闭图片预览（Esc）">${icon("close")}</button></header>
+  host.innerHTML = `<header class="lightbox-header"><div class="lightbox-heading"><h2 id="lightbox-title"></h2><p id="preview-counter" class="muted" aria-live="polite"></p></div><a id="preview-download" class="btn" download>${icon("download")}下载</a><button id="preview-close" class="btn icon-btn" aria-label="关闭附件预览" title="关闭附件预览（Esc）">${icon("close")}</button></header>
     <div class="lightbox-stage"><div class="lightbox-viewport"><p id="preview-status" role="status">正在加载图片…</p><img id="preview-image" alt="" role="button" tabindex="0" draggable="false" hidden></div>
-      <button id="preview-prev" class="btn icon-btn lightbox-nav" aria-label="上一张图片" title="上一张图片（←）"${attachments.length < 2 ? " hidden disabled" : ""}>${icon("chevron")}</button>
-      <button id="preview-next" class="btn icon-btn lightbox-nav" aria-label="下一张图片" title="下一张图片（→）"${attachments.length < 2 ? " hidden disabled" : ""}>${icon("chevron")}</button></div>
-    <footer class="lightbox-footer"><div class="lightbox-tools" role="group" aria-label="图片缩放"><button id="preview-zoom-out" class="btn icon-btn" aria-label="缩小图片" title="缩小图片">${icon("minus")}</button><button id="preview-reset" class="btn" title="还原缩放与位置">适应窗口</button><button id="preview-zoom-in" class="btn icon-btn" aria-label="放大图片" title="放大图片">${icon("plus")}</button><span id="preview-scale" class="muted" aria-label="缩放比例"></span></div>
+      <div id="preview-content" class="preview-content" hidden></div>
+      <button id="preview-prev" class="btn icon-btn lightbox-nav" aria-label="上一个附件" title="上一个附件"${attachments.length < 2 ? " hidden disabled" : ""}>${icon("chevron")}</button>
+      <button id="preview-next" class="btn icon-btn lightbox-nav" aria-label="下一个附件" title="下一个附件"${attachments.length < 2 ? " hidden disabled" : ""}>${icon("chevron")}</button></div>
+    <footer class="lightbox-footer"><div id="preview-file-nav" class="preview-file-nav" hidden></div><div class="lightbox-tools" role="group" aria-label="图片缩放"><button id="preview-zoom-out" class="btn icon-btn" aria-label="缩小图片" title="缩小图片">${icon("minus")}</button><button id="preview-reset" class="btn" title="还原缩放与位置">适应窗口</button><button id="preview-zoom-in" class="btn icon-btn" aria-label="放大图片" title="放大图片">${icon("plus")}</button><span id="preview-scale" class="muted" aria-label="缩放比例"></span></div>
       <p class="lightbox-hint muted"><span class="lightbox-mouse-hint">点击图片放大 / 还原 · 滚轮缩放 · 放大后拖动</span><span class="lightbox-touch-hint">点击图片放大 / 还原 · 双指缩放 · 放大后拖动</span></p></footer>`;
   $("#modal").append(host);
+  // Native cancellation also reaches the parent when an opaque-origin iframe
+  // owns focus; keyboard events inside that frame cannot bubble to this page.
+  host.oncancel = event => { event.preventDefault(); closeImagePreview(); };
+  host.showModal();
   drawer.inert = true;
   drawer.setAttribute("aria-modal", "false");
   syncDialogInert();
   $("#preview-close").onclick = () => closeImagePreview();
   const viewport = $(".lightbox-viewport", host), image = $("#preview-image", host), status = $("#preview-status", host);
+  const stage = $(".lightbox-stage", host), content = $("#preview-content", host), fileNav = $("#preview-file-nav", host);
+  const previous = $("#preview-prev", host), nextButton = $("#preview-next", host);
+  const previewMessageHandler = event => {
+    const frame = $("#preview-frame", content);
+    if (host.dataset.previewType === "html" && frame && event.source === frame.contentWindow &&
+        event.origin === "null" && event.data?.type === "agenthub:preview-escape") closeImagePreview();
+  };
+  window.addEventListener("message", previewMessageHandler);
   const zoomIn = $("#preview-zoom-in", host), zoomOut = $("#preview-zoom-out", host), reset = $("#preview-reset", host);
   const pointers = new Map();
+  let previewObjectUrl, previewRequest, loadVersion = 0;
   let zoom = 1, fit = 1, x = 0, y = 0, ready = false, suppressClick = false;
   const maxZoom = () => Math.max(8, 1 / fit);
   const clamp = (value, limit) => Math.max(-limit, Math.min(limit, value));
@@ -1022,9 +1049,28 @@ function showImagePreview(attachments, index, attachmentUrl, trigger) {
     draw();
   };
   viewport.onpointerup = viewport.onpointercancel = viewport.onlostpointercapture = endPointer;
-  function loadImage(next) {
+  function clearContent() {
+    loadVersion++;
+    previewRequest?.abort();
+    content.querySelectorAll("video, audio").forEach(media => { media.pause(); media.removeAttribute("src"); media.load(); });
+    content.replaceChildren();
+    if (previewObjectUrl) { URL.revokeObjectURL(previewObjectUrl); previewObjectUrl = null; }
+  }
+  function loadAttachment(next) {
     index = (next + attachments.length) % attachments.length;
     const attachment = attachments[index], url = attachmentUrl(attachment);
+    const type = attachmentPreviewType(attachment), isImage = type === "image";
+    clearContent();
+    const version = loadVersion;
+    host.dataset.previewType = type;
+    viewport.hidden = !isImage;
+    content.hidden = isImage;
+    $(".lightbox-tools", host).hidden = !isImage;
+    $(".lightbox-hint", host).hidden = !isImage;
+    fileNav.hidden = isImage || attachments.length < 2;
+    (isImage ? stage : fileNav).append(previous, nextButton);
+    // Keep the loading/error announcement visible for every content type.
+    (isImage ? viewport : content).prepend(status);
     pointers.clear();
     suppressClick = false;
     ready = false; zoom = 1; x = y = 0;
@@ -1034,31 +1080,84 @@ function showImagePreview(attachments, index, attachmentUrl, trigger) {
     $("#preview-counter", host).textContent = `${index + 1} / ${attachments.length}`;
     $("#preview-download", host).href = url;
     status.hidden = false;
-    status.textContent = "正在加载图片…";
-    viewport.setAttribute("aria-busy", "true");
+    status.textContent = isImage ? "正在加载图片…" : "正在加载附件…";
+    stage.setAttribute("aria-busy", "true");
     draw();
-    image.src = `${url}?preview=1`;
+    if (isImage) { image.src = `${url}?preview=1`; return; }
+    image.removeAttribute("src");
+    const current = () => host.isConnected && version === loadVersion;
+    const loaded = () => { if (!current()) return; status.hidden = true; stage.removeAttribute("aria-busy"); };
+    const failed = () => { if (!current()) return; status.hidden = false; status.textContent = "附件暂时无法预览，请下载查看。"; stage.removeAttribute("aria-busy"); };
+    if (type === "text") {
+      const block = document.createElement("pre");
+      block.id = "preview-text";
+      block.tabIndex = 0;
+      block.setAttribute("aria-label", attachment.name);
+      content.append(block);
+      previewRequest = new AbortController();
+      fetch(`${url}?preview=1`, { signal: previewRequest.signal, credentials: "same-origin" }).then(response => {
+        if (!response.ok) throw new Error("preview failed");
+        return response.text();
+      }).then(text => { if (block.isConnected) { block.textContent = text; loaded(); } }).catch(error => { if (error.name !== "AbortError" && block.isConnected) failed(); });
+    } else if (type === "html" || type === "pdf") {
+      const frame = document.createElement("iframe");
+      frame.id = "preview-frame";
+      frame.title = attachment.name;
+      frame.tabIndex = 0;
+      frame.referrerPolicy = "no-referrer";
+      if (type === "html") frame.setAttribute("sandbox", "allow-scripts");
+      frame.onload = loaded;
+      frame.onerror = failed;
+      // CSP sandbox cannot be enforced by a meta element. Navigate HTML to the
+      // protected response so both the iframe and header keep an opaque origin.
+      if (type === "html") frame.src = `${url}?preview=1`;
+      content.append(frame);
+      if (type === "html") return;
+      // Chromium's PDF plugin can omit session cookies. Fetch with dashboard
+      // credentials before opening the built-in reader, then revoke on cleanup.
+      previewRequest = new AbortController();
+      fetch(`${url}?preview=1`, { credentials: "same-origin", signal: previewRequest.signal }).then(response => {
+        if (!response.ok) throw new Error("preview failed");
+        return response.arrayBuffer();
+      }).then(bytes => {
+        if (!current()) return;
+        previewObjectUrl = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+        frame.src = previewObjectUrl;
+      }).catch(error => { if (error.name !== "AbortError") failed(); });
+    } else if (type === "audio" || type === "video") {
+      const media = document.createElement(type);
+      media.id = "preview-media";
+      media.controls = true;
+      media.preload = "metadata";
+      media.tabIndex = 0;
+      media.onloadedmetadata = loaded;
+      media.onerror = failed;
+      media.src = `${url}?preview=1`;
+      content.append(media);
+    }
   }
   image.onload = () => {
+    if (host.dataset.previewType !== "image") return;
     ready = true;
     image.hidden = false;
     status.hidden = true;
-    viewport.removeAttribute("aria-busy");
+    stage.removeAttribute("aria-busy");
     fitImage();
   };
   image.onerror = () => {
+    if (host.dataset.previewType !== "image") return;
     ready = false;
     image.hidden = true;
-    viewport.removeAttribute("aria-busy");
+    stage.removeAttribute("aria-busy");
     status.textContent = "图片暂时无法预览，请下载查看。";
     draw();
   };
-  $("#preview-prev", host).onclick = () => loadImage(index - 1);
-  $("#preview-next", host).onclick = () => loadImage(index + 1);
+  previous.onclick = () => loadAttachment(index - 1);
+  nextButton.onclick = () => loadAttachment(index + 1);
   const resizeObserver = new ResizeObserver(fitImage);
   resizeObserver.observe(viewport);
-  previewCleanup = () => { resizeObserver.disconnect(); image.onload = image.onerror = null; pointers.clear(); };
-  loadImage(index);
+  previewCleanup = () => { clearContent(); resizeObserver.disconnect(); image.onload = image.onerror = null; pointers.clear(); window.removeEventListener("message", previewMessageHandler); };
+  loadAttachment(index);
   $("#preview-close").focus({ preventScroll: true });
 }
 
@@ -1199,7 +1298,7 @@ async function showDetail(id, { background = false } = {}) {
     <div class="detail-progress"><dt>最后进展</dt><dd class="${isStale ? "stale-progress" : ""}">${esc(progressText)}</dd></div></dl>`;
   const question = t.status === "blocked" && t.blocking_question;
   const clarifications = mergeEvents(view.eventSnapshot, view.latestEvents).filter(e => ["clarification_requested", "clarification_answered"].includes(e.event_type));
-  const images = attachments.filter(a => /^image\//i.test(a.media_type));
+  const previewable = attachments.filter(a => attachmentPreviewType(a));
   const attachmentUrl = attachment => `/api/ui/tasks/${encodeURIComponent(id)}/attachments/${encodeURIComponent(attachment.id)}`;
   const eventHost = () => $("#detail-event-list");
   const renderTimeline = () => {
@@ -1253,7 +1352,7 @@ async function showDetail(id, { background = false } = {}) {
   view.renderTimeline = renderTimeline;
   const content = `<section class="detail-workflow"><div class="detail-workflow-heading"><h3>阶段进度</h3><span class="muted">${esc(WORKFLOW[t.workflow_type] || t.workflow_type)}</span></div>${stageChain(t)}<p class="workflow-note">${designGate ? "请先查看设计结果与附件；批准后才会进入开发。" : question ? "当前阶段等待答复，请在澄清区补充说明。" : t.status === "failed" ? "当前阶段执行失败，可查看结果与事件了解详情。" : ""}${t.workflow_type === "design_first" ? (t.include_review ? "已开启开发后独立审查。" : "未开启开发后独立审查。") : ""}</p></section>
     <div class="detail-page-grid"><div class="detail-primary">    <section id="detail-description" class="detail-description"><h3>任务说明</h3><div class="markdown">${md(t.description)}</div><div id="detail-criteria"><h4>验收标准</h4><div class="markdown">${md(t.acceptance_criteria)}</div></div></section>
-      <section id="detail-attachments" class="detail-section"><header class="detail-section-heading"><div><h3>附件</h3><p class="muted">图片可放大查看，其他文件可下载。</p></div><span class="tab-count">${attachments.length}</span></header>${attachments.length ? '<ul class="attachment-list"></ul><button id="attachments-more" class="btn" type="button"></button>' : '<p class="muted">暂无附件。</p>'}</section>
+      <section id="detail-attachments" class="detail-section"><header class="detail-section-heading"><div><h3>附件</h3><p class="muted">支持的类型可在线预览；每个附件都可以单独下载。</p></div><span class="tab-count">${attachments.length}</span></header>${attachments.length ? '<ul class="attachment-list"></ul><button id="attachments-more" class="btn" type="button"></button>' : '<p class="muted">暂无附件。</p>'}</section>
       <section id="detail-result" class="detail-section"><header class="detail-section-heading"><div><h3>阶段结果</h3><p class="muted">完整报告与交付引用</p></div><span class="tab-count">${t.result_summary ? "已提交" : "等待提交"}</span></header><div class="markdown detail-result">${t.result_summary ? md(t.result_summary) : '<p class="muted">执行器提交结果后会显示在这里。</p>'}</div>${refs}</section>
       <section id="detail-clarifications" class="detail-section"><header class="detail-section-heading"><div><h3>澄清问答</h3><p class="muted">${question ? "等待你的答复" : "问题与答复记录"}</p></div><span class="tab-count">${clarifications.length}</span></header>${question ? `<aside class="question"><h4>待答复的问题</h4><div class="markdown">${md(question)}</div><form id="clarification-form" class="form-stack"><label class="field" for="clarification-answer">你的答复<textarea id="clarification-answer" rows="4" required placeholder="填写决定或补充说明…"></textarea></label><div><button class="btn btn-primary" id="clarification-submit" type="submit">提交答复</button></div></form></aside>` : ""}${clarifications.length ? `<ol class="timeline clarification-history">${eventRows(clarifications)}</ol>` : !question ? '<p class="muted">暂无澄清记录。</p>' : ""}</section>
       <section id="detail-related" class="detail-section">${related("子任务", d.children)}${related("后续提议", d.proposals)}</section>
@@ -1276,15 +1375,16 @@ async function showDetail(id, { background = false } = {}) {
       const shown = attachments.slice(0, view.attachments);
       list.innerHTML = shown.map(attachment => {
         const url = attachmentUrl(attachment), info = `<span class="attachment-info"><span class="attachment-name">${esc(attachment.name)}</span><span class="muted attachment-meta">${esc(attachment.size_bytes)} 字节 · ${esc(attachment.media_type)}</span></span>`;
-        return /^image\//i.test(attachment.media_type)
-          ? `<li class="attachment-image"><button type="button" id="preview-${esc(attachment.id)}" class="attachment-preview" aria-label="预览 ${esc(attachment.name)}"><img src="${esc(url)}?preview=1" loading="lazy" decoding="async" width="110" height="75" alt="">${info}<span class="attachment-download">预览</span></button><a class="attachment-save" download href="${esc(url)}" aria-label="下载 ${esc(attachment.name)}">${icon("download")}</a></li>`
-          : `<li><a class="attachment-link" download href="${esc(url)}">${icon("file")}${info}<span class="attachment-download">${icon("download")}下载</span></a></li>`;
+        const type = attachmentPreviewType(attachment);
+        if (!type) return `<li><a class="attachment-link" download href="${esc(url)}">${icon("file")}${info}<span class="attachment-download">${icon("download")}下载</span></a></li>`;
+        const thumbnail = type === "image" ? `<img src="${esc(url)}?preview=1" loading="lazy" decoding="async" width="110" height="75" alt="">` : `<span class="attachment-type-icon" aria-hidden="true">${icon(type === "pdf" ? "file" : type === "audio" || type === "video" ? "review" : "file")}</span>`;
+        return `<li class="${type === "image" ? "attachment-image" : "attachment-previewable"}"><button type="button" id="preview-${esc(attachment.id)}" class="attachment-preview" aria-label="预览 ${esc(attachment.name)}">${thumbnail}${info}<span class="attachment-download">预览</span></button><a class="attachment-save" download href="${esc(url)}" aria-label="下载 ${esc(attachment.name)}">${icon("download")}</a></li>`;
       }).join("");
       shown.forEach(attachment => {
         const button = document.getElementById(`preview-${attachment.id}`);
         if (button) {
-          button.onclick = () => showImagePreview(images, images.findIndex(image => image.id === attachment.id), attachmentUrl, button);
-          $("img", button).onerror = event => { const fallback = document.createElement("span"); fallback.className = "thumbnail-error"; fallback.textContent = "无法加载"; event.target.replaceWith(fallback); };
+          button.onclick = () => showAttachmentPreview(previewable, previewable.findIndex(item => item.id === attachment.id), attachmentUrl, button);
+          $("img", button)?.addEventListener("error", event => { const fallback = document.createElement("span"); fallback.className = "thumbnail-error"; fallback.textContent = "无法加载"; event.target.replaceWith(fallback); });
         }
       });
       const moreButton = $("#attachments-more");

@@ -33,7 +33,9 @@ def install_fixtures(page):
     fixture.authenticated = True
     images = [dict(id=f"image-{n}", name=name, media_type="image/svg+xml", size_bytes=2048)
               for n, name in enumerate(("桌面设计稿.svg", "手机设计稿.svg", "尚未展开的截图.svg"))]
-    documents = [dict(id=f"document-{n}", name=f"交付记录 {n}.txt", media_type="text/plain", size_bytes=32)
+    # Keep this legacy lightbox fixture's non-image rows as true download-only
+    # files; text attachments are previewable in the dashboard now.
+    documents = [dict(id=f"document-{n}", name=f"交付记录 {n}.zip", media_type="application/zip", size_bytes=32)
                  for n in range(4)]
     attachments = [images[0], documents[0], images[1], *documents[1:], images[2]]
 
