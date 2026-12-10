@@ -1,8 +1,7 @@
-"""Local Dot MCP skeleton, adapted from T-226's verified JSON-RPC envelope.
+"""Dot MCP endpoint with MCP Events webhooks and readonly adviser tools.
 
-The legacy initialize/events framing is self-contained in the Hub. Subscriptions
-use an explicit ``local`` mode, with no URL/secret or network sender. This is not
-the webhook production path. OAuth authentication lives in dot.oauth.
+The legacy initialize/events framing is self-contained in the Hub. OAuth
+authentication lives in dot.oauth.
 Read tools have no side effects;
 the four collaboration tools are fenced to the authenticated node's own attempt.
 """
@@ -10,11 +9,11 @@ from __future__ import annotations
 
 import json
 from datetime import timedelta
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
 from server.auth import tokens_equal
 from server.db import iso, now_dt
@@ -25,6 +24,7 @@ from shared.version import get_runtime_version
 
 from .store import EVENTS
 from .oauth_store import DotOAuthStore, issuer
+from .webhook import DotWebhookClient, WebhookError, decode_signing_secret, validate_callback_url
 
 
 class Arguments(BaseModel):
@@ -90,14 +90,39 @@ class LocalMode(Arguments):
     mode: Literal["local"]
 
 
+class WebhookMode(Arguments):
+    mode: Literal["webhook"]
+    url: str = Field(min_length=1, max_length=4096)
+    secret: SecretStr = Field(repr=False)
+
+
 class SubscribeArgs(Arguments):
     name: Literal["task.assigned", "task.resumed", "task.review_ready"]
     arguments: ProjectArgs
-    delivery: LocalMode
+    delivery: Annotated[LocalMode | WebhookMode, Field(discriminator="mode")]
+    ttlMs: int | None = Field(default=None, ge=60_000)
+    cursor: str | None = None
+
+
+class WebhookUnsubscribeMode(Arguments):
+    mode: Literal["webhook"]
+    url: str = Field(min_length=1, max_length=4096)
 
 
 class UnsubscribeArgs(Arguments):
-    id: str = Field(min_length=1)
+    id: str | None = Field(default=None, min_length=1)
+    name: Literal["task.assigned", "task.resumed", "task.review_ready"] | None = None
+    arguments: ProjectArgs | None = None
+    delivery: Annotated[LocalMode | WebhookUnsubscribeMode, Field(discriminator="mode")] | None = None
+
+    @model_validator(mode="after")
+    def require_subscription_identity(self):
+        if self.id:
+            if self.name is not None or self.arguments is not None or self.delivery is not None:
+                raise ValueError("provide either an id or a subscription identity")
+        elif not self.name or self.arguments is None or not isinstance(self.delivery, WebhookUnsubscribeMode):
+            raise ValueError("subscription name, arguments and webhook URL are required")
+        return self
 
 
 # R0 reads and the minimum W1 collaboration subset from T-243 §3.2.
@@ -118,8 +143,8 @@ TOOLS = {
 def event_definition(name: str) -> dict:
     fields = ("review_entry_id",) if name == "task.review_ready" else ("stage", "dispatch_id")
     keys = ("project_key", "task_id", *fields)
-    return {"name": name, "description": "Local Dot control-plane event; data contains IDs only.",
-            "delivery": ["local"], "inputSchema": ProjectArgs.model_json_schema(),
+    return {"name": name, "description": "Dot wake-up event; use its references to fetch the authorized task.",
+            "delivery": ["webhook"], "inputSchema": ProjectArgs.model_json_schema(),
             "payloadSchema": {"type": "object", "properties": {key: {"type": "string"} for key in keys},
                               "required": list(keys), "additionalProperties": False}}
 
@@ -128,15 +153,18 @@ def rpc_result(request_id, result: dict) -> JSONResponse:
     return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": result})
 
 
-def rpc_error(request_id, code: int, message: str) -> JSONResponse:
-    return JSONResponse({"jsonrpc": "2.0", "id": request_id,
-                         "error": {"code": code, "message": message}})
+def rpc_error(request_id, code: int, message: str, data: dict | None = None) -> JSONResponse:
+    error = {"code": code, "message": message}
+    if data is not None:
+        error["data"] = data
+    return JSONResponse({"jsonrpc": "2.0", "id": request_id, "error": error})
 
 
 def create_dot_router(engine) -> APIRouter:
     router = APIRouter()
     settings, store = engine.settings, engine.dot
     oauth = DotOAuthStore(engine.db, settings)
+    webhook = getattr(engine, "dot_webhook_client", None) or DotWebhookClient()
 
     def queries() -> TaskQueries:
         # Read grants at every call so revocation takes effect immediately.
@@ -207,25 +235,59 @@ def create_dot_router(engine) -> APIRouter:
         try:
             if method == "initialize":
                 return rpc_result(rid, {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}, "events": {}},
-                                        "serverInfo": {"name": "agent-todo-dot-local", "version": get_runtime_version().package_version},
-                                        "instructions": "Readonly adviser. Local event delivery only; no production webhooks."})
+                                        "serverInfo": {"name": "agent-todo-dot", "version": get_runtime_version().package_version},
+                                        "instructions": "Readonly adviser. Event callbacks contain task references; use list_assigned_tasks and fetch_assigned_task to read an assignment."})
             if method == "ping":
                 return rpc_result(rid, {})
             if method == "events/list":
                 return rpc_result(rid, {"events": [event_definition(name) for name in EVENTS]})
             if method == "events/subscribe":
                 args = SubscribeArgs.model_validate(params)
-                with engine.db.transaction():
-                    if args.arguments.project_key not in store.projects(settings.dot_principal_id):
-                        raise EngineError("not_found")
-                    return rpc_result(rid, store.subscribe(settings.dot_principal_id, settings.dot_worker_id,
-                                      args.arguments.project_key, args.name,
-                                      iso(now_dt() + timedelta(seconds=settings.dot_subscription_seconds))))
+                project = args.arguments.project_key
+                principal, worker_id = settings.dot_principal_id, settings.dot_worker_id
+                if project not in store.projects(principal):
+                    raise EngineError("not_found")
+                delivery_mode = args.delivery.mode
+                callback_url = None
+                signing_secret = None
+                if isinstance(args.delivery, WebhookMode):
+                    callback_url = args.delivery.url
+                    signing_secret = args.delivery.secret.get_secret_value()
+                    validate_callback_url(callback_url)
+                    try:
+                        decode_signing_secret(signing_secret)
+                    except WebhookError:
+                        return rpc_error(rid, -32602, "Invalid params")
+                subscription_id = store.subscription_id(
+                    principal, worker_id, project, args.name, delivery_mode, callback_url
+                )
+                if callback_url and not store.callback_verified(principal, callback_url):
+                    try:
+                        await webhook.verify_callback(subscription_id, callback_url, signing_secret)
+                    except WebhookError as exc:
+                        return rpc_error(rid, -32015, "Callback endpoint verification failed",
+                                         {"reason": exc.reason})
+                    store.mark_callback_verified(principal, callback_url)
+                requested_seconds = (args.ttlMs / 1000) if args.ttlMs is not None else settings.dot_subscription_seconds
+                ttl_seconds = min(requested_seconds, settings.dot_subscription_seconds)
+                expires = iso(now_dt() + timedelta(seconds=ttl_seconds))
+                result = store.subscribe(principal, worker_id, project, args.name, expires,
+                                         delivery_mode=delivery_mode, callback_url=callback_url,
+                                         signing_secret=signing_secret)
+                return rpc_result(rid, result)
             if method == "events/unsubscribe":
                 args = UnsubscribeArgs.model_validate(params)
-                if not store.unsubscribe(settings.dot_principal_id, args.id):
+                if args.id:
+                    removed = store.unsubscribe(settings.dot_principal_id, args.id)
+                    result = {"id": args.id}
+                else:
+                    removed = store.unsubscribe_matching(
+                        settings.dot_principal_id, args.name, args.arguments.project_key, args.delivery.url
+                    )
+                    result = {}
+                if not removed:
                     raise EngineError("not_found")
-                return rpc_result(rid, {"id": args.id})
+                return rpc_result(rid, result)
             if method == "tools/list":
                 return rpc_result(rid, {"tools": [{"name": name, "description": desc,
                     "inputSchema": model.model_json_schema(), "annotations": {
@@ -245,6 +307,9 @@ def create_dot_router(engine) -> APIRouter:
         except ValidationError:
             # Do not echo invalid argument values (which may include secrets).
             return rpc_error(rid, -32602, "Invalid params")
+        except WebhookError as exc:
+            return rpc_error(rid, -32015, "Callback endpoint verification failed",
+                             {"reason": exc.reason})
         except EngineError as exc:
             message = str(exc)
             return rpc_error(rid, -32004 if message == "not_found" else -32010, message)

@@ -22,9 +22,10 @@ class Settings(BaseSettings):
     worker_token: str = "change-me-worker"
 
     # Dot remains an opt-in readonly adviser. OAuth is an optional, single
-    # pre-registered confidential client; webhook delivery is still local only.
+    # pre-registered confidential client.
     dot_enabled: bool = False
     dot_mcp_token: str = Field(default="", repr=False)
+    dot_webhook_encryption_key: str = Field(default="", repr=False)
     dot_oauth_client_id: str = ""
     dot_oauth_client_secret: str = Field(default="", repr=False)
     dot_oauth_redirect_uris: str = ""
@@ -45,6 +46,10 @@ class Settings(BaseSettings):
                 raise ValueError("Dot requires a nonempty independent credential")
             if not self.dot_principal_id.strip() or not self.dot_worker_id.strip():
                 raise ValueError("Dot requires a principal and worker ID")
+            if self.dot_webhook_encryption_key != self.dot_webhook_encryption_key.strip():
+                raise ValueError("DOT_WEBHOOK_ENCRYPTION_KEY must not have surrounding whitespace")
+            if self.dot_webhook_encryption_key and len(self.dot_webhook_encryption_key) < 32:
+                raise ValueError("DOT_WEBHOOK_ENCRYPTION_KEY must contain at least 32 characters")
             oauth = {
                 "DOT_OAUTH_CLIENT_ID": self.dot_oauth_client_id,
                 "DOT_OAUTH_CLIENT_SECRET": self.dot_oauth_client_secret,

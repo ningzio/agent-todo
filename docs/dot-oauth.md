@@ -4,7 +4,7 @@ Dot accepts the existing independent `DOT_MCP_TOKEN` or an opaque OAuth access
 token at `/mcp/dot`. Both authenticate the same configured `dot_principal_id`
 and retain the existing project grants and readonly adviser tools. Project
 access is denied until an administrator grants it. OAuth adds no tool or
-repository write permission; local event delivery remains local.
+repository write permission. MCP Events callbacks carry task references only.
 
 ## Configuration and ChatGPT setup
 
@@ -15,6 +15,7 @@ environment. This change does not generate credentials or update production
 ```dotenv
 DOT_ENABLED=true
 DOT_MCP_TOKEN=<independent-static-token>
+DOT_WEBHOOK_ENCRYPTION_KEY=<optional-stable-encryption-key-at-least-32-characters>
 DOT_OAUTH_CLIENT_ID=<deployment-client-id>
 DOT_OAUTH_CLIENT_SECRET=<independent-deployment-client-secret>
 DOT_OAUTH_REDIRECT_URIS=https://chatgpt.com/connector/oauth/TG5TrB8nFcIF
@@ -38,6 +39,12 @@ registration (DCR). All three `DOT_OAUTH_*` values must be present when any is
 configured and Dot is enabled; startup errors name the missing variables.
 Leaving all three empty preserves the static Bearer setup. `DOT_ENABLED=false`
 disables both Dot and its OAuth routes.
+
+`DOT_WEBHOOK_ENCRYPTION_KEY` is optional. When set, keep it stable across Hub
+restarts and use at least 32 characters. If omitted, the Hub derives the
+encryption key from `DOT_MCP_TOKEN`. SQLite stores MCP Events callback URLs and
+signing secrets as AES-GCM ciphertext. The setting is independent of the
+ChatGPT-provided `whsec_` signing secret.
 
 Expose these routes through the same HTTPS proxy as the Hub, preserving request
 bodies, `Authorization`, cookies, redirects and `WWW-Authenticate`:
@@ -90,6 +97,31 @@ there is no new public revocation/admin API). Existing project revocation
 continues to take effect on each tool call. Disabling OAuth invalidates its
 credentials while leaving the configured static Bearer path available.
 
+## MCP Events webhooks
+
+The endpoint advertises `task.assigned`, `task.resumed` and
+`task.review_ready` with `delivery: ["webhook"]`. ChatGPT supplies the callback
+URL and `whsec_` signing secret in `events/subscribe`. The Hub requires HTTPS,
+validates that every resolved destination address is public at connection time,
+pins the connection to a validated address, preserves hostname TLS verification
+and refuses redirects. The Hub signs a fresh verification challenge and
+requires a matching 2xx JSON response before activating a callback. Successful
+verification is cached by principal and callback URL for five minutes.
+
+Event requests use Standard Webhooks headers. The signature covers
+`webhook-id.webhook-timestamp.` followed by the exact JSON body bytes. Each
+event contains only its name and task, dispatch or review-entry references.
+Dot must call `list_assigned_tasks` and `fetch_assigned_task` to read the
+authorized task. The outbox preserves `eventId` across retries, backs off from
+five seconds up to one hour, and stops after six attempts. HTTP 410 and 413,
+other permanent 4xx responses, callback verification failures and non-public
+destinations are not retried. Delivery status and categorized failure reasons
+are stored in the outbox and task event history. Delivery errors do not change
+the task status.
+
+The MCP Events unsubscribe form includes the event name, project arguments and
+callback URL. The older subscription-ID form remains accepted for compatibility.
+
 ## Scripted verification
 
 Run the isolated ASGI end-to-end test using temporary SQLite storage and
@@ -100,6 +132,7 @@ consent, S256 code exchange, MCP `initialize`, and refresh rotation:
 uv sync --extra dev
 uv run pytest -v tests/test_dot_oauth.py
 uv run pytest -v tests/test_dot.py
+uv run pytest -v tests/test_dot.py -k webhook
 uv run pytest -v
 ```
 

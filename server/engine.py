@@ -121,7 +121,7 @@ class TaskEngine(MergeQueueMixin):
         self.workflow_config = WorkflowConfig(settings.workflow_config_path)
         self.attachments = AttachmentStore(db, settings)
         self.cleanup = ArtifactCleanup(self)
-        self.dot = DotStore(db)
+        self.dot = DotStore(db, settings)
         self.github = GitHubClient(settings)
 
     # ------------------------------------------------------------- helpers
@@ -912,16 +912,21 @@ class TaskEngine(MergeQueueMixin):
                 subs = self.dot.rows("SELECT * FROM dot_subscriptions WHERE principal_id=? AND worker_id=? "
                                      "AND project_key=? AND event_name=? AND status='active' AND expires_at>?",
                                      (principal, worker, project, name, now_iso()))
+                subs.sort(key=lambda sub: (sub.get("delivery_mode") != "webhook", sub["created_at"]))
                 if not subs:
                     continue
+                webhook_subs = [sub for sub in subs if sub.get("delivery_mode") == "webhook"]
+                delivery_subs = webhook_subs or subs
                 dispatch_id, ts = uuid4().hex, now_iso()
-                sub = subs[0]
+                sub = delivery_subs[0]
                 c.execute("INSERT INTO dot_dispatches(dispatch_id,task_id,stage,worker_id,principal_id,"
                           "subscription_id,assigned_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
                           (dispatch_id, task["id"], task["current_stage"], worker, principal, sub["id"], ts, ts))
-                self.dot.enqueue(sub, task["id"], name,
-                                 {"project_key": project, "task_id": task["id"], "stage": task["current_stage"], "dispatch_id": dispatch_id},
-                                 f"{name}:{dispatch_id}", dispatch_id)
+                for sub in delivery_subs:
+                    self.dot.enqueue(sub, task["id"], name,
+                                     {"project_key": project, "task_id": task["id"],
+                                      "stage": task["current_stage"], "dispatch_id": dispatch_id},
+                                     f"{name}:{dispatch_id}:{sub['id']}", dispatch_id)
                 self.db.add_event(task["id"], "system:dot", "dot_assigned", "assigned to Dot; awaiting fetch",
                                   {"dispatch_id": dispatch_id, "worker_id": worker})
                 return 1
