@@ -160,10 +160,10 @@ class GitHubClient:
             return BranchComparison(False, base_commit, head_commit)
         data = self._request("GET", f"/repos/{repo}/compare/{base_commit}...{head_commit}",
                              params={"per_page": 1})
+        # The URL pins the resolved head SHA; GitHub does not return head_commit.
         try:
             ahead = data["ahead_by"]
             if (data["base_commit"]["sha"] != base_commit
-                    or data["head_commit"]["sha"] != head_commit
                     or type(ahead) is not int or ahead < 0
                     or data["status"] not in {"ahead", "behind", "diverged", "identical"}):
                 raise ValueError
