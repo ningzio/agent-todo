@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from typing import Literal
+import re
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -19,10 +21,13 @@ class Settings(BaseSettings):
     agent_mcp_tokens: str = ""
     worker_token: str = "change-me-worker"
 
-    # Local Dot adviser skeleton only. OAuth and network webhook delivery are
-    # deliberately not available in this phase; no credential enables them.
+    # Dot remains an opt-in readonly adviser. OAuth is an optional, single
+    # pre-registered confidential client; webhook delivery is still local only.
     dot_enabled: bool = False
     dot_mcp_token: str = Field(default="", repr=False)
+    dot_oauth_client_id: str = ""
+    dot_oauth_client_secret: str = Field(default="", repr=False)
+    dot_oauth_redirect_uris: str = ""
     dot_principal_id: str = "dot"
     dot_worker_id: str = "dot"
     dot_idle_lease_seconds: int = Field(default=600, gt=0)
@@ -40,7 +45,56 @@ class Settings(BaseSettings):
                 raise ValueError("Dot requires a nonempty independent credential")
             if not self.dot_principal_id.strip() or not self.dot_worker_id.strip():
                 raise ValueError("Dot requires a principal and worker ID")
+            oauth = {
+                "DOT_OAUTH_CLIENT_ID": self.dot_oauth_client_id,
+                "DOT_OAUTH_CLIENT_SECRET": self.dot_oauth_client_secret,
+                "DOT_OAUTH_REDIRECT_URIS": self.dot_oauth_redirect_uris,
+            }
+            if any(oauth.values()):
+                missing = [name for name, value in oauth.items() if not value.strip()]
+                if missing:
+                    raise ValueError("Dot OAuth requires " + ", ".join(missing))
+                if (self.dot_oauth_client_id != self.dot_oauth_client_id.strip()
+                        or self.dot_oauth_client_secret != self.dot_oauth_client_secret.strip()):
+                    raise ValueError("DOT_OAUTH_CLIENT_ID/SECRET must not have surrounding whitespace")
+                if self.dot_oauth_client_secret in others | {self.dot_mcp_token}:
+                    raise ValueError("DOT_OAUTH_CLIENT_SECRET must be an independent credential")
+                uris = self.parsed_dot_oauth_redirect_uris()
+                if not all(uris) or len(set(uris)) != len(uris):
+                    raise ValueError("DOT_OAUTH_REDIRECT_URIS requires distinct, nonempty URLs")
+                for uri in uris:
+                    self._validate_dot_oauth_url(uri, "DOT_OAUTH_REDIRECT_URIS")
+                self._validate_dot_oauth_url(self.hub_public_url, "HUB_PUBLIC_URL", issuer=True)
         return self
+
+    @property
+    def dot_oauth_enabled(self) -> bool:
+        return bool(self.dot_enabled and self.dot_oauth_client_id
+                    and self.dot_oauth_client_secret and self.dot_oauth_redirect_uris)
+
+    def parsed_dot_oauth_redirect_uris(self) -> list[str]:
+        return [uri.strip() for uri in self.dot_oauth_redirect_uris.split(",")]
+
+    @staticmethod
+    def _validate_dot_oauth_url(value: str, name: str, *, issuer: bool = False) -> None:
+        # Use configured public URLs, never Host/X-Forwarded-* supplied by a client.
+        try:
+            url = urlsplit(value)
+            safe_authority = bool(re.fullmatch(
+                r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?", url.netloc
+            ))
+            valid = (url.scheme == "https" or (
+                url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}
+            )) and bool(url.hostname) and safe_authority and url.port != 0
+            valid = (valid and url.username is None and url.password is None
+                     and "#" not in value and not any(c.isspace() or ord(c) < 32 for c in value)
+                     and not any(c in value for c in ('"', "\\", "<", ">", "*"))
+                     and (not issuer or "?" not in value))
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ValueError(f"{name} requires an absolute HTTPS URL (HTTP only for loopback), "
+                             "without credentials or fragment; issuer must have no query")
 
     workflow_config_path: str | None = None
 
