@@ -646,6 +646,13 @@ async def test_daemon_turn_limit_retry_starts_new_thread_but_other_failures_resu
             assert "session turn limit detected" in retry_event["content"]
             assert retry_event["payload"]["cleared_session_keys"] == ["thread_id"]
             assert retry_event["payload"]["retry_starts_new_thread"] is True
+        if should_resume:
+            retry_event = next(
+                event for event in app.state.db.list_events(task["id"])
+                if event["event_type"] == "retry"
+            )
+            assert "session turn limit detected" not in retry_event["content"]
+            assert retry_event["payload"] == {}
 
         assert await daemon.poll_once()
         await asyncio.gather(*list(daemon._running.values()))
