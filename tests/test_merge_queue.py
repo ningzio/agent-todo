@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 import httpx
@@ -19,6 +21,7 @@ from shared.models import (
 from worker.config import WorkerConfig
 from worker.hub_client import HubClient
 from worker.main import WorkerDaemon
+from worker.merger import MergeCoordinator
 from worker.worktree import WorktreeManager
 
 
@@ -109,6 +112,55 @@ async def test_merge_queue_worker_prechecks_clean_then_merges_and_updates_pr_gat
             assert _git(repo, "ls-remote", "origin", "refs/heads/main").split()[0] == merged_job["merge_commit_sha"]
             assert app.state.engine.complete_task(task["id"])["status"] == "done"
             await hub.close()
+
+
+@pytest.mark.asyncio
+async def test_merge_queue_preserves_repository_ssh_command_for_fetch_and_push(tmp_path, monkeypatch):
+    repo, origin = _repo(tmp_path)
+    target_sha = _git(repo, "rev-parse", "main")
+    branch = "agent/ssh-fixture"
+    _git(repo, "checkout", "-b", branch)
+    (repo / "a.txt").write_text("ssh feature\n")
+    _git(repo, "commit", "-am", "feature over SSH")
+    source_sha = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "push", "origin", branch)
+    _git(repo, "checkout", "main")
+
+    # Exercise Git's SSH transport without network access or real credentials.
+    # Only the repository-pinned command can reach this local bare origin.
+    transport = tmp_path / "SSH transport.py"
+    trace = tmp_path / "ssh.log"
+    transport.write_text(
+        "import shlex, subprocess, sys\n"
+        "from pathlib import Path\n"
+        f"with Path({str(trace)!r}).open('a') as log:\n"
+        "    log.write(sys.argv[-1] + '\\n')\n"
+        "raise SystemExit(subprocess.call(shlex.split(sys.argv[-1])))\n"
+    )
+    ssh_command = f"{shlex.quote(sys.executable)} {shlex.quote(str(transport))}"
+    _git(repo, "config", "core.sshCommand", ssh_command)
+    _git(repo, "remote", "set-url", "origin", f"git@merge-fixture.invalid:{origin}")
+    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
+    monkeypatch.setenv("GIT_SSH", "/bin/false")
+    monkeypatch.setenv("GIT_SSH_VARIANT", "ssh")
+
+    merger = MergeCoordinator({"fixture": repo}, tmp_path / "worktrees", None, "ssh-worker")
+    job = dict(id=1, task_id="T-fixture", repo="fixture", source_branch=branch,
+               target_branch="main", source_sha=source_sha, claim_token="fixture-token",
+               status="prechecking")
+    precheck = await merger.execute(job)
+    assert precheck.status == "clean", precheck.error
+    assert precheck.source_sha == source_sha and precheck.target_sha == target_sha
+    assert _git(origin, "rev-parse", "main") == target_sha
+
+    merged = await merger.execute({**job, "status": "running"})
+    assert merged.status == "succeeded", merged.error
+    assert _git(origin, "rev-parse", "main") == merged.merge_commit_sha
+    calls = trace.read_text()
+    assert "git-upload-pack" in calls and "git-receive-pack" in calls
+    assert _git(repo, "config", "core.sshCommand") == ssh_command
+    assert _git(repo, "rev-parse", "HEAD") == target_sha
+    assert not _git(repo, "status", "--porcelain")
 
 
 @pytest.mark.asyncio
