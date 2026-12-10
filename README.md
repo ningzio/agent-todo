@@ -81,12 +81,57 @@ brew services list
 
 ```bash
 cp .env.example .env            # fill real tokens, MUSE_EMAIL, and RESEND_API_KEY
+mkdir -p config                # server-owned config directory; kept across deployments
+# Optional first-time seed (never overwrite an existing server file):
+test -e config/workflows.toml || cp shared/workflows.toml config/workflows.toml
 cd deploy
 AGENT_TODO_GIT_SHA=$(git rev-parse HEAD) docker compose up -d --build
 ```
 
 The server binds `127.0.0.1:8080` so a reverse proxy (Caddy/Nginx) can front it and a
 same-host worker (`deploy/osaka-worker.service`) can connect directly over loopback.
+
+### Hub workflow configuration
+
+The default path is `./config/workflows.toml`, relative to the Hub's working
+directory. For a deployment at `~/agent-todo`, keep the existing startup `.env`
+at `~/agent-todo/.env` and workflows at `~/agent-todo/config/workflows.toml`.
+Compose mounts that entire directory read-only at `/app/config`; mounting the
+directory lets editors replace files atomically. `WORKFLOW_CONFIG_PATH` overrides
+the path (use a path visible **inside** the Hub container). Local development
+needs no config directory: a missing file uses `shared/workflows.toml`.
+The Hub never creates or overwrites the server file automatically.
+
+Edit the server file to change roles or add presets. Each preset query or new
+plan checks file metadata, validates the whole catalog, and applies a valid change
+without restarting the Hub or workers. Deleting the file restores the packaged
+template. Invalid TOML, schema errors, invalid stage references, and unreadable
+files retain the last valid catalog and emit `workflow_config_reload_failed`
+with the path and reason. If the file is invalid at startup, the packaged template
+is the initial usable catalog and the error is reported; the previous process's
+catalog is not persisted. Repair the file to resume loading external configuration.
+
+Muse's `list_workflow_presets` and the authenticated `GET /api/ui/workflows`
+return current `roles`/`workflows` plus `config_status` (`configured_path`,
+`active_path`, `using_template`, `last_error`). Check `last_error` after editing.
+Task creation events also record the configuration status actually used.
+Tasks keep their frozen plans through edits, draft approval, retries, and Hub
+restarts; explicitly changing a draft's workflow builds a new plan from the
+current catalog. Workers continue to use those plans without reading the file.
+
+For rsync deployments, run from the source repository root and use the checked-in
+exclusion list, including when using `--delete`:
+
+```bash
+rsync -a --delete --exclude-from=deploy/rsync-exclude.txt ./ <server>:~/agent-todo/
+```
+
+This preserves the destination's `.env`, `config/`, and `data/`. Keep
+`--delete-excluded` disabled. During the deployment window, initialize `config/`
+and optionally seed the template on the server, then apply the updated Compose
+mount with the normal image deployment. Later workflow edits need only a preset
+query to take effect. A seeded file is server-owned: future template changes must
+be reconciled there deliberately.
 
 For Resend, `RESEND_API_KEY` remains the single-key fallback. To configure ordered
 failover, set `RESEND_API_KEYS=first,second`; optionally set

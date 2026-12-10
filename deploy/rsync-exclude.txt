@@ -1,0 +1,11 @@
+# Use from the repository root: rsync -a --delete --exclude-from=deploy/rsync-exclude.txt ./ DEST/
+# Exclusions protect server-owned state from both replacement and --delete.
+/.git/
+/.venv/
+/.pytest_cache/
+__pycache__/
+*.pyc
+*.pyo
+/.env
+/data/
+/config/

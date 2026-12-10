@@ -24,7 +24,7 @@ from shared.models import (
     WorkflowType,
 )
 from shared.workflows import (
-    StageDef, build_plan, load_catalog, task_stage, next_task_stage,
+    StageDef, WorkflowCatalog, build_plan, task_stage, next_task_stage,
     development_task_stage, pending_human_gate, route_stage, effective_capabilities,
 )
 
@@ -36,6 +36,7 @@ from .dot.store import DotStore
 from .github import GitHubClient, GitHubError, PullRequest, code_branch, target_base
 from .merge_queue import MergeQueueMixin, final_code_review, public_job
 from .notifier.dispatcher import NotificationDispatcher
+from .workflow_config import WorkflowConfig
 
 MAX_SUBTASKS = 3
 
@@ -117,13 +118,21 @@ class TaskEngine(MergeQueueMixin):
         self.db = db
         self.settings = settings
         self.notifier = notifier
-        self.catalog = load_catalog(settings.workflow_config_path)
+        self.workflow_config = WorkflowConfig(settings.workflow_config_path)
         self.attachments = AttachmentStore(db, settings)
         self.cleanup = ArtifactCleanup(self)
         self.dot = DotStore(db)
         self.github = GitHubClient(settings)
 
     # ------------------------------------------------------------- helpers
+
+    @property
+    def catalog(self) -> WorkflowCatalog:
+        return self.workflow_config.get().catalog
+
+    def workflow_presets(self) -> dict[str, Any]:
+        snapshot = self.workflow_config.get()
+        return {**snapshot.catalog.model_dump(), "config_status": snapshot.status}
 
     def _get(self, task_id: str) -> dict[str, Any]:
         task = self.db.get_task(task_id)
@@ -424,8 +433,9 @@ class TaskEngine(MergeQueueMixin):
                 depth = parent["depth"] + 1
             for dep in data.depends_on:
                 self._get(dep)
+            config = self.workflow_config.get()
             try:
-                plan = build_plan(data, self.catalog)
+                plan = build_plan(data, config.catalog)
             except ValueError as exc:
                 raise EngineError(str(exc)) from exc
             stage = StageDef.model_validate(plan["stages"][0])
@@ -480,7 +490,7 @@ class TaskEngine(MergeQueueMixin):
                 actor,
                 EventType.PROPOSED if source_task_id else EventType.CREATED,
                 f"{'draft' if draft else 'queued'}: {data.title}",
-                {"source_task_id": source_task_id},
+                {"source_task_id": source_task_id, "workflow_config": config.status},
             )
         return self._get(task_id)
 

@@ -82,8 +82,8 @@ class WorkflowPreset(BaseModel):
 
 class WorkflowCatalog(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    roles: dict[str, RoleProfile]
-    workflows: dict[str, WorkflowPreset]
+    roles: dict[str, RoleProfile] = Field(min_length=1)
+    workflows: dict[str, WorkflowPreset] = Field(min_length=1)
 
     @model_validator(mode="after")
     def validate_presets(self):

@@ -96,7 +96,9 @@ class Settings(BaseSettings):
             raise ValueError(f"{name} requires an absolute HTTPS URL (HTTP only for loopback), "
                              "without credentials or fragment; issuer must have no query")
 
-    workflow_config_path: str | None = None
+    # Relative to the Hub working directory, alongside the startup .env tree.
+    # A missing file uses the packaged template; WORKFLOW_CONFIG_PATH overrides it.
+    workflow_config_path: str | None = "./config/workflows.toml"
 
     github_token: SecretStr = SecretStr("")
     # Worker repo aliases are not necessarily GitHub repository slugs.
