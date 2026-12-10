@@ -7,3 +7,7 @@
 - 桌面任务列表和看板不再重复显示侧栏已有的 Hub 版本；窄屏继续保留页脚版本信息。
 - 移动端任务筛选控件统一为至少 44px 高，便于触控并保持标签对齐。
 - 移动端看板恢复可横向浏览的状态标签，并一次展示一个状态列。
+
+### 新功能
+
+- Workers can drain before a restart: create `~/.agent-todo/worker.drain` to stop new claims, let active tasks finish, and exit for the configured service manager to restart. The dashboard and `list_workers` show draining state; a configurable timeout emits a dashboard event without interrupting sessions.

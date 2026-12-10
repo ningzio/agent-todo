@@ -208,7 +208,8 @@ class Database:
                 "running_by_executor_json TEXT NOT NULL DEFAULT '{}',"
                 "status TEXT NOT NULL DEFAULT 'online',"
                 "last_heartbeat_at TEXT, metadata_json TEXT NOT NULL DEFAULT '{}',"
-                "version_json TEXT)"
+                "version_json TEXT, draining INTEGER NOT NULL DEFAULT 0,"
+                "drain_started_at TEXT, drain_timed_out INTEGER NOT NULL DEFAULT 0)"
             )
             worker_cols = {row["name"] for row in c.execute("PRAGMA table_info(workers)")}
             if "version_json" not in worker_cols:
@@ -220,6 +221,9 @@ class Database:
                 "node_kind": "TEXT NOT NULL DEFAULT 'pull_worker'",
                 "liveness_until": "TEXT",
                 "capability_profile": "TEXT",
+                "draining": "INTEGER NOT NULL DEFAULT 0",
+                "drain_started_at": "TEXT",
+                "drain_timed_out": "INTEGER NOT NULL DEFAULT 0",
             }.items():
                 if col not in worker_cols:
                     c.execute(f"ALTER TABLE workers ADD COLUMN {col} {definition}")
@@ -617,15 +621,53 @@ class Database:
         version: dict[str, Any] | None = None,
         executor_concurrency: dict[str, int] | None = None,
         running_by_executor: dict[str, int] | None = None,
+        draining: bool = False,
+        drain_started_at: str | None = None,
+        drain_timed_out: bool = False,
+        drain_timeout_sec: int | None = None,
     ) -> None:
         now = now_dt()
         lease = iso(now + timedelta(seconds=lease_seconds))
         with self.transaction() as c:
+            previous = c.execute(
+                "SELECT draining, drain_started_at, drain_timed_out FROM workers WHERE id=?",
+                (worker_id,),
+            ).fetchone()
+            previous_draining = bool(previous and previous["draining"])
+            previous_timed_out = bool(previous and previous["drain_timed_out"])
+            already_timed_out = False
+            if draining:
+                previous_started_at = previous["drain_started_at"] if previous_draining else None
+                drain_started_at = (
+                    drain_started_at
+                    or previous_started_at
+                    or iso(now)
+                )
+                already_timed_out = previous_timed_out and drain_started_at == previous_started_at
+                drain_timed_out = bool(drain_timed_out or already_timed_out)
+            else:
+                drain_started_at = None
+                drain_timed_out = False
+
+            if draining and drain_timed_out and not already_timed_out:
+                self.add_event(
+                    "_system",
+                    f"worker:{worker_id}",
+                    "worker_drain_timeout",
+                    f"Worker {worker_id} remains draining after the configured timeout.",
+                    {
+                        "worker_id": worker_id,
+                        "draining_since": drain_started_at,
+                        "drain_timeout_sec": drain_timeout_sec,
+                    },
+                )
+
             c.execute(
                 "INSERT INTO workers(id, name, capabilities_json, max_concurrency, "
                 "running_count, status, last_heartbeat_at, metadata_json, version_json, "
-                "executor_concurrency_json, running_by_executor_json) "
-                "VALUES (?,?,?,?,?,'online',?,?,?,?,?) "
+                "executor_concurrency_json, running_by_executor_json, draining, "
+                "drain_started_at, drain_timed_out) "
+                "VALUES (?,?,?,?,?,'online',?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(id) DO UPDATE SET name=excluded.name, "
                 "capabilities_json=excluded.capabilities_json, "
                 "max_concurrency=excluded.max_concurrency, "
@@ -633,7 +675,9 @@ class Database:
                 "last_heartbeat_at=excluded.last_heartbeat_at, "
                 "metadata_json=excluded.metadata_json, version_json=excluded.version_json, "
                 "executor_concurrency_json=excluded.executor_concurrency_json, "
-                "running_by_executor_json=excluded.running_by_executor_json",
+                "running_by_executor_json=excluded.running_by_executor_json, "
+                "draining=excluded.draining, drain_started_at=excluded.drain_started_at, "
+                "drain_timed_out=excluded.drain_timed_out",
                 (
                     worker_id,
                     name or worker_id,
@@ -645,6 +689,9 @@ class Database:
                     json.dumps(version) if version is not None else None,
                     json.dumps(executor_concurrency or {}),
                     json.dumps(running_by_executor or {}),
+                    int(draining),
+                    drain_started_at,
+                    int(drain_timed_out),
                 ),
             )
             for tid in running_task_ids:
@@ -673,6 +720,10 @@ class Database:
                 if d["node_kind"] == "push_mcp" else
                 bool(d["last_heartbeat_at"] and d["last_heartbeat_at"] >= cutoff)
             )
+            d["draining"] = bool(d["draining"])
+            d["drain_timed_out"] = bool(d["drain_timed_out"])
+            if d["draining"]:
+                d["status"] = "draining"
             out.append(d)
         return out
 

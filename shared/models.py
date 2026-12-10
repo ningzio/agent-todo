@@ -209,6 +209,10 @@ class WorkerHeartbeatRequest(BaseModel):
     ] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
     version: VersionInfo | None = None
+    draining: bool = False
+    drain_started_at: str | None = None
+    drain_timed_out: bool = False
+    drain_timeout_sec: int | None = Field(default=None, ge=0)
 
 
 class WorkerClaimRequest(BaseModel):

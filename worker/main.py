@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from datetime import datetime, timezone
 import logging
 import platform
 import signal
+from datetime import UTC, datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from shared.models import PushCheckpoint
+
 from .adapters.antigravity import AntigravityAdapter, AntigravityCliAdapter
 from .adapters.base import ExecutorAdapter
 from .adapters.codex import CodexAdapter
@@ -109,9 +111,14 @@ class WorkerDaemon:
         self.adapters = adapters
         self._running: dict[str, asyncio.Task[None]] = {}
         self._running_executors: dict[str, str] = {}
+        # Finalizing tasks remain in _running so their leases are renewed until
+        # the Hub has acknowledged completion, and drain waits for that request.
+        self._finalizing: set[str] = set()
         self._claim_lock = asyncio.Lock()
         self._remotely_aborted: set[str] = set()
         self._shutting_down = False
+        self._drain_marker_mtime: float | None = None
+        self._drain_started_at: str | None = None
 
     def _secrets(self) -> tuple[str | None, ...]:
         return (
@@ -143,6 +150,43 @@ class WorkerDaemon:
             counts[executor] = counts.get(executor, 0) + 1
         return counts
 
+    def _read_drain_marker(self) -> str | None:
+        marker_path = self.config.drain_marker_path
+        if marker_path is None:
+            self._drain_marker_mtime = None
+            self._drain_started_at = None
+            return None
+        try:
+            marker_stat = Path(marker_path).stat()
+        except FileNotFoundError:
+            self._drain_marker_mtime = None
+            self._drain_started_at = None
+            return None
+        except OSError:
+            log.exception("could not inspect worker drain marker %s", marker_path)
+            # Fail closed: do not take new work while the drain instruction is
+            # inaccessible, and keep the original deadline if one was observed.
+            if self._drain_started_at is None:
+                self._drain_started_at = datetime.now(UTC).isoformat()
+            return self._drain_started_at
+
+        if marker_stat.st_mtime != self._drain_marker_mtime:
+            self._drain_marker_mtime = marker_stat.st_mtime
+            self._drain_started_at = datetime.fromtimestamp(marker_stat.st_mtime, UTC).isoformat()
+        return self._drain_started_at
+
+    def _drain_timed_out(self, started_at: str | None) -> bool:
+        if started_at is None:
+            return False
+        try:
+            started = datetime.fromisoformat(started_at)
+        except ValueError:
+            return False
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=UTC)
+        elapsed = (datetime.now(UTC) - started).total_seconds()
+        return elapsed >= self.config.drain_timeout_sec
+
     def available_executors(self) -> list[str]:
         if len(self._running) >= self.config.concurrency_limit:
             return []
@@ -155,15 +199,22 @@ class WorkerDaemon:
         ]
 
     async def heartbeat_once(self) -> None:
+        drain_started_at = self._read_drain_marker()
+        running_task_ids = list(self._running)
         hb = await self.hub.heartbeat(
             worker_id=self.config.worker_id,
             name=self.config.name,
             capabilities=self.config.capabilities,
             max_concurrency=self.config.concurrency_limit,
-            running_task_ids=list(self._running),
+            running_task_ids=running_task_ids,
             executor_concurrency=self.config.executor_concurrency,
             running_by_executor=self.running_by_executor(),
             metadata={"platform": platform.system().lower()},
+            draining=drain_started_at is not None,
+            drain_started_at=drain_started_at,
+            drain_timed_out=bool(running_task_ids)
+            and self._drain_timed_out(drain_started_at),
+            drain_timeout_sec=self.config.drain_timeout_sec,
         )
         for tid in hb.settled_task_ids:
             state = hb.task_states.get(tid)
@@ -173,7 +224,7 @@ class WorkerDaemon:
                     notify(tid, state)
         for tid in hb.abort_task_ids:
             t = self._running.get(tid)
-            if t is not None and not t.done():
+            if t is not None and not t.done() and tid not in self._finalizing:
                 log.warning("aborting task %s per hub instruction", tid)
                 self._remotely_aborted.add(tid)
                 t.cancel()
@@ -253,6 +304,8 @@ class WorkerDaemon:
         # Reserve the local slot before another poll can issue a claim.  Counts
         # include claimed tasks even before their adapter coroutine starts.
         async with self._claim_lock:
+            if self._read_drain_marker() is not None:
+                return False
             available = self.available_executors()
             if not available:
                 return False
@@ -272,6 +325,33 @@ class WorkerDaemon:
             self._running[tid] = asyncio.create_task(
                 self._execute_task(task), name=f"task-{tid}"
             )
+            return True
+
+    async def _finish_drain_if_idle(self, stop_event: asyncio.Event) -> bool:
+        """Exit cleanly once all sessions and their Hub finalizers have settled."""
+        async with self._claim_lock:
+            marker_started_at = self._read_drain_marker()
+            if marker_started_at is None or self._running or self._finalizing:
+                return False
+
+            # Publish draining even when the marker was created while idle and
+            # the daemon is about to exit before its regular heartbeat tick.
+            await self.heartbeat_once()
+            if self._read_drain_marker() is None or self._running or self._finalizing:
+                return False
+
+            marker_path = Path(self.config.drain_marker_path)  # type: ignore[arg-type]
+            try:
+                marker_path.unlink()
+            except FileNotFoundError:
+                return False
+            except OSError:
+                log.exception("could not clear worker drain marker %s", marker_path)
+                return False
+
+            self._read_drain_marker()  # Clear the cached deadline before shutdown.
+            log.info("worker drained with no active tasks; requesting supervisor restart")
+            stop_event.set()
             return True
 
     async def _execute_recovered_task(
@@ -353,25 +433,29 @@ class WorkerDaemon:
         finally:
             if reporter is not None:
                 await reporter.stop()
-            self._running.pop(tid, None)
-            self._running_executors.pop(tid, None)
+            self._finalizing.add(tid)
             aborted = tid in self._remotely_aborted
             self._remotely_aborted.discard(tid)
-            if not aborted and not skip_finalize:
-                try:
-                    await self.hub.finalize(
-                        tid,
-                        worker_id=self.config.worker_id,
-                        exit_code=exit_code,
-                        stage=stage,
-                        stage_attempt_id=claim_id,
-                        session_ref=session_ref or None,
-                        artifacts=artifacts or None,
-                        summary=summary or None,
-                        allow_fallback_advance=False,
-                    )
-                except Exception:  # noqa: BLE001
-                    log.exception("finalize failed for recovered %s", tid)
+            try:
+                if not aborted and not skip_finalize:
+                    try:
+                        await self.hub.finalize(
+                            tid,
+                            worker_id=self.config.worker_id,
+                            exit_code=exit_code,
+                            stage=stage,
+                            stage_attempt_id=claim_id,
+                            session_ref=session_ref or None,
+                            artifacts=artifacts or None,
+                            summary=summary or None,
+                            allow_fallback_advance=False,
+                        )
+                    except Exception:  # noqa: BLE001
+                        log.exception("finalize failed for recovered %s", tid)
+            finally:
+                self._running.pop(tid, None)
+                self._running_executors.pop(tid, None)
+                self._finalizing.discard(tid)
 
     async def _execute_task(self, task: dict[str, Any]) -> None:
         tid = task["id"]
@@ -486,26 +570,30 @@ class WorkerDaemon:
         finally:
             if reporter is not None:
                 await reporter.stop()
-            self._running.pop(tid, None)
-            self._running_executors.pop(tid, None)
+            self._finalizing.add(tid)
             aborted = tid in self._remotely_aborted
             self._remotely_aborted.discard(tid)
-            if not aborted and not skip_finalize:
-                try:
-                    await self.hub.finalize(
-                        tid,
-                        worker_id=self.config.worker_id,
-                        exit_code=exit_code,
-                        stage=stage,
-                        stage_attempt_id=(task.get("session_refs") or {}).get(stage, {}).get("claim_id"),
-                        session_ref=session_ref or None,
-                        artifacts=artifacts or None,
-                        summary=summary or None,
-                        allow_fallback_advance=allow_fallback_advance,
-                        push_checkpoint=push_checkpoint,
-                    )
-                except Exception:  # noqa: BLE001
-                    log.exception("finalize failed for %s", tid)
+            try:
+                if not aborted and not skip_finalize:
+                    try:
+                        await self.hub.finalize(
+                            tid,
+                            worker_id=self.config.worker_id,
+                            exit_code=exit_code,
+                            stage=stage,
+                            stage_attempt_id=(task.get("session_refs") or {}).get(stage, {}).get("claim_id"),
+                            session_ref=session_ref or None,
+                            artifacts=artifacts or None,
+                            summary=summary or None,
+                            allow_fallback_advance=allow_fallback_advance,
+                            push_checkpoint=push_checkpoint,
+                        )
+                    except Exception:  # noqa: BLE001
+                        log.exception("finalize failed for %s", tid)
+            finally:
+                self._running.pop(tid, None)
+                self._running_executors.pop(tid, None)
+                self._finalizing.discard(tid)
 
     async def _heartbeat_loop(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
@@ -526,7 +614,11 @@ class WorkerDaemon:
         while not stop_event.is_set():
             claimed = False
             try:
+                if await self._finish_drain_if_idle(stop_event):
+                    return
                 claimed = await self.poll_once()
+                if await self._finish_drain_if_idle(stop_event):
+                    return
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001

@@ -39,6 +39,7 @@
   --purple-bg: var(--surface-hover);
   --worker-online: #238252;
   --worker-offline: #85858f;
+  --worker-draining: #b06b19;
   --rail-width: 188px;
   --topbar-height: 56px;
   --space-1: 4px;
@@ -124,6 +125,7 @@ body:has(.workspace) { background: #f7f6f3; }
 .worker-dots { display: flex; align-items: center; gap: var(--space-2); }
 .worker-status .online { color: var(--worker-online); }
 .worker-status .offline { color: var(--worker-offline); }
+.worker-status .draining, .worker-state .dot.draining { color: var(--worker-draining); background: var(--worker-draining); }
 .worker-status.compact .worker-indicators { position: absolute; width: 100%; visibility: hidden; overflow: hidden; }
 .worker-status.compact .worker-group { display: flex; }
 .worker-popover { position: absolute; right: 0; top: calc(100% + 10px); width: min(320px, calc(100vw - 36px)); max-height: calc(100dvh - 80px); overflow-y: auto; padding: var(--space-4); background: var(--surface); border-radius: var(--radius); box-shadow: 0 8px 28px #18181b26; font-size: var(--text-sm); }

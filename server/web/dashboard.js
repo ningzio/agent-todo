@@ -53,6 +53,9 @@ async function flushLiveRefresh() {
 function receiveLiveEvent(event) {
   if (!Number.isSafeInteger(event.id) || event.id <= (live.cursor ?? -1) || typeof event.task_id !== "string") return;
   live.cursor = event.id;
+  if (event.type === "worker.drain.timeout" && typeof event.payload?.worker_id === "string") {
+    notify(`Worker ${event.payload.worker_id} 排空超时，仍有任务运行；排空状态已保留。`);
+  }
   live.pendingSnapshot = true;
   if ($(".drawer")?.dataset.taskId === event.task_id) live.pendingDetail = event.task_id;
   scheduleLiveRefresh();
@@ -296,7 +299,8 @@ function renderLoadError(message) {
   $("#startup-retry").focus();
 }
 const workerOnline = worker => Boolean(worker?.online && Date.now() - new Date(worker.last_heartbeat_at).getTime() < 60000);
-const workerDot = w => `<span class="dot ${workerOnline(w) ? "online" : "offline"}" aria-hidden="true"></span>`;
+const workerStatusText = worker => worker?.draining ? (worker.drain_timed_out ? "排空超时" : "排空中") : workerOnline(worker) ? "在线" : "离线";
+const workerDot = w => `<span class="dot ${w?.draining ? "draining" : workerOnline(w) ? "online" : "offline"}" aria-hidden="true"></span>`;
 function workerExecutorOccupancy(worker) {
   const limits = worker?.executor_concurrency || {};
   const running = worker?.running_by_executor || {};
@@ -312,10 +316,10 @@ function versionText(version, legacy = false) {
 }
 const upgradeBadge = worker => worker.version_mismatch === true ? '<span class="version-upgrade">待升级</span>' : "";
 function workerBar() {
-  const labels = state.workers.map(w => `${w.id}，${workerOnline(w) ? "在线" : "离线"}，版本 ${versionText(w.version, true)}${w.version_mismatch === true ? "，待升级" : ""}`).join("；");
+  const labels = state.workers.map(w => `${w.id}，${workerStatusText(w)}，版本 ${versionText(w.version, true)}${w.version_mismatch === true ? "，待升级" : ""}`).join("；");
   const upgrades = state.workers.filter(w => w.version_mismatch === true).length;
   return `<div class="worker-status" role="group" aria-label="执行节点">
-    <div class="worker-indicators">${state.workers.map(w => `<button id="worker-${esc(encodeURIComponent(w.id))}" class="btn btn-quiet worker-indicator" data-worker="${esc(w.id)}" aria-label="${esc(w.id)}，${workerOnline(w) ? "在线" : "离线"}，版本 ${esc(versionText(w.version, true))}${w.version_mismatch === true ? "，待升级" : ""}，查看节点详情" aria-expanded="false" aria-controls="worker-popover"><span class="worker-name">${esc(w.id)}</span>${workerDot(w)}<span class="worker-version">${esc(versionText(w.version, true))}</span>${upgradeBadge(w)}</button>`).join("")}</div>
+    <div class="worker-indicators">${state.workers.map(w => `<button id="worker-${esc(encodeURIComponent(w.id))}" class="btn btn-quiet worker-indicator" data-worker="${esc(w.id)}" aria-label="${esc(w.id)}，${workerStatusText(w)}，版本 ${esc(versionText(w.version, true))}${w.version_mismatch === true ? "，待升级" : ""}，查看节点详情" aria-expanded="false" aria-controls="worker-popover"><span class="worker-name">${esc(w.id)}</span>${workerDot(w)}<span class="worker-version">${esc(versionText(w.version, true))}</span>${upgradeBadge(w)}</button>`).join("")}</div>
     <button id="worker-group" class="btn btn-quiet worker-group" aria-label="Hub ${esc(versionText(state.hubVersion))}；${esc(labels || "暂无执行节点")}，查看节点详情" aria-expanded="false" aria-controls="worker-popover"><span class="worker-dots">${state.workers.slice(0, 3).map(workerDot).join("") || '<span class="dot offline" aria-hidden="true"></span>'}</span><span class="worker-online-count">${state.workers.filter(workerOnline).length} / ${state.workers.length} 在线</span><code class="worker-hub-sha">${esc(state.hubVersion?.sha || "未知")}</code>${upgrades ? `<span class="version-upgrade">待升级 ${upgrades}</span>` : ""}</button>
     <section id="worker-popover" class="worker-panel worker-popover" aria-label="执行节点详情" hidden></section></div>`;
 }
@@ -332,7 +336,7 @@ function renderWorkerPanel() {
   const workers = state.workerPanel === true || !open ? state.workers : selected;
   panel.innerHTML = `<header class="worker-popover-heading"><h2>执行节点</h2><button id="worker-close" class="btn btn-quiet icon-btn" aria-label="关闭节点详情">${icon("close")}</button></header>
     <p class="worker-hub-version">Hub 版本 ${esc(versionText(state.hubVersion))}</p>
-    ${workers.length ? workers.map(w => `<article class="worker-detail"><h3>${esc(w.id)}<span class="worker-detail-status">${workerDot(w)}${workerOnline(w) ? "在线" : "离线"}</span></h3><dl>
+    ${workers.length ? workers.map(w => `<article class="worker-detail"><h3>${esc(w.id)}<span class="worker-detail-status">${workerDot(w)}${workerStatusText(w)}</span></h3><dl>
       <div><dt>版本</dt><dd class="worker-version-detail">${esc(versionText(w.version, true))}${upgradeBadge(w)}</dd></div>
       <div data-heartbeat="${esc(w.last_heartbeat_at)}"><dt>心跳</dt><dd><time datetime="${esc(w.last_heartbeat_at)}" title="${esc(formatTime(w.last_heartbeat_at))}">${esc(relativeTime(w.last_heartbeat_at))}</time></dd></div>
       <div><dt>能力</dt><dd>${esc((w.capabilities || []).join(" · ") || "暂无能力信息")}</dd></div>
@@ -585,7 +589,7 @@ function renderWorkersPage() {
   const unknown = state.workers.filter(worker => worker.version_mismatch == null).length;
   const rows = [...state.workers].sort((a, b) => a.id.localeCompare(b.id)).filter(worker => !state.upgradesOnly || worker.version_mismatch === true).map(worker => `<tr class="worker-row" data-worker-id="${esc(worker.id)}" tabindex="0" role="button" aria-label="查看 ${esc(worker.id)}" aria-pressed="${worker.id === state.selectedWorker}">
     <td><strong>${esc(worker.id)}</strong>${worker.name ? `<small>${esc(worker.name)}</small>` : ""}</td>
-    <td><span class="worker-state">${workerDot(worker)}${workerOnline(worker) ? "在线" : "离线"}</span><small>${esc(relativeTime(worker.last_heartbeat_at))}</small></td>
+    <td><span class="worker-state">${workerDot(worker)}${workerStatusText(worker)}</span><small>${esc(relativeTime(worker.last_heartbeat_at))}</small></td>
     <td><code>${esc(versionText(worker.version, true))}</code>${upgradeBadge(worker)}${!worker.version && worker.version_mismatch == null ? '<small>未上报版本</small>' : ""}</td>
     <td><span class="concurrency-value">${esc(worker.running_count || 0)} / ${esc(worker.max_concurrency || 0)}</span><small>${workerOnline(worker) ? Number(worker.running_count) >= Number(worker.max_concurrency) ? "已满载" : `${Math.max(0, worker.max_concurrency - worker.running_count)} 个空闲槽位` : "离线"}</small>${workerExecutorOccupancy(worker) ? `<small class="executor-occupancy">${esc(workerExecutorOccupancy(worker))}</small>` : ""}<span class="capacity-bars" aria-hidden="true">${Array.from({ length: Math.min(Number(worker.max_concurrency) || 0, 12) }, (_, i) => `<i class="${i < worker.running_count ? "occupied" : ""}"></i>`).join("")}</span></td>
     <td><span class="capability-list">${(worker.capabilities || []).map(capability => `<span class="capability">${esc(capability)}</span>`).join("") || '<span class="muted">暂无能力</span>'}</span></td>
@@ -598,7 +602,7 @@ function renderWorkersPage() {
   return `<section class="workers-page" aria-labelledby="board-title"><header class="page-heading"><div><p class="eyebrow">执行环境</p><h1 id="board-title" tabindex="-1">Workers <span class="total-count">${state.workers.length}</span></h1></div><button id="worker-refresh" class="btn">${icon("refresh")}刷新状态</button></header>
     <div class="worker-summary"><span>${workerDot({ online: online > 0, last_heartbeat_at: new Date().toISOString() })}${online} / ${state.workers.length} 在线</span><span><strong>${running} / ${capacity}</strong> 并发已占用</span><span class="summary-warning">${upgrades ? `${icon("alert")}${upgrades} 个节点待升级` : `${icon("check")}${unknown ? `${unknown} 个节点版本未知` : "已上报版本一致"}`}</span><span class="summary-spacer"></span><span>Hub <code>${esc(versionText(state.hubVersion))}</code></span></div>
     <div class="worker-table-toolbar"><span>节点按名称排列</span><label><input id="upgrade-filter" type="checkbox"${state.upgradesOnly ? " checked" : ""}>只看待升级</label></div><div class="worker-table-wrap"><table class="worker-table"><colgroup><col style="width:23%"><col style="width:12%"><col style="width:21%"><col style="width:13%"><col style="width:28%"><col style="width:3%"></colgroup><thead><tr><th>Worker</th><th>状态 / 心跳</th><th>运行版本</th><th>并发占用</th><th>能力标签</th><th></th></tr></thead><tbody>${rows || `<tr><td colspan="6" class="empty-inline">${state.upgradesOnly && state.workers.length ? "没有待升级的节点" : "暂无执行节点"}</td></tr>`}</tbody></table></div>
-    <div class="worker-lower"><section class="worker-current"><header><div><p class="eyebrow">当前执行节点</p><h2>${selected ? esc(selected.name || selected.id) : "执行节点详情"}</h2></div><span class="worker-state">${selected ? `${workerDot(selected)}${workerOnline(selected) ? "在线" : "离线"}` : "等待节点连接"}</span></header>
+    <div class="worker-lower"><section class="worker-current"><header><div><p class="eyebrow">当前执行节点</p><h2>${selected ? esc(selected.name || selected.id) : "执行节点详情"}</h2></div><span class="worker-state">${selected ? `${workerDot(selected)}${workerStatusText(selected)}` : "等待节点连接"}</span></header>
       ${selected ? `<div class="worker-detail-grid"><div><span>最近心跳</span><strong title="${esc(formatTime(selected.last_heartbeat_at))}">${esc(relativeTime(selected.last_heartbeat_at))}</strong></div><div><span>领取条件</span><strong>任务执行者与能力标签匹配</strong></div><div><span>并发</span><strong>${esc(selected.running_count || 0)} 个任务执行中，${Math.max(0, Number(selected.max_concurrency || 0) - Number(selected.running_count || 0))} 个槽位空闲</strong></div>${workerExecutorOccupancy(selected) ? `<div><span>Agent 占用</span><strong>${esc(workerExecutorOccupancy(selected))}</strong></div>` : ""}</div>
       <section class="worker-task-list"><h3>当前执行 · ${currentTasks.length}</h3>${currentTasks.length ? currentTasks.map(task => `<button class="worker-task-link" data-open="${esc(task.id)}"><span class="task-id">${esc(task.id)}</span><strong>${esc(task.title)}</strong>${statusBadge(task.status, taskStatusLabel(task))}</button>`).join("") : '<p class="muted">当前没有运行中的任务。</p>'}</section>` : '<p class="muted">暂无执行节点，等待节点连接。</p>'}</section>${alignment}</div>
     <footer class="page-footer"><span>${state.workers.length} 个 Worker</span><span>最近同步 ${esc(formatTime(state.loadedAt))}</span></footer></section>`;
