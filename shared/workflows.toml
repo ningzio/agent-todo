@@ -24,6 +24,12 @@ prompt_contract = "Produce design artifacts in output_dir without modifying repo
 [roles.researcher]
 default_executor = "antigravity"
 default_permission = "readonly"
+[roles.adviser]
+default_executor = "dot"
+default_permission = "readonly"
+requires_verdict = true
+allow_fallback_advance = false
+prompt_contract = "Act as a readonly adviser. Submit your report and an explicit approved or changes_requested verdict; do not modify repository files."
 [roles.human_gate]
 default_executor = "human"
 default_permission = "readonly"
@@ -37,6 +43,10 @@ role = "dev"
 [[workflows.research.stages]]
 name = "research"
 role = "researcher"
+[[workflows.adviser.stages]]
+name = "advice"
+label = "只读咨询"
+role = "adviser"
 [[workflows.dev_review.stages]]
 name = "dev"
 role = "dev"

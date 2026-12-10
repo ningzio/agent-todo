@@ -14,6 +14,7 @@
 
 ### 新功能
 
+- 新增 Dot 只读咨询工作流，普通领取即可续订并获取已授权任务；节点面板展示最近 MCP 活动与接入方式。
 - Dot 端点新增最小 OAuth 门面，提供发现、授权码 + PKCE 和令牌端点；ChatGPT 自定义连接器可通过 OAuth 连接只读 Dot adviser，原有静态 Bearer 连接方式继续可用。
 - Workers can drain before a restart: create `~/.agent-todo/worker.drain` to stop new claims, let active tasks finish, and exit for the configured service manager to restart. The dashboard and `list_workers` show draining state; a configurable timeout emits a dashboard event without interrupting sessions.
 

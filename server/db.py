@@ -224,6 +224,8 @@ class Database:
                 "node_kind": "TEXT NOT NULL DEFAULT 'pull_worker'",
                 "liveness_until": "TEXT",
                 "capability_profile": "TEXT",
+                "last_seen_at": "TEXT",
+                "connection_method": "TEXT",
                 "draining": "INTEGER NOT NULL DEFAULT 0",
                 "drain_started_at": "TEXT",
                 "drain_timed_out": "INTEGER NOT NULL DEFAULT 0",

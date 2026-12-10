@@ -131,3 +131,53 @@ Protocol references: [OAuth 2.0 (RFC 6749)](https://www.rfc-editor.org/rfc/rfc67
 [authorization server metadata (RFC 8414)](https://www.rfc-editor.org/rfc/rfc8414),
 [protected resource metadata (RFC 9728)](https://www.rfc-editor.org/rfc/rfc9728),
 and [MCP authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization).
+
+## Assigning readonly advice
+
+Muse can use `create_task(title="Review the architecture", repo="agent-todo",
+workflow_type="adviser")`. This preset has one `advice` stage, defaults to Dot,
+keeps `readonly` permission and requires an `approved` or `changes_requested`
+verdict. `executor="dot"` is optional. The dashboard also offers **只读咨询（Dot）**.
+Use this preset for independent advice without a development stage. Existing
+`dev_review` tasks can instead route their readonly review with
+`stage_overrides={"review": {"executor": "dot"}}`. Setting `executor="dot"` on
+`simple` is rejected because its first stage writes to the workspace.
+
+An administrator must explicitly grant each project through the existing
+protected API, for example `PUT /api/ui/dot/projects/agent-todo` and
+`PUT /api/ui/dot/projects/rss-pipeline`, with `Authorization: Bearer <admin-token>`
+and body `{"enabled":true}`. Grants are persisted in `dot_project_grants` for
+`DOT_PRINCIPAL_ID` (default `dot`). `_none` is a separate grant for tasks with no
+repo. OAuth consent does not grant projects. Setting `enabled` to false revokes
+the project's subscriptions and prevents task reads, dispatch and fetch. These
+DB grants apply immediately; they require no environment change or restart.
+
+Dot calls `list_assigned_tasks` to renew local `task.assigned` and `task.resumed`
+subscriptions for its currently granted projects and prepare an eligible
+dispatch. ChatGPT does not need the experimental `events/subscribe` extension.
+This control-plane operation has `readOnlyHint=false`; it does not claim work
+or grant access. `DOT_SUBSCRIPTION_SECONDS` defaults to 3600. Each poll renews the
+expiry, including after a long disconnected period; clients using the explicit
+Events extension can still subscribe/unsubscribe themselves. A subsequent poll
+is an explicit renewal. Changing the configured TTL requires a Hub restart.
+Only local delivery is supported; this does not add a webhook or proactive
+ChatGPT wake-up mechanism.
+
+`list_assigned_tasks` returns task and dispatch IDs. Dot passes both to
+`fetch_assigned_task`, then submits its own report and verdict with
+`submit_stage_result` using the returned `dispatch_id` as `attempt_id`. Fetch
+changes `queued` to `running`; an `approved` verdict changes it to `in_review`
+for human acceptance. A `changes_requested` verdict on the standalone advice
+stage blocks it for a human retry/reassignment decision. Project grant, active subscription, dependency, capability
+and readonly stage checks still apply. Dispatch is serialized to one active
+Dot assignment. Do not pin worker capabilities such as `server-ops` or `macos`
+on a Dot task; Dot's capabilities are `dot`, `adviser`, `readonly`.
+
+Authenticated requests to `/mcp/dot` record `last_seen_at` and the latest
+`MCP/OAuth` or `MCP/Bearer` access method on the Dot node. The dashboard shows
+**最近活跃** or **未连接** and excludes MCP nodes from worker online/version
+comparison counts. This does not populate `last_heartbeat_at` or invent a
+worker version. The existing API `online`/`liveness_until` fields retain their
+subscription-readiness meaning for push nodes; they are not daemon heartbeats.
+The schema additions and new preset take effect on the next ordinary Hub
+update/restart; existing task plans remain frozen.

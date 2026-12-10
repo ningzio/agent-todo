@@ -865,6 +865,21 @@ class TaskEngine(MergeQueueMixin):
             raise EngineError("a nonempty project key is required; use _none for non-repo tasks")
         self.dot.grant(self.settings.dot_principal_id, project_key, enabled)
 
+    def prepare_dot_poll(self) -> None:
+        """A poll explicitly renews local assignment subscriptions, then dispatches.
+
+        ChatGPT uses tools rather than the experimental Events extension. Keep
+        the same grant, subscription expiry and dispatch eligibility checks.
+        """
+        principal, worker = self.settings.dot_principal_id, self.settings.dot_worker_id
+        with self.db.transaction():
+            self.dot.expire_subscriptions()
+            expires = iso(now_dt() + timedelta(seconds=self.settings.dot_subscription_seconds))
+            for project in self.dot.projects(principal):
+                for name in ("task.assigned", "task.resumed"):
+                    self.dot.subscribe(principal, worker, project, name, expires)
+            self.prepare_dot_dispatches()
+
     @staticmethod
     def _dot_capable(task: dict) -> bool:
         return effective_capabilities(

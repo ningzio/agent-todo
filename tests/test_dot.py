@@ -148,7 +148,7 @@ async def test_tools_have_honest_annotations_and_no_write_surface(dot_app):
                                 "request_clarification", "submit_stage_result"}
         for name, tool in by_name.items():
             assert tool["annotations"]["readOnlyHint"] == (name in {
-                "get_task_detail", "get_task_event", "search_tasks", "get_review_context", "list_assigned_tasks"})
+                "get_task_detail", "get_task_event", "search_tasks", "get_review_context"})
         for name in ("workspace_apply_patch", "workspace_run_check", "create_subtask", "create_task",
                      "complete_task", "propose_followup_task", "upload_attachment", "get_attachment"):
             assert (await error(c, name, {}, "forbidden"))["code"] == -32003
@@ -438,13 +438,14 @@ def test_legacy_schema_migration_preserves_rows(tmp_path):
         for table in ("dot_event_outbox", "dot_dispatches", "dot_subscriptions", "dot_project_grants"):
             c.execute(f"DROP TABLE {table}")
         c.execute("ALTER TABLE tasks DROP COLUMN review_entry_id")
-        for column in ("node_kind", "liveness_until", "capability_profile"):
+        for column in ("node_kind", "liveness_until", "capability_profile", "last_seen_at", "connection_method"):
             c.execute(f"ALTER TABLE workers DROP COLUMN {column}")
     db = Database(path)
     try:
         old = db.list_workers()[0]
         assert old["id"] == "old-worker" and old["capabilities"] == ["codex"]
         assert old["node_kind"] == "pull_worker" and old["capability_profile"] is None
+        assert old["last_seen_at"] is None and old["connection_method"] is None
         assert db.get_task("T-41") == before
     finally:
         db.close()
@@ -612,3 +613,131 @@ def test_final_human_gate_receives_identity_only_after_acceptance(dot_app):
     assert db.get_task(t["id"])["review_entry_id"] is None
     engine.approve_gate(t["id"], "human verified")
     assert db.get_task(t["id"])["review_entry_id"]
+
+
+@pytest.mark.parametrize('entrypoint', ['muse-default', 'muse-explicit', 'dashboard'])
+async def test_adviser_creation_poll_fetch_verdict_without_events_extension(dot_app, entrypoint):
+    engine, db = dot_app.state.engine, dot_app.state.db
+    async with connected(dot_app) as c:
+        payload = {'title': 'Readonly architecture advice', 'repo': 'agent-todo', 'workflow_type': 'adviser'}
+        if entrypoint == 'dashboard':
+            created = await c.post('/api/ui/tasks', headers={'Authorization': 'Bearer adm'}, json=payload)
+            assert created.status_code == 200, created.text
+            tid = created.json()['id']
+        else:
+            if entrypoint == 'muse-explicit':
+                payload['executor'] = 'dot'
+            created = await rpc(c, 'tools/call', {'name': 'create_task', 'arguments': payload},
+                                token='muse-tok', path='/mcp/muse')
+            assert not created.json()['result'].get('isError'), created.text
+            tid = created.json()['result']['structuredContent']['id']
+        t = db.get_task(tid)
+        stage = t['plan']['stages'][0]
+        assert len(t['plan']['stages']) == 1
+        assert stage['role'] == 'adviser' and stage['requires_verdict']
+        assert t['stage_executor'] == 'dot' and t['permission_mode'] == 'readonly'
+        assert engine.prepare_dot_dispatches() == 0
+        assert (await call(c, 'list_assigned_tasks'))['tasks'] == []
+        engine.grant_dot_project('agent-todo')
+        engine.grant_dot_project('rss-pipeline')
+        # No initialize/events/subscribe requirement: the normal tool poll is enough.
+        dispatch = (await call(c, 'list_assigned_tasks'))['tasks'][0]
+        assert dispatch['task_id'] == tid and dispatch['stage'] == 'advice'
+        assert db.get_task(tid)['status'] == 'queued'
+        subs = engine.dot.rows("SELECT project_key,event_name FROM dot_subscriptions WHERE status='active'")
+        assert {(r['project_key'], r['event_name']) for r in subs} == {
+            (project, name) for project in ('agent-todo', 'rss-pipeline') for name in ('task.assigned', 'task.resumed')}
+        did = dispatch['dispatch_id']
+        context = await call(c, 'fetch_assigned_task', {'task_id': tid, 'dispatch_id': did})
+        assert context['permission_mode'] == 'readonly' and 'branch' not in context
+        assert db.get_task(tid)['status'] == 'running'
+        await error(c, 'submit_stage_result', {'task_id': tid, 'attempt_id': did, 'summary': 'Checked'}, 'verdict is required')
+        assert engine.dot.dispatch(did)['status'] == 'claimed'
+        result = await call(c, 'submit_stage_result', {
+            'task_id': tid, 'attempt_id': did, 'summary': 'Architecture checked', 'verdict': 'approved'})
+        assert result['status'] == 'in_review' and result['review_entry_id']
+        assert engine.dot.dispatch(did)['status'] == 'submitted'
+        assert db.get_task(tid)['stage_history'][-1]['verdict'] == 'approved'
+        assert (await call(c, 'list_assigned_tasks'))['tasks'] == []
+
+
+async def test_adviser_poll_expiry_resume_and_revocation(dot_app):
+    engine, db = dot_app.state.engine, dot_app.state.db
+    engine.grant_dot_project('public')
+    t = engine.create_task(TaskCreate(title='advice', repo='public', workflow_type='adviser'))
+    async with connected(dot_app) as c:
+        first = (await call(c, 'list_assigned_tasks'))['tasks'][0]['dispatch_id']
+        engine.dot.subscribe('dot', 'dot', 'public', 'task.assigned', iso(now_dt() - timedelta(seconds=1)))
+        second = (await call(c, 'list_assigned_tasks'))['tasks'][0]['dispatch_id']
+        assert engine.dot.dispatch(first)['status'] == 'aborted'
+        assert second != first
+        await call(c, 'fetch_assigned_task', {'task_id': t['id'], 'dispatch_id': second})
+        await call(c, 'request_clarification', {'task_id': t['id'], 'attempt_id': second, 'question': 'Which design?'})
+        engine.answer_clarification(t['id'], 'Use design A')
+        third = (await call(c, 'list_assigned_tasks'))['tasks'][0]['dispatch_id']
+        assert third not in (first, second) and db.get_task(t['id'])['status'] == 'queued'
+        engine.grant_dot_project('public', False)
+        assert (await call(c, 'list_assigned_tasks'))['tasks'] == []
+        await error(c, 'fetch_assigned_task', {'task_id': t['id'], 'dispatch_id': third}, 'not_found')
+        assert not engine.dot.rows("SELECT * FROM dot_subscriptions WHERE status='active'")
+
+
+async def test_authenticated_mcp_activity_is_not_a_heartbeat_and_survives_restart(dot_app):
+    db = dot_app.state.db
+    assert db.list_workers()[0]['last_seen_at'] is None
+    async with connected(dot_app) as c:
+        assert (await rpc(c, 'ping', token='bad')).status_code == 401
+        assert db.list_workers()[0]['last_seen_at'] is None
+        # Even an authenticated parse failure is activity, but never a heartbeat.
+        assert (await c.post('/mcp/dot/', headers={'Authorization': 'Bearer dot-tok'}, content='{')).status_code == 200
+        w = db.list_workers()[0]
+        assert w['last_seen_at'] and w['connection_method'] == 'MCP/Bearer'
+        assert w['last_heartbeat_at'] is None and w['version'] is None and w['liveness_until'] is None
+        overview = (await c.get('/api/ui/overview', headers={'Authorization': 'Bearer adm'})).json()
+        assert overview['workers'][0]['version_mismatch'] is None
+        listed = await rpc(c, 'tools/call', {'name': 'list_workers', 'arguments': {}}, token='muse-tok', path='/mcp/muse')
+        exposed = listed.json()['result']['structuredContent']['result'][0]
+        assert exposed['last_seen_at'] == w['last_seen_at'] and exposed['connection_method'] == 'MCP/Bearer'
+        seen = db.list_workers()[0]['last_seen_at']
+        assert (await rpc(c, 'ping', token='bad')).status_code == 401
+        assert db.list_workers()[0]['last_seen_at'] == seen
+    restarted = create_app(dot_app.state.settings)
+    try:
+        assert restarted.state.db.list_workers()[0]['last_seen_at'] == seen
+    finally:
+        restarted.state.db.close()
+
+
+async def test_dot_write_stage_rejection_guides_to_adviser_preset(dot_app):
+    async with connected(dot_app) as c:
+        r = await rpc(c, 'tools/call', {'name': 'create_task', 'arguments': {'title': 'invalid write', 'executor': 'dot'}},
+                      token='muse-tok', path='/mcp/muse')
+        assert r.json()['result']['isError']
+        assert "workflow_type='adviser'" in r.text and 'write stages cannot be assigned' in r.text
+        assert dot_app.state.db.list_tasks() == []
+
+
+async def test_dot_write_override_is_rejected(dot_app):
+    with pytest.raises(EngineError, match='write stages cannot be assigned to dot'):
+        dot_app.state.engine.create_task(TaskCreate(
+            title='write override', workflow_type='dev_review', stage_overrides={'dev': {'executor': 'dot'}}))
+    assert dot_app.state.db.list_tasks() == []
+
+
+async def test_adviser_changes_requested_waits_for_human_retry(dot_app):
+    engine, db = dot_app.state.engine, dot_app.state.db
+    engine.grant_dot_project('public')
+    t = engine.create_task(TaskCreate(title='architecture advice', repo='public', workflow_type='adviser'))
+    async with connected(dot_app) as c:
+        did = (await call(c, 'list_assigned_tasks'))['tasks'][0]['dispatch_id']
+        await call(c, 'fetch_assigned_task', {'task_id': t['id'], 'dispatch_id': did})
+        result = await call(c, 'submit_stage_result', {
+            'task_id': t['id'], 'attempt_id': did, 'summary': 'Revise the architecture', 'verdict': 'changes_requested'})
+        assert result['status'] == 'blocked'
+        current = db.get_task(t['id'])
+        assert current['needs_human'] and current['permission_mode'] == 'readonly'
+        assert current['stage_history'][-1]['outcome'] == 'rejected'
+        assert (await call(c, 'list_assigned_tasks'))['tasks'] == []
+        engine.retry_stage(t['id'])
+        assigned = (await call(c, 'list_assigned_tasks'))['tasks'][0]
+        assert assigned['dispatch_id'] != did and assigned['stage'] == 'advice'

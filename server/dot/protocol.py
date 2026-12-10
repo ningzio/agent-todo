@@ -3,8 +3,8 @@
 The legacy initialize/events framing is self-contained in the Hub. Subscriptions
 use an explicit ``local`` mode, with no URL/secret or network sender. This is not
 the webhook production path. OAuth authentication lives in dot.oauth.
-Read tools have no side effects;
-the four collaboration tools are fenced to the authenticated node's own attempt.
+Assignment polling renews authorized local subscriptions; collaboration tools
+are fenced to the authenticated node's own attempt.
 """
 from __future__ import annotations
 
@@ -107,7 +107,7 @@ TOOLS = {
     "get_task_event": (EventArgs, True, "Read task history content without internal event payloads."),
     "search_tasks": (SearchArgs, True, "Search only explicitly authorized projects."),
     "get_review_context": (ReviewArgs, True, "Read a current final-review visit; stale visits are rejected."),
-    "list_assigned_tasks": (Arguments, True, "Recover this principal's active dispatch IDs without claiming."),
+    "list_assigned_tasks": (Arguments, False, "Renew local subscriptions for authorized projects and list this principal's dispatch IDs without claiming."),
     "fetch_assigned_task": (FetchArgs, False, "Claim an explicit dispatch, or replay its task context."),
     "report_progress": (ProgressArgs, False, "Report progress on your own current attempt."),
     "request_clarification": (ClarifyArgs, False, "Block your own attempt and notify Muse; stop afterward."),
@@ -160,6 +160,7 @@ def create_dot_router(engine) -> APIRouter:
                     raise EngineError("stale_review")
                 return q.get_task_detail(args.task_id, args.result_offset, args.result_length)
             if name == "list_assigned_tasks":
+                engine.prepare_dot_poll()
                 tasks = store.rows("SELECT task_id,stage,dispatch_id,status FROM dot_dispatches "
                                    "WHERE principal_id=? AND worker_id=? AND status IN ('assigned','wake_accepted','claimed') "
                                    "ORDER BY assigned_at LIMIT 100", (principal, settings.dot_worker_id))
@@ -183,11 +184,14 @@ def create_dot_router(engine) -> APIRouter:
             return JSONResponse({"error": "not_found"}, status_code=404)
         auth = request.headers.get("authorization", "")
         supplied = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-        if not supplied or not (tokens_equal(supplied, settings.dot_mcp_token) or oauth.valid_access(supplied)):
+        static_auth = bool(supplied and tokens_equal(supplied, settings.dot_mcp_token))
+        if not supplied or not (static_auth or oauth.valid_access(supplied)):
             challenge = "Bearer"
             if settings.dot_oauth_enabled:
                 challenge += f' resource_metadata="{issuer(settings)}/.well-known/oauth-protected-resource"'
             return JSONResponse({"error": "unauthorized"}, status_code=401, headers={"WWW-Authenticate": challenge})
+        store.record_activity(settings.dot_worker_id, settings.dot_principal_id,
+                              "MCP/Bearer" if static_auth else "MCP/OAuth")
         if request.method != "POST":
             return Response(status_code=405, headers={"Allow": "POST"})
         try:
@@ -230,7 +234,7 @@ def create_dot_router(engine) -> APIRouter:
                 return rpc_result(rid, {"tools": [{"name": name, "description": desc,
                     "inputSchema": model.model_json_schema(), "annotations": {
                         "readOnlyHint": read, "destructiveHint": False,
-                        "idempotentHint": read or name in {"fetch_assigned_task", "submit_stage_result", "request_clarification"},
+                        "idempotentHint": read or name in {"list_assigned_tasks", "fetch_assigned_task", "submit_stage_result", "request_clarification"},
                         "openWorldHint": False,
                     }} for name, (model, read, desc) in TOOLS.items()]})
             if method == "tools/call":
