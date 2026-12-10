@@ -27,6 +27,7 @@ class PRState(StrEnum):
     OPEN = "open"
     MERGED = "merged"
     CLOSED = "closed"
+    NOT_REQUIRED = "not_required"
 
 
 SETTLED_STATUSES = {
@@ -90,6 +91,8 @@ class EventType(StrEnum):
     FINALIZED = "finalized"
     FINALIZE_PUSH_FAILED = "finalize_push_failed"
     PR_PENDING = "pr_pending"
+    PR_NOT_REQUIRED = "pr_not_required"
+    PR_DIFF_CHECK_FAILED = "pr_diff_check_failed"
     PR_CREATED = "pr_created"
     PR_UPDATED = "pr_updated"
     PR_MERGED = "pr_merged"

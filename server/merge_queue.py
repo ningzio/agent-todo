@@ -103,7 +103,7 @@ class MergeQueueMixin:
 
     def _ensure_review_merge_job(self, task_id: str) -> dict[str, Any] | None:
         task = self._get(task_id)
-        if not final_code_review(task) or task["pr_state"] == "merged":
+        if not final_code_review(task) or task["pr_state"] in {"merged", "not_required"}:
             return None
         if task["artifacts"].get("pushed") is not True:
             return None
@@ -121,6 +121,8 @@ class MergeQueueMixin:
             task = self._get(task_id)
             if not final_code_review(task):
                 raise ValueError("merge enqueue requires final in_review with a published code branch")
+            if task["pr_state"] == "not_required":
+                raise ValueError("merge enqueue is not applicable because the published branch has no code diff")
             source, target = code_branch(task), target_base(task)
             if not valid_branch(source) or not valid_branch(target) or source == target:
                 raise ValueError("merge requires distinct, valid source and target branch names")

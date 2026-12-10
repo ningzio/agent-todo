@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -27,6 +28,13 @@ class PullRequest:
     state: PRState
     base: str
     head_sha: str | None = None
+
+
+@dataclass(frozen=True)
+class BranchComparison:
+    has_diff: bool
+    base_sha: str
+    head_sha: str
 
 
 def code_branch(task: dict[str, Any]) -> str | None:
@@ -58,10 +66,13 @@ class GitHubClient:
 
     def _request(self, method: str, path: str, **kwargs: Any) -> Any:
         try:
+            headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+            token = self.settings.github_token.get_secret_value()
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
             with httpx.Client(
                 base_url="https://api.github.com", timeout=5.0, follow_redirects=False,
-                headers={"Authorization": f"Bearer {self.settings.github_token.get_secret_value()}",
-                         "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
+                headers=headers,
             ) as client:
                 response = client.request(method, path, **kwargs)
             if not response.is_success:
@@ -119,3 +130,43 @@ class GitHubClient:
 
     def get(self, repo: str, number: int, head: str, base: str) -> PullRequest:
         return self._pull(self._request("GET", f"/repos/{repo}/pulls/{number}"), repo, head, base, number)
+
+    def compare_branches(self, repo: str, base: str, head: str) -> BranchComparison:
+        """Read current remote Git trees and ancestry, never executor claims.
+
+        A branch behind the target has nothing to contribute even when their
+        trees differ. Pin the ancestry comparison to the resolved commit IDs.
+        """
+        def branch_tree(branch: str) -> tuple[str, str]:
+            encoded = quote(branch, safe="")
+            data = self._request("GET", f"/repos/{repo}/branches/{encoded}")
+            try:
+                commit = data["commit"]
+                commit_sha = commit["sha"]
+                tree_sha = commit["commit"]["tree"]["sha"]
+                if data["name"] != branch:
+                    raise ValueError
+                for value in (commit_sha, tree_sha):
+                    if (not isinstance(value, str) or len(value) not in {40, 64}
+                            or any(char not in "0123456789abcdef" for char in value)):
+                        raise ValueError
+            except (KeyError, TypeError, ValueError):
+                raise GitHubError("GitHub branch response does not contain a valid commit tree") from None
+            return commit_sha, tree_sha
+
+        base_commit, base_tree = branch_tree(base)
+        head_commit, head_tree = branch_tree(head)
+        if base_commit == head_commit or base_tree == head_tree:
+            return BranchComparison(False, base_commit, head_commit)
+        data = self._request("GET", f"/repos/{repo}/compare/{base_commit}...{head_commit}",
+                             params={"per_page": 1})
+        try:
+            ahead = data["ahead_by"]
+            if (data["base_commit"]["sha"] != base_commit
+                    or data["head_commit"]["sha"] != head_commit
+                    or type(ahead) is not int or ahead < 0
+                    or data["status"] not in {"ahead", "behind", "diverged", "identical"}):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise GitHubError("GitHub comparison response does not contain valid ancestry") from None
+        return BranchComparison(ahead > 0, base_commit, head_commit)

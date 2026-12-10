@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from urllib.parse import unquote
 
 import httpx
 import pytest
 from pydantic import SecretStr
 
+from server.db import TASK_COLUMNS, Database
 from server.engine import EngineError
+from server.github import BranchComparison, GitHubClient
 from shared.models import TaskCreate, WorkerFinalizeRequest, PushCheckpoint
 
+ORIGINAL_COMPARE = GitHubClient.compare_branches
 
 def code_task(stack, **kwargs):
     task = stack.engine.create_task(TaskCreate(title="Ship a feature", repo="agent-todo", **kwargs))
@@ -40,14 +44,35 @@ def pull(number=12, *, state="open", merged=False, head="agent/T-1", base="main"
 
 def mock_github(stack, monkeypatch, handler):
     # Exercise real request construction and JSON parsing, with no network/credentials.
-    from server.github import GitHubClient
-
     stack.settings.github_token = SecretStr("test-pat-never-log")
     original_client = httpx.Client
+
+    def wrapped(request):
+        # The review diff check reads remote branch trees before the PR lookup.
+        # Keep the pre-existing PR handlers focused on PR traffic.
+        marker = "/branches/"
+        if marker in request.url.path:
+            branch = unquote(request.url.path.split(marker, 1)[1])
+            is_target = branch in {"main", "release/v2", "release/v3", "agent/T-100"}
+            sha = "a" * 40 if is_target else "b" * 40
+            tree = "1" * 40 if is_target else "2" * 40
+            return httpx.Response(200, json={
+                "name": branch,
+                "commit": {"sha": sha, "commit": {"tree": {"sha": tree}}},
+            })
+        if "/compare/" in request.url.path:
+            return httpx.Response(200, json={
+                "base_commit": {"sha": "a" * 40}, "head_commit": {"sha": "b" * 40},
+                "ahead_by": 1, "status": "ahead",
+            })
+        return handler(request)
+
     monkeypatch.setattr("server.github.httpx.Client", lambda **kw: original_client(
-        **kw, transport=httpx.MockTransport(handler),
+        **kw, transport=httpx.MockTransport(wrapped),
     ))
     stack.engine.github = GitHubClient(stack.settings)
+    monkeypatch.setattr(stack.engine.github, "compare_branches",
+                        ORIGINAL_COMPARE.__get__(stack.engine.github))
 
 
 def test_push_checkpoint_then_in_review_creates_pr(stack, monkeypatch):
@@ -87,6 +112,166 @@ def test_no_token_pending_does_not_block_review(stack):
     with pytest.raises(EngineError, match="pr_state=merged"):
         stack.engine.complete_task(result["id"])
     assert stack.db.get_task(result["id"])["status"] == "in_review"
+
+
+def test_empty_published_branch_is_exempt_and_can_complete(stack, monkeypatch):
+    with stack.db.transaction() as c:
+        c.execute("INSERT INTO sequences(name, value) VALUES('task', 321)")
+    monkeypatch.setattr(stack.engine.github, "compare_branches",
+                        lambda repo, base, head: BranchComparison(False, "a" * 40, "a" * 40))
+    result = submit_code(stack, code_task(stack))
+    assert result["id"] == "T-322"
+    assert result["pr_state"] == "not_required"
+    assert result["pr_number"] is None and result["merge_job_id"] is None
+    assert stack.engine.complete_task(result["id"])["status"] == "done"
+
+
+def test_published_branch_with_diff_still_requires_merged_pr(stack, monkeypatch):
+    monkeypatch.setattr(stack.engine.github, "compare_branches",
+                        lambda repo, base, head: BranchComparison(True, "a" * 40, "b" * 40))
+    result = submit_code(stack, code_task(stack))
+    stack.db.update_task(result["id"], artifacts={
+        **result["artifacts"], "no_code_changes": True,
+    })
+    with pytest.raises(EngineError, match="pr_state=merged"):
+        stack.engine.complete_task(result["id"])
+    assert stack.db.get_task(result["id"])["status"] == "in_review"
+
+
+def test_empty_published_branch_does_not_enqueue_merge_job(stack, monkeypatch):
+    monkeypatch.setattr(stack.engine.github, "compare_branches",
+                        lambda repo, base, head: BranchComparison(False, "a" * 40, "a" * 40))
+    result = submit_code(stack, code_task(stack))
+    assert result["pr_state"] == "not_required"
+    assert stack.db.list_merge_jobs(result["id"], limit=10) == []
+    with pytest.raises(ValueError, match="no code diff"):
+        stack.engine.enqueue_merge(result["id"])
+
+
+def test_legacy_empty_branch_is_backfilled_at_complete_time(stack, monkeypatch):
+    result = submit_code(stack, code_task(stack))
+    assert result["pr_state"] == "pending"
+    monkeypatch.setattr(stack.engine.github, "compare_branches",
+                        lambda repo, base, head: BranchComparison(False, "a" * 40, "a" * 40))
+
+    assert stack.engine.complete_task(result["id"])["status"] == "done"
+    task = stack.db.get_task(result["id"])
+    assert task["pr_state"] == "not_required" and task["pr_number"] is None
+    # This legacy task was first observed while GitHub diff checks were
+    # unavailable, so any existing historical job is retained but not queued.
+    assert all(job["status"] not in {"pending", "prechecking", "queued", "running"}
+               for job in stack.db.list_merge_jobs(result["id"], limit=10))
+
+
+def test_empty_remote_ref_is_not_exempted_before_verified_publish(stack, monkeypatch):
+    task = stack.engine.create_task(TaskCreate(title="Legacy publisher", repo="agent-todo"))
+    stack.engine.claim("old", ["codex"])
+    monkeypatch.setattr(stack.engine.github, "compare_branches",
+                        lambda repo, base, head: BranchComparison(False, "a" * 40, "a" * 40))
+
+    result = stack.engine.submit_stage_result(
+        task["id"], "Executor report", {"branch_name": f"agent/{task['id']}"},
+    )
+    assert result["status"] == "in_review" and result["pr_state"] == "pending"
+    with pytest.raises(EngineError, match="pr_state=merged"):
+        stack.engine.complete_task(task["id"])
+    assert stack.db.list_merge_jobs(task["id"], limit=10) == []
+
+
+def test_branch_force_pushed_back_to_base_revokes_existing_pr(stack, monkeypatch):
+    monkeypatch.setattr(stack.engine.github, "compare_branches",
+                        lambda repo, base, head: BranchComparison(True, "a" * 40, "b" * 40))
+    task = submit_code(stack, code_task(stack))
+    stack.engine.set_task_pr(task["id"], 12, "open")
+    monkeypatch.setattr(stack.engine.github, "compare_branches",
+                        lambda repo, base, head: BranchComparison(False, "a" * 40, "a" * 40))
+
+    result = stack.engine.sync_pr_state(task["id"])
+    assert result["pr_state"] == "not_required"
+    assert result["pr_number"] is None and result["pr_url"] is None
+
+
+def test_diff_check_failure_revokes_stale_no_pr_exemption(stack, monkeypatch):
+    result = submit_code(stack, code_task(stack))
+    task_id = result["id"]
+    monkeypatch.setattr(stack.engine.github, "compare_branches",
+                        lambda repo, base, head: BranchComparison(False, "a" * 40, "a" * 40))
+    assert stack.engine.sync_pr_state(task_id)["pr_state"] == "not_required"
+
+    def unavailable(*args, **kwargs):
+        from server.github import GitHubError
+        raise GitHubError("remote unavailable")
+
+    monkeypatch.setattr(stack.engine.github, "compare_branches", unavailable)
+    with pytest.raises(EngineError, match="pr_state=merged"):
+        stack.engine.complete_task(task_id)
+    assert stack.db.get_task(task_id)["status"] == "in_review"
+    assert stack.db.get_task(task_id)["pr_state"] == "pending"
+
+
+def test_merged_pr_remains_valid_when_current_branch_still_differs(stack, monkeypatch):
+    result = submit_code(stack, code_task(stack))
+    task_id = result["id"]
+    stack.engine.set_task_pr(task_id, 12, "merged")
+    monkeypatch.setattr(stack.engine.github, "compare_branches",
+                        lambda repo, base, head: BranchComparison(True, "a" * 40, "b" * 40))
+    assert stack.engine.complete_task(task_id)["status"] == "done"
+
+
+def test_github_branch_comparison_reads_remote_tree_and_ancestry(stack, monkeypatch):
+    calls = []
+
+    def github(request):
+        calls.append(request)
+        if "/branches/" in request.url.path:
+            branch = unquote(request.url.path.split("/branches/", 1)[1])
+            commit, tree = (("a" * 40, "1" * 40) if branch == "main"
+                            else ("b" * 40, "2" * 40))
+            return httpx.Response(200, json={"name": branch,
+                "commit": {"sha": commit, "commit": {"tree": {"sha": tree}}}})
+        return httpx.Response(200, json={
+            "base_commit": {"sha": "a" * 40}, "head_commit": {"sha": "b" * 40},
+            "ahead_by": 2, "status": "ahead",
+        })
+
+    # Use a standalone client here so this test observes the three comparison
+    # requests directly; mock_github's transport intentionally consumes branch
+    # requests before handing legacy PR handlers their response.
+    stack.settings.github_token = SecretStr("test-pat-never-log")
+    original_client = httpx.Client
+    monkeypatch.setattr("server.github.httpx.Client", lambda **kw: original_client(
+        **kw, transport=httpx.MockTransport(github),
+    ))
+    client = GitHubClient(stack.settings)
+    monkeypatch.setattr(client, "compare_branches", ORIGINAL_COMPARE.__get__(client))
+    comparison = client.compare_branches("ningzio/agent-todo", "main", "agent/T-322")
+    assert comparison == BranchComparison(True, "a" * 40, "b" * 40)
+    assert len(calls) == 3 and "/compare/" in calls[-1].url.path
+    assert calls[-1].url.params["per_page"] == "1"
+
+
+def test_legacy_tasks_table_migrates_to_allow_not_required(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "legacy-pr-state.db"
+    old_columns = dict(TASK_COLUMNS)
+    old_columns["pr_state"] = "TEXT NOT NULL DEFAULT 'none' CHECK(pr_state IN ('none','pending','open','merged','closed'))"
+    definitions = ",\n".join(f"{name} {definition}" for name, definition in old_columns.items())
+    with sqlite3.connect(path) as conn:
+        conn.execute(f"CREATE TABLE tasks ({definitions})")
+        conn.execute("INSERT INTO tasks(id,title,workflow_type,current_stage,stage_executor,status,created_at,updated_at) "
+                     "VALUES('T-322','attachment-only','simple','execute','codex','in_review','now','now')")
+
+    db = Database(str(path))
+    try:
+        task = db.get_task("T-322")
+        assert task["title"] == "attachment-only" and task["pr_state"] == "none"
+        assert db.update_task("T-322", pr_state="not_required")["pr_state"] == "not_required"
+        with pytest.raises(sqlite3.IntegrityError):
+            db.update_task("T-322", pr_state="invalid")
+        assert db._conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        db.close()
 
 
 def test_complete_refreshes_merged_and_closed_events_survive_rejection(stack, monkeypatch):

@@ -34,7 +34,7 @@ from .cleanup import ArtifactCleanup, SYSTEM_EVENTS
 from .db import Database, now_iso, now_dt, iso
 from .dot.store import DotStore
 from .github import GitHubClient, GitHubError, PullRequest, code_branch, target_base
-from .merge_queue import MergeQueueMixin, public_job
+from .merge_queue import MergeQueueMixin, final_code_review, public_job
 from .notifier.dispatcher import NotificationDispatcher
 
 MAX_SUBTASKS = 3
@@ -208,16 +208,70 @@ class TaskEngine(MergeQueueMixin):
     def _ensure_review_pr(self, task_id: str) -> dict[str, Any]:
         task = self._get(task_id)
         branch = code_branch(task)
-        if (task["status"] != TaskStatus.IN_REVIEW.value or not branch
-                or task["pr_number"] or task["pr_state"] == PRState.MERGED.value):
+        if not final_code_review(task) or not branch:
             return task
         base = target_base(task)
+        # Remote Git evidence is authoritative, including for legacy tasks that
+        # predate the worker's `pushed` artifact. A stale exemption is revoked on
+        # either a new diff or a failed check.
+        comparison = None
+        try:
+            if branch != f"agent/{task_id}":
+                raise GitHubError("published task branch does not match the expected agent/<task_id> ref")
+            repo = self.github.repository(task["repo"])
+            comparison = self.github.compare_branches(repo, base, branch)
+        except GitHubError as exc:
+            self.db.add_event(
+                task_id, "system", EventType.PR_DIFF_CHECK_FAILED,
+                f"PR diff check failed; keeping the PR gate: {exc}",
+                {"branch": branch, "base": base, "reason": str(exc)},
+            )
+            if task["pr_state"] == PRState.NOT_REQUIRED.value:
+                task = self.db.update_task(
+                    task_id, pr_number=None, pr_url=None,
+                    pr_state=PRState.NONE.value, pr_base=base,
+                )
+        if (comparison is not None and not comparison.has_diff
+                and task["artifacts"].get("pushed") is True):
+            self.invalidate_pending_merge_jobs(
+                task_id, "No code diff remains between task branch and target",
+                reject_running=False,
+            )
+            if (task["pr_state"] != PRState.NOT_REQUIRED.value
+                    or task["pr_number"] is not None or task["pr_url"] is not None
+                    or task["pr_base"] != base):
+                previous_pr = {"pr_number": task["pr_number"], "pr_url": task["pr_url"]}
+                self.db.update_task(
+                    task_id, pr_number=None, pr_url=None,
+                    pr_state=PRState.NOT_REQUIRED.value, pr_base=base,
+                )
+                self.db.add_event(
+                    task_id, "system", EventType.PR_NOT_REQUIRED,
+                    f"No code diff between {branch} and {base}; PR is not required",
+                    {"branch": branch, "base": base, "head_sha": comparison.head_sha,
+                     "base_sha": comparison.base_sha, **previous_pr},
+                )
+            return self._get(task_id)
+        if task["pr_state"] == PRState.NOT_REQUIRED.value:
+            previous_pr = {"pr_number": task["pr_number"], "pr_url": task["pr_url"]}
+            task = self.db.update_task(
+                task_id, pr_number=None, pr_url=None,
+                pr_state=PRState.NONE.value, pr_base=base,
+            )
+            self.db.add_event(
+                task_id, "system", EventType.PR_UPDATED,
+                f"No-diff exemption no longer verified for {branch} against {base}; PR required",
+                {"branch": branch, "base": base, **previous_pr},
+            )
+        if task["pr_number"] or task["pr_state"] == PRState.MERGED.value:
+            return task
         try:
             if not self.github.enabled:
                 raise GitHubError("GITHUB_TOKEN is not configured")
             repo = self.github.repository(task["repo"])
             pr = self.github.ensure(repo, branch, base, f"[{task_id}] {task['title']}"[:256],
-                                    self._pr_body(task), task["artifacts"].get("commit_sha"))
+                                    self._pr_body(task),
+                                    comparison.head_sha if comparison else task["artifacts"].get("commit_sha"))
         except GitHubError as exc:
             # PR creation is best effort: preserve in_review, report and notification.
             if task["pr_state"] != PRState.PENDING.value or task["pr_base"] != base:
@@ -248,6 +302,8 @@ class TaskEngine(MergeQueueMixin):
                                        "merge_commit_sha": job["merge_commit_sha"]})
                 return updated
             task = self._ensure_review_pr(task_id)
+            if task["pr_state"] == PRState.NOT_REQUIRED.value:
+                return task
             branch = code_branch(task)
             if not branch or not task["pr_number"] or not self.github.enabled:
                 return task
@@ -1568,7 +1624,9 @@ class TaskEngine(MergeQueueMixin):
                 raise EngineError("design approval is required; use approve_design instead of complete_task")
             if pending_human_gate(task):
                 raise EngineError("human acceptance is required; use approve_gate before complete_task")
-            if code_branch(task) and task["pr_state"] != PRState.MERGED.value:
+            if code_branch(task) and task["pr_state"] not in {
+                PRState.MERGED.value, PRState.NOT_REQUIRED.value,
+            }:
                 guidance = (
                     "Reopen and merge the PR, or attach a merged replacement with set_task_pr; "
                     "request_rework or cancel_task are also available."
