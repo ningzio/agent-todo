@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add Hub-managed serialized merge jobs with worker-side Git prechecks, conflict reporting, safe merge retries, and task-visible merge state.
+
 ### 优化
 
 - 桌面任务列表和看板不再重复显示侧栏已有的 Hub 版本；窄屏继续保留页脚版本信息。
