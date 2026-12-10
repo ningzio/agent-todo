@@ -7,8 +7,19 @@ import pytest
 from server.config import Settings
 from server.db import Database
 from server.engine import TaskEngine
+from server.github import GitHubClient, GitHubError
 from server.notifier.console import ConsoleEmailProvider
 from server.notifier.dispatcher import NotificationDispatcher
+
+
+@pytest.fixture(autouse=True)
+def offline_git_diff(monkeypatch):
+    # Tests that exercise remote Git evidence install an explicit transport.
+    # All other tests keep the PR gate closed without making live API requests.
+    def unavailable(*args, **kwargs):
+        raise GitHubError("remote Git evidence unavailable in offline fixture")
+
+    monkeypatch.setattr(GitHubClient, "compare_branches", unavailable)
 
 
 @pytest.fixture

@@ -237,10 +237,12 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
     @mcp.tool()
     def complete_task(task_id: str, note: str = "") -> dict[str, Any]:
-        """Accept final in_review as done; code tasks require a merged PR.
+        """Accept final in_review; code tasks require a merged PR or verified no diff.
 
         Refreshes GitHub before checking. A closed/unmerged PR keeps in_review;
-        reopen/merge, replace via set_task_pr, request_rework, or cancel_task.
+        a server-side branch comparison can waive the PR only when the published
+        task branch has no commits to contribute. Otherwise merge, replace via
+        set_task_pr, request_rework, or cancel_task.
         """
         return summarize(engine.complete_task(task_id, note, actor="muse"))
 

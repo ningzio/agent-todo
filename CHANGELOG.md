@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Exempt verified code branches with no current diff from the PR and merge queue gates, while retaining server-side diff checks at review and completion.
 - Add Hub-managed serialized merge jobs with worker-side Git prechecks, conflict reporting, safe merge retries, and task-visible merge state.
 - Add inline preview for task attachments (images, PDF, HTML, text, audio, and video).
 

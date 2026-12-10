@@ -40,7 +40,7 @@ TASK_COLUMNS: dict[str, str] = {
     "integration_branch": "TEXT",
     "pr_number": "INTEGER",
     "pr_url": "TEXT",
-    "pr_state": "TEXT NOT NULL DEFAULT 'none' CHECK(pr_state IN ('none','pending','open','merged','closed'))",
+    "pr_state": "TEXT NOT NULL DEFAULT 'none' CHECK(pr_state IN ('none','pending','open','merged','closed','not_required'))",
     "pr_base": "TEXT",
     "merge_job_id": "INTEGER",
     "merge_status": "TEXT NOT NULL DEFAULT 'none'",
@@ -317,6 +317,36 @@ class Database:
                 "key_fingerprint TEXT PRIMARY KEY, status TEXT NOT NULL,"
                 "cooldown_until TEXT, last_error_type TEXT, updated_at TEXT NOT NULL)"
             )
+        self._migrate_pr_state_check()
+
+    def _migrate_pr_state_check(self) -> None:
+        """Rebuild legacy tasks tables so the PR exemption is a valid stored state."""
+        row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='tasks'"
+        ).fetchone()
+        schema_sql = row["sql"] if row else ""
+        if "CHECK(pr_state" not in schema_sql or "not_required" in schema_sql:
+            return
+
+        # SQLite cannot alter a CHECK constraint. Rebuild only the tasks table,
+        # preserving every column and leaving child-table foreign keys intact.
+        self._conn.execute("PRAGMA foreign_keys=OFF")
+        try:
+            names = ", ".join(TASK_COLUMNS)
+            definitions = ",\n    ".join(
+                f"{name} {definition}" for name, definition in TASK_COLUMNS.items()
+            )
+            with self.transaction() as c:
+                c.execute(f"CREATE TABLE tasks_pr_state_migration (\n    {definitions}\n)")
+                c.execute(f"INSERT INTO tasks_pr_state_migration ({names}) SELECT {names} FROM tasks")
+                c.execute("DROP TABLE tasks")
+                c.execute("ALTER TABLE tasks_pr_state_migration RENAME TO tasks")
+                c.execute("CREATE INDEX idx_tasks_status ON tasks(status)")
+                c.execute("CREATE INDEX idx_tasks_parent ON tasks(parent_id)")
+                if c.execute("PRAGMA foreign_key_check").fetchall():
+                    raise sqlite3.IntegrityError("task PR-state migration left foreign-key violations")
+        finally:
+            self._conn.execute("PRAGMA foreign_keys=ON")
 
     # --------------------------------------------------------------- tasks
 
