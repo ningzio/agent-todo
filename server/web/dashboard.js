@@ -168,6 +168,7 @@ document.addEventListener("visibilitychange", () => {
 document.addEventListener("compositionstart", () => { live.composing = true; });
 document.addEventListener("compositionend", () => { live.composing = false; scheduleLiveRefresh(); });
 document.addEventListener("pointerdown", event => {
+  if (state.menuOpen && !event.target.closest(".app-topbar .actions, #menu")) closeActionsMenu();
   if (!state.spaceMenuOpen || event.target.closest(".space-switch-wrap, .space-menu")) return;
   closeSpaceMenu();
 });
@@ -255,7 +256,10 @@ async function selectSpace(spaceId) {
   focusSpaceTrigger();
   await load();
 }
-window.addEventListener("resize", positionSpaceMenu);
+window.addEventListener("resize", () => {
+  positionSpaceMenu();
+  if (!$("#menu")?.getClientRects().length) closeActionsMenu();
+});
 document.addEventListener("scroll", event => {
   if (event.target === document || event.target === $(".app-sidebar")) positionSpaceMenu();
 }, true);
@@ -390,6 +394,51 @@ function withSpace(path) {
 }
 const brand = context => `<div class="brand"><span class="brand-mark">${icon("logo")}</span><span class="brand-name">AgentHub</span>${context ? '<span class="brand-context">任务空间</span>' : ""}</div>`;
 
+function closeActionsMenu(restoreFocus = false) {
+  state.menuOpen = false;
+  $(".app-topbar .actions")?.classList.remove("menu-open");
+  $("#menu")?.setAttribute("aria-expanded", "false");
+  if (restoreFocus) $("#menu")?.focus({ preventScroll: true });
+}
+const mobileNavigation = matchMedia("(max-width: 700px)");
+function syncNavigation() {
+  const open = mobileNavigation.matches && state.mobileNavOpen;
+  const region = $(".navigation-region");
+  if (!region) return;
+  $(".agent-shell").classList.toggle("mobile-nav-open", open);
+  $("#nav-toggle").setAttribute("aria-expanded", String(open));
+  $("#nav-scrim").hidden = !open;
+  if (open) {
+    region.setAttribute("role", "dialog");
+    region.setAttribute("aria-modal", "true");
+    region.setAttribute("aria-label", "全局导航");
+  } else {
+    region.removeAttribute("role");
+    region.removeAttribute("aria-modal");
+    region.removeAttribute("aria-label");
+  }
+  syncDialogInert();
+}
+function setMobileNavigation(open, restoreFocus = true) {
+  state.mobileNavOpen = Boolean(open && mobileNavigation.matches);
+  if (!state.mobileNavOpen) closeSpaceMenu();
+  closeActionsMenu();
+  syncNavigation();
+  if (state.mobileNavOpen) $("#nav-close")?.focus({ preventScroll: true });
+  else if (restoreFocus) $("#nav-toggle")?.focus({ preventScroll: true });
+}
+mobileNavigation.addEventListener("change", () => {
+  const wasInNavigation = $(".navigation-region")?.contains(document.activeElement);
+  setMobileNavigation(false, false);
+  if (wasInNavigation) $(mobileNavigation.matches ? "#nav-toggle" : "#space-switcher")?.focus({ preventScroll: true });
+});
+function trapFocus(event, scope) {
+  const elements = [...scope.querySelectorAll('button:not(:disabled), summary, a[href], input, textarea, select, [tabindex="0"]')]
+    .filter(el => el.tabIndex >= 0 && el.getClientRects().length && getComputedStyle(el).visibility !== "hidden" && !el.closest("[inert]"));
+  const first = elements[0], last = elements[elements.length - 1];
+  if (event.shiftKey && (document.activeElement === first || !elements.includes(document.activeElement))) { event.preventDefault(); last?.focus(); }
+  else if (!event.shiftKey && (document.activeElement === last || !elements.includes(document.activeElement))) { event.preventDefault(); first?.focus(); }
+}
 function renderLogin(message = "") {
   stopLive({ reset: true });
   state.authenticated = false;
@@ -402,19 +451,26 @@ function renderLogin(message = "") {
       <p id="login-error" class="form-error" role="alert" ${message ? "" : "hidden"}>${esc(message)}</p>
       <button id="go" type="submit" class="btn btn-primary">登录${icon("chevron")}</button></form>
     </section><p class="login-note">AgentHub · 异步任务管理</p></main>`;
+  const token = $("#tok"), error = $("#login-error");
+  token.oninput = () => { token.removeAttribute("aria-invalid"); error.hidden = true; error.textContent = ""; };
   $("#login-form").onsubmit = guard(async event => {
     event.preventDefault();
-    const button = $("#go"); button.disabled = true;
+    const button = $("#go"), submittedToken = token.value;
+    button.disabled = true;
+    token.removeAttribute("aria-invalid"); error.hidden = true;
     try {
       const response = await fetch("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" },
-        credentials: "same-origin", body: JSON.stringify({ token: $("#tok").value }) });
+        credentials: "same-origin", body: JSON.stringify({ token: submittedToken }) });
       if (response.ok) { await load(); }
-      else {
+      else if (token.value === submittedToken) {
+        if (response.status === 401) token.setAttribute("aria-invalid", "true");
         $("#login-error").hidden = false;
         $("#login-error").textContent = response.status === 401 ? "管理令牌无效，请重新输入。" : "登录服务暂时不可用，请稍后重试。";
         $("#tok").focus();
       }
-    } catch { notify("网络连接失败，请检查连接后重试。"); }
+    } catch {
+      if (token.value === submittedToken) { error.hidden = false; error.textContent = "网络连接失败，请检查连接后重试。"; }
+    }
     finally { button.disabled = false; }
   });
 }
@@ -783,11 +839,11 @@ function renderOverviewPage() {
     ["本周完成", completedThisWeek, "done"],
   ];
   const rows = recent.map(task => `<tr class="overview-task-row task-row" data-id="${esc(task.id)}" tabindex="0" role="button" aria-label="打开 ${esc(task.id)} ${esc(task.title)}">
-    <td><span class="task-id">${esc(task.id)}</span><strong title="${esc(task.title)}">${esc(task.title)}</strong></td>
+    <td><span class="task-id">${esc(task.id)}</span><strong title="${esc(task.title)}">${esc(task.title)}</strong>${task.priority === "P0" ? '<span class="overview-urgent" aria-label="P0 紧急">P0</span>' : ""}</td>
     <td>${statusBadge(task.status, taskStatusLabel(task))}</td><td>${esc(PRIORITY[task.priority] || task.priority || "低优先级")}</td>
     <td>${esc(STAGE[task.current_stage || task.stage] || task.current_stage || task.stage || "—")}</td>
         <td><span class="overview-worker" title="执行节点：${esc(taskWorkerState(task))}">${workerDot(state.workers.find(worker => worker.id === taskWorker(task)))}${esc(taskWorker(task))}</span></td>
-    <td><time datetime="${esc(task.updated_at)}">${esc(relativeTime(task.updated_at))}</time></td></tr>`).join("");
+    <td><time datetime="${esc(task.updated_at)}" title="${esc(formatTime(task.updated_at))}">${esc(relativeTime(task.updated_at))}</time></td></tr>`).join("");
   const distribution = BUCKETS.map(bucket => {
     const count = state.byStatus[bucket.id] || 0;
     const share = state.total ? count / state.total * 100 : 0;
@@ -833,10 +889,10 @@ function renderBoard({ revealMatches = false } = {}) {
   const activeSpace = selectedSpace();
   document.documentElement.dataset.theme = state.theme;
   root.innerHTML = `<div class="agent-shell${state.mobileNavOpen ? " mobile-nav-open" : ""}" data-theme="${state.theme}" data-view="${state.view}" data-collapsed="${state.sidebarCollapsed}" style="--sidebar-width:${state.sidebarCollapsed ? 72 : state.sidebarWidth}px">
-    <aside class="app-sidebar" data-background aria-label="全局导航"><div class="sidebar-top"><div class="sidebar-brand">${brand(false)}</div><div class="space-switch-wrap"><button type="button" id="space-switcher" class="workspace-switch" aria-haspopup="listbox" aria-controls="space-menu" aria-expanded="${state.spaceMenuOpen}" title="切换空间，当前空间：${esc(activeSpace.name)}" aria-label="切换空间，当前空间：${esc(activeSpace.name)}"><span class="workspace-avatar" aria-hidden="true">${esc(activeSpace.mark)}</span><span class="workspace-name"><strong>${esc(activeSpace.name)}</strong><small>空间</small></span>${icon("chevron")}</button></div></div>
+    <div id="global-navigation" class="navigation-region"><aside class="app-sidebar" data-background aria-label="全局导航"><div class="sidebar-top"><button id="nav-close" class="btn icon-btn" type="button" aria-label="关闭导航">${icon("close")}</button><div class="sidebar-brand">${brand(false)}</div><div class="space-switch-wrap"><button type="button" id="space-switcher" class="workspace-switch" aria-haspopup="listbox" aria-controls="space-menu" aria-expanded="${state.spaceMenuOpen}" title="切换空间，当前空间：${esc(activeSpace.name)}" aria-label="切换空间，当前空间：${esc(activeSpace.name)}"><span class="workspace-avatar" aria-hidden="true">${esc(activeSpace.mark)}</span><span class="workspace-name"><strong>${esc(activeSpace.name)}</strong><small>空间</small></span>${icon("chevron")}</button></div></div>
       <nav class="primary-nav" aria-label="主导航">${navItems.map(([id, label, glyph]) => `<button class="nav-item ${state.view === id || (id === "tasks" && state.view === "workers") ? "active" : ""}" data-view="${id}"${state.view === id || (id === "tasks" && state.view === "workers") ? ' aria-current="page"' : ""} title="${label}">${icon(glyph)}<span>${label}</span>${id === "tasks" ? `<small>${state.total}</small>` : ""}</button>`).join("")}</nav>
       ${workerSidebar()}<div class="sidebar-bottom"><button id="rail-ob" class="nav-item" title="通知发件箱">${icon("inbox")}<span>通知发件箱</span></button><div class="sidebar-version"><i></i><span>Hub <code>${esc(state.hubVersion?.sha || "未知")}</code></span><small>v${esc(state.hubVersion?.package_version || "—")}</small></div></div><button id="sidebar-resizer" class="sidebar-resizer" type="button" role="separator" aria-label="调整侧边栏宽度" aria-orientation="vertical" aria-valuemin="72" aria-valuemax="360" aria-valuenow="${state.sidebarCollapsed ? 72 : state.sidebarWidth}" title="拖动调整宽度，或用方向键调整"></button></aside>
-    ${renderSpaceMenu()}<button id="nav-scrim" class="nav-scrim" aria-label="关闭导航" tabindex="-1"${state.mobileNavOpen ? "" : " hidden"}></button><div class="app-main"><header class="app-topbar" data-background><button type="button" id="nav-toggle" class="btn icon-btn nav-toggle" aria-label="打开导航" aria-expanded="${Boolean(state.mobileNavOpen)}">${icon("menu")}</button><label class="global-search">${icon("search")}<input type="search" id="board-search" value="${esc(state.search)}" placeholder="搜索全部历史任务号或标题" aria-label="全站搜索任务号或标题"><kbd>/</kbd></label><button id="new" class="btn btn-primary" aria-label="新建任务">${icon("plus")}<span>新建任务</span></button><button id="menu" class="btn icon-btn" aria-label="更多操作" aria-expanded="${state.menuOpen}">${icon("more")}</button><nav class="actions ${state.menuOpen ? "menu-open" : ""}" aria-label="工作台操作"><button id="theme-toggle" class="btn btn-quiet" aria-label="${state.theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}" title="切换明暗主题">${icon(state.theme === "dark" ? "sun" : "moon")}</button><button id="ob" class="btn btn-quiet">${icon("inbox")}发件箱</button><button id="refresh" class="btn btn-quiet">${icon("refresh")}刷新</button><button id="out" class="btn btn-quiet">${icon("logout")}退出</button></nav></header><main class="workspace" data-background>${page}</main></div><div id="modal"></div></div>`;
+    ${renderSpaceMenu()}</div><button id="nav-scrim" class="nav-scrim" aria-label="关闭导航" tabindex="-1"${state.mobileNavOpen ? "" : " hidden"}></button><div class="app-main"><header class="app-topbar" data-background><button type="button" id="nav-toggle" class="btn icon-btn nav-toggle" aria-label="打开导航" aria-controls="global-navigation" aria-expanded="${Boolean(state.mobileNavOpen)}">${icon("menu")}</button><label class="global-search">${icon("search")}<input type="search" id="board-search" value="${esc(state.search)}" placeholder="搜索全部历史任务号或标题" aria-label="全站搜索任务号或标题"><kbd>/</kbd></label><button id="new" class="btn btn-primary" aria-label="新建任务">${icon("plus")}<span>新建任务</span></button><button id="menu" class="btn icon-btn" aria-label="更多操作" aria-expanded="${state.menuOpen}">${icon("more")}</button><nav class="actions ${state.menuOpen ? "menu-open" : ""}" aria-label="工作台操作"><button id="theme-toggle" class="btn btn-quiet" aria-label="${state.theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}" title="切换明暗主题">${icon(state.theme === "dark" ? "sun" : "moon")}<span class="theme-label">${state.theme === "dark" ? "切换浅色主题" : "切换深色主题"}</span></button><button id="ob" class="btn btn-quiet">${icon("inbox")}发件箱</button><button id="refresh" class="btn btn-quiet">${icon("refresh")}刷新</button><button id="out" class="btn btn-quiet">${icon("logout")}退出</button></nav></header><main class="workspace" data-background>${page}</main></div><div id="modal"></div></div>`;
   if (state.view === "tasks" && state.taskView === "board") renderBoardTasks();
   root.querySelectorAll("button[data-view]").forEach(el => el.onclick = () => {
     state.view = el.dataset.view;
@@ -865,15 +921,15 @@ function renderBoard({ revealMatches = false } = {}) {
   $("#new").onclick = showCreate;
   $("#ob").onclick = $("#rail-ob").onclick = guard(showOutbox);
   $("#menu").onclick = () => { state.menuOpen = !state.menuOpen; $("#menu").setAttribute("aria-expanded", String(state.menuOpen)); $(".actions").classList.toggle("menu-open", state.menuOpen); };
-  $("#nav-toggle").onclick = () => { state.mobileNavOpen = !state.mobileNavOpen; $(".agent-shell").classList.toggle("mobile-nav-open", state.mobileNavOpen); $("#nav-toggle").setAttribute("aria-expanded", String(state.mobileNavOpen)); $("#nav-scrim").hidden = !state.mobileNavOpen; };
-  $("#nav-scrim").onclick = () => { state.mobileNavOpen = false; $(".agent-shell").classList.remove("mobile-nav-open"); $("#nav-toggle").setAttribute("aria-expanded", "false"); $("#nav-scrim").hidden = true; };
+  $("#nav-toggle").onclick = () => setMobileNavigation(!state.mobileNavOpen);
+  $("#nav-close").onclick = $("#nav-scrim").onclick = () => setMobileNavigation(false);
   const refresh = guard(async () => { state.menuOpen = false; const buttons = [$("#refresh"), $("#worker-refresh")].filter(Boolean); buttons.forEach(button => { button.disabled = true; }); try { await load(); } finally { buttons.forEach(button => { if (button.isConnected) button.disabled = false; }); } });
   $("#refresh").onclick = refresh;
   if ($("#worker-refresh")) $("#worker-refresh").onclick = refresh;
   $("#worker-deregister")?.addEventListener("click", event => showWorkerDeregister(event.currentTarget.dataset.workerId));
   $("#upgrade-filter")?.addEventListener("change", event => { state.upgradesOnly = event.target.checked; renderBoard(); });
   $("#out").onclick = guard(async () => { await api("/api/auth/logout", { method: "POST" }); renderLogin(); });
-  $("#theme-toggle").onclick = () => { state.theme = state.theme === "dark" ? "light" : "dark"; state.menuOpen = false; try { localStorage.setItem("agenthub-theme", state.theme); } catch {} renderBoard(); };
+  $("#theme-toggle").onclick = () => { state.theme = state.theme === "dark" ? "light" : "dark"; state.menuOpen = false; try { localStorage.setItem("agenthub-theme", state.theme); } catch {} renderBoard(); $(getComputedStyle($("#menu")).display === "none" ? "#theme-toggle" : "#menu")?.focus({ preventScroll: true }); };
   $("#board-search").oninput = event => {
     state.search = event.target.value;
     state.visibleTaskCount = TASK_PAGE_SIZE;
@@ -894,7 +950,9 @@ function renderBoard({ revealMatches = false } = {}) {
   if ($("#board-view")) $("#board-view").onclick = () => { state.view = "tasks"; state.taskView = "board"; try { localStorage.setItem("agenthub-task-view", "board"); } catch {} renderBoard({ revealMatches: true }); };
   bindSidebarResizer();
   $("#clear-filters")?.addEventListener("click", () => { resetTaskFilters(); $("#board-search")?.focus(); });
-  if (focusedId && document.getElementById(focusedId)) {
+  syncNavigation();
+  if (focused?.closest(".navigation-region") && !state.mobileNavOpen && mobileNavigation.matches) $("#nav-toggle")?.focus({ preventScroll: true });
+  else if (focusedId && document.getElementById(focusedId)) {
     const target = document.getElementById(focusedId);
     target.focus({ preventScroll: true });
     if (selection && target.setSelectionRange) target.setSelectionRange(...selection);
@@ -906,6 +964,7 @@ function renderBoard({ revealMatches = false } = {}) {
     tableScroll.addEventListener("scroll", updateSeam, { passive: true });
     updateSeam();
   }
+  if (state.mobileNavOpen && !$(".navigation-region").contains(document.activeElement)) $("#nav-close")?.focus({ preventScroll: true });
   positionSpaceMenu();
   // Reveal results after an explicit filter/view change. Background snapshots
   // preserve the user's horizontal reading position, including empty columns.
@@ -935,8 +994,13 @@ function syncDialogInert() {
   const blocking = Boolean($("#lightbox")) || drawer?.getAttribute("aria-modal") === "true";
   // Detail replaces the workspace; only true modals disable shell navigation.
   root.querySelectorAll("[data-background]").forEach(el => {
-    el.inert = blocking || Boolean(drawer && el.matches(".workspace"));
+    el.inert = blocking || Boolean(drawer && el.matches(".workspace")) || Boolean(state.mobileNavOpen && !el.matches(".app-sidebar"));
   });
+  const main = $(".app-main");
+  if (main) main.inert = state.mobileNavOpen;
+  const region = $(".navigation-region");
+  if (region) region.inert = blocking || (mobileNavigation.matches && !state.mobileNavOpen);
+  document.body.style.overflow = drawer || state.mobileNavOpen || $("#lightbox") ? "hidden" : "";
 }
 function clearDetailTimer() {
   if (detailTimer) clearTimeout(detailTimer);
@@ -1059,15 +1123,17 @@ document.addEventListener("keydown", event => {
     }
     if (event.key === "Escape" && state.mobileNavOpen) {
       event.preventDefault();
-      $("#nav-scrim")?.click();
-      $("#nav-toggle")?.focus();
+      setMobileNavigation(false);
       return;
     }
     if (event.key === "Escape" && state.menuOpen) {
-      state.menuOpen = false;
-      $(".actions")?.classList.remove("menu-open");
-      $("#menu")?.setAttribute("aria-expanded", "false");
-      $("#menu")?.focus();
+      event.preventDefault();
+      closeActionsMenu(true);
+      return;
+    }
+    if (state.mobileNavOpen) {
+      if (event.key === "Tab") trapFocus(event, $(".navigation-region"));
+      return;
     }
     if (event.key === "/" && !event.ctrlKey && !event.metaKey && !event.altKey &&
         !event.target.closest("input, textarea, select, [contenteditable]")) {
@@ -1090,10 +1156,7 @@ document.addEventListener("keydown", event => {
   if (event.key === "Tab") {
     const scope = $("#lightbox") || $('.drawer[aria-modal="true"]');
     if (!scope) return;
-    const elements = [...scope.querySelectorAll('button:not(:disabled), summary, a[href], input, textarea, select, [tabindex="0"]')].filter(el => el.tabIndex >= 0 && el.getClientRects().length && !el.closest("[inert]"));
-    const first = elements[0], last = elements[elements.length - 1];
-    if (event.shiftKey && (document.activeElement === first || !elements.includes(document.activeElement))) { event.preventDefault(); last?.focus(); }
-    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+    trapFocus(event, scope);
   }
 });
 
@@ -1751,7 +1814,7 @@ function showCreate() {
     <label class="field" for="c-ac">验收标准<textarea id="c-ac" rows="3" placeholder="列出可验证的完成条件"></textarea></label>
     <div class="form-grid"><label class="field" for="c-wf">工作流<select id="c-wf" aria-describedby="workflow-hint"><option value="simple">直接执行</option><option value="research">调研</option><option value="dev_review">开发与审查</option><option value="design_first">设计先行</option></select><span id="workflow-hint" class="field-hint">直接执行适合明确任务；调研用于收集信息；开发与审查包含独立审查阶段。</span></label>
     <label class="field" for="c-pr">优先级<select id="c-pr"><option value="P1">常规</option><option value="P0">紧急</option><option value="P2">低优先级</option></select></label>
-    <label class="field" for="c-repo">仓库<input id="c-repo" value="${esc(repoValue)}" placeholder="填写未归类仓库名"${space.id === "inbox" ? "" : " readonly"}><span class="field-hint">${space.id === "inbox" ? "留空时创建在未归类空间。" : "仓库由当前空间确定。"}</span></label>
+    ${space.id === "inbox" ? '<label class="field" for="c-repo">仓库<input id="c-repo" placeholder="填写未归类仓库名"><span class="field-hint">留空时创建在未归类空间。</span></label>' : `<div class="field fixed-repo"><span>仓库</span><p id="c-repo">${esc(repoValue)}</p><span class="field-hint">仓库由当前空间确定。</span></div>`}
     <label class="field" for="c-caps">所需能力<input id="c-caps" placeholder="例如 codex, local-dev"><span class="field-hint">多项能力用英文逗号分隔，留空使用默认值。</span></label></div>
     <label class="field" for="c-review" id="design-review-option" hidden>开发后独立审查<select id="c-review"><option value="false">不附加审查，开发后交人工验收</option><option value="true">附加 Antigravity 审查，适合复杂需求</option></select><span class="field-hint">审查通过后仍需人工验收，上线由负责人执行。</span></label>
     <div class="form-footer"><button type="button" id="c-cancel" class="btn">取消</button><button id="c-go" class="btn btn-primary" type="submit">${icon("plus")}创建任务</button></div></form>`);
