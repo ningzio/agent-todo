@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Sequence
+import json
+import logging
+import sqlite3
+from typing import Annotated, Any, Literal, Sequence
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ContentBlock, Tool
-from pydantic import Field
+from mcp.types import CallToolResult, ContentBlock, TextContent, Tool
+from pydantic import Field, ValidationError
 
 from shared.models import NotifyPolicy, Priority, StageRouteOverride, TaskCreate, TaskStatus
+from shared.workflows import task_stage
 
 from .db import Database
-from .engine import TaskEngine, summarize
+from .engine import EngineError, TaskEngine, summarize
+from .task_queries import TaskQueries
+
+log = logging.getLogger(__name__)
 
 INSTRUCTIONS = (
     "AgentTodo orchestrator. Register tasks for local agents (Codex / Antigravity), "
@@ -24,9 +31,32 @@ INSTRUCTIONS = (
     "You are woken by email when a task is blocked, failed or ready for review. "
     "Write clear acceptance_criteria: executors use it to know when they are done. "
     "Use description for the task brief; unknown tool arguments are rejected. "
-    "Compact task responses contain a 300-character result preview with explicit "
-    "truncation metadata; get_task_detail returns the full result."
+    "Use list_tasks(paginated=true) for total/has_more/next_offset; legacy calls return arrays. "
+    "get_task_detail(view='summary') avoids repeated reports and pages result.text; "
+    "the default full view preserves audit history. Creation receipts preview the saved brief "
+    "and report advisory eligibility; diagnostics do not guarantee a claim. "
+    "Tool errors have isError=true and error {code,message,retryable,fields}. "
+    "Prefer approve_gate/reject_gate for human gates; retry_stage retries the current "
+    "stage, request_rework reruns development, and complete_task performs final acceptance."
 )
+
+
+def _error_result(code: str, message: str, *, fields: list[dict[str, Any]] | None = None,
+                  context: dict[str, Any] | None = None) -> CallToolResult:
+    body = {"error": {"code": code, "message": message, "retryable": False,
+                      "fields": fields or [], **(context or {})}}
+    return CallToolResult(isError=True, structuredContent=body,
+                          content=[TextContent(type="text", text=json.dumps(body, ensure_ascii=False))])
+
+
+def _allowed_values(schema: dict[str, Any], field: str) -> list[Any] | None:
+    node = schema.get("properties", {}).get(field, {})
+    for option in node.get("anyOf", [node]):
+        if "$ref" in option:
+            option = schema.get("$defs", {}).get(option["$ref"].rsplit("/", 1)[-1], {})
+        if "enum" in option:
+            return option["enum"]
+    return None
 
 
 class MuseMCP(FastMCP):
@@ -44,18 +74,54 @@ class MuseMCP(FastMCP):
 
     async def call_tool(
         self, name: str, arguments: dict[str, Any]
-    ) -> Sequence[ContentBlock] | dict[str, Any]:
+    ) -> Sequence[ContentBlock] | dict[str, Any] | CallToolResult:
         tool = next((tool for tool in await self.list_tools() if tool.name == name), None)
-        if tool is not None:
-            unknown = sorted(arguments.keys() - tool.inputSchema.get("properties", {}).keys())
-            if unknown:
-                hint = (
-                    " Use description for the task brief."
-                    if name == "create_task" and "brief" in unknown
-                    else " See tools/list for supported arguments."
+        if tool is None:
+            return _error_result("unknown_tool", f"Unknown tool: {name}")
+        unknown = sorted(arguments.keys() - tool.inputSchema.get("properties", {}).keys())
+        if unknown:
+            hint = (
+                " Use description for the task brief."
+                if name == "create_task" and "brief" in unknown
+                else " See tools/list for supported arguments."
+            )
+            return _error_result("invalid_arguments", f"Unknown arguments for {name}: {', '.join(unknown)}.{hint}",
+                                 fields=[{"field": key, "message": "Unknown argument"} for key in unknown])
+        try:
+            return await super().call_tool(name, arguments)
+        except ToolError as exc:
+            cause: BaseException = exc
+            # Preserve domain error codes even when an EngineError wraps a
+            # lower-level workflow validation exception.
+            while cause.__cause__ is not None and not isinstance(cause, (EngineError, ValidationError)):
+                cause = cause.__cause__
+            if isinstance(cause, ValidationError):
+                fields = []
+                for error in cause.errors(include_url=False, include_input=False)[:10]:
+                    field = ".".join(str(part) for part in error["loc"])
+                    item = {"field": field, "message": error["msg"]}
+                    allowed = _allowed_values(tool.inputSchema, field)
+                    if allowed is not None:
+                        item["allowed_values"] = allowed
+                    fields.append(item)
+                return _error_result("invalid_arguments", "; ".join(
+                    f"{item['field']}: {item['message']}" for item in fields), fields=fields)
+            if isinstance(cause, EngineError):
+                fields = [{"field": cause.field, "message": str(cause)}] if cause.field else []
+                return _error_result(cause.code, str(cause), fields=fields, context=cause.context)
+            if isinstance(cause, ValueError):
+                return _error_result("invalid_arguments", str(cause))
+            if isinstance(cause, sqlite3.Error):
+                log.exception("Orchestrator tool %s failed in SQLite", name)
+                message = (
+                    "database or disk is full; free storage before retrying"
+                    if getattr(cause, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL else
+                    "Database operation failed; consult the Hub logs before retrying."
                 )
-                raise ToolError(f"Unknown arguments for {name}: {', '.join(unknown)}.{hint}")
-        return await super().call_tool(name, arguments)
+                return _error_result("storage_error", message,
+                                     context={"storage_code": getattr(cause, "sqlite_errorname", None)})
+            log.exception("Orchestrator tool %s failed", name)
+            return _error_result("internal_error", "Internal tool error; consult the Hub logs before retrying.")
 
 
 def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
@@ -114,11 +180,14 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         bug_ui_triage={trivial:true} or {user_screenshot:true,code_verified:true}
         skips qc_repro automatically; otherwise pre-confirmation runs first.
         Put the brief in description (not brief); unknown arguments are errors.
-        Returns compact routing/status metadata; use get_task_detail to verify
-        the saved description, acceptance_criteria and frozen plan.
+        Returns saved description/acceptance_criteria previews (500 characters,
+        with total_chars/truncated), effective first-stage routing and advisory
+        eligibility. A missing worker is a warning, not a creation failure.
+        Use get_task_detail for the full brief or frozen plan.
         """
         if not title.strip():
-            raise ValueError("title must contain non-whitespace characters")
+            raise EngineError("title must contain non-whitespace characters",
+                              code="invalid_arguments", field="title")
         task = engine.create_task(
             TaskCreate(
                 title=title,
@@ -146,7 +215,17 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
             ),
             actor="muse",
         )
-        return summarize(task)
+        receipt = summarize(task)
+        for field in ("description", "acceptance_criteria"):
+            text = task[field] or ""
+            receipt.update({field: text[:500], f"{field}_total_chars": len(text),
+                            f"{field}_truncated": len(text) > 500})
+        stage = task_stage(task)
+        receipt.update({"required_capabilities": stage.required_capabilities,
+                        "model": stage.model, "effort": stage.effort,
+                        "permission_mode": task["permission_mode"]})
+        receipt["eligibility"] = engine.task_eligibility(task["id"])
+        return receipt
 
     @mcp.tool()
     def list_workflow_presets() -> dict[str, Any]:
@@ -163,19 +242,28 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         parent_id: str | None = None,
         repo: str | None = None,
         limit: Annotated[int, Field(ge=1, le=100)] = 30,
-    ) -> list[dict[str, Any]]:
+        offset: Annotated[int, Field(ge=0)] = 0,
+        paginated: bool = False,
+        repo_is_null: bool = False,
+        parent_is_null: bool = False,
+    ) -> list[dict[str, Any]] | dict[str, Any]:
         """Newest task numbers first; exact status/parent_id/repo filters combine with AND.
 
-        Window only: default 30, limit 1..100, no offset/pagination or total count.
-        A full window may omit older matching tasks. Null/empty repo or parent_id
-        means no filter, not tasks without a repo/parent. Unknown filters error.
+        Default returns the legacy array; offset pages it without changing shape.
+        paginated=true returns {tasks,total,offset,limit,has_more,next_offset}.
+        Follow next_offset until null. Default 30, limit 1..100; offset >= 0.
+        Pages reflect current data; concurrent changes may require a restart.
+        Null/empty repo or parent_id means no filter. repo_is_null/parent_is_null
+        select tasks without that value; combining with a nonempty filter errors.
         result_summary is a 300-character preview; result_summary_truncated and
         result_summary_total_chars describe it. get_task_detail reads the full result.
         """
-        return [
-            summarize(t)
-            for t in db.list_tasks(status, parent_id, repo, limit)
-        ]
+        filters = {"repo_is_null": repo_is_null, "parent_is_null": parent_is_null}
+        if paginated:
+            page = db.task_page(status, parent_id, repo, limit, offset, **filters)
+            page["tasks"] = [summarize(t) for t in page["tasks"]]
+            return page
+        return [summarize(t) for t in db.list_tasks(status, parent_id, repo, limit, offset, **filters)]
 
     @mcp.tool()
     def list_merge_jobs(task_id: str | None = None, status: str | None = None,
@@ -200,6 +288,9 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         events_before_id: int | None = None,
         events_cursor: int | None = None,
         events_offset: int = 0,
+        view: Literal["full", "summary"] = "full",
+        result_offset: Annotated[int, Field(ge=0)] | None = None,
+        result_length: Annotated[int, Field(ge=1, le=20000)] | None = None,
     ) -> dict[str, Any]:
         """Full task: spec, artifacts (branch/PR), blocking question,
         last_progress_at / last_progress_message, recent events (including
@@ -208,16 +299,47 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         events_before_id (or events_cursor) to read older events. ID cursors
         take precedence over events_offset; each page stays oldest first.
         events_limit is 0..100 (default 20); 0 omits events. Result and event
-        contents are returned in full, without character paging. This differs
-        from the executor get_task_detail schema; result_length is unsupported.
+        contents are returned in full by default (view=full), preserving existing
+        audit fields. view=summary omits repeated session/history/artifact/plan
+        bodies, previews events (500 characters, no payloads), and returns result
+        text in 12000-character pages (max 20000). In summary mode, follow
+        result.next_offset as result_offset; sha256 verifies the complete text.
+        result_offset/result_length require view=summary. Full audit data remains
+        available with view=full. eligibility explains current claim blockers,
+        using reported worker inputs; it never reserves a worker or changes state.
         """
-        return engine.task_detail(
-            task_id,
-            events_limit,
-            events_before_id=events_before_id,
-            events_cursor=events_cursor,
-            events_offset=events_offset,
-        )
+        if view == "summary":
+            if not 0 <= events_limit <= 100:
+                raise EngineError("events_limit must be 0..100", code="invalid_arguments", field="events_limit")
+            # The executor query already provides bounded, hash-verifiable result
+            # pages and explicit event previews without loading audit projections.
+            detail = TaskQueries(db).get_task_detail(
+                task_id, result_offset or 0, result_length if result_length is not None else 12000,
+                events_limit, events_before_id=events_before_id,
+                events_cursor=events_cursor, events_offset=events_offset, max_events=100,
+            )
+            task = db.get_task(task_id)
+            if task is None:
+                raise EngineError(f"task {task_id} not found", code="not_found")
+            detail["task"].update({key: task[key] for key in (
+                "stage_executor", "permission_mode", "required_capabilities", "blocking_question", "needs_human",
+            )})
+            detail["task"]["required_capabilities"] = task_stage(task).required_capabilities
+            detail["task"]["description"] = task["description"][:500]
+            detail["task"]["acceptance_criteria"] = task["acceptance_criteria"][:500]
+            for field in ("description", "acceptance_criteria"):
+                detail["task"].update({f"{field}_total_chars": len(task[field]),
+                                       f"{field}_truncated": len(task[field]) > 500})
+        else:
+            if result_offset is not None or result_length is not None:
+                field = "result_length" if result_length is not None else "result_offset"
+                raise EngineError(f"{field} requires view=summary", code="invalid_arguments", field=field)
+            detail = engine.task_detail(
+                task_id, events_limit, events_before_id=events_before_id,
+                events_cursor=events_cursor, events_offset=events_offset,
+            )
+        detail["eligibility"] = engine.task_eligibility(task_id)
+        return detail
 
     @mcp.tool()
     def list_attachments(task_id: str) -> list[dict[str, Any]]:

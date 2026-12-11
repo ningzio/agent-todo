@@ -38,6 +38,7 @@ from .dot.store import DotStore
 from .github import GitHubClient, GitHubError, PullRequest, code_branch, target_base
 from .merge_queue import MergeQueueMixin, final_code_review, public_job
 from .notifier.dispatcher import NotificationDispatcher
+from .task_eligibility import eligibility_snapshot
 from .workflow_config import WorkflowConfig
 
 MAX_SUBTASKS = 3
@@ -46,6 +47,13 @@ log = logging.getLogger(__name__)
 
 class EngineError(ValueError):
     """Raised for invalid transitions / guardrail violations."""
+
+    def __init__(self, message: str, *, code: str = "invalid_request",
+                 field: str | None = None, context: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.code = code
+        self.field = field
+        self.context = context or {}
 
 
 class WorkerBusyError(EngineError):
@@ -143,14 +151,16 @@ class TaskEngine(MergeQueueMixin):
     def _get(self, task_id: str) -> dict[str, Any]:
         task = self.db.get_task(task_id)
         if task is None:
-            raise EngineError(f"task {task_id} not found")
+            raise EngineError(f"task {task_id} not found", code="not_found")
         return task
 
     def _require_status(self, task: dict[str, Any], *allowed: TaskStatus) -> None:
         if TaskStatus(task["status"]) not in allowed:
             names = "/".join(s.value for s in allowed)
             raise EngineError(
-                f"task {task['id']} is '{task['status']}', expected {names}"
+                f"task {task['id']} is '{task['status']}', expected {names}",
+                code="state_conflict", context={"current_status": task["status"],
+                                                "allowed_statuses": [s.value for s in allowed]},
             )
 
     def _release(self, task: dict[str, Any], **fields: Any) -> dict[str, Any]:
@@ -689,6 +699,25 @@ class TaskEngine(MergeQueueMixin):
             task["session_refs"].get("design_review", {}).get("approved_at")
         )
 
+    def task_eligibility(self, task_id: str) -> dict[str, Any]:
+        """Explain current claim blockers without selecting or changing a task."""
+        with self.db.read_snapshot():
+            generated_at = now_iso()
+            task = self._get(task_id)
+            workers = self.db.list_workers(self.settings.lease_seconds, as_of=generated_at)
+            dependencies = {dep: (self.db.get_task(dep) or {}).get("status")
+                            for dep in task["depends_on"]}
+            dot_routing = self.dot.shadow_routing_snapshot(
+                self.settings.dot_principal_id, self.settings.dot_worker_id,
+            ) if task["stage_executor"] == "dot" else None
+            return eligibility_snapshot(
+                task, workers, dependencies, generated_at=generated_at,
+                lease_seconds=self.settings.lease_seconds,
+                claimable_stage=self._claimable_stage(task),
+                dot_routing=dot_routing, dot_enabled=self.settings.dot_enabled,
+                dot_worker_id=self.settings.dot_worker_id,
+            )
+
     def claim(
         self, worker_id: str, capabilities: list[str],
         *, available_executors: list[str] | None = None,
@@ -1212,6 +1241,9 @@ class TaskEngine(MergeQueueMixin):
     def answer_clarification(
         self, task_id: str, answer: str, actor: str = "muse"
     ) -> dict[str, Any]:
+        if not answer.strip():
+            raise EngineError("answer must contain non-whitespace characters",
+                              code="invalid_arguments", field="answer")
         with self.db.transaction():
             task = self._get(task_id)
             self._require_status(task, TaskStatus.BLOCKED)
@@ -1744,6 +1776,9 @@ class TaskEngine(MergeQueueMixin):
     def request_rework(
         self, task_id: str, feedback: str, actor: str = "muse"
     ) -> dict[str, Any]:
+        if not feedback.strip():
+            raise EngineError("feedback must contain non-whitespace characters",
+                              code="invalid_arguments", field="feedback")
         with self.db.transaction():
             task = self._get(task_id)
             self._require_status(task, TaskStatus.IN_REVIEW, TaskStatus.FAILED)
