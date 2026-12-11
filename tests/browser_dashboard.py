@@ -251,18 +251,22 @@ def navigate(page, view):
     expect(page.locator(".agent-shell")).to_have_attribute("data-view", expected)
 
 
+def toolbar_action(page, selector):
+    if not page.locator(selector).is_visible():
+        page.locator("#menu").click()
+    page.locator(selector).click()
+
+
 def theme(page, value):
     if page.locator("html").get_attribute("data-theme") != value:
-        if page.locator("#menu").is_visible():
-            page.locator("#menu").click()
-        page.locator("#theme-toggle").click()
+        toolbar_action(page, "#theme-toggle")
     expect(page.locator("html")).to_have_attribute("data-theme", value)
 
 
 def capture(page, output, name, width):
     page.evaluate("document.fonts.ready")
     page.mouse.move(0,0)
-    page.screenshot(path=str(output / f"agenthub-{name}-{width}.png"), full_page=not name.startswith("detail"))
+    page.screenshot(path=str(output / f"agenthub-{name}-{width}.png"), full_page=False)
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), name
 
 
@@ -467,7 +471,7 @@ def check_actions(page, fixture):
     expect(page.locator(".detail-status .status")).to_have_text("排队中")
     page.keyboard.press("Escape")
     fixture.task("T-10").update(status="in_review", current_stage="design_review", stage="design_review")
-    page.locator("#refresh").evaluate("button => button.click()")
+    toolbar_action(page, "#refresh")
     open_task(page, "T-10")
     page.locator("#a-approve-design").click()
     fixture.posted("/api/ui/tasks/T-10/approve-design", {})
@@ -653,13 +657,11 @@ def check_forms_and_recovery(page, fixture):
     assert created_request[2]["space_id"] == ["agenthub"]
     navigate(page, "workers")
     expect(page.locator(".worker-row")).to_have_count(3)
-    if page.viewport_size["width"] <= 700:
-        page.locator("#menu").click()
-    page.locator("#ob").click()
+    toolbar_action(page, "#ob")
     expect(page.locator(".outbox-item")).to_contain_text("已发送")
     page.keyboard.press("Escape")
     fixture.authenticated = False
-    page.locator("#refresh").evaluate("button => button.click()")
+    toolbar_action(page, "#refresh")
     expect(page.locator("#tok")).to_be_visible()
     expect(page.locator("#login-error")).to_contain_text("登录已过期")
     page.locator("#tok").fill("wrong")
@@ -669,7 +671,7 @@ def check_forms_and_recovery(page, fixture):
     navigate(page, "list")
     fixture.tasks.clear()
     fixture.workers.clear()
-    page.locator("#refresh").evaluate("button => button.click()")
+    toolbar_action(page, "#refresh")
     expect(page.locator(".empty-title")).to_have_text("暂无任务")
     navigate(page, "workers")
     expect(page.locator(".worker-row")).to_have_count(0)

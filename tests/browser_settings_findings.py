@@ -56,7 +56,9 @@ def shot(page, output, name):
     page.evaluate('document.fonts.ready')
     settle(page)
     page.mouse.move(0, 0)
-    page.screenshot(path=str(output / f'{name}.png'), full_page=True)
+    # Chromium full-page capture can resize fixed sidebars during capture.
+    # Keep dashboard evidence at the actual tested CSS viewport.
+    page.screenshot(path=str(output / f'{name}.png'), full_page=not page.locator('.agent-shell').count())
 
 
 def boundary(page, selector):
@@ -347,7 +349,7 @@ def oauth(browser,output):
                     assert headers['cache-control']=='no-store'
                     assert 'nonce-' in headers['content-security-policy'] and "'unsafe-inline'" not in headers['content-security-policy']
                     name=f'oauth-{width}-saved-{saved}-system-{system}'
-                    
+
                     for _ in range(20):
                         if len(page.evaluate('() => window.themeFrames'))>=4: break
                         page.wait_for_timeout(20)
@@ -367,7 +369,7 @@ def oauth(browser,output):
                         page.locator('#token').fill('synthetic-browser-admin')
                     page.locator('button[type="submit"]').click()
                     expect(page.get_by_role('heading',name='允许 Dot 访问？')).to_be_visible()
-                    
+
                     for _ in range(20):
                         if len(page.evaluate('() => window.themeFrames'))>=4: break
                         page.wait_for_timeout(20)
