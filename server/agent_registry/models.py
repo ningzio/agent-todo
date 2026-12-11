@@ -85,7 +85,7 @@ class ProjectAgentGrantRecord(BaseModel):
     project_id: str = Field(min_length=1)
     agent_id: str = Field(min_length=1)
     permissions: list[str] = Field(default_factory=list)
-    enabled: bool = True
+    enabled: bool = False
     user_id: str = Field(min_length=1)
     workspace_id: str = Field(min_length=1)
     created_by_user_id: str | None = None

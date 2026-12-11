@@ -45,6 +45,9 @@ class StageDef(RoleProfile):
     optional: bool = False
     default_enabled: bool = True
     on_reject: str | None = None
+    permission_contract_status: Literal["declared", "legacy_inferred", "needs_review"] = Field(
+        default="declared", exclude=True,
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -242,28 +245,98 @@ def build_plan(data: TaskCreate, catalog: WorkflowCatalog | None = None) -> dict
             "triage": triage.model_dump() if triage else None}
 
 
+def _legacy_permission_contract(
+    task: dict[str, Any], stage: StageDef, route: dict[str, Any], *, current: bool,
+) -> tuple[StageDef, str]:
+    """Infer legacy permissions only after applying the final executor route."""
+    routed = route_stage(stage, route)
+    requested_mode = task.get("permission_mode") if current else routed.default_permission
+    uncertain = requested_mode not in {"readonly", "workspace-write"}
+    permission_mode = routed.default_permission if uncertain else requested_mode
+    known_executors = {"codex", "antigravity", "cue", "dot", "human", "auto"}
+    if routed.default_executor not in known_executors:
+        uncertain = True
+    if current:
+        saved_route = task.get("stage_routes", {}).get(stage.name, {})
+        saved_route_executor = saved_route.get("executor") if isinstance(saved_route, dict) else None
+        session_ref = task.get("session_refs", {}).get(stage.name, {})
+        session_executor = session_ref.get("executor") if isinstance(session_ref, dict) else None
+        executor_source = (
+            task.get("stage_executor")
+            or route.get("executor")
+            or saved_route_executor
+            or session_executor
+        )
+        if not executor_source:
+            uncertain = True
+    if routed.human_gate:
+        permission_mode = "readonly"
+    permissions = default_stage_permissions(
+        role=routed.role,
+        executor=routed.default_executor,
+        permission_mode=permission_mode,
+        human_gate=routed.human_gate,
+    )
+    status = "needs_review" if uncertain else "legacy_inferred"
+    return routed.model_copy(update={
+        "default_permission": permission_mode,
+        "required_permissions": permissions,
+        "session_permissions_max": permissions,
+        "permission_contract_status": status,
+    }), status
+
+
 def legacy_plan(task: dict[str, Any]) -> dict[str, Any]:
     stages = [s.model_dump() for s in LEGACY_WORKFLOWS[task["workflow_type"]]
               if not (task["workflow_type"] == "design_first" and s.name == "review" and not task["include_review"])]
+    permission_contracts = {}
     for i, stage in enumerate(stages):
         stage.update(model=task.get("model"), effort=task.get("effort"))
         if i == 0:
             stage["required_capabilities"] = task["required_capabilities"]
+        policy = StageDef.model_validate(stage)
         # Preserve a first-stage executor override on a later review rejection.
         ref = task["session_refs"].get(stage["name"], {})
         if ref.get("executor"):
-            stage["default_executor"] = ref["executor"]
+            policy = route_stage(policy, {"executor": ref["executor"]})
         if stage["name"] == task["current_stage"]:
-            stage.update(default_executor=task["stage_executor"], default_permission=task["permission_mode"])
+            executor = task.get("stage_executor")
+            if executor:
+                policy = route_stage(policy, {"executor": executor})
+        policy, contract_status = _legacy_permission_contract(
+            task,
+            policy,
+            task.get("stage_routes", {}).get(stage["name"], {}),
+            current=stage["name"] == task["current_stage"],
+        )
+        stages[i] = policy.model_dump()
+        permission_contracts[stage["name"]] = {
+            "status": contract_status,
+            "executor": policy.default_executor,
+            "permission_mode": policy.default_permission,
+            "required_permissions": policy.required_permissions,
+        }
     return {"version": 1, "workflow_type": task["workflow_type"], "stages": stages,
-            "skipped_stages": [], "legacy": True}
+            "skipped_stages": [], "legacy": True,
+            "legacy_permission_contracts": permission_contracts}
 
 
 def task_stage(task: dict[str, Any], name: str | None = None) -> StageDef:
     plan = task.get("plan") or legacy_plan(task)
     for stage in plan["stages"]:
         if stage["name"] == (name or task["current_stage"]):
-            return route_stage(StageDef.model_validate(stage), task.get("stage_routes", {}).get(stage["name"], {}))
+            resolved = route_stage(
+                StageDef.model_validate(stage),
+                task.get("stage_routes", {}).get(stage["name"], {}),
+            )
+            if plan.get("legacy"):
+                resolved, _ = _legacy_permission_contract(
+                    task,
+                    resolved,
+                    {},
+                    current=stage["name"] == task["current_stage"],
+                )
+            return resolved
     raise KeyError(f"unknown stage {name!r}")
 
 

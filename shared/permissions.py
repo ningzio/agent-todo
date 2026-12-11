@@ -46,7 +46,7 @@ def default_stage_permissions(
         required.append("task.review")
 
     if permission_mode == "workspace-write":
-        required.extend(("code.read", "code.write", "code.push"))
+        required.extend(("code.read", "code.write"))
     else:
         required.append("code.read")
 

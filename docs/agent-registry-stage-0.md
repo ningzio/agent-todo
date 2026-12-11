@@ -16,7 +16,7 @@ Runtime permissions are flat atoms on an Agent and on each ProjectAgentGrant. Th
 
 ## Seeded agents and grants
 
-Each listed Agent receives the same permission set in both seeded project grants. IDs are stable authorization keys. Display names are presentation data.
+Each listed Agent receives a copied permission set only for the explicitly approved project pairs below. IDs are stable authorization keys. Display names are presentation data. The explicit seed list is confirmed for this shadow model and does not change the legacy dispatcher's actual authorization.
 
 | Agent ID | Type and display name | State | Permissions | Capabilities | Agent concurrency |
 | --- | --- | --- | --- | --- | --- |
@@ -27,6 +27,13 @@ Each listed Agent receives the same permission set in both seeded project grants
 | `codex-mac` | codex, Mac Codex | active | `task.claim`, `task.submit`, `code.read`, `code.write`, `code.push`, `project.view` | `codex`, `macos`, `local-dev` | read from current worker registration |
 | `agy` | agy, agy | paused | `task.claim`, `task.submit`, `code.read`, `code.write`, `code.push`, `project.view` | `antigravity`, `macos` | read from current worker registration |
 | `human-ning` | human, Ning | active | all 14 atoms | none | unset, Human nodes are out of scope |
+
+| Project ID | Explicitly enabled Agent IDs |
+| --- | --- |
+| `agent-todo` | `wally-muse`, `dot`, `cue`, `codex-osaka`, `codex-mac`, `agy`, `human-ning` |
+| `rss-pipeline` | `wally-muse`, `dot`, `cue`, `codex-osaka`, `codex-mac`, `agy`, `human-ning` |
+
+The pairs are individually enumerated in `PROJECT_GRANT_SEEDS`; the seed does not form a project-by-Agent Cartesian product. Cue retains only `task.claim`, `task.submit`, `code.read`, and `project.view`. Dot retains only its confirmed adviser/task permissions. agy has its confirmed permission set and a paused Agent status, so its grant does not make it a candidate.
 
 The seed creates these self-reported instance mappings:
 
@@ -48,14 +55,14 @@ Workflow nodes carry `required_permissions`, `required_capabilities`, and `sessi
 
 | Node kind | Required permissions | Default session maximum |
 | --- | --- | --- |
-| Write stage | `task.claim`, `task.submit`, `code.read`, `code.write`, `code.push`, `project.view` | Same set |
+| Write stage | `task.claim`, `task.submit`, `code.read`, `code.write`, `project.view` | Same set |
 | Read-only execution or research | `task.claim`, `task.submit`, `code.read`, `project.view` | Same set |
 | Code review | `task.claim`, `task.submit`, `task.review`, `code.read`, `project.view` | Same set |
 | Human gate | `task.review`, `project.view` | Same set |
 
 The stage history remains the attempt record. New attempt entries snapshot `agent_id`, `agent_instance_id`, mapping source and status, project grant ID, Agent and Project grant permissions, effective session permission ceiling, required permissions, required capabilities, and the Agent capability set. The snapshot describes authorization inputs only. It does not issue a credential. Historical backfill adds identity fields only because no per-Agent project grant existed at the time of those attempts.
 
-The app backfills history in restartable batches of at most 100 task records. It does not change task status, leases, summaries, results, or event history. It only attributes exact seeded `(worker_id, executor)` pairs and the explicit UI-human mapping.
+The app backfills history in restartable batches of at most 100 task records. Startup initializes the cursor once and resumes from its saved position. An explicit `reset_attempt_backfill()` requests a full rescan. It does not change task status, leases, summaries, results, or event history. It only attributes exact seeded `(worker_id, executor)` pairs and the explicit UI-human mapping.
 
 ## Legacy matching baseline
 
@@ -67,7 +74,9 @@ The app backfills history in restartable batches of at most 100 task records. It
 | Dot | Dot is assigned through an active project subscription and a fenced dispatch, then fetches the assignment. The adviser is read-only. Subscription liveness alone is not a legacy dispatch. The seeded concurrency is 1. |
 | Human gate | A configured gate stays `in_review` until the existing UI or Muse decision path advances it. It is not a Worker claim. Human-node scheduling is reported as out of scope. |
 
-The report compares candidate identities, not a winner. It classifies an old candidate excluded by an explicit missing grant or permission, a node session ceiling, a paused agent, or a pin as `intentional_tightening`. Exclusions caused by registry mapping, live capabilities, capacity, or other unexplained reasons are marked `possible_false_block` and need review. Every new candidate absent from the legacy set is reported as `old_denied_new_allowed`, includes the exact legacy rejection reason where available, and is marked high risk. A configured `pinned_agent_id` can only reduce shadow candidates. It does not affect legacy claims. A pending Dot assignment reserves its concurrency slot for its own task and blocks other shadow candidates until the assignment is fetched or settled.
+The report compares candidate identities, not a winner. Tasks, workers, registry records, Dot project grants, subscriptions, and active dispatches are read inside one consistent database snapshot. Worker online status uses the report's captured timestamp. New candidates apply both Agent pinning and the existing preferred-worker affinity when its target is online. Pull Worker claim requests do not persist their request capabilities or `available_executors`, so their actual legacy claimability is `unknown`; heartbeat candidates are labeled estimates and differences require review. Dot reports separately expose dispatchability, active-subscription notification eligibility, claimability from an existing dispatch, and whether the dispatch/capacity signal comes from a snapshot. Notification delivery outcome remains unknown. New-only candidates are high-risk review items, not a switch gate.
+
+Legacy tasks without a frozen plan derive their permission contract after executor routing and permission mode are resolved. Known old values are marked `legacy_inferred`; missing or unsupported routing/mode inputs are marked `needs_review`. A workspace-write default requires `code.write`, while `code.push` must be explicitly requested by a stage.
 
 The main synthetic regression samples are in `tests/test_agent_registry.py`. They cover Osaka, Mac Codex, Cue read-only eligibility and write restriction, Dot dispatch and attribution, an existing Human gate, an unknown worker mapping, permission tightening, high-risk expansion, and pin narrowing. They use temporary databases. They do not claim a production traffic observation.
 

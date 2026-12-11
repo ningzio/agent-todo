@@ -90,7 +90,104 @@ def _task_rejection(task: dict[str, Any], stage, task_statuses: dict[str, str]) 
     return None
 
 
+def _dot_legacy_signals(
+    task: dict[str, Any],
+    stage,
+    workers_by_id: dict[str, dict[str, Any]],
+    task_statuses: dict[str, str],
+    dot_routing: dict[str, list[dict[str, Any]]],
+    generated_at: str,
+    *,
+    enabled: bool,
+    worker_id: str,
+) -> dict[str, Any]:
+    project_id = task.get("repo") or "_none"
+    event_name = "task.resumed" if any(
+        attempt.get("stage") == stage.name for attempt in task.get("stage_history", [])
+    ) else "task.assigned"
+    subscriptions = [
+        sub for sub in dot_routing.get("subscriptions", [])
+        if sub.get("project_key") == project_id
+        and sub.get("event_name") == event_name
+        and sub.get("status") == "active"
+        and sub.get("expires_at", "") > generated_at
+    ]
+    active_dispatches = [
+        dispatch for dispatch in dot_routing.get("dispatches", [])
+        if dispatch.get("task_id") == task["id"]
+        and dispatch.get("stage") == stage.name
+    ]
+    current_dispatch = active_dispatches[0] if active_dispatches else None
+    active_projects = {grant["project_key"] for grant in dot_routing.get("project_grants", [])}
+    preferred = task.get("preferred_worker_id")
+    preferred_online = bool(preferred and workers_by_id.get(preferred, {}).get("online"))
+    busy_elsewhere = any(
+        dispatch.get("worker_id") == worker_id
+        and dispatch.get("task_id") != task["id"]
+        for dispatch in dot_routing.get("dispatches", [])
+    )
+
+    notification_state = "subscription_active" if subscriptions else "subscription_missing"
+    notification = {
+        "state": notification_state,
+        "delivery_outcome": "unknown" if subscriptions else "not_applicable",
+        "event_name": event_name,
+    }
+    if current_dispatch:
+        dispatch_status = current_dispatch.get("status")
+        claimability = (
+            "claimable" if dispatch_status in {"assigned", "wake_accepted"}
+            else "already_claimed"
+        )
+        return {
+            "dispatchability": {"state": "already_dispatched", "reason": None},
+            "notifiability": notification,
+            "claimability": {"state": claimability, "dispatch_status": dispatch_status},
+            "capacity_signal": {"state": "snapshot", "source": "active_dot_dispatch"},
+            "request": {"state": "snapshot_evaluated", "missing_inputs": []},
+        }
+
+    reason = None
+    if not enabled:
+        reason = "dot_dispatch_disabled"
+    elif task["status"] != TaskStatus.QUEUED.value:
+        reason = "task_not_queued"
+    elif stage.default_permission != "readonly":
+        reason = "dot_requires_readonly"
+    elif not _task_is_legacy_claimable(task, stage):
+        reason = "workflow_approval_required"
+    elif not _dependencies_done(task, task_statuses):
+        reason = "dependencies_incomplete"
+    elif project_id not in active_projects:
+        reason = "dot_project_grant_missing"
+    elif not effective_capabilities(
+        task.get("required_capabilities", []),
+        stage.default_executor,
+        workflow_type=task["workflow_type"],
+        current_stage=task["current_stage"],
+        plan=task.get("plan"),
+        stage_routes=task.get("stage_routes"),
+    ) <= {"dot", "adviser", "readonly"}:
+        reason = "dot_capabilities_rejected"
+    elif preferred_online and preferred != worker_id:
+        reason = "preferred_worker_online"
+    elif busy_elsewhere:
+        reason = "dot_capacity_reserved"
+    elif not subscriptions:
+        reason = "active_subscription_missing"
+
+    dispatch_state = "dispatchable" if reason is None else "blocked"
+    return {
+        "dispatchability": {"state": dispatch_state, "reason": reason},
+        "notifiability": notification,
+        "claimability": {"state": "not_claimable", "reason": "no_active_dispatch"},
+        "capacity_signal": {"state": "snapshot", "source": "active_dot_dispatches"},
+        "request": {"state": "snapshot_evaluated", "missing_inputs": []},
+    }
+
+
 def _affinity_online(worker: dict[str, Any], generated_at: str, lease_seconds: int) -> bool:
+    """Match pull-claim affinity using the captured report time."""
     if worker.get("node_kind") == "push_mcp":
         return bool(worker.get("liveness_until") and worker["liveness_until"] > generated_at)
     cutoff = (datetime.fromisoformat(generated_at) - timedelta(seconds=lease_seconds)).isoformat()
@@ -222,6 +319,8 @@ def _new_candidate_evaluations(
     task_rejection: str | None,
     agent_running: dict[str, int],
     dot_dispatches: list[dict[str, Any]],
+    preferred_worker_id: str | None,
+    preferred_worker_online: bool,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     executor = stage.default_executor
     project_id = task.get("repo")
@@ -254,6 +353,7 @@ def _new_candidate_evaluations(
             "identity_source": instance["identity_source"],
             "worker_id": instance["worker_id"],
             "executor": actual_executor,
+            "preferred_worker_id": preferred_worker_id,
         }
         grant = _project_grant(grants, project_id, agent["id"])
         if grant is None:
@@ -283,6 +383,8 @@ def _new_candidate_evaluations(
                     candidate.update(reason="agent_paused")
                 elif pinned_agent_id and agent["id"] != pinned_agent_id:
                     candidate.update(reason="pin_mismatch", pinned_agent_id=pinned_agent_id)
+                elif preferred_worker_online and instance["worker_id"] != preferred_worker_id:
+                    candidate.update(reason="preferred_worker_online")
                 elif task_rejection:
                     candidate.update(reason=task_rejection)
                 elif worker is None or not worker.get("online") or worker.get("draining"):
@@ -333,7 +435,8 @@ def _new_candidate_evaluations(
 
 def _candidate_differences(
     old: list[dict[str, str]], new: list[dict[str, Any]], evaluations: list[dict[str, Any]],
-    old_rejections: list[dict[str, str]],
+    old_rejections: list[dict[str, str]], *, legacy_request_state: str,
+    permission_contract_status: str,
 ) -> dict[str, list[dict[str, Any]]]:
     old_by_key = {item["candidate"]: item for item in old}
     new_by_key = {item["candidate"]: item for item in new}
@@ -343,19 +446,28 @@ def _candidate_differences(
     for key in sorted(old_by_key.keys() - new_by_key.keys()):
         result = evaluated_by_key.get(key, {})
         reason = result.get("reason", "agent_instance_not_registered")
-        intentional = reason in {
+        policy_reason = reason in {
             "no_project_grant", "missing_permissions", "session_permissions_max_excludes_required",
             "agent_paused", "pin_mismatch",
         }
+        intentional = (
+            policy_reason
+            and permission_contract_status == "declared"
+            and legacy_request_state == "snapshot_evaluated"
+        )
         denied_by_new.append({
             **old_by_key[key],
             "new_reason": reason,
             "missing_permissions": result.get("missing_permissions", []),
             "missing_capabilities": result.get("missing_capabilities", []),
-            "classification": "intentional_tightening" if intentional else "possible_false_block",
-            "classification_basis": "declared_permission_grant_status_or_pin_policy" if intentional
-                                    else "registry_mapping_capability_or_capacity_needs_review",
+            "classification": "intentional_tightening" if intentional else "needs_review",
+            "classification_basis": (
+                "declared_permission_grant_status_or_pin_policy" if intentional else
+                "legacy_request_or_permission_contract_is_incomplete"
+            ),
             "review_status": "policy_explained" if intentional else "needs_review",
+            "legacy_request_state": legacy_request_state,
+            "permission_contract_status": permission_contract_status,
         })
     allowed_by_new = []
     for key in sorted(new_by_key.keys() - old_by_key.keys()):
@@ -364,6 +476,8 @@ def _candidate_differences(
             "legacy_reason": old_reasons.get(key, "legacy_auto_executor_selection"),
             "risk": "high",
             "classification": "high_risk_expansion",
+            "review_status": "needs_review",
+            "legacy_request_state": legacy_request_state,
         })
     return {
         "old_allowed_new_denied": denied_by_new,
@@ -409,12 +523,16 @@ def build_shadow_report(
     tasks: list[dict[str, Any]],
     workers: list[dict[str, Any]],
     registry: dict[str, list[dict[str, Any]]],
-    dot_dispatches: list[dict[str, Any]],
+    dot_routing: dict[str, list[dict[str, Any]]] | None = None,
     generated_at: str | None = None,
     lease_seconds: int = 90,
+    dot_enabled: bool = False,
+    dot_worker_id: str = "dot",
 ) -> dict[str, Any]:
     """Evaluate queued work without claiming, sending notifications, or issuing credentials."""
     generated_at = generated_at or datetime.now(timezone.utc).isoformat()
+    dot_routing = dot_routing or {"project_grants": [], "subscriptions": [], "dispatches": []}
+    dot_dispatches = dot_routing.get("dispatches", [])
     worker_by_id = _live_workers(workers)
     agents = registry["agents"]
     instances = registry["instances"]
@@ -435,6 +553,7 @@ def build_shadow_report(
     unmapped_old_candidates = 0
     intentional_tightenings = 0
     possible_false_blocks = 0
+    unknown_legacy_requests = 0
 
     for task in tasks:
         status = task["status"]
@@ -450,6 +569,7 @@ def build_shadow_report(
                 "stage": stage.name,
                 "executor": stage.default_executor,
                 "comparison": "human_gate_baseline",
+                "permission_contract_status": stage.permission_contract_status,
                 "legacy_decision": "await_human_decision",
                 "shadow_decision": "not_evaluated_human_nodes_out_of_scope",
                 "difference_types": [],
@@ -464,19 +584,64 @@ def build_shadow_report(
         old, old_rejected = _legacy_candidates(
             task, stage, workers, task_statuses, dot_dispatches, generated_at, lease_seconds,
         )
+        preferred_worker_id = task.get("preferred_worker_id")
+        preferred_worker = worker_by_id.get(preferred_worker_id, {})
+        preferred_worker_online = bool(preferred_worker_id and (
+            preferred_worker.get("online") if stage.default_executor == "dot" else
+            _affinity_online(preferred_worker, generated_at, lease_seconds)
+        ))
+        if stage.default_executor == "dot":
+            legacy_signals = _dot_legacy_signals(
+                task,
+                stage,
+                worker_by_id,
+                task_statuses,
+                dot_routing,
+                generated_at,
+                enabled=dot_enabled,
+                worker_id=dot_worker_id,
+            )
+            legacy_request_state = "snapshot_evaluated"
+        else:
+            legacy_signals = {
+                "dispatchability": {
+                    "state": "unknown",
+                    "heartbeat_estimate": bool(old),
+                    "basis": "worker_heartbeat",
+                },
+                "notifiability": {"state": "not_applicable"},
+                "claimability": {
+                    "state": "unknown",
+                    "missing_inputs": ["claim.capabilities", "claim.available_executors"],
+                },
+                "capacity_signal": {"state": "estimated", "source": "worker_heartbeat"},
+                "request": {
+                    "state": "unknown",
+                    "missing_inputs": ["claim.capabilities", "claim.available_executors"],
+                },
+            }
+            legacy_request_state = "unknown"
+            unknown_legacy_requests += 1
         task_rejection = _task_rejection(task, stage, task_statuses)
         new, rejected = _new_candidate_evaluations(
             task, stage, worker_by_id, agents, instances, grants, pinned_agent_id,
             task_rejection, agent_running,
-            dot_dispatches,
+            dot_dispatches, preferred_worker_id, preferred_worker_online,
         )
-        differences = _candidate_differences(old, new, rejected, old_rejected)
+        differences = _candidate_differences(
+            old,
+            new,
+            rejected,
+            old_rejected,
+            legacy_request_state=legacy_request_state,
+            permission_contract_status=stage.permission_contract_status,
+        )
         intentional_tightenings += sum(
             item["classification"] == "intentional_tightening"
             for item in differences["old_allowed_new_denied"]
         )
         possible_false_blocks += sum(
-            item["classification"] == "possible_false_block"
+            item["classification"] == "needs_review"
             for item in differences["old_allowed_new_denied"]
         )
         old_allowed_new_denied_count += len(differences["old_allowed_new_denied"])
@@ -495,10 +660,19 @@ def build_shadow_report(
             "stage": stage.name,
             "executor": stage.default_executor,
             "pinned_agent_id": pinned_agent_id,
+            "preferred_worker_id": preferred_worker_id,
+            "preferred_worker_online": preferred_worker_online,
+            "permission_contract_status": stage.permission_contract_status,
             "required_permissions": sorted(stage.required_permissions),
             "session_permissions_max": sorted(stage.session_permissions_max),
             "required_capabilities": sorted(stage.required_capabilities),
             "task_rejection": task_rejection,
+            "legacy_request": legacy_signals["request"],
+            "legacy_signals": {key: value for key, value in legacy_signals.items() if key != "request"},
+            "legacy_candidates_basis": (
+                "active_dot_dispatch_snapshot" if stage.default_executor == "dot"
+                else "heartbeat_estimate"
+            ),
             "legacy_candidates": old,
             "legacy_rejections": old_rejected,
             "shadow_candidates": new,
@@ -508,13 +682,22 @@ def build_shadow_report(
         })
 
     return {
-        "report_version": 1,
+        "report_version": 2,
         "generated_at": generated_at,
+        "snapshot": {
+            "captured_at": generated_at,
+            "consistent_read_transaction": True,
+            "task_count": len(tasks),
+            "worker_count": len(workers),
+            "worker_online_evaluated_at": generated_at,
+            "registry_read_at": generated_at,
+            "dot_routing_read_at": generated_at,
+        },
         "mode": "shadow_only",
         "dispatch_authority": "legacy_worker_and_dot_routes",
         "registry_mapping_trust": "legacy_self_reported",
         "registry_mapping_used_for_authorization": False,
-        "policy_version": "agent_registry_v1_legacy_baseline_v1",
+        "policy_version": "agent_registry_v1_shadow_snapshot_v2",
         "permission_groups": PERMISSION_GROUPS,
         "registry_snapshot": registry,
         "worker_snapshots": [{key: worker.get(key) for key in (
@@ -522,7 +705,13 @@ def build_shadow_report(
             "running_count", "executor_concurrency", "running_by_executor",
             "last_heartbeat_at", "liveness_until",
         )} for worker in workers],
-        "legacy_capacity_source": "latest_worker_heartbeat_estimate",
+        "dot_routing_snapshot": {
+            "project_grants": dot_routing.get("project_grants", []),
+            "subscriptions": dot_routing.get("subscriptions", []),
+            "dispatches": dot_dispatches,
+            "captured_at": generated_at,
+        },
+        "legacy_capacity_source": "worker heartbeat estimate for pull; dispatch snapshot for Dot",
         "legacy_affinity_seconds": lease_seconds,
         "side_effects": {"claims": 0, "notifications": 0, "credentials": 0},
         "summary": {
@@ -532,6 +721,7 @@ def build_shadow_report(
             "high_risk_expansions": old_denied_new_allowed_count,
             "intentional_tightenings": intentional_tightenings,
             "possible_false_blocks": possible_false_blocks,
+            "unknown_legacy_requests": unknown_legacy_requests,
             "unmapped_legacy_candidates": unmapped_old_candidates,
             "unmapped_attempts": len(unmapped_attempts),
             "human_gates_preserved": human_gates_preserved,

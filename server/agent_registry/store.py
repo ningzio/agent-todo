@@ -62,7 +62,7 @@ def initialize_schema(connection, *, seed_enabled: bool = True) -> None:
         "CREATE TABLE IF NOT EXISTS project_agent_grants ("
         "id TEXT PRIMARY KEY, project_id TEXT NOT NULL,"
         "agent_id TEXT NOT NULL REFERENCES agents(id), permissions_json TEXT NOT NULL,"
-        "enabled INTEGER NOT NULL DEFAULT 1, user_id TEXT NOT NULL,"
+        "enabled INTEGER NOT NULL DEFAULT 0, user_id TEXT NOT NULL,"
         "workspace_id TEXT NOT NULL, created_by_user_id TEXT,"
         "created_at TEXT NOT NULL, updated_at TEXT NOT NULL,"
         "UNIQUE(workspace_id, project_id, agent_id))"
@@ -156,7 +156,7 @@ def initialize_schema(connection, *, seed_enabled: bool = True) -> None:
                 record.project_id,
                 record.agent_id,
                 _json(record.permissions),
-                1,
+                int(record.enabled),
                 record.user_id,
                 record.workspace_id,
                 record.created_by_user_id,
@@ -262,13 +262,12 @@ class AgentRegistryStore:
         self.database = database
 
     def snapshot(self) -> dict[str, list[dict[str, Any]]]:
-        with self.database._lock:
-            conn = self.database._conn
-            agent_rows = conn.execute("SELECT * FROM agents ORDER BY id").fetchall()
-            instance_rows = conn.execute("SELECT * FROM agent_instances ORDER BY id").fetchall()
-            grant_rows = conn.execute(
+        with self.database.read_snapshot():
+            agent_rows = self.database.query_all("SELECT * FROM agents ORDER BY id")
+            instance_rows = self.database.query_all("SELECT * FROM agent_instances ORDER BY id")
+            grant_rows = self.database.query_all(
                 "SELECT * FROM project_agent_grants ORDER BY project_id, agent_id"
-            ).fetchall()
+            )
         agents = []
         for row in agent_rows:
             item = dict(row)
@@ -290,7 +289,15 @@ class AgentRegistryStore:
             return backfill_legacy_attempt_ownership(connection, batch_size=batch_size)
 
     def start_attempt_backfill(self) -> None:
-        """Rescan on enable so attempts written during rollback are also attributed."""
+        """Initialize the cursor once and resume any interrupted backfill."""
+        with self.database.transaction() as connection:
+            connection.execute(
+                "INSERT INTO agent_registry_backfill_state(name, last_task_number, completed) "
+                "VALUES ('attempt_agent_ownership',0,0) ON CONFLICT(name) DO NOTHING"
+            )
+
+    def reset_attempt_backfill(self) -> None:
+        """Explicitly request a full rescan of historical task attempts."""
         with self.database.transaction() as connection:
             connection.execute(
                 "INSERT INTO agent_registry_backfill_state(name, last_task_number, completed) "
@@ -299,11 +306,10 @@ class AgentRegistryStore:
             )
 
     def attempt_backfill_complete(self) -> bool:
-        with self.database._lock:
-            row = self.database._conn.execute(
-                "SELECT completed FROM agent_registry_backfill_state "
-                "WHERE name='attempt_agent_ownership'"
-            ).fetchone()
+        row = self.database.query_one(
+            "SELECT completed FROM agent_registry_backfill_state "
+            "WHERE name='attempt_agent_ownership'"
+        )
         return bool(row and row["completed"])
 
     def attempt_audit_fields(
@@ -320,9 +326,10 @@ class AgentRegistryStore:
         worker_id, executor = legacy_identity_pair({
             "worker_id": worker_id, "executor": executor, "actor": actor,
         })
-        instance = self._resolve_instance(worker_id, executor)
-        agent = self._get_agent(instance["agent_id"]) if instance else None
-        grant = self._get_grant(project_id, instance["agent_id"]) if instance and project_id else None
+        with self.database.read_snapshot():
+            instance = self._resolve_instance(worker_id, executor)
+            agent = self._get_agent(instance["agent_id"]) if instance else None
+            grant = self._get_grant(project_id, instance["agent_id"]) if instance and project_id else None
         agent_permissions = set(agent["permissions"] if agent else [])
         project_permissions = set(grant["permissions"] if grant else [])
         effective = sorted(
@@ -349,21 +356,19 @@ class AgentRegistryStore:
         return legacy_attempt_identity_fields(attempt)
 
     def _resolve_instance(self, worker_id: str, executor: str) -> dict[str, Any] | None:
-        with self.database._lock:
-            row = self.database._conn.execute(
-                "SELECT * FROM agent_instances WHERE worker_id=? AND executor=?",
-                (worker_id, executor),
-            ).fetchone()
-            if row is None:
-                row = self.database._conn.execute(
-                    "SELECT * FROM agent_instances WHERE worker_id=? AND executor='*'",
-                    (worker_id,),
-                ).fetchone()
-        return dict(row) if row else None
+        row = self.database.query_one(
+            "SELECT * FROM agent_instances WHERE worker_id=? AND executor=?",
+            (worker_id, executor),
+        )
+        if row is None:
+            row = self.database.query_one(
+                "SELECT * FROM agent_instances WHERE worker_id=? AND executor='*'",
+                (worker_id,),
+            )
+        return row
 
     def _get_agent(self, agent_id: str) -> dict[str, Any] | None:
-        with self.database._lock:
-            row = self.database._conn.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()
+        row = self.database.query_one("SELECT * FROM agents WHERE id=?", (agent_id,))
         if row is None:
             return None
         item = dict(row)
@@ -374,13 +379,12 @@ class AgentRegistryStore:
     def _get_grant(self, project_id: str | None, agent_id: str) -> dict[str, Any] | None:
         if project_id is None:
             return None
-        with self.database._lock:
-            row = self.database._conn.execute(
-                "SELECT * FROM project_agent_grants "
-                "WHERE project_id=? AND agent_id=? AND enabled=1 "
-                "AND workspace_id=?",
-                (project_id, agent_id, DEFAULT_WORKSPACE_ID),
-            ).fetchone()
+        row = self.database.query_one(
+            "SELECT * FROM project_agent_grants "
+            "WHERE project_id=? AND agent_id=? AND enabled=1 "
+            "AND workspace_id=?",
+            (project_id, agent_id, DEFAULT_WORKSPACE_ID),
+        )
         if row is None:
             return None
         item = dict(row)

@@ -135,12 +135,37 @@ def _merge_duplicate_subscriptions(c) -> None:
 class DotStore:
     def active_dispatch_snapshot(self) -> list[dict[str, Any]]:
         """Expose routing fences without callback credentials or delivery mutations."""
-        with self.db._lock:
-            rows = self.db._conn.execute(
-                "SELECT task_id, stage, worker_id, status FROM dot_dispatches "
-                "WHERE status IN ('assigned','wake_accepted','claimed')"
-            ).fetchall()
-        return [dict(row) for row in rows]
+        return self.db.query_all(
+            "SELECT task_id, stage, worker_id, status FROM dot_dispatches "
+            "WHERE status IN ('assigned','wake_accepted','claimed')"
+        )
+
+    def shadow_routing_snapshot(
+        self, principal: str, worker_id: str,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Read only the grant, subscription and dispatch facts used by Dot routing."""
+        grants = self.db.query_all(
+            "SELECT project_key FROM dot_project_grants "
+            "WHERE principal_id=? AND enabled=1 ORDER BY project_key",
+            (principal,),
+        )
+        subscriptions = self.db.query_all(
+            "SELECT project_key, event_name, status, expires_at, delivery_mode "
+            "FROM dot_subscriptions WHERE principal_id=? AND worker_id=? "
+            "ORDER BY project_key, event_name, delivery_mode",
+            (principal, worker_id),
+        )
+        dispatches = self.db.query_all(
+            "SELECT d.task_id, d.stage, d.worker_id, d.status, d.subscription_id, "
+            "s.project_key, s.event_name, s.status AS subscription_status, "
+            "s.expires_at AS subscription_expires_at "
+            "FROM dot_dispatches d LEFT JOIN dot_subscriptions s ON s.id=d.subscription_id "
+            "WHERE d.principal_id=? AND d.worker_id=? "
+            "AND d.status IN ('assigned','wake_accepted','claimed') "
+            "ORDER BY d.assigned_at, d.dispatch_id",
+            (principal, worker_id),
+        )
+        return {"project_grants": grants, "subscriptions": subscriptions, "dispatches": dispatches}
 
     def __init__(self, db: Database, settings=None):
         self.db = db

@@ -10,7 +10,7 @@ import pytest
 from server.db import Database, iso, now_dt
 from server.engine import EngineError, TaskEngine
 from shared.models import AttachmentUpload, StageRouteOverride, TaskCreate, WorkerFinalizeRequest
-from shared.workflows import DEFAULT_CONFIG, load_catalog, task_stage
+from shared.workflows import DEFAULT_CONFIG, legacy_plan, load_catalog, task_stage
 
 
 def names(task):
@@ -362,3 +362,88 @@ def test_legacy_running_tasks_migrate_and_keep_original_routing(stack, tmp_path,
     again = Database(stack.settings.db_path)
     assert again.get_task(task["id"])["plan"] == frozen
     again.close()
+
+
+def test_legacy_plan_rederives_permission_contract_from_current_mode_and_executor():
+    task = {
+        "workflow_type": "simple",
+        "include_review": False,
+        "current_stage": "execute",
+        "stage_executor": "cue",
+        "permission_mode": "readonly",
+        "required_capabilities": ["cue"],
+        "session_refs": {},
+        "stage_routes": {},
+        "model": None,
+        "effort": None,
+    }
+
+    plan = legacy_plan(task)
+    task["plan"] = plan
+    stage = task_stage(task)
+    expected = {"task.claim", "task.submit", "code.read", "project.view"}
+    assert set(plan["stages"][0]["required_permissions"]) == expected
+    assert set(stage.required_permissions) == expected
+    assert set(stage.session_permissions_max) == expected
+    assert stage.permission_contract_status == "legacy_inferred"
+    assert plan["legacy_permission_contracts"]["execute"]["status"] == "legacy_inferred"
+
+
+def test_legacy_plan_applies_route_before_inferring_write_permissions_without_push():
+    task = {
+        "workflow_type": "simple",
+        "include_review": False,
+        "current_stage": "execute",
+        "stage_executor": "codex",
+        "permission_mode": "workspace-write",
+        "required_capabilities": [],
+        "session_refs": {},
+        "stage_routes": {"execute": {"executor": "cue"}},
+        "model": None,
+        "effort": None,
+    }
+
+    stage = task_stage({**task, "plan": {}})
+    assert stage.default_executor == "cue"
+    assert "code.write" in stage.required_permissions
+    assert "code.push" not in stage.required_permissions
+    assert stage.session_permissions_max == stage.required_permissions
+
+
+def test_legacy_plan_marks_unknown_permission_mode_for_review():
+    task = {
+        "workflow_type": "simple",
+        "include_review": False,
+        "current_stage": "execute",
+        "stage_executor": "cue",
+        "permission_mode": None,
+        "required_capabilities": [],
+        "session_refs": {},
+        "stage_routes": {},
+        "model": None,
+        "effort": None,
+    }
+
+    stage = task_stage({**task, "plan": {}})
+    assert stage.permission_contract_status == "needs_review"
+    assert stage.default_permission == "workspace-write"
+    assert "code.write" in stage.required_permissions
+    assert "code.push" not in stage.required_permissions
+
+
+def test_legacy_plan_marks_missing_current_executor_for_review():
+    task = {
+        "workflow_type": "simple",
+        "include_review": False,
+        "current_stage": "execute",
+        "stage_executor": None,
+        "permission_mode": "readonly",
+        "required_capabilities": [],
+        "session_refs": {},
+        "stage_routes": {},
+        "model": None,
+        "effort": None,
+    }
+
+    stage = task_stage({**task, "plan": {}})
+    assert stage.permission_contract_status == "needs_review"
