@@ -227,6 +227,9 @@ def dashboard(browser, output, baseline):
                         results.append(result)
                         continue
                     layout=result['layout']
+                    if width>700:
+                        result['workers_shortcut']=page.locator('#workers-open').evaluate(GEOMETRY)
+                        assert result['workers_shortcut']['width']>=44 and result['workers_shortcut']['height']>=44
                     assert layout['scrollWidth']<=width, layout
                     assert layout['scrollWidthTable']<=layout['wrapWidth'], layout
                     visible=[h['text'] for h in layout['headers'] if h['display']!='none']
@@ -246,6 +249,12 @@ def dashboard(browser, output, baseline):
                         settle(page)
                         assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
                         result['max_sidebar']={'width':page.locator('.app-sidebar').bounding_box()['width'], 'document_width':page.evaluate('document.documentElement.scrollWidth')}
+                        page.locator('#workers-open').click()
+                        expect(page.locator('.workers-page')).to_be_visible()
+                        assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+                        result['max_sidebar']['workers_document_width']=page.evaluate('document.documentElement.scrollWidth')
+                        shot(page,output,name+'-workers-max-sidebar')
+                        page.locator('.primary-nav [data-view="overview"]').click()
                         for _ in range(8): page.locator('#sidebar-resizer').press('ArrowLeft')
                         settle(page)
                     if width==390:
