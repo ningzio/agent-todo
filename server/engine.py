@@ -883,7 +883,7 @@ class TaskEngine(MergeQueueMixin):
             expires = iso(now_dt() + timedelta(seconds=self.settings.dot_subscription_seconds))
             for project in self.dot.projects(principal):
                 for name in ("task.assigned", "task.resumed"):
-                    self.dot.subscribe(principal, worker, project, name, expires)
+                    self.dot.renew_for_poll(principal, worker, project, name, expires)
             self.prepare_dot_dispatches()
 
     @staticmethod

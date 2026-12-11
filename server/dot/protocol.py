@@ -345,7 +345,7 @@ def create_dot_router(engine) -> APIRouter:
                     except WebhookError:
                         return rpc_error(rid, -32602, "Invalid params")
                 subscription_id = store.subscription_id(
-                    principal, worker_id, project, args.name, delivery_mode, callback_url
+                    principal, project, args.name, delivery_mode
                 )
                 if callback_url and not store.callback_verified(principal, callback_url):
                     try:

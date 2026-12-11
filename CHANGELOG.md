@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Dot event subscription registration is idempotent per principal, project, event, and delivery mode; verified webhook changes update the existing subscription and startup merges duplicate active rows.
 - Dot 的 `create_task` 在只读授权下也会显示；调用时缺少 `dot.create_task` 会返回 OAuth `insufficient_scope` 挑战，授权页明确说明“发布任务”权限。
 - Exempt verified code branches with no current diff from the PR and merge queue gates, while retaining server-side diff checks at review and completion.
 - Add Hub-managed serialized merge jobs with worker-side Git prechecks, conflict reporting, safe merge retries, and task-visible merge state.
