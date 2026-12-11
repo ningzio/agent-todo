@@ -30,6 +30,7 @@ from shared.workflows import (
 
 from .config import Settings
 from .attachments import AttachmentStore
+from .agent_registry.shadow import build_shadow_report
 from .cleanup import ArtifactCleanup, SYSTEM_EVENTS
 from .db import Database, now_iso, now_dt, iso
 from .dot.store import DotStore
@@ -398,6 +399,8 @@ class TaskEngine(MergeQueueMixin):
             index = len(history) - 1
         if history[index]["outcome"] != "running":
             return
+        if self.settings.agent_registry_enabled and "identity_mapping_status" not in history[index]:
+            history[index].update(self.db.agent_registry.attempt_identity_fields(history[index]))
         before = set(ref.get("attachment_ids_before", []))
         evidence = [a["id"] for a in self.list_attachments(task["id"]) if a["id"] not in before]
         history[index] = {**history[index], "outcome": outcome, "summary": summary or "",
@@ -410,12 +413,38 @@ class TaskEngine(MergeQueueMixin):
         stage = task_stage(task)
         history = list(task["stage_history"])
         verdict = "approved" if approved else "changes_requested"
-        history.append({"stage": stage.name, "attempt_id": uuid4().hex,
-                        "executor": "human", "role": stage.role, "actor": actor,
-                        "outcome": "completed" if approved else "rejected", "verdict": verdict,
-                        "summary": summary, "started_at": now_iso(), "finished_at": now_iso(),
-                        "artifacts": {}, "attachment_ids": []})
+        decision = {"stage": stage.name, "attempt_id": uuid4().hex,
+                    "executor": "human", "role": stage.role, "actor": actor,
+                    "outcome": "completed" if approved else "rejected", "verdict": verdict,
+                    "summary": summary, "started_at": now_iso(), "finished_at": now_iso(),
+                    "artifacts": {}, "attachment_ids": []}
+        if self.settings.agent_registry_enabled:
+            decision.update(self.db.agent_registry.attempt_audit_fields(
+                worker_id="",
+                executor="human",
+                actor=actor,
+                project_id=task.get("repo"),
+                required_permissions=stage.required_permissions,
+                session_permissions_max=stage.session_permissions_max,
+                required_capabilities=stage.required_capabilities,
+            ))
+        history.append(decision)
         self.db.update_task(task["id"], stage_history=history)
+
+    def agent_shadow_report(self) -> dict[str, Any]:
+        """Read current routing inputs and compare candidates without side effects."""
+        if not self.settings.agent_registry_enabled or not self.settings.agent_shadow_enabled:
+            raise EngineError("agent shadow report is disabled")
+        with self.db.read_snapshot():
+            generated_at = now_iso()
+            tasks = self.db.list_tasks(limit=-1)
+            workers = self.db.list_workers()
+            registry = self.db.agent_registry.snapshot()
+            dot_dispatches = self.dot.active_dispatch_snapshot()
+        return build_shadow_report(
+            tasks=tasks, workers=workers, registry=registry, dot_dispatches=dot_dispatches,
+            generated_at=generated_at, lease_seconds=self.settings.lease_seconds,
+        )
 
     # -------------------------------------------------------------- create
 
@@ -703,12 +732,23 @@ class TaskEngine(MergeQueueMixin):
                     ])
             claim_id = refs[stage]["claim_id"]
             history = list(task["stage_history"])
-            history.append({"stage": stage, "attempt_id": claim_id, "worker_id": worker_id,
-                            "executor": task["stage_executor"], "role": task_stage(task).role,
-                            "model": task["model"], "effort": task["effort"],
-                            "required_capabilities": task_stage(task).required_capabilities,
-                            "stage_config": task_stage(task).model_dump(),
-                            "started_at": now_iso(), "outcome": "running"})
+            policy = task_stage(task)
+            attempt = {"stage": stage, "attempt_id": claim_id, "worker_id": worker_id,
+                       "executor": task["stage_executor"], "role": policy.role,
+                       "model": task["model"], "effort": task["effort"],
+                       "required_capabilities": policy.required_capabilities,
+                       "stage_config": policy.model_dump(),
+                       "started_at": now_iso(), "outcome": "running"}
+            if self.settings.agent_registry_enabled:
+                attempt.update(self.db.agent_registry.attempt_audit_fields(
+                    worker_id=worker_id,
+                    executor=task["stage_executor"],
+                    project_id=task.get("repo"),
+                    required_permissions=policy.required_permissions,
+                    session_permissions_max=policy.session_permissions_max,
+                    required_capabilities=policy.required_capabilities,
+                ))
+            history.append(attempt)
             return self.db.update_task(
                 task["id"],
                 session_refs=refs,
@@ -1001,6 +1041,16 @@ class TaskEngine(MergeQueueMixin):
                     "worker_id": dispatch["worker_id"], "executor": "dot", "role": "adviser",
                     "stage_config": task_stage(task).model_dump(), "started_at": ts, "outcome": "running",
                 }]
+                if self.settings.agent_registry_enabled:
+                    policy = task_stage(task)
+                    history[-1].update(self.db.agent_registry.attempt_audit_fields(
+                        worker_id=dispatch["worker_id"],
+                        executor="dot",
+                        project_id=task.get("repo"),
+                        required_permissions=policy.required_permissions,
+                        session_permissions_max=policy.session_permissions_max,
+                        required_capabilities=policy.required_capabilities,
+                    ))
                 self.db.update_task(task_id, status="running", locked_by_worker_id=dispatch["worker_id"],
                                     started_at=task["started_at"] or ts, session_refs=refs, stage_history=history,
                                     lease_expires_at=iso(now_dt() + timedelta(seconds=min(

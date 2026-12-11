@@ -133,6 +133,15 @@ def _merge_duplicate_subscriptions(c) -> None:
 
 
 class DotStore:
+    def active_dispatch_snapshot(self) -> list[dict[str, Any]]:
+        """Expose routing fences without callback credentials or delivery mutations."""
+        with self.db._lock:
+            rows = self.db._conn.execute(
+                "SELECT task_id, stage, worker_id, status FROM dot_dispatches "
+                "WHERE status IN ('assigned','wake_accepted','claimed')"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def __init__(self, db: Database, settings=None):
         self.db = db
         key_material = ""

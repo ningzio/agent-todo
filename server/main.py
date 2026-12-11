@@ -125,11 +125,28 @@ async def _background_loop(app: FastAPI) -> None:
         await asyncio.sleep(s.background_interval_seconds)
 
 
+async def _agent_registry_backfill_loop(app: FastAPI) -> None:
+    """Backfill historical attempt attribution in bounded, restartable batches."""
+    registry = app.state.db.agent_registry
+    await asyncio.to_thread(registry.start_attempt_backfill)
+    while True:
+        try:
+            await asyncio.to_thread(registry.backfill_legacy_attempt_ownership)
+            if registry.attempt_backfill_complete():
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("agent registry attempt backfill failed")
+        await asyncio.sleep(0.1)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
     hub_version = get_runtime_version()
     event_bus = EventBus()
-    db = Database(settings.db_path, on_events_committed=event_bus.publish)
+    db = Database(settings.db_path, on_events_committed=event_bus.publish,
+                  agent_registry_enabled=settings.agent_registry_enabled)
     provider = create_email_provider(settings, db)
     notifier = NotificationDispatcher(db, settings, provider)
     engine = TaskEngine(db, settings, notifier)
@@ -147,14 +164,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         async with AsyncExitStack() as stack:
             await stack.enter_async_context(muse_mcp.session_manager.run())
             await stack.enter_async_context(agent_mcp.session_manager.run())
-            task = None
+            background_tasks = []
             if settings.run_background_loop:
-                task = asyncio.create_task(_background_loop(app))
+                background_tasks.append(asyncio.create_task(_background_loop(app)))
+            if settings.agent_registry_enabled:
+                background_tasks.append(asyncio.create_task(_agent_registry_backfill_loop(app)))
             try:
                 yield
             finally:
-                if task:
+                for task in background_tasks:
                     task.cancel()
+                for task in background_tasks:
                     try:
                         await task
                     except asyncio.CancelledError:
@@ -320,6 +340,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="task not found in this space")
 
     task_admin = [*admin, Depends(require_task_space)]
+
+    @app.get("/api/admin/agent-shadow-report", dependencies=admin)
+    def agent_shadow_report() -> Response:
+        if not settings.agent_registry_enabled or not settings.agent_shadow_enabled:
+            raise HTTPException(status_code=404, detail="agent shadow report is disabled")
+        return JSONResponse(
+            engine.agent_shadow_report(),
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.put("/api/ui/dot/projects/{project_key}", dependencies=admin)
     def dot_project_grant(project_key: str, body: DotGrantBody) -> dict[str, Any]:

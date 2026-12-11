@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     dot_max_runtime_seconds: int = Field(default=1800, gt=0)
     dot_subscription_seconds: int = Field(default=3600, gt=0)
 
+    # Registry writes and matching observations are additive and never select
+    # the real dispatcher. Both switches can be disabled during rollback.
+    agent_registry_enabled: bool = True
+    agent_shadow_enabled: bool = True
+
     @model_validator(mode="after")
     def independent_dot_credential(self):
         if self.dot_enabled:
