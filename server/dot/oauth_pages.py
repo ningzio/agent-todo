@@ -79,15 +79,16 @@ def login_page(return_url: str) -> HTMLResponse:
 
 def consent_page(client_id: str, redirect_uri: str, scope: str, nonce: str) -> HTMLResponse:
     callback = urlsplit(redirect_uri)
-    create_tasks = "dot.create_task" in scope.split()
-    access = "读取已授权项目；认领咨询任务、报告进度并提交结论。"
-    if create_tasks:
-        access += "在 agent-todo 和 rss-pipeline 已授权项目创建任务。"
+    requested_scopes = scope.split()
+    permissions = ["读取已授权项目；认领咨询任务、报告进度并提交结论。"]
+    if "dot.create_task" in requested_scopes:
+        permissions.append("发布任务：可在已授权的 agent-todo 与 rss-pipeline 项目中创建任务。")
     return page("允许 Dot 访问？", f"""
 <p>申请方为 Dot adviser。</p>
 <dl class="oauth-details">
 <dt>申请方标识</dt><dd>{escape(client_id)}</dd>
-<dt>权限</dt><dd>{escape(access)} 无工作区写入或管理员权限。</dd>
+<dt>权限</dt><dd>{escape(" ".join(permissions))} 无工作区写入或管理员权限。</dd>
+<dt>限制</dt><dd>无工作区写入或管理员权限。</dd>
 <dt>Scope</dt><dd>{escape(scope)}</dd>
 <dt>回调地址</dt><dd>{escape(redirect_uri)}</dd>
 </dl>
