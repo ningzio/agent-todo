@@ -10,7 +10,7 @@ from pydantic import SecretStr
 
 from server.db import iso, now_dt
 from server.main import create_app
-from shared.models import TaskCreate
+from shared.models import TaskCreate, WorkerMergeClaimRequest, WorkerMergeResult
 
 from test_mcp_and_api import call, rpc
 from test_pr_workflow import pull
@@ -29,6 +29,40 @@ def ready(client):
     task = e.create_task(TaskCreate(title="ready", repo="agent-todo"))
     e.claim("dev", ["codex"])
     return e.submit_stage_result(task["id"], "report", {"branch_name": f"agent/{task['id']}"})
+
+
+def test_dashboard_merge_retry_is_scoped_authenticated_and_preserves_history(client):
+    engine = client.app.state.engine
+    task = ready(client)
+    tid = task["id"]
+    job = engine.enqueue_merge(tid)
+    owned = engine.claim_merge_job(WorkerMergeClaimRequest(
+        worker_id="merger", repos=["agent-todo"], phase="precheck",
+    ))
+    engine.report_merge_job(job["id"], WorkerMergeResult(
+        worker_id="merger", claim_token=owned["claim_token"],
+        status="failed", error="git fetch failed (exit 128)",
+    ))
+    route = f"/api/ui/tasks/{tid}/retry-merge"
+    for token in (None, "work-tok", "agent-tok", "muse-tok"):
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        assert client.post(route, json={"job_id": job["id"]}, headers=headers).status_code == 401
+    admin = {"Authorization": "Bearer adm"}
+    other = engine.create_task(TaskCreate(title="unrelated"))
+    assert client.post(f"/api/ui/tasks/{other['id']}/retry-merge",
+                       json={"job_id": job["id"]}, headers=admin).status_code == 400
+    assert client.post(route, json={"job_id": 9999}, headers=admin).status_code == 400
+    assert client.post(route, json={"job_id": 0}, headers=admin).status_code == 422
+    response = client.post(route, json={"job_id": job["id"]}, headers=admin)
+    assert response.status_code == 200
+    retry = response.json()
+    assert retry["status"] == "pending" and retry["retry_of_id"] == job["id"]
+    stored = client.app.state.db.get_task(tid)
+    assert stored["status"] == "in_review" and stored["merge_job_id"] == retry["id"]
+    assert client.app.state.db.get_merge_job(job["id"])["error"] == "git fetch failed (exit 128)"
+    assert client.app.state.db.list_events(tid)[-1]["actor"] == "admin"
+    # A stale UI retry must not create another job while the new precheck is active.
+    assert client.post(route, json={"job_id": job["id"]}, headers=admin).json()["id"] == retry["id"]
 
 
 def test_mcp_structured_pr_fields_visible_to_muse_and_other_agents(client):
