@@ -443,6 +443,7 @@ class TaskEngine(MergeQueueMixin):
             task_id = self.db.next_task_id()
             now = now_iso()
             draft = data.draft or force_draft
+            initial_status = TaskStatus.DRAFT if draft else TaskStatus.IN_REVIEW if stage.human_gate else TaskStatus.QUEUED
             self.db.insert_task(
                 {
                     "id": task_id,
@@ -472,7 +473,7 @@ class TaskEngine(MergeQueueMixin):
                     "permission_mode": stage.default_permission,
                     "priority": data.priority.value,
                     "allow_subtasks": data.allow_subtasks,
-                    "status": (TaskStatus.DRAFT if draft else TaskStatus.IN_REVIEW if stage.human_gate else TaskStatus.QUEUED).value,
+                    "status": initial_status.value,
                     "session_refs": {},
                     "artifacts": {},
                     "notify_policy": data.notify_policy.value,
@@ -490,7 +491,7 @@ class TaskEngine(MergeQueueMixin):
                 task_id,
                 actor,
                 EventType.PROPOSED if source_task_id else EventType.CREATED,
-                f"{'draft' if draft else 'queued'}: {data.title}",
+                f"{initial_status.value}: {data.title}",
                 {"source_task_id": source_task_id, "workflow_config": config.status},
             )
         return self._get(task_id)

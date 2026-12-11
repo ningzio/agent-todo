@@ -75,6 +75,25 @@ role = "investigator"
     assert stack.db.get_task(task["id"])["status"] == "in_review"
 
 
+def test_first_human_gate_creation_audits_the_actual_initial_state(stack, tmp_path):
+    config = tmp_path / "human.toml"
+    config.write_text(DEFAULT_CONFIG.read_text() + '''
+[[workflows.human_only.stages]]
+name = "decision"
+role = "human_gate"
+''')
+    stack.settings.workflow_config_path = str(config)
+    engine = TaskEngine(stack.db, stack.settings, stack.notifier)
+    task = engine.create_task(TaskCreate(title="Human decision", workflow_type="human_only"))
+    assert task["status"] == "in_review"
+    created = stack.db.list_events(task["id"])[0]
+    assert created["content"] == "in_review: Human decision"
+    assert engine.claim("worker", ["codex", "human"]) is None
+    draft = engine.create_task(TaskCreate(title="Draft gate", workflow_type="human_only", draft=True))
+    assert draft["status"] == "draft"
+    assert stack.db.list_events(draft["id"])[0]["content"] == "draft: Draft gate"
+
+
 @pytest.mark.parametrize("change", [
     lambda c: c["workflows"]["simple"]["stages"][0].update(role="unknown"),
     lambda c: c["workflows"]["simple"]["stages"].append(c["workflows"]["simple"]["stages"][0]),
