@@ -585,7 +585,7 @@ function listRow(t) {
   return `<tr class="task-row" data-id="${esc(t.id)}" data-status="${esc(t.status)}" tabindex="0" role="button" aria-label="打开 ${esc(t.id)} ${esc(t.title)}">
     <td class="task-id-cell"><span class="task-id">${esc(t.id)}</span></td>
     <td class="task-title-cell"><strong title="${esc(t.title)}">${esc(t.title)}</strong></td>
-    <td><span class="status-cell" title="${esc(taskStatusLabel(t))}">${statusBadge(t.status, t.status)}</span></td>
+    <td><span class="status-cell" title="${esc(taskStatusLabel(t))}">${statusBadge(t.status, taskStatusLabel(t))}</span></td>
     <td><code class="enum">${esc(t.workflow_type || "simple")}</code></td>
     <td><span class="executor-cell"><i>${esc((t.executor || t.stage_executor || "—")[0].toUpperCase())}</i>${esc(t.executor || t.stage_executor || "待分配")}</span></td>
     <td><span class="worker-cell" title="执行节点：${esc(taskWorkerState(t))}">${workerOnline(state.workers.find(w => w.id === taskWorker(t))) ? '<i class="online-dot"></i>' : ""}${esc(taskWorker(t))}</span></td>
@@ -1467,11 +1467,16 @@ async function showDetail(id, { background = false } = {}) {
         button.tabIndex = selected ? 0 : -1;
         $(`#detail-panel-${button.dataset.detailTab}`, body).hidden = !selected;
       });
-      if (moveFocus) $(`[data-detail-tab="${name}"]`, body)?.focus({ preventScroll: true });
+      if (moveFocus) {
+        const selected = $(`[data-detail-tab="${name}"]`, body);
+        selected?.focus({ preventScroll: true });
+        selected?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
     };
     tabs.forEach((button, index) => {
       button.onclick = () => selectDetailTab(button.dataset.detailTab);
       button.onkeydown = event => {
+        if (event.ctrlKey || event.metaKey || event.altKey) return;
         if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
         event.preventDefault();
         const nextIndex = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (index + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length;
