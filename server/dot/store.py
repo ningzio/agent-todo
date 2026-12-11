@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import secrets
 from datetime import timedelta
 from typing import Any
@@ -19,6 +20,7 @@ from server.db import Database, iso, now_dt, now_iso
 
 ACTIVE = ("assigned", "wake_accepted", "claimed")
 EVENTS = ("task.assigned", "task.resumed", "task.review_ready")
+logger = logging.getLogger(__name__)
 
 
 def init_schema(c) -> None:
@@ -37,6 +39,9 @@ def init_schema(c) -> None:
         "delivery_mode TEXT NOT NULL DEFAULT 'local', callback_url_hash TEXT, "
         "callback_url_ciphertext TEXT, signing_secret_ciphertext TEXT, "
         "previous_signing_secret_ciphertext TEXT, previous_secret_expires_at TEXT)",
+        "CREATE TABLE IF NOT EXISTS dot_subscription_merges ("
+        "subscription_id TEXT PRIMARY KEY REFERENCES dot_subscriptions(id), "
+        "kept_subscription_id TEXT NOT NULL REFERENCES dot_subscriptions(id), merged_at TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS dot_dispatches ("
         "dispatch_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), "
         "stage TEXT NOT NULL, worker_id TEXT NOT NULL, principal_id TEXT NOT NULL, "
@@ -86,6 +91,45 @@ def init_schema(c) -> None:
         if name not in outbox_columns:
             c.execute(f"ALTER TABLE dot_event_outbox ADD COLUMN {name} {column_type}")
     c.execute("CREATE INDEX IF NOT EXISTS idx_dot_outbox_due ON dot_event_outbox(status,next_attempt_at,id)")
+    _merge_duplicate_subscriptions(c)
+    c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_dot_active_subscription "
+              "ON dot_subscriptions(principal_id,project_key,event_name,delivery_mode) WHERE status='active'")
+
+
+def _merge_duplicate_subscriptions(c) -> None:
+    groups = c.execute(
+        "SELECT principal_id,project_key,event_name,delivery_mode FROM dot_subscriptions "
+        "WHERE status='active' GROUP BY principal_id,project_key,event_name,delivery_mode HAVING COUNT(*)>1"
+    ).fetchall()
+    merged_at = now_iso()
+    for group in groups:
+        subscriptions = c.execute(
+            "SELECT id FROM dot_subscriptions WHERE principal_id=? AND project_key=? AND event_name=? "
+            "AND delivery_mode=? AND status='active' ORDER BY updated_at DESC,created_at DESC,id DESC",
+            tuple(group),
+        ).fetchall()
+        kept_id = subscriptions[0]["id"]
+        for subscription in subscriptions[1:]:
+            sid = subscription["id"]
+            c.execute("UPDATE dot_subscriptions SET status='revoked',updated_at=? WHERE id=?", (merged_at, sid))
+            c.execute("INSERT INTO dot_subscription_merges(subscription_id,kept_subscription_id,merged_at) "
+                      "VALUES(?,?,?)", (sid, kept_id, merged_at))
+            c.execute("UPDATE dot_dispatches SET subscription_id=?,updated_at=? WHERE subscription_id=? "
+                      "AND status IN ('assigned','wake_accepted','claimed')", (kept_id, merged_at, sid))
+            # Preserve queued work and stable event IDs, but discard duplicate
+            # deliveries already represented on the retained subscription.
+            for event in c.execute("SELECT id,dedup_key FROM dot_event_outbox "
+                                   "WHERE subscription_id=? AND status='pending' ORDER BY id", (sid,)).fetchall():
+                dedup_key = event["dedup_key"].replace(sid, kept_id)
+                existing = c.execute("SELECT 1 FROM dot_event_outbox WHERE dedup_key=? AND id!=?",
+                                     (dedup_key, event["id"])).fetchone()
+                if existing:
+                    c.execute("UPDATE dot_event_outbox SET status='skipped',last_error='subscription_superseded',"
+                              "next_attempt_at=NULL,finished_at=? WHERE id=?", (merged_at, event["id"]))
+                else:
+                    c.execute("UPDATE dot_event_outbox SET subscription_id=?,dedup_key=? WHERE id=?",
+                              (kept_id, dedup_key, event["id"]))
+            logger.warning("Merged duplicate Dot subscription %s into %s", sid, kept_id)
 
 
 class DotStore:
@@ -169,43 +213,22 @@ class DotStore:
     def subscribe(self, principal: str, worker: str, project: str, name: str, expires: str,
                   *, delivery_mode: str = "local", callback_url: str | None = None,
                   signing_secret: str | None = None) -> dict:
-        sid = self.subscription_id(principal, worker, project, name, delivery_mode, callback_url)
+        if delivery_mode not in {"local", "webhook"}:
+            raise ValueError("unsupported delivery mode")
         now = now_iso()
         with self.db.transaction() as c:
-            if delivery_mode == "local":
-                # A Dot poll renews the current webhook subscription without
-                # replacing its registered callback or signing credential.
-                webhooks = c.execute(
-                    "SELECT id FROM dot_subscriptions WHERE principal_id=? AND worker_id=? "
-                    "AND project_key=? AND event_name=? AND delivery_mode='webhook' "
-                    "AND status IN ('active','expired') "
-                    "ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END,created_at",
-                    (principal, worker, project, name),
-                ).fetchall()
-                if webhooks:
-                    sid = webhooks[0]["id"]
-                    c.execute("UPDATE dot_subscriptions SET status='active',expires_at=?,updated_at=? "
-                              "WHERE principal_id=? AND worker_id=? AND project_key=? AND event_name=? "
-                              "AND delivery_mode='webhook' AND status IN ('active','expired')",
-                              (expires, now, principal, worker, project, name))
-                else:
-                    c.execute(
-                        "INSERT INTO dot_subscriptions(id,principal_id,worker_id,project_key,event_name,status,"
-                        "expires_at,created_at,updated_at,delivery_mode) VALUES(?,?,?,?,?,'active',?,?,?,'local') "
-                        "ON CONFLICT(id) DO UPDATE SET status='active',expires_at=excluded.expires_at,"
-                        "updated_at=excluded.updated_at",
-                        (sid, principal, worker, project, name, expires, now, now),
-                    )
-            else:
+            existing = self._subscription_for_key(c, principal, project, name, delivery_mode)
+            sid = existing["id"] if existing else self.subscription_id(principal, project, name, delivery_mode)
+            callback_hash = callback_ciphertext = secret_ciphertext = None
+            previous_ciphertext = previous_expires_at = None
+            if delivery_mode == "webhook":
                 if not callback_url or not signing_secret:
                     raise ValueError("webhook callback credentials are required")
                 callback_hash = hashlib.sha256(callback_url.encode("utf-8")).hexdigest()
                 callback_ciphertext = self._encrypt(sid, "callback_url", callback_url)
                 secret_ciphertext = self._encrypt(sid, "signing_secret", signing_secret)
-                previous_ciphertext = None
-                previous_expires_at = None
-                existing = c.execute("SELECT * FROM dot_subscriptions WHERE id=?", (sid,)).fetchone()
-                if existing and existing["signing_secret_ciphertext"]:
+                if (existing and existing["status"] == "active" and existing["callback_url_hash"] == callback_hash
+                        and existing["signing_secret_ciphertext"]):
                     try:
                         old_secret = self._decrypt(sid, "signing_secret", existing["signing_secret_ciphertext"])
                     except Exception:
@@ -216,31 +239,56 @@ class DotStore:
                     elif existing["previous_signing_secret_ciphertext"]:
                         previous_ciphertext = existing["previous_signing_secret_ciphertext"]
                         previous_expires_at = existing["previous_secret_expires_at"]
-                c.execute(
-                    "INSERT INTO dot_subscriptions(id,principal_id,worker_id,project_key,event_name,status,"
-                    "expires_at,created_at,updated_at,delivery_mode,callback_url_hash,callback_url_ciphertext,"
-                    "signing_secret_ciphertext,previous_signing_secret_ciphertext,previous_secret_expires_at) "
-                    "VALUES(?,?,?,?,?,'active',?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
-                    "status='active',expires_at=excluded.expires_at,updated_at=excluded.updated_at,"
-                    "delivery_mode='webhook',callback_url_hash=excluded.callback_url_hash,"
-                    "callback_url_ciphertext=excluded.callback_url_ciphertext,"
-                    "signing_secret_ciphertext=excluded.signing_secret_ciphertext,"
-                    "previous_signing_secret_ciphertext=excluded.previous_signing_secret_ciphertext,"
-                    "previous_secret_expires_at=excluded.previous_secret_expires_at",
-                    (sid, principal, worker, project, name, expires, now, now, "webhook", callback_hash,
-                     callback_ciphertext, secret_ciphertext, previous_ciphertext, previous_expires_at),
-                )
+            c.execute(
+                "INSERT INTO dot_subscriptions(id,principal_id,worker_id,project_key,event_name,status,"
+                "expires_at,created_at,updated_at,delivery_mode,callback_url_hash,callback_url_ciphertext,"
+                "signing_secret_ciphertext,previous_signing_secret_ciphertext,previous_secret_expires_at) "
+                "VALUES(?,?,?,?,?,'active',?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                "worker_id=excluded.worker_id,status='active',expires_at=excluded.expires_at,updated_at=excluded.updated_at,"
+                "callback_url_hash=excluded.callback_url_hash,callback_url_ciphertext=excluded.callback_url_ciphertext,"
+                "signing_secret_ciphertext=excluded.signing_secret_ciphertext,"
+                "previous_signing_secret_ciphertext=excluded.previous_signing_secret_ciphertext,"
+                "previous_secret_expires_at=excluded.previous_secret_expires_at",
+                (sid, principal, worker, project, name, expires, now, now, delivery_mode, callback_hash,
+                 callback_ciphertext, secret_ciphertext, previous_ciphertext, previous_expires_at),
+            )
+            if existing and existing["worker_id"] != worker:
+                self.refresh_liveness(existing["worker_id"])
             self.refresh_liveness(worker)
         return {"id": sid, "refreshBefore": expires, "cursor": None, "truncated": False}
 
     @staticmethod
-    def subscription_id(principal: str, worker: str, project: str, name: str,
-                        delivery_mode: str = "local", callback_url: str | None = None) -> str:
-        if delivery_mode == "webhook":
-            identity = json.dumps([principal, callback_url, name, {"project_key": project}],
-                                  ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            return "sub_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
-        return "sub_" + hashlib.sha256(json.dumps([principal, worker, project, name]).encode()).hexdigest()[:24]
+    def _subscription_for_key(c, principal: str, project: str, name: str, delivery_mode: str):
+        return c.execute(
+            "SELECT s.* FROM dot_subscriptions s WHERE principal_id=? AND project_key=? AND event_name=? "
+            "AND delivery_mode=? AND NOT EXISTS (SELECT 1 FROM dot_subscription_merges m WHERE m.subscription_id=s.id) "
+            "ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'expired' THEN 1 ELSE 2 END,"
+            "updated_at DESC,created_at DESC,id DESC LIMIT 1",
+            (principal, project, name, delivery_mode),
+        ).fetchone()
+
+    def subscription_id(self, principal: str, project: str, name: str, delivery_mode: str = "local") -> str:
+        with self.db.transaction() as c:
+            existing = self._subscription_for_key(c, principal, project, name, delivery_mode)
+            if existing:
+                return existing["id"]
+        identity = json.dumps([principal, project, name, delivery_mode], ensure_ascii=False, separators=(",", ":"))
+        return "sub_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+
+    def renew_for_poll(self, principal: str, worker: str, project: str, name: str, expires: str) -> None:
+        """Renew registered delivery modes independently; never make one stand in for another."""
+        with self.db.transaction() as c:
+            webhook = self._subscription_for_key(c, principal, project, name, "webhook")
+            if webhook and webhook["status"] in {"active", "expired"}:
+                c.execute("UPDATE dot_subscriptions SET status='active',expires_at=?,updated_at=? WHERE id=?",
+                          (expires, now_iso(), webhook["id"]))
+                self.refresh_liveness(webhook["worker_id"])
+                local = self._subscription_for_key(c, principal, project, name, "local")
+                if local and local["status"] in {"active", "expired"}:
+                    c.execute("UPDATE dot_subscriptions SET status='active',expires_at=?,updated_at=? WHERE id=?",
+                              (expires, now_iso(), local["id"]))
+            else:
+                self.subscribe(principal, worker, project, name, expires)
 
     def callback_verified(self, principal: str, callback_url: str) -> bool:
         callback_hash = hashlib.sha256(callback_url.encode("utf-8")).hexdigest()

@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import timedelta
 
@@ -18,7 +19,7 @@ from server.config import Settings
 from server.db import Database, iso, now_dt
 from server.engine import EngineError
 from server.main import create_app
-from server.dot.store import init_schema as init_dot_schema
+from server.dot.store import DotStore, init_schema as init_dot_schema
 from server.dot.webhook import DotWebhookClient, WebhookError, WebhookResponse
 from shared.models import TaskCreate, WorkerFinalizeRequest, WorkerHeartbeatRequest
 
@@ -542,6 +543,201 @@ async def test_webhook_subscription_signing_retry_and_secret_rotation(dot_app):
         assert len(receiver.requests[-1][2]["webhook-signature"].split()) == 2
 
 
+async def test_webhook_callback_updates_reuse_id_and_route_pending_events_and_retries(dot_app):
+    engine, db, dispatcher = dot_app.state.engine, dot_app.state.db, dot_app.state.dot_dispatcher
+    secrets = [signing_secret(bytes([i]) * 24) for i in range(3)]
+    urls = [f"https://receiver.example.test/callback-{i}" for i in range(3)]
+    receiver = InProcessWebhookReceiver(secrets)
+    dot_app.state.dot_webhook_client.transport = receiver
+
+    async with connected(dot_app) as c:
+        engine.grant_dot_project("public")
+        params = {"name": "task.assigned", "arguments": {"project_key": "public"}, "ttlMs": 60_000,
+                  "delivery": {"mode": "webhook", "url": urls[0], "secret": secrets[0]}}
+        first = (await rpc(c, "events/subscribe", params)).json()["result"]
+        sid = first["id"]
+        created_at = engine.dot.subscription(sid)["created_at"]
+        assert (await rpc(c, "events/subscribe", params)).json()["result"]["id"] == sid
+        task(dot_app)
+        assert engine.prepare_dot_dispatches() == 1
+        original_event = engine.dot.rows("SELECT * FROM dot_event_outbox")[0]
+
+        for index in (1, 2):
+            params["delivery"].update(url=urls[index], secret=secrets[index])
+            params["ttlMs"] = 120_000
+            refreshed = (await rpc(c, "events/subscribe", params)).json()["result"]
+            assert refreshed["id"] == sid
+            assert refreshed["refreshBefore"] > first["refreshBefore"]
+            rows = engine.dot.rows("SELECT * FROM dot_subscriptions")
+            assert len(rows) == 1 and rows[0]["status"] == "active"
+            current = engine.dot.subscription(sid)
+            assert current["created_at"] == created_at
+            assert current["callback_url"] == urls[index] and current["signing_secret"] == secrets[index]
+            assert current["previous_signing_secret"] is None  # Credentials never cross callback destinations.
+            assert receiver.requests[-1][1]["type"] == "verification"
+            assert receiver.requests[-1][2]["x-mcp-subscription-id"] == sid
+            with db.transaction() as sql:
+                sql.execute("UPDATE dot_event_outbox SET next_attempt_at=NULL WHERE id=?", (original_event["id"],))
+            assert await dispatcher.tick() == (0 if index == 1 else 1)
+
+        deliveries = [(url, event, headers) for url, event, headers in receiver.requests
+                      if event.get("type") != "verification"]
+        assert [url for url, _, _ in deliveries] == urls[1:]
+        assert all(event["eventId"] == original_event["event_id"] for _, event, _ in deliveries)
+        assert all(len(headers["webhook-signature"].split()) == 1 for _, _, headers in deliveries)
+        assert len(engine.dot.rows("SELECT * FROM dot_event_outbox")) == 1
+        assert await dispatcher.tick() == 0
+        # A delayed uninstall for an old callback must not revoke its replacement.
+        removed = await rpc(c, "events/unsubscribe", {
+            "name": "task.assigned", "arguments": {"project_key": "public"},
+            "delivery": {"mode": "webhook", "url": urls[0]},
+        })
+        assert removed.json()["error"]["message"] == "not_found"
+        assert engine.dot.subscription(sid)["status"] == "active"
+
+
+async def test_failed_callback_update_keeps_old_subscription_and_pending_event(dot_app):
+    engine, dispatcher = dot_app.state.engine, dot_app.state.dot_dispatcher
+    secrets = [signing_secret(bytes([i]) * 24) for i in (1, 2)]
+    receiver = InProcessWebhookReceiver(secrets)
+    receiver.fail_next_event = False
+    dot_app.state.dot_webhook_client.transport = receiver
+
+    async with connected(dot_app) as c:
+        engine.grant_dot_project("public")
+        params = {"name": "task.assigned", "arguments": {"project_key": "public"}, "ttlMs": 60_000,
+                  "delivery": {"mode": "webhook", "url": "https://receiver.example.test/valid", "secret": secrets[0]}}
+        sid = (await rpc(c, "events/subscribe", params)).json()["result"]["id"]
+        old = engine.dot.rows("SELECT * FROM dot_subscriptions")[0]
+        task(dot_app)
+        engine.prepare_dot_dispatches()
+        pending = engine.dot.rows("SELECT * FROM dot_event_outbox")[0]
+        receiver.wrong_challenge = True
+        params["delivery"].update(url="https://receiver.example.test/rejected", secret=secrets[1])
+        params["ttlMs"] = 120_000
+        rejected = await rpc(c, "events/subscribe", params)
+        assert rejected.json()["error"]["data"]["reason"] == "challenge_failed"
+        assert engine.dot.rows("SELECT * FROM dot_subscriptions") == [old]
+        assert engine.dot.rows("SELECT * FROM dot_event_outbox") == [pending]
+        assert await dispatcher.tick() == 1
+        assert receiver.requests[-1][0] == "https://receiver.example.test/valid"
+        receiver.wrong_challenge = False
+        assert (await rpc(c, "events/subscribe", params)).json()["result"]["id"] == sid
+        assert receiver.requests[-1][1]["type"] == "verification"  # Failed challenges are not cached.
+
+
+async def test_concurrent_webhook_registration_updates_one_row_after_challenges(dot_app):
+    engine = dot_app.state.engine
+    secret = signing_secret(b"c" * 24)
+    receiver = InProcessWebhookReceiver([secret])
+    entered, release = asyncio.Event(), asyncio.Event()
+    challenges = 0
+
+    async def transport(url, body, headers):
+        nonlocal challenges
+        if json.loads(body).get("type") == "verification":
+            challenges += 1
+            if challenges == 2:
+                entered.set()
+            await release.wait()
+        return await receiver(url, body, headers)
+
+    dot_app.state.dot_webhook_client.transport = transport
+    async with connected(dot_app) as c:
+        engine.grant_dot_project("public")
+        registrations = [asyncio.create_task(rpc(c, "events/subscribe", {
+            "name": "task.assigned", "arguments": {"project_key": "public"},
+            "delivery": {"mode": "webhook", "url": f"https://receiver.example.test/concurrent-{i}", "secret": secret},
+        })) for i in range(2)]
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            assert engine.dot.rows("SELECT * FROM dot_subscriptions") == []
+        finally:
+            release.set()
+            results = await asyncio.gather(*registrations)
+        ids = [r.json()["result"]["id"] for r in results]
+        assert len(set(ids)) == 1
+        rows = engine.dot.rows("SELECT * FROM dot_subscriptions")
+        assert len(rows) == 1 and rows[0]["status"] == "active"
+        assert {headers["x-mcp-subscription-id"] for _, _, headers in receiver.requests} == {ids[0]}
+
+
+def test_subscription_key_is_atomic_across_database_connections(settings):
+    databases = [Database(settings.db_path), Database(settings.db_path)]
+    stores = [DotStore(db) for db in databases]
+    try:
+        expires = iso(now_dt() + timedelta(hours=1))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda i: stores[i % 2].subscribe(
+                "dot", f"worker-{i}", "public", "task.assigned", expires,
+            ), range(8)))
+        assert len({result["id"] for result in results}) == 1
+        assert len(stores[0].rows("SELECT * FROM dot_subscriptions")) == 1
+    finally:
+        for db in databases:
+            db.close()
+
+
+@pytest.mark.parametrize("webhook_first", [False, True])
+async def test_local_and_webhook_registrations_remain_separate(dot_app, webhook_first):
+    engine = dot_app.state.engine
+    secret = signing_secret(bytes(range(24)))
+    receiver = InProcessWebhookReceiver([secret])
+    dot_app.state.dot_webhook_client.transport = receiver
+
+    async with connected(dot_app) as c:
+        engine.grant_dot_project("public")
+        params = {"name": "task.assigned", "arguments": {"project_key": "public"},
+                  "delivery": {"mode": "webhook", "url": "https://receiver.example.test/separate", "secret": secret}}
+        modes = ["webhook", "local"] if webhook_first else ["local", "webhook"]
+        ids = {}
+        for mode in modes:
+            result = (await rpc(c, "events/subscribe", params)).json()["result"] if mode == "webhook" else await subscribe(c)
+            ids[mode] = result["id"]
+        assert ids["local"] != ids["webhook"]
+        webhook = engine.dot.rows("SELECT * FROM dot_subscriptions WHERE id=?", (ids["webhook"],))[0]
+        local_before = engine.dot.rows("SELECT * FROM dot_subscriptions WHERE id=?", (ids["local"],))[0]
+        assert (await subscribe(c))["id"] == ids["local"]
+        assert engine.dot.rows("SELECT * FROM dot_subscriptions WHERE id=?", (ids["webhook"],)) == [webhook]
+        local = engine.dot.rows("SELECT * FROM dot_subscriptions WHERE id=?", (ids["local"],))[0]
+        params["delivery"]["url"] += "/new"
+        assert (await rpc(c, "events/subscribe", params)).json()["result"]["id"] == ids["webhook"]
+        assert engine.dot.rows("SELECT * FROM dot_subscriptions WHERE id=?", (ids["local"],)) == [local]
+        webhook = engine.dot.rows("SELECT * FROM dot_subscriptions WHERE id=?", (ids["webhook"],))[0]
+        assert len(engine.dot.rows("SELECT * FROM dot_subscriptions WHERE status='active'")) == 2
+        with engine.db.transaction() as sql:
+            sql.execute("UPDATE dot_subscriptions SET expires_at=? WHERE id IN (?,?)",
+                        (iso(now_dt() - timedelta(seconds=1)), ids["local"], ids["webhook"]))
+        engine.prepare_dot_poll()
+        renewed_rows = {row["id"]: row for row in engine.dot.rows(
+            "SELECT * FROM dot_subscriptions WHERE status='active' AND event_name='task.assigned'"
+        )}
+        assert set(renewed_rows) == set(ids.values())
+        assert renewed_rows[ids["local"]]["expires_at"] > local_before["expires_at"]
+        assert renewed_rows[ids["webhook"]]["callback_url_hash"] == webhook["callback_url_hash"]
+
+
+@pytest.mark.parametrize("status", ["expired", "revoked", "unsubscribed"])
+@pytest.mark.parametrize("mode", ["local", "webhook"])
+def test_registration_reuses_inactive_rows_and_worker_is_not_an_identity_key(dot_app, status, mode):
+    store = dot_app.state.engine.dot
+    expires = iso(now_dt() + timedelta(minutes=1))
+    credentials = {"callback_url": "https://receiver.example.test/old", "signing_secret": signing_secret(b"a" * 24)} if mode == "webhook" else {}
+    sid = store.subscribe("dot", "dot", "public", "task.assigned", expires,
+                          delivery_mode=mode, **credentials)["id"]
+    with store.db.transaction() as c:
+        c.execute("UPDATE dot_subscriptions SET status=? WHERE id=?", (status, sid))
+    if mode == "webhook":
+        credentials.update(callback_url="https://receiver.example.test/new", signing_secret=signing_secret(b"b" * 24))
+    result = store.subscribe("dot", "new-worker", "public", "task.assigned", iso(now_dt() + timedelta(hours=1)),
+                             delivery_mode=mode, **credentials)
+    assert result["id"] == sid
+    rows = store.rows("SELECT * FROM dot_subscriptions")
+    assert len(rows) == 1 and rows[0]["status"] == "active" and rows[0]["worker_id"] == "new-worker"
+    if mode == "webhook":
+        assert store.subscription(sid)["callback_url"] == credentials["callback_url"]
+
+
 async def test_expired_webhook_subscription_is_skipped_and_poll_can_renew(dot_app):
     engine = dot_app.state.engine
     callback_url = "https://receiver.example.test/expiry"
@@ -570,15 +766,12 @@ async def test_expired_webhook_subscription_is_skipped_and_poll_can_renew(dot_ap
         assert expired["attempt_count"] == 0
         assert len(receiver.requests) == 1  # Only the subscribe verification reached the receiver.
 
-        refreshed = engine.dot.subscribe(
-            "dot", "dot", "public", "task.assigned", iso(now_dt() + timedelta(hours=1)),
-        )
-        assert refreshed["id"] == subscription_id
+        engine.prepare_dot_poll()
         renewed = engine.dot.subscription(subscription_id)
         assert renewed["status"] == "active" and renewed["delivery_mode"] == "webhook"
 
 
-async def test_list_assigned_tasks_renews_all_active_and_expired_webhooks(dot_app):
+async def test_list_assigned_tasks_renews_idempotent_webhook_subscription(dot_app):
     engine = dot_app.state.engine
     secrets = [signing_secret(bytes(range(24))), signing_secret(bytes(reversed(range(24))))]
     receiver = InProcessWebhookReceiver(secrets)
@@ -597,17 +790,18 @@ async def test_list_assigned_tasks_renews_all_active_and_expired_webhooks(dot_ap
             assert "error" not in response.json(), response.text
             subscription_ids.append(response.json()["result"]["id"])
 
+        assert len(set(subscription_ids)) == 1
+
         with engine.db.transaction() as sql:
             sql.execute("UPDATE dot_subscriptions SET expires_at=? WHERE id=?",
                         (iso(now_dt() - timedelta(seconds=1)), subscription_ids[1]))
 
         assert (await call(c, "list_assigned_tasks"))["tasks"] == []
-        renewed = [engine.dot.subscription(sid) for sid in subscription_ids]
-        assert all(sub["status"] == "active" and sub["expires_at"] > iso(now_dt()) for sub in renewed)
-        assert [sub["callback_url"] for sub in renewed] == [
-            "https://receiver.example.test/0", "https://receiver.example.test/1",
-        ]
-        assert [sub["signing_secret"] for sub in renewed] == secrets
+        renewed = engine.dot.subscription(subscription_ids[0])
+        assert renewed["status"] == "active" and renewed["expires_at"] > iso(now_dt())
+        assert renewed["callback_url"] == "https://receiver.example.test/1"
+        assert renewed["signing_secret"] == secrets[1]
+        assert len(engine.dot.rows("SELECT * FROM dot_subscriptions WHERE status='active' AND event_name='task.assigned'")) == 1
 
 
 async def test_webhook_url_validation_blocks_private_destinations_and_redirects(monkeypatch):
@@ -721,6 +915,88 @@ def test_legacy_dot_schema_migrates_in_place():
         assert outbox["last_attempt_at"] is None and outbox["last_error"] is None
     finally:
         db.close()
+
+
+def test_startup_migration_merges_duplicate_active_dot_subscriptions():
+    db = Database(":memory:")
+    try:
+        with db.transaction() as c:
+            c.execute("DROP INDEX idx_dot_active_subscription")
+            for sid, worker, updated in (
+                ("sub_duplicate_old", "old-worker", "2029-01-01T00:00:00+00:00"),
+                ("sub_duplicate_new", "new-worker", "2029-02-01T00:00:00+00:00"),
+                ("sub_webhook_old", "old-worker", "2029-01-01T00:00:00+00:00"),
+                ("sub_webhook_new", "new-worker", "2029-03-01T00:00:00+00:00"),
+            ):
+                c.execute("INSERT INTO dot_subscriptions(id,principal_id,worker_id,project_key,event_name,status,"
+                          "expires_at,created_at,updated_at,delivery_mode) VALUES(?,?,?,?,?,'active',?,?,?,?)",
+                          (sid, "dot", worker, "agent-todo", "task.assigned", "2030-01-01T00:00:00+00:00",
+                           "2028-01-01T00:00:00+00:00", updated,
+                           "webhook" if sid.startswith("sub_webhook") else "local"))
+            init_dot_schema(c)
+
+        local_rows = db._conn.execute(
+            "SELECT id,status,updated_at FROM dot_subscriptions WHERE delivery_mode='local' ORDER BY id"
+        ).fetchall()
+        assert [(row["id"], row["status"]) for row in local_rows] == [
+            ("sub_duplicate_new", "active"), ("sub_duplicate_old", "revoked"),
+        ]
+        assert local_rows[0]["updated_at"] == "2029-02-01T00:00:00+00:00"
+        webhook_rows = db._conn.execute(
+            "SELECT id,status FROM dot_subscriptions WHERE delivery_mode='webhook' ORDER BY id"
+        ).fetchall()
+        assert [(row["id"], row["status"]) for row in webhook_rows] == [
+            ("sub_webhook_new", "active"), ("sub_webhook_old", "revoked"),
+        ]
+        assert db._conn.execute("SELECT COUNT(*) FROM dot_subscriptions WHERE status='active'").fetchone()[0] == 2
+        merges = db._conn.execute(
+            "SELECT subscription_id,kept_subscription_id FROM dot_subscription_merges ORDER BY subscription_id"
+        ).fetchall()
+        assert [tuple(row) for row in merges] == [
+            ("sub_duplicate_old", "sub_duplicate_new"), ("sub_webhook_old", "sub_webhook_new"),
+        ]
+        with db.transaction() as c:
+            with pytest.raises(sqlite3.IntegrityError):
+                c.execute("INSERT INTO dot_subscriptions(id,principal_id,worker_id,project_key,event_name,status,"
+                          "expires_at,created_at,updated_at,delivery_mode) VALUES(?,?,?,?,?,'active',?,?,?,'local')",
+                          ("sub_duplicate_third", "dot", "dot", "agent-todo", "task.assigned",
+                           "2030-01-01T00:00:00+00:00", "2030-01-01T00:00:00+00:00",
+                           "2030-01-01T00:00:00+00:00"))
+    finally:
+        db.close()
+
+
+def test_startup_migration_retargets_pending_events_and_dispatches(dot_app):
+    db, engine = dot_app.state.db, dot_app.state.engine
+    assigned_task = task(dot_app)
+    older, latest = "sub_legacy_older", "sub_legacy_latest"
+    with db.transaction() as c:
+        c.execute("DROP INDEX idx_dot_active_subscription")
+        for sid, updated in ((older, "2029-01-01T00:00:00+00:00"),
+                             (latest, "2029-02-01T00:00:00+00:00")):
+            c.execute("INSERT INTO dot_subscriptions(id,principal_id,worker_id,project_key,event_name,status,"
+                      "expires_at,created_at,updated_at,delivery_mode) VALUES(?,?,?,?,?,'active',?,?,?,'local')",
+                      (sid, "dot", "dot", "public", "task.assigned", "2030-01-01T00:00:00+00:00",
+                       "2028-01-01T00:00:00+00:00", updated))
+        c.execute("INSERT INTO dot_dispatches(dispatch_id,task_id,stage,worker_id,principal_id,subscription_id,"
+                  "assigned_at,updated_at) VALUES('legacy-dispatch',?,?,?,?,?,?,?)",
+                  (assigned_task["id"], "research", "dot", "dot", older,
+                   "2029-01-01T00:00:00+00:00", "2029-01-01T00:00:00+00:00"))
+        event = {"eventId": "evt_legacy", "name": "task.assigned", "timestamp": "2029-01-01T00:00:00+00:00",
+                 "data": {"project_key": "public", "task_id": assigned_task["id"], "dispatch_id": "legacy-dispatch"},
+                 "cursor": None}
+        c.execute("INSERT INTO dot_event_outbox(event_id,dedup_key,subscription_id,task_id,dispatch_id,event_name,"
+                  "payload_json,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                  (event["eventId"], f"task.assigned:legacy-dispatch:{older}", older, assigned_task["id"],
+                   "legacy-dispatch", "task.assigned", json.dumps(event), event["timestamp"]))
+        init_dot_schema(c)
+
+    dispatch = engine.dot.dispatch("legacy-dispatch")
+    outbox = engine.dot.rows("SELECT * FROM dot_event_outbox WHERE event_id='evt_legacy'")[0]
+    assert dispatch["subscription_id"] == latest
+    assert outbox["subscription_id"] == latest
+    assert outbox["dedup_key"] == f"task.assigned:legacy-dispatch:{latest}"
+    assert outbox["event_id"] == "evt_legacy" and outbox["status"] == "pending"
 
 
 def test_writable_dot_routing_rejected_and_dependencies_enforced(dot_app):
