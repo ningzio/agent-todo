@@ -220,6 +220,9 @@ async def test_dot_create_task_authorized_audited_deduplicated_and_bounded(dot_a
         assert engine.db.list_events(created["id"])[0]["actor"] == "dot"
         assert engine.task_detail(created["id"])["task"]["created_by"] == "dot"
         assert (await call(c, "get_task_detail", {"task_id": created["id"]}))["task"]["created_by"] == "dot"
+        panel_detail = await c.get(f"/api/ui/tasks/{created['id']}", headers={"Authorization": "Bearer adm"})
+        assert panel_detail.status_code == 200
+        assert panel_detail.json()["task"]["created_by"] == "dot"
 
         replay = await call(c, "create_task", {**args, "title": f"  {args['title']}  ",
                                                   "description": f"\n{args['description']}  "})
