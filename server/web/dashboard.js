@@ -918,9 +918,11 @@ function renderTaskDetail(title, content, taskId, hydrate, footer, header, more)
   const heading = $("#dialog-title", drawer);
   const titleScroll = $("#detail-title-text", heading)?.scrollTop || 0;
   const expanded = Boolean(currentDetailView?.titleExpanded);
-  heading.innerHTML = `<span id="detail-title-text" tabindex="${expanded ? 0 : -1}">${esc(title)}</span><button id="detail-title-toggle" class="detail-title-toggle" type="button" aria-controls="detail-title-text" aria-expanded="${expanded}">${expanded ? "收起标题" : "展开标题"}</button>`;
+  $("#detail-title-toggle", drawer)?.remove();
+  heading.innerHTML = `<span id="detail-title-text" tabindex="${expanded ? 0 : -1}">${esc(title)}</span>`;
+  heading.insertAdjacentHTML("afterend", `<button id="detail-title-toggle" class="detail-title-toggle" type="button" aria-controls="detail-title-text" aria-expanded="${expanded}">${expanded ? "收起标题" : "展开标题"}</button>`);
   heading.classList.toggle("title-expanded", expanded);
-  const titleText = $("#detail-title-text", heading), titleToggle = $("#detail-title-toggle", heading);
+  const titleText = $("#detail-title-text", heading), titleToggle = $("#detail-title-toggle", drawer);
   const updateTitle = () => {
     const open = heading.classList.contains("title-expanded");
     titleToggle.hidden = !open && titleText.scrollHeight <= titleText.clientHeight + 1;
@@ -941,7 +943,7 @@ function renderTaskDetail(title, content, taskId, hydrate, footer, header, more)
   drawer.setAttribute("aria-labelledby", "detail-title-text");
   $(".drawer-kicker", drawer)?.remove();
   $(".detail-status", drawer)?.remove();
-  $("#dialog-title", drawer).insertAdjacentHTML("afterend", header);
+  titleToggle.insertAdjacentHTML("afterend", header);
   $(".detail-more", drawer)?.remove();
   $("#dialog-close", drawer).insertAdjacentHTML("beforebegin", more);
   $(".detail-footer", drawer)?.remove();
