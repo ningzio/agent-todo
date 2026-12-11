@@ -13,6 +13,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .models import TaskCreate
+from .permissions import default_stage_permissions, validate_permissions
 
 
 class RoleProfile(BaseModel):
@@ -25,6 +26,8 @@ class RoleProfile(BaseModel):
     model: str | None = None
     effort: str | None = None
     required_capabilities: list[str] = Field(default_factory=list)
+    required_permissions: list[str] | None = None
+    session_permissions_max: list[str] | None = None
     requires_verdict: bool = False
     allow_fallback_advance: bool = True
     workspace_ref: Literal["base", "task_branch"] = "base"
@@ -35,10 +38,28 @@ class RoleProfile(BaseModel):
 class StageDef(RoleProfile):
     name: str = Field(pattern=r"^[a-z][a-z0-9_]*$")
     role: str
+    required_permissions: list[str] = Field(default_factory=list)
+    session_permissions_max: list[str] = Field(default_factory=list)
+    pinned_agent_id: str | None = Field(default=None, min_length=1)
     label: str = ""
     optional: bool = False
     default_enabled: bool = True
     on_reject: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def populate_permission_contract(cls, values):
+        fields = dict(values)
+        if fields.get("required_permissions") is None:
+            fields["required_permissions"] = default_stage_permissions(
+                role=fields.get("role", ""),
+                executor=fields.get("default_executor", "codex"),
+                permission_mode=fields.get("default_permission", "readonly"),
+                human_gate=fields.get("human_gate", False),
+            )
+        if fields.get("session_permissions_max") is None:
+            fields["session_permissions_max"] = list(fields["required_permissions"])
+        return fields
 
     @model_validator(mode="after")
     def valid_gate(self):
@@ -48,6 +69,10 @@ class StageDef(RoleProfile):
             raise ValueError("human gates require executor human; agent stages require a worker executor")
         if self.human_gate and self.default_permission != "readonly":
             raise ValueError("human gates must be readonly")
+        validate_permissions(self.required_permissions)
+        validate_permissions(self.session_permissions_max)
+        if not set(self.required_permissions) <= set(self.session_permissions_max):
+            raise ValueError("required_permissions must be included in session_permissions_max")
         return self
 
 
@@ -55,6 +80,7 @@ class StageTemplate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(pattern=r"^[a-z][a-z0-9_]*$")
     role: str
+    pinned_agent_id: str | None = Field(default=None, min_length=1)
     label: str = ""
     optional: bool = False
     default_enabled: bool = True
@@ -67,6 +93,8 @@ class StageTemplate(BaseModel):
     model: str | None = None
     effort: str | None = None
     required_capabilities: list[str] | None = None
+    required_permissions: list[str] | None = None
+    session_permissions_max: list[str] | None = None
     requires_verdict: bool | None = None
     allow_fallback_advance: bool | None = None
     workspace_ref: Literal["base", "task_branch"] | None = None
@@ -129,6 +157,9 @@ def route_stage(stage: StageDef, values: dict[str, Any]) -> StageDef:
     """Apply routing only; preserve permission, workspace and output contracts."""
     fields = stage.model_dump()
     values = dict(values)
+    pinned_agent_id = values.pop("pinned_agent_id", None)
+    if pinned_agent_id is not None:
+        fields["pinned_agent_id"] = pinned_agent_id
     executor = values.pop("executor", None)
     if executor is not None:
         if not stage.reroutable and executor != stage.default_executor:
@@ -140,7 +171,15 @@ def route_stage(stage: StageDef, values: dict[str, Any]) -> StageDef:
         values.pop("required_capabilities", None)
     fields.update(values)
     if fields["human_gate"]:
-        fields.update(default_permission="readonly", model=None, effort=None, required_capabilities=[])
+        human_permissions = ["task.review", "project.view"]
+        fields.update(
+            default_permission="readonly",
+            model=None,
+            effort=None,
+            required_capabilities=[],
+            required_permissions=human_permissions,
+            session_permissions_max=human_permissions,
+        )
     return StageDef.model_validate(fields)
 
 

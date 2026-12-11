@@ -144,7 +144,8 @@ def _encode_fields(fields: dict[str, Any]) -> dict[str, Any]:
 
 
 class Database:
-    def __init__(self, path: str, *, on_events_committed: Callable[[tuple[int, ...]], None] | None = None):
+    def __init__(self, path: str, *, on_events_committed: Callable[[tuple[int, ...]], None] | None = None,
+                 agent_registry_enabled: bool = True):
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.path = path
@@ -159,7 +160,10 @@ class Database:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.execute("PRAGMA busy_timeout=5000")
-        self._init_schema()
+        self._init_schema(agent_registry_enabled=agent_registry_enabled)
+        from .agent_registry.store import AgentRegistryStore
+
+        self.agent_registry = AgentRegistryStore(self)
 
     # ------------------------------------------------------------ plumbing
 
@@ -206,11 +210,30 @@ class Database:
             except Exception:
                 logging.getLogger(__name__).exception("event commit notification failed")
 
+    @contextmanager
+    def read_snapshot(self) -> Iterator[None]:
+        """Keep related domain reads on one consistent, deferred transaction."""
+        with self._lock:
+            outer = self._depth == 0
+            if outer:
+                self._conn.execute("BEGIN")
+                self._depth = 1
+            try:
+                yield
+            finally:
+                if outer:
+                    try:
+                        self._conn.execute("ROLLBACK")
+                    finally:
+                        self._depth = 0
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()
 
-    def _init_schema(self) -> None:
+    def _init_schema(self, *, agent_registry_enabled: bool = True) -> None:
+        from .agent_registry.store import initialize_schema
+
         cols = ",\n    ".join(f"{n} {t}" for n, t in TASK_COLUMNS.items())
         with self.transaction() as c:
             c.execute(
@@ -245,6 +268,7 @@ class Database:
             }.items():
                 if col not in worker_cols:
                     c.execute(f"ALTER TABLE workers ADD COLUMN {col} {definition}")
+            initialize_schema(c, seed_enabled=agent_registry_enabled)
             c.execute(f"CREATE TABLE IF NOT EXISTS tasks (\n    {cols}\n)")
             existing_cols = {
                 row["name"]

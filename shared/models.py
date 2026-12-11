@@ -157,6 +157,7 @@ class StageRouteOverride(BaseModel):
     model: str | None = None
     effort: str | None = None
     required_capabilities: list[str] | None = None
+    pinned_agent_id: str | None = Field(default=None, min_length=1)
 
     @field_validator("executor")
     @classmethod
