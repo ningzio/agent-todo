@@ -195,6 +195,8 @@ def test_muse_mcp_can_retry_after_sqlite_automatic_rollback(settings, operation)
         assert failure["isError"] is True
         assert "database or disk is full" in str(failure["content"])
         assert "savepoint" not in str(failure["content"])
+        assert failure["structuredContent"]["error"]["code"] == "storage_error"
+        assert failure["structuredContent"]["error"]["storage_code"] == "SQLITE_FULL"
         after = app.state.db.get_task(task["id"])
         expected = {**task, "updated_at": after["updated_at"]} if operation == "complete_task" else task
         assert after == expected

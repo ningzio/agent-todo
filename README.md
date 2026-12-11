@@ -155,13 +155,67 @@ from older workers appear as 未知（旧版本） without assuming a version mi
 | Path | Auth | Purpose |
 | :--- | :--- | :--- |
 | `/` | admin token login (cookie) | Web dashboard |
-| `/mcp/muse` | `Bearer MUSE_MCP_TOKEN` | Orchestrator MCP (12 tools), stateless Streamable HTTP |
+| `/mcp/muse` | `Bearer MUSE_MCP_TOKEN` | Orchestrator MCP, stateless Streamable HTTP |
 | `/mcp/agent` | `Bearer AGENT_MCP_TOKEN` | Executor MCP, including read-only cross-task queries, stateless Streamable HTTP |
 | `/api/workers/{heartbeat,claim,tasks/<id>/finalize}` | `Bearer WORKER_TOKEN` | Worker pull API |
 | `/api/ui/*`, `/api/auth/*` | admin cookie or `Bearer ADMIN_TOKEN` | Dashboard API |
 | `/api/admin/cleanup`, `/api/admin/cleanup/events` | admin cookie or `Bearer ADMIN_TOKEN` | Preview/confirm Hub attachment cleanup and inspect audit events |
 | `/api/workers/cleanup/candidates`, `/api/workers/tasks/<id>/cleanup/{begin,finish}` | `Bearer WORKER_TOKEN` | Worker cleanup eligibility, reservation and audit |
 | `/health` | none | Liveness |
+
+## Reading and controlling tasks as an orchestrator
+
+On `/mcp/muse`, `list_tasks` keeps its existing array response and supports
+`offset` (default 0). For navigation, use `list_tasks(paginated=true, limit=30,
+offset=0)` to receive `{tasks,total,offset,limit,has_more,next_offset}`. Follow
+`next_offset` until null. Limits are 1–100; status, repo and parent filters apply
+before the window and count. Null/empty repo or parent means no filter;
+`repo_is_null=true` / `parent_is_null=true` selects tasks without that value.
+Combining those flags with a nonempty corresponding filter is an error. Counts
+and rows share a database snapshot per call; concurrent task changes can require
+restarting offset pagination.
+
+`create_task` receipts include the saved `description` and `acceptance_criteria`
+as 500-character previews, each with `_total_chars` and `_truncated`, plus the
+effective first-stage capabilities, model, effort and permission mode.
+`eligibility` on creation receipts and task details explains current claim
+blockers: missing advertised capabilities, offline/draining/busy workers,
+executor capacity, affinity, incomplete dependencies and human gates. It
+distinguishes no registered matching worker from a temporarily unavailable
+matching worker. Dot uses its separate dispatch/grant/subscription diagnosis.
+These are advisory snapshots: a candidate is not reserved, worker-local repo
+allowlists and installed adapters are unknown, and the next claim may report
+different availability. They do not enforce the experimental Agent registry or
+reject creation just because no worker is currently available.
+
+`get_task_detail` defaults to `view="full"`, preserving full specs, results,
+events, session references and audit history. Use `view="summary"` to omit
+repeated session/history/artifact/plan bodies, preview specs at 500 characters,
+and preview event content at 500 characters without payloads. Summary mode
+returns `result.text` in Unicode character pages (default 12,000, max 20,000):
+follow `result.next_offset` as `result_offset` and verify `result.sha256`; restart
+if it changes. `result_offset` and `result_length` require summary mode. Both
+views allow `events_limit=0..100` and retain event ID cursors; full view remains
+the path for complete briefs, event payloads and historical snapshots.
+
+Muse tool failures preserve MCP `isError=true` and return the same JSON object
+in text and `structuredContent`: `{error:{code,message,retryable,fields}}`.
+Codes include `invalid_arguments`, `not_found`, `state_conflict`,
+`invalid_request` (other domain guardrails), `unknown_tool`, `storage_error` and
+`internal_error`. Storage errors include `storage_code`; a full database keeps
+its explicit capacity diagnosis so storage can be restored before retrying.
+Validation fields include `field`, `message` and enum `allowed_values` when
+available; status conflicts also include `current_status`/`allowed_statuses`.
+`retryable=false` means do not blindly repeat a write: correct the request,
+resolve the state/guardrail or inspect the Hub logs first. Answering a
+clarification or requesting rework requires non-whitespace text in every
+entry point; rejected blank text leaves task state and history intact.
+
+Prefer `approve_gate` / `reject_gate` for human gate decisions and
+`complete_task` for final acceptance. `request_rework` reruns development;
+`retry_stage` retries/reassigns the current failed/blocked stage. Existing
+design-specific and review-specific tools remain supported because their
+validation and retry semantics are not all interchangeable.
 
 ## Reading related tasks as an executor
 

@@ -450,14 +450,18 @@ class Database:
             )
         return self.get_task(task_id)  # type: ignore[return-value]
 
-    def list_tasks(
-        self,
+    @staticmethod
+    def _task_filters(
         status: str | None = None,
         parent_id: str | None = None,
         repo: str | None = None,
-        limit: int = 100,
-    ) -> list[dict[str, Any]]:
-        sql = "SELECT * FROM tasks WHERE 1=1"
+        *, repo_is_null: bool = False, parent_is_null: bool = False,
+    ) -> tuple[str, list[Any]]:
+        if repo and repo_is_null:
+            raise ValueError("repo and repo_is_null cannot be combined")
+        if parent_id and parent_is_null:
+            raise ValueError("parent_id and parent_is_null cannot be combined")
+        sql = " FROM tasks WHERE 1=1"
         args: list[Any] = []
         if status:
             sql += " AND status=?"
@@ -468,11 +472,43 @@ class Database:
         if repo:
             sql += " AND repo=?"
             args.append(repo)
-        sql += " ORDER BY CAST(SUBSTR(id, 3) AS INTEGER) DESC LIMIT ?"
-        args.append(limit)
+        if repo_is_null:
+            sql += " AND (repo IS NULL OR repo='')"
+        if parent_is_null:
+            sql += " AND (parent_id IS NULL OR parent_id='')"
+        return sql, args
+
+    def list_tasks(
+        self,
+        status: str | None = None,
+        parent_id: str | None = None,
+        repo: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        *, repo_is_null: bool = False, parent_is_null: bool = False,
+    ) -> list[dict[str, Any]]:
+        where, args = self._task_filters(status, parent_id, repo,
+                                        repo_is_null=repo_is_null, parent_is_null=parent_is_null)
+        sql = "SELECT *" + where + " ORDER BY CAST(SUBSTR(id, 3) AS INTEGER) DESC LIMIT ? OFFSET ?"
+        args.extend([limit, offset])
         with self._lock:
             rows = self._conn.execute(sql, args).fetchall()
         return [_decode_task(r) for r in rows]  # type: ignore[misc]
+
+    def task_page(
+        self, status: str | None = None, parent_id: str | None = None,
+        repo: str | None = None, limit: int = 30, offset: int = 0,
+        *, repo_is_null: bool = False, parent_is_null: bool = False,
+    ) -> dict[str, Any]:
+        where, args = self._task_filters(status, parent_id, repo,
+                                        repo_is_null=repo_is_null, parent_is_null=parent_is_null)
+        with self.read_snapshot():
+            total = self._conn.execute("SELECT COUNT(*)" + where, args).fetchone()[0]
+            tasks = self.list_tasks(status, parent_id, repo, limit, offset,
+                                    repo_is_null=repo_is_null, parent_is_null=parent_is_null)
+        has_more = offset + len(tasks) < total
+        return {"tasks": tasks, "total": total, "offset": offset, "limit": limit,
+                "has_more": has_more, "next_offset": offset + limit if has_more else None}
 
     def search_tasks(
         self,

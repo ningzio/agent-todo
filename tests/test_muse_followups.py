@@ -1,0 +1,305 @@
+"""HTTP contracts for T-426's remaining orchestrator usability findings."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import timedelta
+
+import pytest
+from fastapi.testclient import TestClient
+
+from server.db import now_dt
+from server.engine import EngineError
+from server.main import create_app
+from server.workflow_config import DEFAULT_CONFIG, WorkflowConfig
+from shared.models import TaskCreate
+
+from test_mcp_and_api import MUSE_TOOLS, WORKER, call, rpc
+
+
+@pytest.fixture
+def client(settings):
+    with TestClient(create_app(settings)) as client:
+        yield client
+
+
+def muse(client, tool, **arguments):
+    return call(client, "/mcp/muse", "muse-tok", tool, arguments)
+
+
+def failure(client, tool, **arguments):
+    response = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": tool, "arguments": arguments,
+    })
+    assert response.status_code == 200
+    result = response.json()["result"]
+    assert result["isError"] is True
+    body = result["structuredContent"]
+    assert json.loads(result["content"][0]["text"]) == body
+    error = body["error"]
+    assert set(error) >= {"code", "message", "retryable", "fields"}
+    return error
+
+
+def heartbeat(client, worker_id="local", capabilities=None, **kwargs):
+    response = client.post("/api/workers/heartbeat", headers=WORKER, json={
+        "worker_id": worker_id, "capabilities": capabilities or ["codex"],
+        "max_concurrency": 2, **kwargs,
+    })
+    assert response.status_code == 200
+
+
+def test_pagination_reaches_old_tasks_and_keeps_legacy_array(client):
+    engine = client.app.state.engine
+    ids = [engine.create_task(TaskCreate(title=f"task {i}", draft=True))["id"] for i in range(107)]
+    assert len(muse(client, "list_tasks")) == 30
+    actual, offset = [], 0
+    while True:
+        page = muse(client, "list_tasks", paginated=True, limit=30, offset=offset)
+        assert page["total"] == 107 and page["offset"] == offset and page["limit"] == 30
+        actual.extend(t["id"] for t in page["tasks"])
+        assert page["has_more"] is (page["next_offset"] is not None)
+        offset = page["next_offset"]
+        if offset is None:
+            break
+    assert actual == ids[::-1]
+    assert [t["id"] for t in muse(client, "list_tasks", limit=7, offset=100)] == ids[::-1][100:]
+    empty = muse(client, "list_tasks", paginated=True, offset=200)
+    assert empty["tasks"] == [] and empty["total"] == 107 and empty["next_offset"] is None
+
+
+def test_pagination_filters_and_explicit_nulls_precede_window(client):
+    engine = client.app.state.engine
+    parent = engine.create_task(TaskCreate(title="parent", repo="app", draft=True))
+    child = engine.create_task(TaskCreate(title="child", repo="app", parent_id=parent["id"], draft=True))
+    root = engine.create_task(TaskCreate(title="no repo", draft=True))
+    for i in range(31):
+        engine.create_task(TaskCreate(title=f"other {i}", repo="other", draft=True))
+    page = muse(client, "list_tasks", paginated=True, status="draft", repo="app",
+                parent_id=parent["id"], limit=1)
+    assert page["total"] == 1 and page["tasks"][0]["id"] == child["id"]
+    assert page["has_more"] is False
+    page = muse(client, "list_tasks", paginated=True, repo_is_null=True, parent_is_null=True)
+    assert [t["id"] for t in page["tasks"]] == [root["id"]]
+    assert page["total"] == 1
+    assert failure(client, "list_tasks", repo="app", repo_is_null=True)["code"] == "invalid_arguments"
+    assert failure(client, "list_tasks", parent_id=parent["id"], parent_is_null=True)["code"] == "invalid_arguments"
+
+
+def test_creation_receipt_previews_saved_brief_and_effective_route(client):
+    description = "中🙂" * 350
+    created = muse(client, "create_task", title="receipt", description=description,
+                   acceptance_criteria="verify receipt", executor="codex", draft=True,
+                   stage_overrides={"execute": {"required_capabilities": ["special"], "model": "test-model"}})
+    assert created["description"] == description[:500]
+    assert created["description_total_chars"] == len(description) and created["description_truncated"] is True
+    assert created["acceptance_criteria"] == "verify receipt"
+    assert created["acceptance_criteria_truncated"] is False
+    assert created["required_capabilities"] == ["special"] and created["model"] == "test-model"
+    assert muse(client, "get_task_detail", task_id=created["id"])["task"]["description"] == description
+
+
+def test_eligibility_distinguishes_missing_capability_from_offline(client, monkeypatch):
+    created = muse(client, "create_task", title="unmatched", required_capabilities=["special"])
+    assert created["status"] == "queued"
+    assert created["eligibility"]["state"] == "no_matching_worker"
+    heartbeat(client)
+    detail = muse(client, "get_task_detail", task_id=created["id"])
+    eligibility = detail["eligibility"]
+    assert eligibility["advisory"] is True
+    assert eligibility["required_capabilities"] == ["codex", "special"]
+    assert eligibility["workers"][0]["missing_capabilities"] == ["special"]
+    with monkeypatch.context() as patch:
+        patch.setattr("server.db.now_dt", lambda: now_dt() - timedelta(hours=1))
+        heartbeat(client, "offline", ["codex", "special"])
+    eligibility = muse(client, "get_task_detail", task_id=created["id"])["eligibility"]
+    assert eligibility["state"] == "waiting_for_worker"
+    assert eligibility["matching_worker_ids"] == ["offline"]
+    assert "offline" in next(w for w in eligibility["workers"] if w["worker_id"] == "offline")["reasons"]
+    heartbeat(client, "offline", ["codex", "special"])
+    before = client.app.state.db.get_task(created["id"])
+    events = client.app.state.db.list_events(created["id"])
+    eligibility = muse(client, "get_task_detail", task_id=created["id"])["eligibility"]
+    assert eligibility["state"] == "candidate_available" and eligibility["available_worker_ids"] == ["offline"]
+    assert "worker_repo_allowlist" in eligibility["unknown_inputs"]
+    assert client.app.state.db.get_task(created["id"]) == before
+    assert client.app.state.db.list_events(created["id"]) == events
+    claimed = client.app.state.engine.claim("offline", ["codex", "special"], available_executors=["codex"])
+    assert claimed["id"] == created["id"]
+
+
+@pytest.mark.parametrize("worker_fields, reason", [
+    ({"draining": True}, "draining"),
+    ({"max_concurrency": 1, "running_task_ids": ["synthetic"]}, "no_capacity"),
+    ({"executor_concurrency": {"codex": 1}, "running_by_executor": {"codex": 1}}, "executor_capacity"),
+])
+def test_eligibility_reports_transient_worker_blockers(client, worker_fields, reason):
+    heartbeat(client, **worker_fields)
+    created = muse(client, "create_task", title="waiting")
+    info = created["eligibility"]
+    assert info["state"] == "waiting_for_worker" and info["available_worker_ids"] == []
+    assert reason in info["workers"][0]["reasons"]
+
+
+def test_eligibility_dependencies_affinity_and_human_gate(client, tmp_path):
+    engine = client.app.state.engine
+    dependency = engine.create_task(TaskCreate(title="dependency", draft=True))
+    task = muse(client, "create_task", title="depends", depends_on=[dependency["id"]])
+    assert "dependencies_incomplete" in [r["code"] for r in task["eligibility"]["reasons"]]
+    assert task["eligibility"]["state"] == "blocked"
+    engine.cancel_task(task["id"])
+    heartbeat(client, "home")
+    heartbeat(client, "other")
+    task = engine.create_task(TaskCreate(title="affinity"))
+    engine.claim("home", ["codex"])
+    engine.request_clarification(task["id"], "question")
+    engine.answer_clarification(task["id"], "answer")
+    info = muse(client, "get_task_detail", task_id=task["id"])["eligibility"]
+    assert info["available_worker_ids"] == ["home"]
+    assert "preferred_worker_online" in next(w for w in info["workers"] if w["worker_id"] == "other")["reasons"]
+    config = tmp_path / "human-first.toml"
+    config.write_text(DEFAULT_CONFIG.read_text() + '''
+[[workflows.human_only.stages]]
+name = "decision"
+role = "human_gate"
+''')
+    engine.settings.workflow_config_path = str(config)
+    engine.workflow_config = WorkflowConfig(str(config))
+    human = muse(client, "create_task", title="human", workflow_type="human_only")
+    assert human["eligibility"]["state"] == "human_gate"
+
+
+def test_summary_projects_repeated_reports_and_pages_unicode(client):
+    engine = client.app.state.engine
+    task = engine.create_task(TaskCreate(title="large report"))
+    engine.claim("synthetic", ["codex"])
+    report = "中文🙂" * 18000
+    engine.submit_stage_result(task["id"], report)
+    raw_full = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "get_task_detail", "arguments": {"task_id": task["id"]},
+    })
+    raw_summary = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "get_task_detail", "arguments": {"task_id": task["id"], "view": "summary"},
+    })
+    assert raw_summary.json()["result"].get("isError") is not True
+    detail = raw_summary.json()["result"]["structuredContent"]
+    assert len(raw_summary.content) < len(raw_full.content) // 10
+    assert not {"session_refs", "stage_history", "plan", "artifacts", "result_summary"} & detail["task"].keys()
+    assert detail["task"]["stage_executor"] == "codex"
+    assert all("payload" not in e and len(e["content_preview"]) <= 500 for e in detail["events"])
+    text, offset = "", 0
+    while True:
+        result = muse(client, "get_task_detail", task_id=task["id"], view="summary",
+                      result_offset=offset, result_length=20000, events_limit=0)["result"]
+        assert result["sha256"] == hashlib.sha256(report.encode()).hexdigest()
+        text += result["text"]
+        offset = result["next_offset"]
+        if offset is None:
+            break
+    assert text == report
+    full = muse(client, "get_task_detail", task_id=task["id"])
+    assert full["task"]["result_summary"] == report and "stage_history" in full["task"]
+    assert failure(client, "get_task_detail", task_id=task["id"], result_length=300)["code"] == "invalid_arguments"
+
+
+@pytest.mark.parametrize("text", ["", " \n\t", "\u3000"])
+@pytest.mark.parametrize("action", ["answer_clarification", "request_rework"])
+def test_blank_feedback_preserves_task_history_and_outbox(client, action, text):
+    engine, db = client.app.state.engine, client.app.state.db
+    task = engine.create_task(TaskCreate(title="preserve state"))
+    engine.claim("synthetic", ["codex"])
+    field = "answer" if action == "answer_clarification" else "feedback"
+    if action == "answer_clarification":
+        engine.request_clarification(task["id"], "required question")
+    else:
+        engine.submit_stage_result(task["id"], "result")
+    before = engine.task_detail(task["id"])
+    with db._lock:
+        outbox = [dict(row) for row in db._conn.execute("SELECT * FROM notifications_outbox")]
+    err = failure(client, action, task_id=task["id"], **{field: text})
+    assert err["code"] == "invalid_arguments" and err["fields"][0]["field"] == field
+    with pytest.raises(EngineError):
+        getattr(engine, action)(task["id"], text)
+    path = "clarify" if action == "answer_clarification" else "rework"
+    response = client.post(f"/api/ui/tasks/{task['id']}/{path}",
+                           headers={"Authorization": "Bearer adm"}, json={field: text})
+    assert response.status_code == 400
+    assert engine.task_detail(task["id"]) == before
+    with db._lock:
+        assert [dict(row) for row in db._conn.execute("SELECT * FROM notifications_outbox")] == outbox
+    result = muse(client, action, task_id=task["id"], **{field: "可执行的反馈🙂"})
+    assert result["status"] == "queued"
+
+
+@pytest.mark.parametrize("tool, arguments, code, field", [
+    ("list_tasks", {"status": "typo"}, "invalid_arguments", "status"),
+    ("list_tasks", {"offset": -1}, "invalid_arguments", "offset"),
+    ("create_task", {"brief": "typo", "title": "x"}, "invalid_arguments", "brief"),
+    ("create_task", {}, "invalid_arguments", "title"),
+    ("create_task", {"title": " "}, "invalid_arguments", "title"),
+    ("get_task_detail", {"task_id": "T-999999"}, "not_found", None),
+    ("does_not_exist", {}, "unknown_tool", None),
+])
+def test_error_envelope_is_consistent_and_short(client, tool, arguments, code, field):
+    err = failure(client, tool, **arguments)
+    assert err["code"] == code and err["retryable"] is False
+    assert "pydantic" not in json.dumps(err).lower() and "https://" not in json.dumps(err)
+    if field:
+        assert err["fields"][0]["field"] == field
+    if field == "status":
+        assert "queued" in err["fields"][0]["allowed_values"]
+
+
+def test_state_conflict_error_includes_current_and_allowed_statuses(client):
+    created = muse(client, "create_task", title="draft", draft=True)
+    err = failure(client, "complete_task", task_id=created["id"])
+    assert err["code"] == "state_conflict"
+    assert err["current_status"] == "draft" and err["allowed_statuses"] == ["in_review"]
+
+
+def test_existing_tool_entries_retained(client):
+    tools = rpc(client, "/mcp/muse", "muse-tok", "tools/list").json()["result"]["tools"]
+    assert {t["name"] for t in tools} == MUSE_TOOLS
+
+
+def test_summary_validation_and_missing_result_preserve_storage(client):
+    task = muse(client, "create_task", title="empty result", draft=True)
+    before = client.app.state.engine.task_detail(task["id"])
+    detail = muse(client, "get_task_detail", task_id=task["id"], view="summary", events_limit=100)
+    assert detail["result"]["text"] is None and detail["result"]["sha256"] is None
+    assert detail["result"]["next_offset"] is None
+    for args in ({"result_length": 0}, {"result_length": 20001}, {"result_offset": -1},
+                 {"result_offset": 1}, {"events_limit": 101}, {"events_cursor": -1},
+                 {"events_offset": -1}, {"events_cursor": 1, "events_before_id": 2}):
+        failure(client, "get_task_detail", task_id=task["id"], view="summary", **args)
+    assert client.app.state.engine.task_detail(task["id"]) == before
+
+
+def test_nested_validation_and_business_errors_use_same_envelope(client):
+    error = failure(client, "create_task", title="nested typo",
+                    stage_overrides={"execute": {"executro": "codex"}})
+    assert error["code"] == "invalid_arguments"
+    assert "stage_overrides.execute.executro" in [f["field"] for f in error["fields"]]
+    error = failure(client, "create_task", title="bad workflow", workflow_type="missing")
+    assert error["code"] == "invalid_request" and "unknown workflow" in error["message"]
+    assert client.app.state.db.list_tasks() == []
+
+
+def test_sdk_argument_coercion_still_works(client):
+    task = muse(client, "create_task", title="legacy coercion", draft="true",
+                required_capabilities='["server-ops"]')
+    assert task["status"] == "draft" and task["required_capabilities"] == ["server-ops"]
+    page = muse(client, "list_tasks", paginated="true", limit="1", offset="0")
+    assert page["total"] == 1
+
+
+def test_push_diagnostics_report_configuration_and_subscription(client):
+    task = muse(client, "create_task", title="Dot readonly", workflow_type="research",
+                executor="dot", repo="agent-todo")
+    info = task["eligibility"]
+    assert info["state"] == "blocked" and info["available_worker_ids"] == []
+    reasons = {r["code"] for r in info["reasons"]}
+    assert {"dot_dispatch_disabled", "active_subscription_missing"} <= reasons
+    assert "no_matching_worker" not in reasons
+    assert client.app.state.engine.claim("pull", ["dot", "readonly", "adviser"]) is None

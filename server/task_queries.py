@@ -63,7 +63,7 @@ class TaskQueries:
                             and (task["repo"] or "_none") not in self.allowed_repos):
             if self.allowed_repos is not None:
                 raise EngineError("not_found")
-            raise EngineError(f"task {task_id} not found")
+            raise EngineError(f"task {task_id} not found", code="not_found")
         return task
 
     def get_task_detail(
@@ -76,9 +76,10 @@ class TaskQueries:
         events_before_id: int | None = None,
         events_cursor: int | None = None,
         events_offset: int = 0,
+        max_events: int = MAX_EVENTS,
     ) -> dict[str, Any]:
-        if not 0 <= events_limit <= MAX_EVENTS:
-            raise EngineError(f"events_limit must be 0..{MAX_EVENTS}")
+        if not 0 <= events_limit <= max_events:
+            raise EngineError(f"events_limit must be 0..{max_events}")
         if (events_before_id is not None and events_cursor is not None
                 and events_before_id != events_cursor):
             raise EngineError("events_before_id and events_cursor must match when both are provided")

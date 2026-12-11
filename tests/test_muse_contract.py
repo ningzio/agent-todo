@@ -31,6 +31,14 @@ def muse(client, tool, arguments=None):
     return call(client, "/mcp/muse", "muse-tok", tool, arguments or {})
 
 
+def stable_detail(client, task_id):
+    detail = muse(client, "get_task_detail", {"task_id": task_id})
+    # Diagnostics are live observations; all persisted fields/events must still
+    # compare exactly when a rejected write leaves a task untouched.
+    detail["eligibility"].pop("generated_at")
+    return detail
+
+
 def test_unknown_brief_rejected_before_creating_any_task(client):
     message = error(client, "create_task", {"title": "brief typo", "brief": "must survive"})
     assert "brief" in message and "description" in message
@@ -60,9 +68,9 @@ def test_every_muse_tool_rejects_unknown_arguments_and_advertises_it(client):
 @pytest.mark.parametrize("tool", ["approve_proposal", "cancel_task"])
 def test_unknown_write_argument_cannot_change_an_existing_draft(client, tool):
     created = muse(client, "create_task", {"title": "preserve draft", "draft": True})
-    before = muse(client, "get_task_detail", {"task_id": created["id"]})
+    before = stable_detail(client, created["id"])
     assert "unexpected" in error(client, tool, {"task_id": created["id"], "unexpected": True})
-    assert muse(client, "get_task_detail", {"task_id": created["id"]}) == before
+    assert stable_detail(client, created["id"]) == before
 
 
 @pytest.mark.parametrize("title", ["", " \n\t"])
@@ -73,10 +81,10 @@ def test_blank_title_rejected_before_write(client, title):
 
 def test_invalid_approval_priority_preserves_draft_and_history(client):
     created = muse(client, "create_task", {"title": "keep draft", "draft": True})
-    before = muse(client, "get_task_detail", {"task_id": created["id"]})
+    before = stable_detail(client, created["id"])
     message = error(client, "approve_proposal", {"task_id": created["id"], "priority": "P9"})
     assert "priority" in message and "P0" in message and "P2" in message
-    assert muse(client, "get_task_detail", {"task_id": created["id"]}) == before
+    assert stable_detail(client, created["id"]) == before
     approved = muse(client, "approve_proposal", {"task_id": created["id"], "priority": "P0"})
     assert (approved["status"], approved["priority"], approved["executor"]) == ("queued", "P0", "codex")
 
@@ -87,7 +95,7 @@ def test_invalid_approval_priority_preserves_draft_and_history(client):
     ({"limit": -1}, "limit"),
     ({"limit": 0}, "limit"),
     ({"limit": 101}, "limit"),
-    ({"offset": 30}, "offset"),
+    ({"offset": -1}, "offset"),
     ({"stage": "review"}, "stage"),
 ])
 def test_unsupported_list_filters_and_windows_error(client, arguments, field):
@@ -142,8 +150,8 @@ def test_schema_explains_limits_and_enum_choices(client):
     listing = tools["list_tasks"]
     assert listing["inputSchema"]["properties"]["limit"]["minimum"] == 1
     assert listing["inputSchema"]["properties"]["limit"]["maximum"] == 100
-    assert "no offset/pagination or total count" in listing["description"]
+    assert "paginated=true" in listing["description"] and "next_offset" in listing["description"]
     assert "300-character preview" in listing["description"]
     schema = tools["approve_proposal"]["inputSchema"]
     assert schema["$defs"]["Priority"]["enum"] == ["P0", "P1", "P2"]
-    assert "result_length is unsupported" in tools["get_task_detail"]["description"]
+    assert "result_offset/result_length require view=summary" in tools["get_task_detail"]["description"]
