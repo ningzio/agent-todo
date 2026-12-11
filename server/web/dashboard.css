@@ -817,7 +817,7 @@ html[data-theme="dark"] .task-detail { --stage-green: #7dcc9e; --stage-green-bg:
 .detail-route .workflow-note { margin-top: 8px; }
 .detail-route .stage-chain { max-width: 940px; }
 .detail-route .stage-node { display: grid; grid-template-columns: 28px minmax(0, 1fr); grid-template-rows: auto auto; column-gap: 8px; text-align: left; justify-items: start; }
-.detail-route .stage-symbol { width: 26px; height: 26px; grid-row: 1 / 3; align-self: center; }
+.detail-route .stage-symbol { width: 26px; height: 26px; grid-row: 1 / 3; align-self: center; margin: 0 auto; }
 .detail-route .stage-name { font-size: 12px; }
 .detail-route .stage-state { font-size: 11px; }
 .detail-route .stage-node::before { display: none; }
