@@ -114,7 +114,10 @@ def test_list_filters_apply_before_window_and_keep_legacy_list_shape(client):
 @pytest.mark.parametrize("summary", ["", "短结果🙂", "中🙂" * 150, "中🙂" * 151])
 def test_result_preview_marks_truncation_and_detail_keeps_unicode(client, summary):
     engine = client.app.state.engine
-    task = engine.create_task(TaskCreate(title="result preview", stage_executor="codex"))
+    parent = engine.create_task(TaskCreate(title="parent", draft=True))
+    task = engine.create_task(TaskCreate(
+        title="result preview", stage_executor="codex", parent_id=parent["id"],
+    ))
     assert engine.claim("synthetic", ["codex"])["id"] == task["id"]
     engine.submit_stage_result(task["id"], summary)
 
@@ -124,6 +127,10 @@ def test_result_preview_marks_truncation_and_detail_keeps_unicode(client, summar
     assert preview["result_summary_truncated"] is (len(summary) > 300)
     detail = muse(client, "get_task_detail", {"task_id": task["id"]})
     assert detail["task"]["result_summary"] == summary
+    child = muse(client, "get_task_detail", {"task_id": parent["id"]})["children"][0]
+    assert child["result_summary"] == preview["result_summary"]
+    assert child["result_summary_total_chars"] == len(summary)
+    assert child["result_summary_truncated"] == preview["result_summary_truncated"]
     completed = muse(client, "complete_task", {"task_id": task["id"]})
     assert completed["result_summary_total_chars"] == len(summary)
     assert completed["result_summary_truncated"] == preview["result_summary_truncated"]

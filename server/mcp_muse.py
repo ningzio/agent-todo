@@ -58,16 +58,6 @@ class MuseMCP(FastMCP):
         return await super().call_tool(name, arguments)
 
 
-def _task_summary(task: dict[str, Any]) -> dict[str, Any]:
-    result = summarize(task)
-    total = len(task.get("result_summary") or "")
-    return {
-        **result,
-        "result_summary_total_chars": total,
-        "result_summary_truncated": total > len(result["result_summary"]),
-    }
-
-
 def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
     mcp = MuseMCP(
         "AgentTodo-Muse",
@@ -156,7 +146,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
             ),
             actor="muse",
         )
-        return _task_summary(task)
+        return summarize(task)
 
     @mcp.tool()
     def list_workflow_presets() -> dict[str, Any]:
@@ -183,7 +173,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         result_summary_total_chars describe it. get_task_detail reads the full result.
         """
         return [
-            _task_summary(t)
+            summarize(t)
             for t in db.list_tasks(status, parent_id, repo, limit)
         ]
 
@@ -246,7 +236,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
     @mcp.tool()
     def answer_clarification(task_id: str, answer: str) -> dict[str, Any]:
         """Answer a blocked task's question; it returns to the queue and resumes."""
-        return _task_summary(engine.answer_clarification(task_id, answer, actor="muse"))
+        return summarize(engine.answer_clarification(task_id, answer, actor="muse"))
 
     @mcp.tool()
     def approve_proposal(
@@ -263,7 +253,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
             "priority": priority,
             "include_review": include_review,
         }
-        return _task_summary(engine.approve_proposal(task_id, overrides, actor="muse"))
+        return summarize(engine.approve_proposal(task_id, overrides, actor="muse"))
 
     @mcp.tool()
     def approve_design(task_id: str) -> dict[str, Any]:
@@ -272,7 +262,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         Inspect the design attachments and obtain the user's approval first.
         Executors cannot make this decision. This does not accept or deploy code.
         """
-        return _task_summary(engine.approve_design(task_id, actor="muse"))
+        return summarize(engine.approve_design(task_id, actor="muse"))
 
     @mcp.tool()
     def request_design_rework(task_id: str, feedback: str) -> dict[str, Any]:
@@ -280,7 +270,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
         Keeps development artifacts intact; a new design must pass approval again.
         """
-        return _task_summary(engine.request_design_rework(task_id, feedback, actor="muse"))
+        return summarize(engine.request_design_rework(task_id, feedback, actor="muse"))
 
     @mcp.tool()
     def approve_gate(task_id: str, note: str = "") -> dict[str, Any]:
@@ -289,12 +279,12 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         The final gate advances to in_review for complete_task. It never deploys.
         Also supports the existing design_review gate via approve_design.
         """
-        return _task_summary(engine.approve_gate(task_id, note, actor="muse"))
+        return summarize(engine.approve_gate(task_id, note, actor="muse"))
 
     @mcp.tool()
     def reject_gate(task_id: str, feedback: str) -> dict[str, Any]:
         """Reject human acceptance with feedback; follow the frozen rework policy."""
-        return _task_summary(engine.reject_gate(task_id, feedback, actor="muse"))
+        return summarize(engine.reject_gate(task_id, feedback, actor="muse"))
 
     @mcp.tool()
     def complete_task(task_id: str, note: str = "") -> dict[str, Any]:
@@ -305,7 +295,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         task branch has no commits to contribute. Otherwise merge, replace via
         set_task_pr, request_rework, or cancel_task.
         """
-        return _task_summary(engine.complete_task(task_id, note, actor="muse"))
+        return summarize(engine.complete_task(task_id, note, actor="muse"))
 
     @mcp.tool()
     def set_task_pr(task_id: str, pr_number: int, pr_state: str = "open",
@@ -316,12 +306,12 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         repo + published branch_name. pr_url must match the configured GitHub repo.
         With GITHUB_TOKEN, complete_task refreshes and validates it before acceptance.
         """
-        return _task_summary(engine.set_task_pr(task_id, pr_number, pr_state, pr_url, pr_base, actor="muse"))
+        return summarize(engine.set_task_pr(task_id, pr_number, pr_state, pr_url, pr_base, actor="muse"))
 
     @mcp.tool()
     def request_rework(task_id: str, feedback: str) -> dict[str, Any]:
         """Send an in_review (or failed) task back for another round with feedback."""
-        return _task_summary(engine.request_rework(task_id, feedback, actor="muse"))
+        return summarize(engine.request_rework(task_id, feedback, actor="muse"))
 
     @mcp.tool()
     def retry_review(task_id: str) -> dict[str, Any]:
@@ -331,7 +321,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         Keeps dev results and review_round unchanged, resets review retries, and
         starts a fresh review session. Use request_rework to rerun dev instead.
         """
-        return _task_summary(engine.retry_review(task_id, actor="muse"))
+        return summarize(engine.retry_review(task_id, actor="muse"))
 
     @mcp.tool()
     def retry_stage(task_id: str, executor: str | None = None,
@@ -343,12 +333,12 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         plan, upstream results and full attempt history. Can also reassign a
         pending acceptance gate between a worker and human. Does not restart dev.
         """
-        return _task_summary(engine.retry_stage(task_id, executor=executor, routing=routing, actor="muse"))
+        return summarize(engine.retry_stage(task_id, executor=executor, routing=routing, actor="muse"))
 
     @mcp.tool()
     def cancel_task(task_id: str, reason: str = "") -> dict[str, Any]:
         """Cancel a task (running work is told to abort on the next heartbeat)."""
-        return _task_summary(engine.cancel_task(task_id, reason, actor="muse"))
+        return summarize(engine.cancel_task(task_id, reason, actor="muse"))
 
     @mcp.tool()
     def list_workers() -> list[dict[str, Any]]:
