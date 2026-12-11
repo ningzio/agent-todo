@@ -2,9 +2,20 @@
 
 Dot accepts the existing independent `DOT_MCP_TOKEN` or an opaque OAuth access
 token at `/mcp/dot`. Both authenticate the same configured `dot_principal_id`
-and retain the existing project grants and readonly adviser tools. Project
-access is denied until an administrator grants it. OAuth adds no tool or
-repository write permission. MCP Events callbacks carry task references only.
+and retain the existing project grants. Dot can create tasks only in granted
+`agent-todo` and `rss-pipeline` projects. This does not grant workspace writes:
+TaskEngine still rejects routing Dot to a writable stage. MCP Events callbacks
+carry task references only.
+
+`create_task` requires a nonblank title and description and accepts either
+`repo` or `project_key`, an optional configured `workflow_type` (default
+`simple`), priority `P1` or `P2` (default `P2`), and optional executor or
+stage overrides. `P0` is rejected. Created tasks record `created_by=dot` and
+the `created` event actor as `dot`; the dashboard task detail shows the source.
+Repeated requests with the same project, trimmed title and description, and
+the same workflow, priority, executor and stage overrides return the existing
+task ID and current status. This normalized request hash is stored in the Hub
+database so deduplication survives restarts.
 
 ## Configuration and ChatGPT setup
 
@@ -64,10 +75,13 @@ a `resource_metadata` challenge when OAuth is configured.
 
 Authorization code requests require `response_type=code`, the registered
 `client_id` and `redirect_uri`, and a PKCE `code_challenge` with method `S256`.
-The sole scope is `dot.read` (also the default). MCP's `resource` parameter is
-supported at authorization and token exchange; when supplied it must exactly
-equal the public `/mcp/dot` URL. All grants are bound to that resource even
-when the parameter is omitted.
+`dot.read` is the default OAuth scope. To create tasks, the client must request
+both `dot.read dot.create_task`; the administrator consent page lists the
+requested scope and its task-creation capability. Existing read-only grants do
+not gain creation rights. Refresh keeps the granted scopes, or may narrow them.
+MCP's `resource` parameter is supported at authorization and token exchange;
+when supplied it must exactly equal the public `/mcp/dot` URL. All grants are
+bound to that resource even when the parameter is omitted.
 
 The administrator logs in through the existing Hub login API and session
 cookie, then explicitly allows or denies the request on a minimal consent

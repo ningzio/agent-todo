@@ -185,19 +185,67 @@ async def test_tools_have_honest_annotations_and_no_write_surface(dot_app):
     async with connected(dot_app) as c:
         tools = (await rpc(c, "tools/list")).json()["result"]["tools"]
         by_name = {t["name"]: t for t in tools}
-        assert set(by_name) == {"get_task_detail", "get_task_event", "search_tasks", "get_review_context",
+        assert set(by_name) == {"create_task", "get_task_detail", "get_task_event", "search_tasks", "get_review_context",
                                 "list_assigned_tasks", "fetch_assigned_task", "report_progress",
                                 "request_clarification", "submit_stage_result"}
         for name, tool in by_name.items():
             assert tool["annotations"]["readOnlyHint"] == (name in {
                 "get_task_detail", "get_task_event", "search_tasks", "get_review_context"})
+        assert not by_name["create_task"]["annotations"]["readOnlyHint"]
+        assert by_name["create_task"]["annotations"]["idempotentHint"]
         assert by_name["list_assigned_tasks"]["annotations"]["idempotentHint"]
-        for name in ("workspace_apply_patch", "workspace_run_check", "create_subtask", "create_task",
+        for name in ("workspace_apply_patch", "workspace_run_check", "create_subtask",
                      "complete_task", "propose_followup_task", "upload_attachment", "get_attachment"):
             assert (await error(c, name, {}, "forbidden"))["code"] == -32003
         for field in ("branch_name", "commit_sha", "output_files", "artifacts", "attachments", "worker_id", "principal_id"):
             await error(c, "submit_stage_result", {"task_id": "T-1", "attempt_id": "a", "summary": "x", field: "bad"}, "Invalid params")
         await error(c, "submit_stage_result", {"task_id": "T-1", "summary": "x"}, "Invalid params")
+
+
+async def test_dot_create_task_authorized_audited_deduplicated_and_bounded(dot_app):
+    engine = dot_app.state.engine
+    engine.grant_dot_project("agent-todo")
+    args = {"title": "Review Dot task creation", "description": "Check the complete task contract.",
+            "project_key": "agent-todo"}
+    async with connected(dot_app) as c:
+        created = await call(c, "create_task", args)
+        assert created["status"] == "queued"
+        assert created["priority"] == "P2"
+        assert created["repo"] == "agent-todo"
+        assert created["created_by"] == "dot"
+        assert created["idempotent_replay"] is False
+
+        task = engine.db.get_task(created["id"])
+        assert task["created_by"] == "dot"
+        assert engine.db.list_events(created["id"])[0]["actor"] == "dot"
+        assert engine.task_detail(created["id"])["task"]["created_by"] == "dot"
+        assert (await call(c, "get_task_detail", {"task_id": created["id"]}))["task"]["created_by"] == "dot"
+        panel_detail = await c.get(f"/api/ui/tasks/{created['id']}", headers={"Authorization": "Bearer adm"})
+        assert panel_detail.status_code == 200
+        assert panel_detail.json()["task"]["created_by"] == "dot"
+
+        replay = await call(c, "create_task", {**args, "title": f"  {args['title']}  ",
+                                                  "description": f"\n{args['description']}  "})
+        assert replay["id"] == created["id"]
+        assert replay["status"] == created["status"]
+        assert replay["idempotent_replay"] is True
+        assert len(dot_app.state.db.list_tasks()) == 1
+
+        await error(c, "create_task", {**args, "priority": "P0"}, "P0 is not available")
+        await error(c, "create_task", {**args, "title": "Try routing Dot to a write stage", "executor": "dot"}, "readonly adviser")
+
+
+async def test_dot_create_task_rejects_ungranted_projects_and_empty_briefs(dot_app):
+    async with connected(dot_app) as c:
+        base = {"title": "Create a task", "description": "A useful task brief."}
+        await error(c, "create_task", {**base, "repo": "private-project"}, "only in agent-todo and rss-pipeline")
+        await error(c, "create_task", {**base, "repo": "agent-todo"}, "not authorized")
+        assert dot_app.state.db.list_tasks() == []
+        dot_app.state.engine.grant_dot_project("rss-pipeline")
+        await error(c, "create_task", {**base, "repo": "rss-pipeline", "description": " \n\t "}, "description must not be blank")
+        assert dot_app.state.db.list_tasks() == []
+        valid = await call(c, "create_task", {**base, "repo": "rss-pipeline"})
+        assert valid["repo"] == "rss-pipeline" and valid["created_by"] == "dot"
 
 
 async def test_project_default_deny_sql_filter_and_pure_reads(dot_app):

@@ -92,7 +92,8 @@ class TaskQueries:
         return {
             "task": {key: task[key] for key in (
                 "id", "title", "description", "acceptance_criteria", "status", "workflow_type",
-                "include_review", "current_stage", "repo", "context_refs", "created_at", "updated_at", "finished_at", "review_entry_id",
+                "include_review", "current_stage", "repo", "priority", "context_refs", "created_at", "updated_at", "finished_at", "review_entry_id",
+                "created_by",
                 "pr_number", "pr_url", "pr_state", "pr_base",
                 "merge_job_id", "merge_status", "merge_commit_sha",
             )},

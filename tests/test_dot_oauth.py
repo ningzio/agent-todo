@@ -111,8 +111,8 @@ async def rpc(c, access="", *, path="/mcp/dot", method="initialize", params=None
     })
 
 
-async def tokens(c):
-    r = await exchange(c, await issue_code(c))
+async def tokens(c, **changes):
+    r = await exchange(c, await issue_code(c, **changes))
     assert r.status_code == 200, r.text
     return r.json()
 
@@ -130,14 +130,15 @@ async def test_discovery_login_consent_exchange_initialize_and_rotation(oauth_ap
             metadata = (await c.get(path)).json()
             assert metadata["resource"] == RESOURCE
             assert metadata["authorization_servers"] == [BASE]
-            assert metadata["scopes_supported"] == ["dot.read"]
+            assert metadata["scopes_supported"] == ["dot.read", "dot.create_task"]
         metadata = (await c.get("/.well-known/oauth-authorization-server")).json()
         assert metadata == {
             "issuer": BASE, "authorization_endpoint": BASE + "/oauth/authorize",
             "token_endpoint": BASE + "/oauth/token", "response_types_supported": ["code"],
             "grant_types_supported": ["authorization_code", "refresh_token"],
             "code_challenge_methods_supported": ["S256"],
-            "token_endpoint_auth_methods_supported": ["client_secret_basic"], "scopes_supported": ["dot.read"],
+            "token_endpoint_auth_methods_supported": ["client_secret_basic"],
+            "scopes_supported": ["dot.read", "dot.create_task"],
         }
         r = await c.get(metadata["authorization_endpoint"], params=authorization())
         assert r.status_code == 302 and urlsplit(r.headers["location"]).path == "/oauth/login"
@@ -145,8 +146,8 @@ async def test_discovery_login_consent_exchange_initialize_and_rotation(oauth_ap
         assert "登录以授权 Dot" in login_page.text and "/api/auth/login" in login_page.text
         await login(c)
         r = await c.get(metadata["authorization_endpoint"], params=authorization())
-        assert "Dot 只读 adviser" in r.text and "无仓库写入或管理员权限" in r.text
-        assert "frame-ancestors 'none'" in r.headers["content-security-policy"]
+        assert "Dot adviser" in r.text and "无工作区写入或管理员权限" in r.text
+        assert "dot.read" in r.text and "frame-ancestors 'none'" in r.headers["content-security-policy"]
         assert "form-action 'self' https://client.example;" in r.headers["content-security-policy"]
         assert r.headers["referrer-policy"] == "same-origin"
         assert r.headers["cache-control"] == "no-store"
@@ -328,6 +329,7 @@ async def test_grant_resource_scope_and_error_contracts(oauth_app):
     async with connected(oauth_app) as c:
         for changes, error in (({"response_type": "token"}, "unsupported_response_type"),
                                ({"scope": "admin"}, "invalid_scope"),
+                               ({"scope": "dot.create_task"}, "invalid_scope"),
                                ({"resource": BASE + "/mcp/agent"}, "invalid_target")):
             r = await c.get("/oauth/authorize", params=authorization(**changes))
             assert query(r)["error"] == error and query(r)["state"] == STATE
@@ -345,6 +347,41 @@ async def test_grant_resource_scope_and_error_contracts(oauth_app):
                                    ("x=" + "a" * 17000, "application/x-www-form-urlencoded")):
             r = await c.post("/oauth/token", content=body, headers={"Content-Type": content_type})
             assert r.status_code == 400 and r.json()["error"] == "invalid_request"
+
+
+async def test_create_task_scope_requires_explicit_oauth_consent_and_survives_refresh(oauth_app):
+    async with connected(oauth_app) as c:
+        oauth_app.state.engine.grant_dot_project("agent-todo")
+        task_args = {"title": "OAuth Dot task", "description": "This is a complete request.",
+                     "repo": "agent-todo"}
+        readonly = await tokens(c)
+        denied = await rpc(c, readonly["access_token"], method="tools/call",
+                           params={"name": "create_task", "arguments": task_args})
+        assert denied.json()["error"]["message"].startswith("OAuth scope dot.create_task is required")
+        assert oauth_app.state.db.list_tasks() == []
+        readonly_tools = await rpc(c, readonly["access_token"], method="tools/list")
+        assert "create_task" not in {tool["name"] for tool in readonly_tools.json()["result"]["tools"]}
+
+        expanded = await tokens(c, scope="dot.create_task dot.read")
+        assert expanded["scope"] == "dot.read dot.create_task"
+        expanded_tools = await rpc(c, expanded["access_token"], method="tools/list")
+        assert "create_task" in {tool["name"] for tool in expanded_tools.json()["result"]["tools"]}
+        result = await rpc(c, expanded["access_token"], method="tools/call",
+                           params={"name": "create_task", "arguments": task_args})
+        assert result.json()["result"]["structuredContent"]["created_by"] == "dot"
+        assert result.json()["result"]["structuredContent"]["status"] == "queued"
+        with oauth_app.state.db.transaction() as db:
+            grant = db.execute("SELECT scope FROM dot_oauth_requests ORDER BY created_at DESC LIMIT 1").fetchone()
+            assert grant["scope"] == "dot.read dot.create_task"
+
+        rotated = await refresh(c, expanded["refresh_token"])
+        assert rotated.json()["scope"] == "dot.read dot.create_task"
+        narrowed = await refresh(c, rotated.json()["refresh_token"], scope="dot.read")
+        assert narrowed.json()["scope"] == "dot.read"
+        narrowed_create = await rpc(c, narrowed.json()["access_token"], method="tools/call",
+                                    params={"name": "create_task", "arguments": {
+                                        **task_args, "title": "Narrowed token task"}})
+        assert "dot.create_task is required" in narrowed_create.json()["error"]["message"]
 
 
 async def test_access_expiry_revocation_refresh_expiry_and_type_separation(oauth_app):

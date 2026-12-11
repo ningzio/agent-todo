@@ -43,6 +43,10 @@ def init_schema(c) -> None:
         "subscription_id TEXT NOT NULL REFERENCES dot_subscriptions(id), "
         "status TEXT NOT NULL DEFAULT 'assigned', assigned_at TEXT NOT NULL, "
         "claimed_at TEXT, settled_at TEXT, updated_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS dot_task_requests ("
+        "principal_id TEXT NOT NULL, project_key TEXT NOT NULL, request_hash TEXT NOT NULL, "
+        "task_id TEXT NOT NULL REFERENCES tasks(id), created_at TEXT NOT NULL, "
+        "PRIMARY KEY(principal_id,project_key,request_hash))",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_dot_active_dispatch "
         "ON dot_dispatches(task_id) WHERE status IN ('assigned','wake_accepted','claimed')",
         "CREATE TABLE IF NOT EXISTS dot_event_outbox ("
@@ -118,6 +122,24 @@ class DotStore:
             "SELECT project_key FROM dot_project_grants WHERE principal_id=? AND enabled=1",
             (principal,),
         )]
+
+    def requested_task(self, principal: str, project: str, request_hash: str) -> str | None:
+        with self.db.transaction() as c:
+            row = c.execute(
+                "SELECT task_id FROM dot_task_requests "
+                "WHERE principal_id=? AND project_key=? AND request_hash=?",
+                (principal, project, request_hash),
+            ).fetchone()
+        return row["task_id"] if row else None
+
+    def record_task_request(self, principal: str, project: str, request_hash: str,
+                            task_id: str, created_at: str) -> None:
+        with self.db.transaction() as c:
+            c.execute(
+                "INSERT INTO dot_task_requests(principal_id,project_key,request_hash,task_id,created_at) "
+                "VALUES(?,?,?,?,?)",
+                (principal, project, request_hash, task_id, created_at),
+            )
 
     def grant(self, principal: str, project: str, enabled: bool) -> None:
         with self.db.transaction() as c:

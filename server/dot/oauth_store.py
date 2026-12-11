@@ -11,7 +11,9 @@ from server.auth import tokens_equal
 from server.config import Settings
 from server.db import Database, iso, now_dt
 
-SCOPE = "dot.read"
+READ_SCOPE = "dot.read"
+CREATE_TASK_SCOPE = "dot.create_task"
+SCOPES = (READ_SCOPE, CREATE_TASK_SCOPE)
 CODE_TTL = 600
 ACCESS_TTL = 3600
 REFRESH_TTL = 30 * 24 * 3600
@@ -41,23 +43,39 @@ def init_schema(c) -> None:
         "CREATE TABLE IF NOT EXISTS dot_oauth_requests ("
         "request_hash TEXT PRIMARY KEY, session_hash TEXT NOT NULL, "
         "principal_id TEXT NOT NULL, client_id TEXT NOT NULL, resource TEXT NOT NULL, "
-        "redirect_uri TEXT NOT NULL, code_challenge TEXT NOT NULL, state TEXT, "
+        "redirect_uri TEXT NOT NULL, code_challenge TEXT NOT NULL, state TEXT, scope TEXT NOT NULL DEFAULT 'dot.read', "
         "created_at TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT)",
         "CREATE TABLE IF NOT EXISTS dot_oauth_codes ("
         "code_hash TEXT PRIMARY KEY, principal_id TEXT NOT NULL, client_id TEXT NOT NULL, "
-        "resource TEXT NOT NULL, redirect_uri TEXT NOT NULL, code_challenge TEXT NOT NULL, "
+        "resource TEXT NOT NULL, redirect_uri TEXT NOT NULL, code_challenge TEXT NOT NULL, scope TEXT NOT NULL DEFAULT 'dot.read', "
         "created_at TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT)",
         "CREATE TABLE IF NOT EXISTS dot_oauth_tokens ("
         "access_hash TEXT PRIMARY KEY, refresh_hash TEXT UNIQUE NOT NULL, "
         "authorization_code_hash TEXT NOT NULL, principal_id TEXT NOT NULL, "
-        "client_id TEXT NOT NULL, resource TEXT NOT NULL, "
+        "client_id TEXT NOT NULL, resource TEXT NOT NULL, scope TEXT NOT NULL DEFAULT 'dot.read', "
         "created_at TEXT NOT NULL, expires_at TEXT NOT NULL, refresh_expires_at TEXT NOT NULL, "
         "refresh_used_at TEXT, revoked_at TEXT)",
     ):
         c.execute(sql)
-    token_columns = {row["name"] for row in c.execute("PRAGMA table_info(dot_oauth_tokens)")}
-    if "authorization_code_hash" not in token_columns:
-        c.execute("ALTER TABLE dot_oauth_tokens ADD COLUMN authorization_code_hash TEXT NOT NULL DEFAULT ''")
+    for table, additions in {
+        "dot_oauth_requests": {"scope": "TEXT NOT NULL DEFAULT 'dot.read'"},
+        "dot_oauth_codes": {"scope": "TEXT NOT NULL DEFAULT 'dot.read'"},
+        "dot_oauth_tokens": {
+            "authorization_code_hash": "TEXT NOT NULL DEFAULT ''",
+            "scope": "TEXT NOT NULL DEFAULT 'dot.read'",
+        },
+    }.items():
+        columns = {row["name"] for row in c.execute(f"PRAGMA table_info({table})")}
+        for name, definition in additions.items():
+            if name not in columns:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+
+
+def normalize_scope(scope: str | None) -> str | None:
+    requested = (scope or READ_SCOPE).split()
+    if len(set(requested)) != len(requested) or READ_SCOPE not in requested or set(requested) - set(SCOPES):
+        return None
+    return " ".join(name for name in SCOPES if name in requested)
 
 
 class DotOAuthStore:
@@ -73,10 +91,13 @@ class DotOAuthStore:
         nonce = secrets.token_urlsafe(32)
         ts = now_dt()
         with self.db.transaction() as c:
-            c.execute("INSERT INTO dot_oauth_requests VALUES(?,?,?,?,?,?,?,?,?,?,NULL)", (
+            c.execute("INSERT INTO dot_oauth_requests(request_hash,session_hash,principal_id,client_id,resource,"
+                      "redirect_uri,code_challenge,state,scope,created_at,expires_at,used_at) "
+                      "VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL)", (
                 digest(nonce), digest(session), self.settings.dot_principal_id,
                 params["client_id"], resource_url(self.settings), params["redirect_uri"],
-                params["code_challenge"], params.get("state"), iso(ts), iso(ts + timedelta(seconds=CODE_TTL)),
+                params["code_challenge"], params.get("state"), params["scope"], iso(ts),
+                iso(ts + timedelta(seconds=CODE_TTL)),
             ))
         return nonce
 
@@ -92,24 +113,26 @@ class DotOAuthStore:
             code = None
             if allow:
                 code = secrets.token_urlsafe(32)
-                c.execute("INSERT INTO dot_oauth_codes VALUES(?,?,?,?,?,?,?,?,NULL)", (
+                c.execute("INSERT INTO dot_oauth_codes(code_hash,principal_id,client_id,resource,redirect_uri,"
+                          "code_challenge,scope,created_at,expires_at,used_at) VALUES(?,?,?,?,?,?,?,?,?,NULL)", (
                     digest(code), row["principal_id"], row["client_id"], row["resource"],
-                    row["redirect_uri"], row["code_challenge"], iso(ts), iso(ts + timedelta(seconds=CODE_TTL)),
+                    row["redirect_uri"], row["code_challenge"], row["scope"], iso(ts),
+                    iso(ts + timedelta(seconds=CODE_TTL)),
                 ))
             return dict(row), code
 
-    def _issue(self, c, authorization_code_hash: str) -> dict:
+    def _issue(self, c, authorization_code_hash: str, scope: str) -> dict:
         access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         ts = now_dt()
         c.execute("INSERT INTO dot_oauth_tokens(access_hash,refresh_hash,authorization_code_hash,"
-                  "principal_id,client_id,resource,created_at,expires_at,refresh_expires_at) "
-                  "VALUES(?,?,?,?,?,?,?,?,?)", (
+                  "principal_id,client_id,resource,scope,created_at,expires_at,refresh_expires_at) "
+                  "VALUES(?,?,?,?,?,?,?,?,?,?)", (
             digest(access), digest(refresh), authorization_code_hash, self.settings.dot_principal_id,
-            self.settings.dot_oauth_client_id, resource_url(self.settings), iso(ts),
+            self.settings.dot_oauth_client_id, resource_url(self.settings), scope, iso(ts),
             iso(ts + timedelta(seconds=ACCESS_TTL)), iso(ts + timedelta(seconds=REFRESH_TTL)),
         ))
         return {"access_token": access, "token_type": "Bearer", "expires_in": ACCESS_TTL,
-                "refresh_token": refresh, "scope": SCOPE}
+                "refresh_token": refresh, "scope": scope}
 
     def exchange(self, code: str, redirect_uri: str, verifier: str) -> dict | None:
         if not VERIFIER.fullmatch(verifier):
@@ -128,13 +151,15 @@ class DotOAuthStore:
                           "AND revoked_at IS NULL", (iso(now_dt()), digest(code)))
                 return None
             c.execute("UPDATE dot_oauth_codes SET used_at=? WHERE code_hash=?", (iso(now_dt()), digest(code)))
-            return self._issue(c, digest(code))
+            return self._issue(c, digest(code), row["scope"])
 
-    def refresh(self, token: str) -> dict | None:
+    def refresh(self, token: str, requested_scope: str | None = None) -> dict | None:
         with self.db.transaction() as c:
             row = c.execute("SELECT * FROM dot_oauth_tokens WHERE refresh_hash=?", (digest(token),)).fetchone()
             if (row is None or not self._bound(row)
-                    or row["refresh_expires_at"] <= iso(now_dt())):
+                    or row["refresh_expires_at"] <= iso(now_dt())
+                    or (requested_scope is not None
+                        and set(requested_scope.split()) - set(row["scope"].split()))):
                 return None
             if row["revoked_at"] is not None or row["refresh_used_at"] is not None:
                 # Rotation reuse signals a replay; invalidate every descendant.
@@ -145,15 +170,20 @@ class DotOAuthStore:
             ts = iso(now_dt())
             c.execute("UPDATE dot_oauth_tokens SET refresh_used_at=?,revoked_at=? WHERE refresh_hash=?",
                       (ts, ts, digest(token)))
-            return self._issue(c, row["authorization_code_hash"])
+            return self._issue(c, row["authorization_code_hash"], requested_scope or row["scope"])
 
-    def valid_access(self, token: str) -> bool:
+    def access_scope(self, token: str) -> str | None:
         if not self.settings.dot_oauth_enabled or not token:
-            return False
+            return None
         with self.db._lock:
             row = self.db._conn.execute("SELECT * FROM dot_oauth_tokens WHERE access_hash=?", (digest(token),)).fetchone()
-            return bool(row is not None and self._bound(row) and row["revoked_at"] is None
-                        and row["expires_at"] > iso(now_dt()))
+            if (row is None or not self._bound(row) or row["revoked_at"] is not None
+                    or row["expires_at"] <= iso(now_dt())):
+                return None
+            return row["scope"]
+
+    def valid_access(self, token: str) -> bool:
+        return self.access_scope(token) is not None
 
     def revoke(self, token: str) -> None:
         """Revoke a credential pair; no cache delays subsequent MCP/refresh checks."""

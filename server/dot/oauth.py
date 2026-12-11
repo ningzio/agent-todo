@@ -16,7 +16,7 @@ from server.config import Settings
 from server.db import Database
 
 from .oauth_pages import CACHE_HEADERS, consent_page, login_page
-from .oauth_store import CHALLENGE, SCOPE, DotOAuthStore, issuer, resource_url
+from .oauth_store import CHALLENGE, SCOPES, DotOAuthStore, issuer, normalize_scope, resource_url
 
 MAX_FORM_BYTES = 16 * 1024
 
@@ -93,8 +93,11 @@ def create_dot_oauth_router(db: Database, settings: Settings) -> APIRouter:
         if (params.get("code_challenge_method") != "S256"
                 or not CHALLENGE.fullmatch(params.get("code_challenge", ""))):
             return callback(params, error="invalid_request", error_description="S256 PKCE code_challenge is required")
-        if params.get("scope", SCOPE) != SCOPE:
-            return callback(params, error="invalid_scope", error_description="Only dot.read is supported")
+        scope = normalize_scope(params.get("scope"))
+        if scope is None:
+            return callback(params, error="invalid_scope",
+                            error_description="Supported scopes are dot.read and dot.create_task (dot.read is required)")
+        params["scope"] = scope
         if params.get("resource", resource_url(settings)) != resource_url(settings):
             return callback(params, error="invalid_target", error_description="Unknown resource")
         return None
@@ -110,7 +113,7 @@ def create_dot_oauth_router(db: Database, settings: Settings) -> APIRouter:
             "grant_types_supported": ["authorization_code", "refresh_token"],
             "code_challenge_methods_supported": ["S256"],
             "token_endpoint_auth_methods_supported": ["client_secret_basic"],
-            "scopes_supported": [SCOPE],
+            "scopes_supported": list(SCOPES),
         }
 
     @router.get("/.well-known/oauth-protected-resource")
@@ -119,8 +122,8 @@ def create_dot_oauth_router(db: Database, settings: Settings) -> APIRouter:
         if not settings.dot_oauth_enabled:
             return JSONResponse({"error": "not_found"}, status_code=404)
         return {"resource": resource_url(settings), "authorization_servers": [issuer(settings)],
-                "scopes_supported": [SCOPE], "bearer_methods_supported": ["header"],
-                "resource_name": "Dot readonly adviser"}
+                "scopes_supported": list(SCOPES), "bearer_methods_supported": ["header"],
+                "resource_name": "Dot adviser and task creator"}
 
     @router.get("/oauth/authorize")
     @router.get("/oauth/login")
@@ -143,7 +146,7 @@ def create_dot_oauth_router(db: Database, settings: Settings) -> APIRouter:
         if request.url.path == "/oauth/login":
             return RedirectResponse(return_url, status_code=302, headers=CACHE_HEADERS)
         nonce = store.request_consent(params, owner_session)
-        return consent_page(params["client_id"], params["redirect_uri"], nonce)
+        return consent_page(params["client_id"], params["redirect_uri"], params["scope"], nonce)
 
     @router.post("/oauth/authorize")
     async def approve(request: Request):
@@ -187,9 +190,10 @@ def create_dot_oauth_router(db: Database, settings: Settings) -> APIRouter:
         elif params.get("grant_type") == "refresh_token":
             if not params.get("refresh_token"):
                 return oauth_error("invalid_request", "refresh_token is required")
-            if params.get("scope", SCOPE) != SCOPE:
-                return oauth_error("invalid_scope", "Only dot.read is supported")
-            result = store.refresh(params["refresh_token"])
+            requested_scope = normalize_scope(params["scope"]) if "scope" in params else None
+            if "scope" in params and requested_scope is None:
+                return oauth_error("invalid_scope", "Supported scopes are dot.read and dot.create_task (dot.read is required)")
+            result = store.refresh(params["refresh_token"], requested_scope)
         else:
             return oauth_error("unsupported_grant_type", "Use authorization_code or refresh_token")
         if result is None:
