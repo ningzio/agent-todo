@@ -61,7 +61,7 @@ def page(title: str, body: str, *, script: str = "", callback_origin: str = "") 
 <div class="brand"><span class="brand-name">AgentHub</span></div>
 <section class="login-panel" aria-labelledby="oauth-title">
 <h1 id="oauth-title">{escape(title)}</h1>{body}</section>
-<p class="login-note">Dot 只读 adviser · 咨询与评审</p></main>
+<p class="login-note">Dot adviser · 访问授权</p></main>
 <script nonce="{nonce}">{script}</script></body></html>""", headers=headers)
 
 
@@ -87,7 +87,7 @@ def consent_page(client_id: str, redirect_uri: str, scope: str, nonce: str) -> H
 <p>申请方为 Dot adviser。</p>
 <dl class="oauth-details">
 <dt>申请方标识</dt><dd>{escape(client_id)}</dd>
-<dt>权限</dt><dd>{escape(" ".join(permissions))} 无工作区写入或管理员权限。</dd>
+<dt>权限</dt><dd>{escape(" ".join(permissions))}</dd>
 <dt>限制</dt><dd>无工作区写入或管理员权限。</dd>
 <dt>Scope</dt><dd>{escape(scope)}</dd>
 <dt>回调地址</dt><dd>{escape(redirect_uri)}</dd>
