@@ -482,8 +482,8 @@ def check_actions(page, fixture):
     expect(page.locator("#clarification-answer")).to_have_value("使用预发布环境")
     page.locator('[data-detail-tab="related"]').click()
     page.locator("#clarification-submit").click()
-    fixture.posted("/api/ui/tasks/T-6/clarify", {"answer": "使用预发布环境"})
     expect(page.locator(".detail-status .status")).to_have_text("排队中")
+    fixture.posted("/api/ui/tasks/T-6/clarify", {"answer": "使用预发布环境"})
     page.keyboard.press("Escape")
     for tid, button, path in [("T-9", "approve", "approve"), ("T-8", "done", "complete"), ("T-2", "retry-review", "retry-review")]:
         open_task(page, tid)

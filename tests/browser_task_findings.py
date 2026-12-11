@@ -188,6 +188,7 @@ def run(output, baseline=None):
                         expect(disclosure).to_have_attribute("aria-expanded", "true")
                         check(key+" title reading position survives refresh",title_text.evaluate("e=>e.scrollTop+e.clientHeight>=e.scrollHeight-1"),geometry(title_text))
                         disclosure.click()
+                        check(key+" collapsed title returns to beginning",title_text.evaluate("e=>e.scrollTop===0"),geometry(title_text))
                     page.screenshot(path=str(output/f"detail-{key}.png"))
                     r=geometry(page.locator(".detail-properties"))
                     check(key+" no inner property divider",r["border"]=="0px",r)

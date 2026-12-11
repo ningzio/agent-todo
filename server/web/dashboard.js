@@ -931,6 +931,7 @@ function renderTaskDetail(title, content, taskId, hydrate, footer, header, more)
     titleToggle.setAttribute("aria-expanded", String(open));
     titleText.tabIndex = open ? 0 : -1;
     titleToggle.textContent = open ? "收起标题" : "展开标题";
+    if (!open) titleText.scrollTop = 0;
     updateTitle();
   };
   drawer.titleObserver?.disconnect();
@@ -947,7 +948,7 @@ function renderTaskDetail(title, content, taskId, hydrate, footer, header, more)
   drawer.insertAdjacentHTML("beforeend", footer);
   body.innerHTML = content;
   updateTitle();
-  titleText.scrollTop = titleScroll;
+  titleText.scrollTop = expanded ? titleScroll : 0;
   body.removeAttribute("aria-busy");
   // Rehydrate expanded sections before restoring position or a link within them.
   hydrate?.();
