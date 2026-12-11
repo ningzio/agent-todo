@@ -14,6 +14,8 @@ from browser_dashboard import navigate, theme
 from browser_event_pagination import local_hub
 from server.github import BranchComparison
 from shared.models import TaskCreate, WorkerMergeClaimRequest, WorkerMergeResult
+from shared.workflows import DEFAULT_CONFIG
+from server.workflow_config import WorkflowConfig
 
 
 def seed(app):
@@ -53,7 +55,16 @@ def seed(app):
     engine.claim("cue", ["cue"])
     engine.request_clarification(routed["id"], "需要人工决定")
     engine.retry_stage(routed["id"], executor="human")
-    return tid, gate["id"], routed["id"], job["id"]
+    config = Path(app.state.settings.db_path).parent / "workflows.toml"
+    config.write_text(DEFAULT_CONFIG.read_text() + '''
+[[workflows.audit_custom.stages]]
+name = "inspect"
+label = "核验<说明>"
+role = "researcher"
+''')
+    engine.workflow_config = WorkflowConfig(str(config))
+    custom = engine.create_task(TaskCreate(title="配置中的自定义阶段", repo="agent-todo", workflow_type="audit_custom"))
+    return tid, gate["id"], routed["id"], custom["id"], job["id"]
 
 
 def open_task(page, tid):
@@ -65,7 +76,7 @@ def open_task(page, tid):
 
 def check(browser, output, width):
     with local_hub() as (app, url), browser.new_context(viewport={"width": width, "height": 1000}) as context:
-        tid, gate, routed, job_id = seed(app)
+        tid, gate, routed, custom, job_id = seed(app)
         page = context.new_page()
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
@@ -80,6 +91,10 @@ def check(browser, output, width):
         navigate(page, "list")
         for scheme in ("light", "dark"):
             theme(page, scheme)
+            open_task(page, custom)
+            page.locator("#detail-tab-stages").click()
+            expect(page.locator('.stage-node[data-stage="inspect"] .stage-name')).to_have_text("核验<说明>")
+            expect(page.locator(".stage-chain img")).to_have_count(0)
             open_task(page, tid)
             expect(page.locator('.detail-meta a[href="https://github.com/ningzio/agent-todo/pull/15"]')).to_have_text("PR #15 · 待合并")
             expect(page.locator(".detail-merge")).to_contain_text("git fetch failed (exit 128)")

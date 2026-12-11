@@ -457,7 +457,9 @@ function boardAction(task, target) {
   if (target !== "queued") return null;
   if (task.status === "draft") return { key: "approve", label: "批准执行" };
   if (isDesignGate(task)) return { key: "approve-design", label: "批准设计并开发" };
-  if (pendingHumanGate(task)) return { key: "reject-gate", label: "退回修改" };
+  // The rejection target is plan-dependent (queued or blocked). Decide in the
+  // detail gate instead of promising a status based on the compact overview.
+  if (pendingHumanGate(task)) return null;
   if (["failed", "in_review"].includes(task.status)) return { key: "rework", label: "打回重做" };
   if (task.status === "blocked") return { key: "clarify", label: "答复问题" };
   return null;
@@ -482,7 +484,7 @@ function showBoardMove(task, target) {
     const action = boardAction(task, destination), button = action && $(`#a-${action.key}`);
     if (!button) { notify("任务状态已更新，请查看当前可用操作。"); return; }
     button.focus({ preventScroll: true });
-    if (["rework", "cancel", "clarify", "reject-gate"].includes(action.key)) button.click();
+    if (["rework", "cancel", "clarify"].includes(action.key)) button.click();
   });
   $("#board-move-target").focus();
 }
