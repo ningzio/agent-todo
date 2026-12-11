@@ -98,6 +98,7 @@ def check(browser, output, width):
             open_task(page, tid)
             expect(page.locator('.detail-meta a[href="https://github.com/ningzio/agent-todo/pull/15"]')).to_have_text("PR #15 · 待合并")
             expect(page.locator(".detail-merge")).to_contain_text("git fetch failed (exit 128)")
+            expect(page.locator(".detail-meta")).to_contain_text("developer · 已释放")
             expect(page.locator(".detail-meta dt", has_text="任务状态")).to_have_count(0)
             for key, label in (("created_at", "创建时间"), ("updated_at", "更新时间")):
                 time = page.locator(".detail-meta > div", has=page.locator("dt", has_text=label)).locator("time")

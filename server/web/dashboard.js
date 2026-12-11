@@ -424,6 +424,13 @@ function taskWorker(t) {
   if (pendingHumanGate(t)) return "等待人工验收";
   return t.worker_id || t.locked_by_worker_id || t.session_refs?.[t.current_stage || t.stage]?.worker_id || "待分配";
 }
+function taskWorkerState(t) {
+  const worker = taskWorker(t);
+  if (!t.locked_by_worker_id && !isDesignGate(t) && !pendingHumanGate(t) && worker !== "待分配") {
+    return `${worker} · 已释放`;
+  }
+  return worker === "待分配" ? worker : `${worker}${t.locked_by_worker_id ? " · 持锁" : ""}`;
+}
 function executorLabel(t) {
   if (isDesignGate(t) || pendingHumanGate(t)) return '<span class="engine">人工审批</span>';
   const executor = t.executor || t.stage_executor;
@@ -446,7 +453,7 @@ function card(t) {
     <div class="card-top"><span class="task-id">${esc(t.id)}</span><span class="priority ${t.priority === "P0" ? "urgent" : ""}">${esc(t.priority)}</span>${movable ? `<button type="button" class="card-move" aria-label="移动 ${esc(t.id)}" title="移动任务">${icon("more")}</button>` : ""}</div>
     <h3><button type="button" class="card-open">${esc(t.title)}</button></h3><code class="card-flow">${esc(t.workflow_type)}</code>
     ${["failed", "conflict"].includes(t.merge_status) ? `<p class="card-merge-error">${esc(MERGE_STATE[t.merge_status])} · 查看详情</p>` : ""}
-    <div class="card-bottom">${executorLabel(t)}<span class="card-worker" title="执行节点：${esc(taskWorker(t))}">${esc(taskWorker(t))}</span></div></article>`;
+    <div class="card-bottom">${executorLabel(t)}<span class="card-worker" title="执行节点：${esc(taskWorkerState(t))}">${esc(taskWorker(t))}</span></div></article>`;
 }
 // A column move expresses an existing workflow action. The Hub remains the only
 // authority for transitions; there is no arbitrary status setter or optimistic move.
@@ -581,7 +588,7 @@ function listRow(t) {
     <td><span class="status-cell" title="${esc(taskStatusLabel(t))}">${statusBadge(t.status, t.status)}</span></td>
     <td><code class="enum">${esc(t.workflow_type || "simple")}</code></td>
     <td><span class="executor-cell"><i>${esc((t.executor || t.stage_executor || "—")[0].toUpperCase())}</i>${esc(t.executor || t.stage_executor || "待分配")}</span></td>
-    <td><span class="worker-cell" title="${esc(taskWorker(t))}">${workerOnline(state.workers.find(w => w.id === taskWorker(t))) ? '<i class="online-dot"></i>' : ""}${esc(taskWorker(t))}</span></td>
+    <td><span class="worker-cell" title="执行节点：${esc(taskWorkerState(t))}">${workerOnline(state.workers.find(w => w.id === taskWorker(t))) ? '<i class="online-dot"></i>' : ""}${esc(taskWorker(t))}</span></td>
     <td><span class="priority ${t.priority === "P0" ? "urgent" : ""}">${esc(t.priority || "P2")}</span></td>
     <td><span class="progress-cell" title="${esc(progressSentence(t))}">${t.status === "running" ? '<i class="running-dot"></i>' : ""}${esc(progressSentence(t))}</span></td>
     <td><time class="updated-cell" datetime="${esc(updated)}" title="${esc(formatTime(updated))}">${esc(relativeTime(updated))}</time></td>
@@ -690,7 +697,7 @@ function renderOverviewPage() {
     <td><span class="task-id">${esc(task.id)}</span><strong title="${esc(task.title)}">${esc(task.title)}</strong></td>
     <td>${statusBadge(task.status, taskStatusLabel(task))}</td><td>${esc(PRIORITY[task.priority] || task.priority || "低优先级")}</td>
     <td>${esc(STAGE[task.current_stage || task.stage] || task.current_stage || task.stage || "—")}</td>
-    <td><span class="overview-worker">${workerDot(state.workers.find(worker => worker.id === taskWorker(task)))}${esc(taskWorker(task))}</span></td>
+        <td><span class="overview-worker" title="执行节点：${esc(taskWorkerState(task))}">${workerDot(state.workers.find(worker => worker.id === taskWorker(task)))}${esc(taskWorker(task))}</span></td>
     <td><time datetime="${esc(task.updated_at)}">${esc(relativeTime(task.updated_at))}</time></td></tr>`).join("");
   const distribution = BUCKETS.map(bucket => {
     const count = state.byStatus[bucket.id] || 0;
@@ -1367,7 +1374,7 @@ async function showDetail(id, { background = false } = {}) {
     ${t.created_by ? `<div><dt>创建来源</dt><dd>${esc(({ dot: "Dot", muse: "Muse", admin: "管理员" })[t.created_by] || t.created_by)}</dd></div>` : ""}
     <div><dt>工作流 / 当前阶段</dt><dd>${esc(WORKFLOW[t.workflow_type] || t.workflow_type)} / ${esc(STAGE[t.current_stage || t.stage] || t.current_stage || t.stage)}</dd></div>
     ${t.workflow_type === "design_first" ? `<div><dt>开发后独立审查</dt><dd>${t.include_review ? "已开启" : "未开启"}</dd></div>` : ""}
-    <div><dt>执行端 / worker</dt><dd>${esc(designGate || humanGate ? "人工审批" : t.stage_executor || "尚未分配")} / ${esc(taskWorker(t))}</dd></div><div><dt>优先级 / 审查轮次</dt><dd>${esc(PRIORITY[t.priority] || t.priority)} · 审查 ${esc(t.review_round ?? 0)}/${esc(t.max_review_rounds ?? 0)} 轮</dd></div>
+    <div><dt>执行端 / 当前或上次 worker</dt><dd>${esc(designGate || humanGate ? "人工审批" : t.stage_executor || "尚未分配")} / ${esc(taskWorkerState(t))}</dd></div><div><dt>优先级 / 审查轮次</dt><dd>${esc(PRIORITY[t.priority] || t.priority)} · 审查 ${esc(t.review_round ?? 0)}/${esc(t.max_review_rounds ?? 0)} 轮</dd></div>
     ${t.pr_state && t.pr_state !== "none" ? `<div><dt>合并请求</dt><dd>${prUrl ? `<a href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer">PR #${esc(t.pr_number || "")} · ${esc(PR_STATE[t.pr_state] || t.pr_state)}</a>` : esc(PR_STATE[t.pr_state] || t.pr_state)}</dd></div>` : ""}
     ${t.merge_status && t.merge_status !== "none" ? `<div class="detail-merge"><dt>合并状态</dt><dd>${esc(MERGE_STATE[t.merge_status] || t.merge_status)}${mergeJob?.error ? `<p class="form-error">${esc(mergeJob.error)}</p>` : ""}${mergeJob?.precheck?.conflict_files?.length ? `<p>${mergeJob.precheck.conflict_files.map(esc).join("<br>")}</p>` : ""}${canRetryMerge ? '<button id="a-retry-merge" class="btn" type="button">重试合并</button>' : ""}</dd></div>` : ""}
     <div><dt>创建时间</dt><dd><time datetime="${esc(t.created_at)}">${esc(formatTime(t.created_at))}</time></dd></div>

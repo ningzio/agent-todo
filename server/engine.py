@@ -103,6 +103,7 @@ def summarize(task: dict[str, Any]) -> dict[str, Any]:
         "parent_id": task["parent_id"],
         "source_task_id": task["source_task_id"],
         "needs_human": task["needs_human"],
+        "locked_by_worker_id": task["locked_by_worker_id"],
         "result_summary": (task["result_summary"] or "")[:300],
         "review_entry_id": task.get("review_entry_id"),
         "last_progress_at": task.get("last_progress_at"),
