@@ -172,6 +172,8 @@ class Database:
         """Re-entrant transaction; publish IDs only after the outer commit and lock release.
 
         Savepoints let a caught inner failure roll back its own writes and IDs.
+        SQLite may roll back the entire transaction on errors such as SQLITE_FULL;
+        preserve that error and require a fresh outer transaction before retrying.
         Notification failures must never turn a committed write into an API error.
         """
         committed: tuple[int, ...] = ()
@@ -182,22 +184,28 @@ class Database:
             if outer:
                 self._conn.execute("BEGIN IMMEDIATE")
             else:
+                if not self._conn.in_transaction:
+                    raise sqlite3.OperationalError("transaction was rolled back; retry the entire operation")
                 self._conn.execute(f"SAVEPOINT {savepoint}")
             self._depth += 1
             try:
                 yield self._conn
+                if not self._conn.in_transaction:
+                    raise sqlite3.OperationalError("transaction was rolled back; retry the entire operation")
                 if outer:
                     self._conn.execute("COMMIT")
                     committed = tuple(self._event_ids)
                 else:
                     self._conn.execute(f"RELEASE SAVEPOINT {savepoint}")
             except BaseException:
-                if outer:
-                    if self._conn.in_transaction:
+                # An automatic rollback also deletes every savepoint. Trying
+                # to use one would hide the original storage/constraint error.
+                if self._conn.in_transaction:
+                    if outer:
                         self._conn.execute("ROLLBACK")
-                else:
-                    self._conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
-                    self._conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                    else:
+                        self._conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                        self._conn.execute(f"RELEASE SAVEPOINT {savepoint}")
                 del self._event_ids[first_event:]
                 raise
             finally:
@@ -223,9 +231,11 @@ class Database:
             finally:
                 if outer:
                     try:
-                        self._conn.execute("ROLLBACK")
+                        if self._conn.in_transaction:
+                            self._conn.execute("ROLLBACK")
                     finally:
                         self._depth = 0
+                        self._event_ids.clear()
 
     def query_all(self, sql: str, args=()) -> list[dict[str, Any]]:
         """Return plain rows through the public, lock-aware read boundary."""
