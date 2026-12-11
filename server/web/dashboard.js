@@ -26,6 +26,7 @@ function readStoredSidebarWidth() {
 }
 const state = { workers: [], tasks: [], total: 0, byStatus: {}, loadedAt: null, authenticated: false, dialogOpen: false,
   statuses: [], terminalHours: "48", visibleTaskCount: TASK_PAGE_SIZE, search: "", column: "in_review", menuOpen: false,
+  spaceMenuOpen: false, spaceMenuFocus: null, mobileNavOpen: false,
   hubVersion: null, spaces: SPACE_DEFAULTS, selectedSpace: readStoredSpace(), view: "overview", taskView: "list", sidebarWidth: readStoredSidebarWidth(), sidebarCollapsed: false,
   theme: "light", boardDragging: null, selectedWorker: null, upgradesOnly: false,
   analytics: null, analyticsRange: "7d", analyticsLoading: false };try { if (localStorage.getItem("agenthub-theme") === "dark") state.theme = "dark"; } catch {}
@@ -167,10 +168,99 @@ document.addEventListener("visibilitychange", () => {
 document.addEventListener("compositionstart", () => { live.composing = true; });
 document.addEventListener("compositionend", () => { live.composing = false; scheduleLiveRefresh(); });
 document.addEventListener("pointerdown", event => {
-  if (!state.spaceMenuOpen || event.target.closest(".space-switch-wrap")) return;
+  if (!state.spaceMenuOpen || event.target.closest(".space-switch-wrap, .space-menu")) return;
+  closeSpaceMenu();
+});
+// The menu lives beside the sidebar, outside its scrolling/clipping ancestors.
+function closeSpaceMenu(restoreFocus = false) {
   state.spaceMenuOpen = false;
-  $(".space-menu")?.remove();
+  $("#space-menu")?.remove();
   $("#space-switcher")?.setAttribute("aria-expanded", "false");
+  if (restoreFocus) focusSpaceTrigger();
+}
+function focusSpaceTrigger() {
+  $(matchMedia("(max-width: 700px)").matches && !state.mobileNavOpen ? "#nav-toggle" : "#space-switcher")?.focus({ preventScroll: true });
+}
+function positionSpaceMenu() {
+  const menu = $("#space-menu"), trigger = $("#space-switcher"), sidebar = $(".app-sidebar");
+  if (!menu || !trigger || !sidebar) return;
+  const anchor = trigger.getBoundingClientRect(), bounds = sidebar.getBoundingClientRect();
+  const mobile = matchMedia("(max-width: 700px)").matches;
+  if ((mobile && !state.mobileNavOpen) || anchor.bottom <= Math.max(0, bounds.top) || anchor.top >= Math.min(innerHeight, bounds.bottom)) {
+    closeSpaceMenu();
+    return;
+  }
+  const edge = 8, collapsed = !mobile && state.sidebarCollapsed;
+  menu.style.width = `${Math.min(244, innerWidth - edge * 2)}px`;
+  menu.style.maxHeight = `${innerHeight - edge * 2}px`;
+  const box = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(edge, Math.min(collapsed ? anchor.right + 8 : anchor.left, innerWidth - box.width - edge))}px`;
+  const below = collapsed ? anchor.top : anchor.bottom + 7;
+  const top = below + box.height <= innerHeight - edge ? below : anchor.top - box.height - 7;
+  menu.style.top = `${Math.max(edge, Math.min(top, innerHeight - box.height - edge))}px`;
+}
+function openSpaceMenu() {
+  if (state.spaceMenuOpen) return;
+  state.spaceMenuOpen = true;
+  state.spaceMenuFocus = state.selectedSpace;
+  $(".app-sidebar").insertAdjacentHTML("afterend", renderSpaceMenu());
+  $("#space-switcher").setAttribute("aria-expanded", "true");
+  bindSpaceMenu();
+  positionSpaceMenu();
+  $("#space-menu [tabindex='0']")?.focus({ preventScroll: true });
+}
+function renderSpaceMenu() {
+  if (!state.spaceMenuOpen) return "";
+  const active = state.spaces.some(space => space.id === state.spaceMenuFocus) ? state.spaceMenuFocus : state.selectedSpace;
+  return `<div id="space-menu" class="space-menu" role="listbox" aria-label="选择空间">${state.spaces.map(space => `<button id="space-option-${esc(space.id)}" type="button" role="option" tabindex="${space.id === active ? 0 : -1}" data-space="${esc(space.id)}" aria-selected="${space.id === state.selectedSpace}"><span class="workspace-avatar" aria-hidden="true">${esc(space.mark)}</span><span><strong>${esc(space.name)}</strong><small>${esc(space.source)}</small></span>${space.id === state.selectedSpace ? icon("check") : ""}</button>`).join("")}</div>`;
+}
+function bindSpaceMenu() {
+  const menu = $("#space-menu");
+  if (!menu) return;
+  const options = [...menu.querySelectorAll("[role='option']")];
+  options.forEach(option => {
+    option.onfocus = () => {
+      state.spaceMenuFocus = option.dataset.space;
+      options.forEach(item => { item.tabIndex = item === option ? 0 : -1; });
+    };
+    option.onclick = guard(() => selectSpace(option.dataset.space));
+  });
+  menu.onkeydown = event => {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    const index = options.indexOf(document.activeElement), count = options.length;
+    const next = event.key === "Home" ? 0 : event.key === "End" ? count - 1 : event.key === "ArrowDown" ? (index + 1) % count : event.key === "ArrowUp" ? (index - 1 + count) % count : null;
+    if (next === null) return;
+    event.preventDefault();
+    options[next]?.focus();
+  };
+  menu.addEventListener("focusout", event => {
+    // Replacing the shell during a live snapshot emits focusout with no next
+    // target. Let renderBoard restore the same option in the replacement menu.
+    if (state.spaceMenuOpen && event.relatedTarget && !menu.contains(event.relatedTarget) && event.relatedTarget !== $("#space-switcher")) closeSpaceMenu();
+  });
+}
+async function selectSpace(spaceId) {
+  if (spaceId === state.selectedSpace) { closeSpaceMenu(true); return; }
+  state.selectedSpace = spaceId;
+  closeSpaceMenu();
+  state.view = "overview";
+  state.mobileNavOpen = false;
+  state.search = ""; state.statuses = []; state.visibleTaskCount = TASK_PAGE_SIZE;
+  state.selectedWorker = null; state.tasks = []; state.workers = []; state.total = 0; state.byStatus = {};
+  closeModal(false);
+  currentDetailView = null;
+  stopLive({ reset: true });
+  try { localStorage.setItem("agenthub-space", state.selectedSpace); } catch {}
+  renderBoard();
+  focusSpaceTrigger();
+  await load();
+}
+window.addEventListener("resize", positionSpaceMenu);
+document.addEventListener("scroll", event => {
+  if (event.target === document || event.target === $(".app-sidebar")) positionSpaceMenu();
+}, true);
+document.addEventListener("transitionend", event => {
+  if (event.target.matches(".app-sidebar")) positionSpaceMenu();
 });
 
 const ICONS = {
@@ -387,6 +477,7 @@ function bindSidebarResizer() {
     state.sidebarCollapsed = state.sidebarWidth < 176;
     shell.style.setProperty("--sidebar-width", `${state.sidebarCollapsed ? 72 : state.sidebarWidth}px`);
     shell.dataset.collapsed = String(state.sidebarCollapsed);
+    positionSpaceMenu();
     handle.setAttribute("aria-valuenow", String(state.sidebarCollapsed ? 72 : state.sidebarWidth));
     try {
       localStorage.setItem("agenthub-sidebar-width", String(state.sidebarWidth));
@@ -604,7 +695,7 @@ function renderWorkersPage() {
   const currentTasks = selected ? state.tasks.filter(task => taskWorker(task) === selected.id && task.status === "running") : [];
   const unknown = state.workers.filter(worker => worker.version_mismatch == null).length;
   const rows = [...state.workers].sort((a, b) => a.id.localeCompare(b.id)).filter(worker => !state.upgradesOnly || worker.version_mismatch === true).map(worker => `<tr class="worker-row" data-worker-id="${esc(worker.id)}" tabindex="0" role="button" aria-label="查看 ${esc(worker.id)}" aria-pressed="${worker.id === state.selectedWorker}">
-    <td><strong>${esc(worker.id)}</strong>${worker.name ? `<small>${esc(worker.name)}</small>` : ""}</td>
+    <td class="worker-identity"><strong>${esc(worker.id)}</strong>${worker.name ? `<small>${esc(worker.name)}</small>` : ""}</td>
     <td><span class="worker-state">${workerDot(worker)}${workerStatusText(worker)}</span><small>${esc(relativeTime(worker.last_heartbeat_at))}</small></td>
     <td><code>${esc(versionText(worker.version, true))}</code>${upgradeBadge(worker)}${!worker.version && worker.version_mismatch == null ? '<small>未上报版本</small>' : ""}</td>
     <td><span class="concurrency-value">${esc(worker.running_count || 0)} / ${esc(worker.max_concurrency || 0)}</span><small>${workerOnline(worker) ? Number(worker.running_count) >= Number(worker.max_concurrency) ? "已满载" : `${Math.max(0, worker.max_concurrency - worker.running_count)} 个空闲槽位` : "离线"}</small>${workerExecutorOccupancy(worker) ? `<small class="executor-occupancy">${esc(workerExecutorOccupancy(worker))}</small>` : ""}<span class="capacity-bars" aria-hidden="true">${Array.from({ length: Math.min(Number(worker.max_concurrency) || 0, 12) }, (_, i) => `<i class="${i < worker.running_count ? "occupied" : ""}"></i>`).join("")}</span></td>
@@ -613,11 +704,11 @@ function renderWorkersPage() {
   </tr>`).join("");
   const alignment = `<section class="version-alignment" aria-labelledby="alignment-title"><header><div><h2 id="alignment-title">版本对齐</h2><p class="muted">Hub 与 Worker 的运行版本</p></div><span class="alignment-count">${state.workers.filter(w => w.version_mismatch === false).length + 1} / ${state.workers.length + 1}</span></header>
     <div class="alignment-row hub-row"><span>Hub</span><code>${esc(versionText(state.hubVersion))}</code><small>基准版本</small></div>
-    ${state.workers.map(worker => `<div class="alignment-row"><span>${esc(worker.id)}</span><code>${esc(versionText(worker.version, true))}</code>${worker.version_mismatch === true ? upgradeBadge(worker) : `<small>${worker.version_mismatch === false ? "一致" : "未知"}</small>`}</div>`).join("")}
+    ${state.workers.map(worker => `<div class="alignment-row" data-mismatch="${worker.version_mismatch === true}"><span>${esc(worker.id)}</span><code>${esc(versionText(worker.version, true))}</code>${worker.version_mismatch === true ? upgradeBadge(worker) : `<small>${worker.version_mismatch === false ? "一致" : "未知"}</small>`}</div>`).join("")}
     <p class="alignment-note">版本未上报时显示未知，不推断升级状态。</p></section>`;
   return `<section class="workers-page" aria-labelledby="board-title"><header class="page-heading"><div><p class="eyebrow">执行环境</p><h1 id="board-title" tabindex="-1">Workers <span class="total-count">${state.workers.length}</span></h1></div><button id="worker-refresh" class="btn">${icon("refresh")}刷新状态</button></header>
     <div class="worker-summary"><span>${workerDot({ online: online > 0, last_heartbeat_at: new Date().toISOString() })}${online} / ${state.workers.length} 在线</span><span><strong>${running} / ${capacity}</strong> 并发已占用</span><span class="summary-warning">${upgrades ? `${icon("alert")}${upgrades} 个节点待升级` : `${icon("check")}${unknown ? `${unknown} 个节点版本未知` : "已上报版本一致"}`}</span><span class="summary-spacer"></span><span>Hub <code>${esc(versionText(state.hubVersion))}</code></span></div>
-    <div class="worker-table-toolbar"><span>节点按名称排列</span><label><input id="upgrade-filter" type="checkbox"${state.upgradesOnly ? " checked" : ""}>只看待升级</label></div><div class="worker-table-wrap"><table class="worker-table"><colgroup><col style="width:23%"><col style="width:12%"><col style="width:21%"><col style="width:13%"><col style="width:28%"><col style="width:3%"></colgroup><thead><tr><th>Worker</th><th>状态 / 心跳</th><th>运行版本</th><th>并发占用</th><th>能力标签</th><th></th></tr></thead><tbody>${rows || `<tr><td colspan="6" class="empty-inline">${state.upgradesOnly && state.workers.length ? "没有待升级的节点" : "暂无执行节点"}</td></tr>`}</tbody></table></div>
+    <div class="worker-table-toolbar"><span>节点按名称排列</span><label><input id="upgrade-filter" type="checkbox"${state.upgradesOnly ? " checked" : ""}>只看待升级</label></div><div class="worker-table-wrap"><table class="worker-table"><colgroup><col class="worker-identity-col"><col style="width:12%"><col style="width:21%"><col style="width:13%"><col><col style="width:3%"></colgroup><thead><tr><th scope="col">Worker</th><th scope="col">状态 / 心跳</th><th scope="col">运行版本</th><th scope="col">并发占用</th><th scope="col">能力标签</th><th></th></tr></thead><tbody>${rows || `<tr><td colspan="6" class="empty-inline">${state.upgradesOnly && state.workers.length ? "没有待升级的节点" : "暂无执行节点"}</td></tr>`}</tbody></table></div>
     <div class="worker-lower"><section class="worker-current"><header><div><p class="eyebrow">当前执行节点</p><h2>${selected ? esc(selected.name || selected.id) : "执行节点详情"}</h2></div><span class="worker-state">${selected ? `${workerDot(selected)}${workerStatusText(selected)}` : "等待节点连接"}</span></header>
       ${selected ? `<div class="worker-detail-grid"><div><span>最近心跳</span><strong title="${esc(formatTime(selected.last_heartbeat_at))}">${esc(relativeTime(selected.last_heartbeat_at))}</strong></div><div><span>领取条件</span><strong>任务执行者与能力标签匹配</strong></div><div><span>并发</span><strong>${esc(selected.running_count || 0)} 个任务执行中，${Math.max(0, Number(selected.max_concurrency || 0) - Number(selected.running_count || 0))} 个槽位空闲</strong></div>${workerExecutorOccupancy(selected) ? `<div><span>Agent 占用</span><strong>${esc(workerExecutorOccupancy(selected))}</strong></div>` : ""}</div>
       <section class="worker-task-list"><h3>当前执行 · ${currentTasks.length}</h3>${currentTasks.length ? currentTasks.map(task => `<button class="worker-task-link" data-open="${esc(task.id)}"><span class="task-id">${esc(task.id)}</span><strong>${esc(task.title)}</strong>${statusBadge(task.status, taskStatusLabel(task))}</button>`).join("") : '<p class="muted">当前没有运行中的任务。</p>'}</section>
@@ -715,7 +806,7 @@ function renderOverviewPage() {
   </section>`;
 }
 function renderAnalysisPlaceholder() {
-  return `<section class="analysis-placeholder-page" aria-labelledby="analysis-title"><header class="page-heading"><h1 id="analysis-title" tabindex="-1">分析</h1></header><div class="analysis-placeholder"><span>${icon("chart")}</span><p>分析内容另行定义</p></div></section>`;
+  return `<section class="analysis-placeholder-page" aria-labelledby="analysis-title"><header class="page-heading"><h1 id="analysis-title" tabindex="-1">分析</h1></header><div class="analysis-placeholder"><span aria-hidden="true">${icon("chart")}</span><h2>分析暂不可用</h2><p>当前工作台尚未提供分析视图。可返回总览查看任务状态，或前往需求列表查看任务进度。</p><div class="analysis-actions"><button type="button" class="btn" data-view="overview">返回总览</button><button type="button" class="btn btn-quiet" data-view="tasks">查看需求</button></div></div></section>`;
 }
 function revealMatchingColumn() {
   const tasks = filteredTasks();
@@ -732,7 +823,7 @@ function renderBoard({ revealMatches = false } = {}) {
   // Explicit filter/view changes select a matching mobile column. Background
   // snapshots use the default path and retain the user's manually selected column.
   if (revealMatches && state.view === "tasks" && state.taskView === "board") revealMatchingColumn();
-  const savedScroll = [".task-table-wrap", ".kanban-scroll", ".mobile-columns", ".app-sidebar"].map(selector => ({ selector, top: $(selector)?.scrollTop || 0, left: $(selector)?.scrollLeft || 0 }));
+  const savedScroll = [".task-table-wrap", ".worker-table-wrap", ".kanban-scroll", ".mobile-columns", ".app-sidebar"].map(selector => ({ selector, top: $(selector)?.scrollTop || 0, left: $(selector)?.scrollLeft || 0 }));
   const focused = document.activeElement;
   const focusedId = focused?.id;
   const focusedTask = focused?.closest(".card, .task-row, .worker-row")?.dataset.id || focused?.closest(".worker-row")?.dataset.workerId;
@@ -742,10 +833,10 @@ function renderBoard({ revealMatches = false } = {}) {
   const activeSpace = selectedSpace();
   document.documentElement.dataset.theme = state.theme;
   root.innerHTML = `<div class="agent-shell${state.mobileNavOpen ? " mobile-nav-open" : ""}" data-theme="${state.theme}" data-view="${state.view}" data-collapsed="${state.sidebarCollapsed}" style="--sidebar-width:${state.sidebarCollapsed ? 72 : state.sidebarWidth}px">
-    <aside class="app-sidebar" data-background aria-label="全局导航"><div class="sidebar-top"><div class="sidebar-brand">${brand(false)}</div><div class="space-switch-wrap"><button type="button" id="space-switcher" class="workspace-switch" aria-haspopup="listbox" aria-expanded="${state.spaceMenuOpen}" title="切换空间"><span class="workspace-avatar">${esc(activeSpace.mark)}</span><span class="workspace-name"><strong>${esc(activeSpace.name)}</strong><small>空间</small></span>${icon("chevron")}</button>${state.spaceMenuOpen ? `<div class="space-menu" role="listbox" aria-label="选择空间">${state.spaces.map(space => `<button type="button" role="option" data-space="${esc(space.id)}" aria-selected="${space.id === state.selectedSpace}"><span class="workspace-avatar">${esc(space.mark)}</span><span><strong>${esc(space.name)}</strong><small>${esc(space.source)}</small></span>${space.id === state.selectedSpace ? icon("check") : ""}</button>`).join("")}</div>` : ""}</div></div>
+    <aside class="app-sidebar" data-background aria-label="全局导航"><div class="sidebar-top"><div class="sidebar-brand">${brand(false)}</div><div class="space-switch-wrap"><button type="button" id="space-switcher" class="workspace-switch" aria-haspopup="listbox" aria-controls="space-menu" aria-expanded="${state.spaceMenuOpen}" title="切换空间，当前空间：${esc(activeSpace.name)}" aria-label="切换空间，当前空间：${esc(activeSpace.name)}"><span class="workspace-avatar" aria-hidden="true">${esc(activeSpace.mark)}</span><span class="workspace-name"><strong>${esc(activeSpace.name)}</strong><small>空间</small></span>${icon("chevron")}</button></div></div>
       <nav class="primary-nav" aria-label="主导航">${navItems.map(([id, label, glyph]) => `<button class="nav-item ${state.view === id || (id === "tasks" && state.view === "workers") ? "active" : ""}" data-view="${id}"${state.view === id || (id === "tasks" && state.view === "workers") ? ' aria-current="page"' : ""} title="${label}">${icon(glyph)}<span>${label}</span>${id === "tasks" ? `<small>${state.total}</small>` : ""}</button>`).join("")}</nav>
       ${workerSidebar()}<div class="sidebar-bottom"><button id="rail-ob" class="nav-item" title="通知发件箱">${icon("inbox")}<span>通知发件箱</span></button><div class="sidebar-version"><i></i><span>Hub <code>${esc(state.hubVersion?.sha || "未知")}</code></span><small>v${esc(state.hubVersion?.package_version || "—")}</small></div></div><button id="sidebar-resizer" class="sidebar-resizer" type="button" role="separator" aria-label="调整侧边栏宽度" aria-orientation="vertical" aria-valuemin="72" aria-valuemax="360" aria-valuenow="${state.sidebarCollapsed ? 72 : state.sidebarWidth}" title="拖动调整宽度，或用方向键调整"></button></aside>
-    <button id="nav-scrim" class="nav-scrim" aria-label="关闭导航" tabindex="-1"${state.mobileNavOpen ? "" : " hidden"}></button><div class="app-main"><header class="app-topbar" data-background><button type="button" id="nav-toggle" class="btn icon-btn nav-toggle" aria-label="打开导航" aria-expanded="${Boolean(state.mobileNavOpen)}">${icon("menu")}</button><label class="global-search">${icon("search")}<input type="search" id="board-search" value="${esc(state.search)}" placeholder="搜索全部历史任务号或标题" aria-label="全站搜索任务号或标题"><kbd>/</kbd></label><button id="new" class="btn btn-primary" aria-label="新建任务">${icon("plus")}<span>新建任务</span></button><button id="menu" class="btn icon-btn" aria-label="更多操作" aria-expanded="${state.menuOpen}">${icon("more")}</button><nav class="actions ${state.menuOpen ? "menu-open" : ""}" aria-label="工作台操作"><button id="theme-toggle" class="btn btn-quiet" aria-label="${state.theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}" title="切换明暗主题">${icon(state.theme === "dark" ? "sun" : "moon")}</button><button id="ob" class="btn btn-quiet">${icon("inbox")}发件箱</button><button id="refresh" class="btn btn-quiet">${icon("refresh")}刷新</button><button id="out" class="btn btn-quiet">${icon("logout")}退出</button></nav></header><main class="workspace" data-background>${page}</main></div><div id="modal"></div></div>`;
+    ${renderSpaceMenu()}<button id="nav-scrim" class="nav-scrim" aria-label="关闭导航" tabindex="-1"${state.mobileNavOpen ? "" : " hidden"}></button><div class="app-main"><header class="app-topbar" data-background><button type="button" id="nav-toggle" class="btn icon-btn nav-toggle" aria-label="打开导航" aria-expanded="${Boolean(state.mobileNavOpen)}">${icon("menu")}</button><label class="global-search">${icon("search")}<input type="search" id="board-search" value="${esc(state.search)}" placeholder="搜索全部历史任务号或标题" aria-label="全站搜索任务号或标题"><kbd>/</kbd></label><button id="new" class="btn btn-primary" aria-label="新建任务">${icon("plus")}<span>新建任务</span></button><button id="menu" class="btn icon-btn" aria-label="更多操作" aria-expanded="${state.menuOpen}">${icon("more")}</button><nav class="actions ${state.menuOpen ? "menu-open" : ""}" aria-label="工作台操作"><button id="theme-toggle" class="btn btn-quiet" aria-label="${state.theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}" title="切换明暗主题">${icon(state.theme === "dark" ? "sun" : "moon")}</button><button id="ob" class="btn btn-quiet">${icon("inbox")}发件箱</button><button id="refresh" class="btn btn-quiet">${icon("refresh")}刷新</button><button id="out" class="btn btn-quiet">${icon("logout")}退出</button></nav></header><main class="workspace" data-background>${page}</main></div><div id="modal"></div></div>`;
   if (state.view === "tasks" && state.taskView === "board") renderBoardTasks();
   root.querySelectorAll("button[data-view]").forEach(el => el.onclick = () => {
     state.view = el.dataset.view;
@@ -755,22 +846,11 @@ function renderBoard({ revealMatches = false } = {}) {
   });
   root.querySelectorAll("[data-worker-open]").forEach(el => el.onclick = () => { state.selectedWorker = el.dataset.workerOpen; state.view = "workers"; state.mobileNavOpen = false; renderBoard(); });
   $("#workers-open").onclick = () => { state.view = "workers"; state.mobileNavOpen = false; renderBoard(); };
-  $("#space-switcher").onclick = () => { state.spaceMenuOpen = !state.spaceMenuOpen; renderBoard(); $("#space-switcher")?.focus({ preventScroll: true }); };
-  root.querySelectorAll("[data-space]").forEach(el => el.onclick = guard(async () => {
-    if (el.dataset.space === state.selectedSpace) { state.spaceMenuOpen = false; renderBoard(); return; }
-    state.selectedSpace = el.dataset.space;
-    state.spaceMenuOpen = false;
-    state.view = "overview";
-    state.mobileNavOpen = false;
-    state.search = ""; state.statuses = []; state.visibleTaskCount = TASK_PAGE_SIZE;
-    state.selectedWorker = null; state.tasks = []; state.workers = []; state.total = 0; state.byStatus = {};
-    closeModal(false);
-    currentDetailView = null;
-    stopLive({ reset: true });
-    try { localStorage.setItem("agenthub-space", state.selectedSpace); } catch {}
-    renderBoard();
-    await load();
-  }));
+  $("#space-switcher").onclick = () => { if (state.spaceMenuOpen) closeSpaceMenu(true); else openSpaceMenu(); };
+  $("#space-switcher").onkeydown = event => {
+    if (!event.ctrlKey && !event.metaKey && !event.altKey && ["ArrowDown", "ArrowUp"].includes(event.key)) { event.preventDefault(); openSpaceMenu(); }
+  };
+  bindSpaceMenu();
   root.querySelectorAll("[data-open]").forEach(el => { if (el.dataset.open) el.onclick = guard(() => showDetail(el.dataset.open)); });
   root.querySelectorAll("[data-create-task]").forEach(el => el.onclick = showCreate);
   root.querySelectorAll(".task-row").forEach(el => {
@@ -826,6 +906,7 @@ function renderBoard({ revealMatches = false } = {}) {
     tableScroll.addEventListener("scroll", updateSeam, { passive: true });
     updateSeam();
   }
+  positionSpaceMenu();
   // Reveal results after an explicit filter/view change. Background snapshots
   // preserve the user's horizontal reading position, including empty columns.
   if (revealMatches && state.view === "tasks" && state.taskView === "board") {
@@ -973,10 +1054,7 @@ document.addEventListener("keydown", event => {
   if (!$("#ov")) {
     if (event.key === "Escape" && state.spaceMenuOpen) {
       event.preventDefault();
-      state.spaceMenuOpen = false;
-      $(".space-menu")?.remove();
-      $("#space-switcher")?.setAttribute("aria-expanded", "false");
-      $("#space-switcher")?.focus({ preventScroll: true });
+      closeSpaceMenu(true);
       return;
     }
     if (event.key === "Escape" && state.mobileNavOpen) {
