@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any, Sequence
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ContentBlock, Tool
+from pydantic import Field
 
-from shared.models import NotifyPolicy, Priority, StageRouteOverride, TaskCreate
+from shared.models import NotifyPolicy, Priority, StageRouteOverride, TaskCreate, TaskStatus
 
 from .db import Database
 from .engine import TaskEngine, summarize
@@ -19,12 +22,44 @@ INSTRUCTIONS = (
     "retry/reassign failed stages in the same task with retry_stage; "
     "approve_gate/reject_gate decide human acceptance stages. "
     "You are woken by email when a task is blocked, failed or ready for review. "
-    "Write clear acceptance_criteria: executors use it to know when they are done."
+    "Write clear acceptance_criteria: executors use it to know when they are done. "
+    "Use description for the task brief; unknown tool arguments are rejected. "
+    "Compact task responses contain a 300-character result preview with explicit "
+    "truncation metadata; get_task_detail returns the full result."
 )
 
 
+class MuseMCP(FastMCP):
+    """Keep the advertised and enforced tool arguments in sync.
+
+    FastMCP v1 ignores extra arguments by default, including misspelled write
+    arguments and unsupported read filters. Check them before invoking a tool.
+    """
+
+    async def list_tools(self) -> list[Tool]:
+        tools = await super().list_tools()
+        for tool in tools:
+            tool.inputSchema = {**tool.inputSchema, "additionalProperties": False}
+        return tools
+
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any]
+    ) -> Sequence[ContentBlock] | dict[str, Any]:
+        tool = next((tool for tool in await self.list_tools() if tool.name == name), None)
+        if tool is not None:
+            unknown = sorted(arguments.keys() - tool.inputSchema.get("properties", {}).keys())
+            if unknown:
+                hint = (
+                    " Use description for the task brief."
+                    if name == "create_task" and "brief" in unknown
+                    else " See tools/list for supported arguments."
+                )
+                raise ToolError(f"Unknown arguments for {name}: {', '.join(unknown)}.{hint}")
+        return await super().call_tool(name, arguments)
+
+
 def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
-    mcp = FastMCP(
+    mcp = MuseMCP(
         "AgentTodo-Muse",
         instructions=INSTRUCTIONS,
         stateless_http=True,
@@ -37,7 +72,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
     @mcp.tool()
     def create_task(
-        title: str,
+        title: Annotated[str, Field(min_length=1)],
         description: str = "",
         acceptance_criteria: str = "",
         repo: str | None = None,
@@ -46,10 +81,10 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         pr_base: str | None = None,
         workflow_type: str = "simple",
         required_capabilities: list[str] | None = None,
-        priority: str = "P1",
+        priority: Priority = Priority.P1,
         parent_id: str | None = None,
         depends_on: list[str] | None = None,
-        notify_policy: str = "immediate",
+        notify_policy: NotifyPolicy = NotifyPolicy.IMMEDIATE,
         model: str | None = None,
         executor: str | None = None,
         allow_subtasks: bool = False,
@@ -78,7 +113,12 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         stage_options and stage_overrides can only refer to stages in the preset.
         bug_ui_triage={trivial:true} or {user_screenshot:true,code_verified:true}
         skips qc_repro automatically; otherwise pre-confirmation runs first.
+        Put the brief in description (not brief); unknown arguments are errors.
+        Returns compact routing/status metadata; use get_task_detail to verify
+        the saved description, acceptance_criteria and frozen plan.
         """
+        if not title.strip():
+            raise ValueError("title must contain non-whitespace characters")
         task = engine.create_task(
             TaskCreate(
                 title=title,
@@ -96,10 +136,10 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
                 acceptance_executor=acceptance_executor,
                 required_capabilities=required_capabilities or [],
                 stage_executor=executor,
-                priority=Priority(priority),
+                priority=priority,
                 parent_id=parent_id,
                 depends_on=depends_on or [],
-                notify_policy=NotifyPolicy(notify_policy),
+                notify_policy=notify_policy,
                 model=model,
                 allow_subtasks=allow_subtasks,
                 draft=draft,
@@ -119,15 +159,22 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
     @mcp.tool()
     def list_tasks(
-        status: str | None = None,
+        status: TaskStatus | None = None,
         parent_id: str | None = None,
         repo: str | None = None,
-        limit: int = 30,
+        limit: Annotated[int, Field(ge=1, le=100)] = 30,
     ) -> list[dict[str, Any]]:
-        """List tasks (compact). status: draft|queued|running|blocked|in_review|done|failed|cancelled."""
+        """Newest task numbers first; exact status/parent_id/repo filters combine with AND.
+
+        Window only: default 30, limit 1..100, no offset/pagination or total count.
+        A full window may omit older matching tasks. Null/empty repo or parent_id
+        means no filter, not tasks without a repo/parent. Unknown filters error.
+        result_summary is a 300-character preview; result_summary_truncated and
+        result_summary_total_chars describe it. get_task_detail reads the full result.
+        """
         return [
             summarize(t)
-            for t in db.list_tasks(status, parent_id, repo, min(limit, 100))
+            for t in db.list_tasks(status, parent_id, repo, limit)
         ]
 
     @mcp.tool()
@@ -160,6 +207,9 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         events_total is the full count; when has_more, pass next_cursor as
         events_before_id (or events_cursor) to read older events. ID cursors
         take precedence over events_offset; each page stays oldest first.
+        events_limit is 0..100 (default 20); 0 omits events. Result and event
+        contents are returned in full, without character paging. This differs
+        from the executor get_task_detail schema; result_length is unsupported.
         """
         return engine.task_detail(
             task_id,
@@ -193,7 +243,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         task_id: str,
         workflow_type: str | None = None,
         required_capabilities: list[str] | None = None,
-        priority: str | None = None,
+        priority: Priority | None = None,
         include_review: bool | None = None,
     ) -> dict[str, Any]:
         """Approve a draft (e.g. an executor's follow-up proposal) so it gets queued."""

@@ -1,0 +1,149 @@
+"""Muse HTTP contracts: invalid requests must not silently change task intent."""
+
+from __future__ import annotations
+
+import pytest
+from fastapi.testclient import TestClient
+
+from server.main import create_app
+from shared.models import TaskCreate
+
+from test_mcp_and_api import call, rpc
+
+
+@pytest.fixture
+def client(settings):
+    with TestClient(create_app(settings)) as client:
+        yield client
+
+
+def error(client, tool, arguments):
+    response = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": tool, "arguments": arguments,
+    })
+    assert response.status_code == 200
+    result = response.json()["result"]
+    assert result["isError"] is True
+    return " ".join(item.get("text", "") for item in result["content"])
+
+
+def muse(client, tool, arguments=None):
+    return call(client, "/mcp/muse", "muse-tok", tool, arguments or {})
+
+
+def test_unknown_brief_rejected_before_creating_any_task(client):
+    message = error(client, "create_task", {"title": "brief typo", "brief": "must survive"})
+    assert "brief" in message and "description" in message
+    assert client.app.state.db.list_tasks() == []
+
+    created = muse(client, "create_task", {
+        "title": "explicit description", "description": "中文🙂 task brief",
+        "acceptance_criteria": "verify saved text", "executor": "codex", "draft": True,
+    })
+    detail = muse(client, "get_task_detail", {"task_id": created["id"]})["task"]
+    assert detail["description"] == "中文🙂 task brief"
+    assert detail["acceptance_criteria"] == "verify saved text"
+    assert (detail["status"], detail["current_stage"], detail["stage_executor"]) == (
+        created["status"], created["stage"], created["executor"],
+    )
+
+
+def test_every_muse_tool_rejects_unknown_arguments_and_advertises_it(client):
+    tools = rpc(client, "/mcp/muse", "muse-tok", "tools/list").json()["result"]["tools"]
+    for tool in tools:
+        assert tool["inputSchema"]["additionalProperties"] is False
+        message = error(client, tool["name"], {"unexpected": "must not be ignored"})
+        assert "Unknown arguments" in message and "unexpected" in message
+    assert client.app.state.db.list_tasks() == []
+
+
+@pytest.mark.parametrize("tool", ["approve_proposal", "cancel_task"])
+def test_unknown_write_argument_cannot_change_an_existing_draft(client, tool):
+    created = muse(client, "create_task", {"title": "preserve draft", "draft": True})
+    before = muse(client, "get_task_detail", {"task_id": created["id"]})
+    assert "unexpected" in error(client, tool, {"task_id": created["id"], "unexpected": True})
+    assert muse(client, "get_task_detail", {"task_id": created["id"]}) == before
+
+
+@pytest.mark.parametrize("title", ["", " \n\t"])
+def test_blank_title_rejected_before_write(client, title):
+    assert "title" in error(client, "create_task", {"title": title})
+    assert client.app.state.db.list_tasks() == []
+
+
+def test_invalid_approval_priority_preserves_draft_and_history(client):
+    created = muse(client, "create_task", {"title": "keep draft", "draft": True})
+    before = muse(client, "get_task_detail", {"task_id": created["id"]})
+    message = error(client, "approve_proposal", {"task_id": created["id"], "priority": "P9"})
+    assert "priority" in message and "P0" in message and "P2" in message
+    assert muse(client, "get_task_detail", {"task_id": created["id"]}) == before
+    approved = muse(client, "approve_proposal", {"task_id": created["id"], "priority": "P0"})
+    assert (approved["status"], approved["priority"], approved["executor"]) == ("queued", "P0", "codex")
+
+
+@pytest.mark.parametrize("arguments, field", [
+    ({"status": "runnning"}, "status"),
+    ({"status": ""}, "status"),
+    ({"limit": -1}, "limit"),
+    ({"limit": 0}, "limit"),
+    ({"limit": 101}, "limit"),
+    ({"offset": 30}, "offset"),
+    ({"stage": "review"}, "stage"),
+])
+def test_unsupported_list_filters_and_windows_error(client, arguments, field):
+    assert field in error(client, "list_tasks", arguments)
+
+
+def test_list_filters_apply_before_window_and_keep_legacy_list_shape(client):
+    engine = client.app.state.engine
+    parent = engine.create_task(TaskCreate(title="parent", draft=True))
+    expected = engine.create_task(TaskCreate(
+        title="older matching child", parent_id=parent["id"], repo="app", draft=True,
+    ))
+    for i in range(35):
+        engine.create_task(TaskCreate(title=f"newer nonmatching {i}", repo="other", draft=True))
+    tasks = muse(client, "list_tasks", {
+        "status": "draft", "parent_id": parent["id"], "repo": "app", "limit": 1,
+    })
+    assert isinstance(tasks, list) and [task["id"] for task in tasks] == [expected["id"]]
+    assert len(muse(client, "list_tasks")) == 30
+    assert len(muse(client, "list_tasks", {"limit": 100})) == 37
+    assert muse(client, "list_tasks", {"repo": "missing"}) == []
+
+
+@pytest.mark.parametrize("summary", ["", "短结果🙂", "中🙂" * 150, "中🙂" * 151])
+def test_result_preview_marks_truncation_and_detail_keeps_unicode(client, summary):
+    engine = client.app.state.engine
+    parent = engine.create_task(TaskCreate(title="parent", draft=True))
+    task = engine.create_task(TaskCreate(
+        title="result preview", stage_executor="codex", parent_id=parent["id"],
+    ))
+    assert engine.claim("synthetic", ["codex"])["id"] == task["id"]
+    engine.submit_stage_result(task["id"], summary)
+
+    preview = muse(client, "list_tasks", {"status": "in_review"})[0]
+    assert preview["result_summary"] == summary[:300]
+    assert preview["result_summary_total_chars"] == len(summary)
+    assert preview["result_summary_truncated"] is (len(summary) > 300)
+    detail = muse(client, "get_task_detail", {"task_id": task["id"]})
+    assert detail["task"]["result_summary"] == summary
+    child = muse(client, "get_task_detail", {"task_id": parent["id"]})["children"][0]
+    assert child["result_summary"] == preview["result_summary"]
+    assert child["result_summary_total_chars"] == len(summary)
+    assert child["result_summary_truncated"] == preview["result_summary_truncated"]
+    completed = muse(client, "complete_task", {"task_id": task["id"]})
+    assert completed["result_summary_total_chars"] == len(summary)
+    assert completed["result_summary_truncated"] == preview["result_summary_truncated"]
+
+
+def test_schema_explains_limits_and_enum_choices(client):
+    tools = rpc(client, "/mcp/muse", "muse-tok", "tools/list").json()["result"]["tools"]
+    tools = {tool["name"]: tool for tool in tools}
+    listing = tools["list_tasks"]
+    assert listing["inputSchema"]["properties"]["limit"]["minimum"] == 1
+    assert listing["inputSchema"]["properties"]["limit"]["maximum"] == 100
+    assert "no offset/pagination or total count" in listing["description"]
+    assert "300-character preview" in listing["description"]
+    schema = tools["approve_proposal"]["inputSchema"]
+    assert schema["$defs"]["Priority"]["enum"] == ["P0", "P1", "P2"]
+    assert "result_length is unsupported" in tools["get_task_detail"]["description"]

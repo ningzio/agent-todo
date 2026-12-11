@@ -108,6 +108,8 @@ def summarize(task: dict[str, Any]) -> dict[str, Any]:
         "needs_human": task["needs_human"],
         "locked_by_worker_id": task["locked_by_worker_id"],
         "result_summary": (task["result_summary"] or "")[:300],
+        "result_summary_total_chars": len(task["result_summary"] or ""),
+        "result_summary_truncated": len(task["result_summary"] or "") > 300,
         "review_entry_id": task.get("review_entry_id"),
         "last_progress_at": task.get("last_progress_at"),
         "last_progress_message": last_msg or None,
