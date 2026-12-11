@@ -227,6 +227,17 @@ class Database:
                     finally:
                         self._depth = 0
 
+    def query_all(self, sql: str, args=()) -> list[dict[str, Any]]:
+        """Return plain rows through the public, lock-aware read boundary."""
+        with self._lock:
+            return [dict(row) for row in self._conn.execute(sql, args).fetchall()]
+
+    def query_one(self, sql: str, args=()) -> dict[str, Any] | None:
+        """Return one plain row through the public, lock-aware read boundary."""
+        with self._lock:
+            row = self._conn.execute(sql, args).fetchone()
+        return dict(row) if row else None
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()
@@ -847,12 +858,18 @@ class Database:
                     (lease, iso(now), tid, worker_id),
                 )
 
-    def list_workers(self, online_within_seconds: int = 90) -> list[dict[str, Any]]:
+    def list_workers(
+        self,
+        online_within_seconds: int = 90,
+        *,
+        as_of: datetime | str | None = None,
+    ) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM workers ORDER BY id"
             ).fetchall()
-        now = now_dt()
+        now = datetime.fromisoformat(as_of) if isinstance(as_of, str) else as_of
+        now = now or now_dt()
         cutoff = iso(now - timedelta(seconds=online_within_seconds))
         out = []
         for r in rows:

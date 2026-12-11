@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Make project-Agent seed grants an explicit approved matrix, infer legacy node permissions after final routing, and report shadow candidate evidence from one read snapshot with unknown legacy claim inputs identified.
+- Resume historical attempt backfills from their saved cursor, isolate optional claim-audit failures from legacy claims, and use public database snapshot queries for registry reads.
 - Add a versioned Agent registry and project grants for the existing agents, record optional self-reported attempt ownership, and expose an admin-only shadow matching report without changing the legacy dispatcher.
 - Dot event subscription registration is idempotent per principal, project, event, and delivery mode; verified webhook changes update the existing subscription and startup merges duplicate active rows.
 - Dot 的 `create_task` 在只读授权下也会显示；调用时缺少 `dot.create_task` 会返回 OAuth `insufficient_scope` 挑战，授权页明确说明“发布任务”权限。

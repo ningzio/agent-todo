@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 from datetime import datetime, timedelta
 from typing import Any
@@ -40,6 +41,7 @@ from .notifier.dispatcher import NotificationDispatcher
 from .workflow_config import WorkflowConfig
 
 MAX_SUBTASKS = 3
+log = logging.getLogger(__name__)
 
 
 class EngineError(ValueError):
@@ -438,12 +440,21 @@ class TaskEngine(MergeQueueMixin):
         with self.db.read_snapshot():
             generated_at = now_iso()
             tasks = self.db.list_tasks(limit=-1)
-            workers = self.db.list_workers()
+            workers = self.db.list_workers(as_of=generated_at)
             registry = self.db.agent_registry.snapshot()
-            dot_dispatches = self.dot.active_dispatch_snapshot()
+            dot_routing = self.dot.shadow_routing_snapshot(
+                self.settings.dot_principal_id,
+                self.settings.dot_worker_id,
+            )
         return build_shadow_report(
-            tasks=tasks, workers=workers, registry=registry, dot_dispatches=dot_dispatches,
-            generated_at=generated_at, lease_seconds=self.settings.lease_seconds,
+            tasks=tasks,
+            workers=workers,
+            registry=registry,
+            dot_routing=dot_routing,
+            generated_at=generated_at,
+            lease_seconds=self.settings.lease_seconds,
+            dot_enabled=self.settings.dot_enabled,
+            dot_worker_id=self.settings.dot_worker_id,
         )
 
     # -------------------------------------------------------------- create
@@ -740,14 +751,17 @@ class TaskEngine(MergeQueueMixin):
                        "stage_config": policy.model_dump(),
                        "started_at": now_iso(), "outcome": "running"}
             if self.settings.agent_registry_enabled:
-                attempt.update(self.db.agent_registry.attempt_audit_fields(
-                    worker_id=worker_id,
-                    executor=task["stage_executor"],
-                    project_id=task.get("repo"),
-                    required_permissions=policy.required_permissions,
-                    session_permissions_max=policy.session_permissions_max,
-                    required_capabilities=policy.required_capabilities,
-                ))
+                try:
+                    attempt.update(self.db.agent_registry.attempt_audit_fields(
+                        worker_id=worker_id,
+                        executor=task["stage_executor"],
+                        project_id=task.get("repo"),
+                        required_permissions=policy.required_permissions,
+                        session_permissions_max=policy.session_permissions_max,
+                        required_capabilities=policy.required_capabilities,
+                    ))
+                except Exception:  # noqa: BLE001 - audit must not block a legacy claim
+                    log.exception("Agent registry claim audit failed for task %s", task["id"])
             history.append(attempt)
             return self.db.update_task(
                 task["id"],

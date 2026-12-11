@@ -7,7 +7,13 @@ from fastapi.testclient import TestClient
 import pytest
 
 from server.agent_registry.audit import ATTEMPT_AUDIT_FIELDS
-from server.agent_registry.catalog import DEFAULT_USER_ID, DEFAULT_WORKSPACE_ID, REGISTERED_PROJECTS
+from server.agent_registry.catalog import (
+    DEFAULT_USER_ID,
+    DEFAULT_WORKSPACE_ID,
+    PROJECT_GRANT_SEEDS,
+    REGISTERED_PROJECTS,
+)
+from server.agent_registry.models import ProjectAgentGrantRecord
 from server.agent_registry.store import (
     backfill_legacy_attempt_ownership,
     initialize_schema,
@@ -57,6 +63,27 @@ def test_registry_schema_is_versioned_seeded_and_idempotent(settings):
     assert agents["codex-osaka"]["max_concurrency"] == 5
     assert agents["dot"]["max_concurrency"] == 1
     assert {grant["project_id"] for grant in snapshot["grants"]} == set(REGISTERED_PROJECTS)
+    expected_grants = {
+        ("agent-todo", "wally-muse"), ("agent-todo", "dot"),
+        ("agent-todo", "cue"), ("agent-todo", "codex-osaka"),
+        ("agent-todo", "codex-mac"), ("agent-todo", "agy"),
+        ("agent-todo", "human-ning"),
+        ("rss-pipeline", "wally-muse"), ("rss-pipeline", "dot"),
+        ("rss-pipeline", "cue"), ("rss-pipeline", "codex-osaka"),
+        ("rss-pipeline", "codex-mac"), ("rss-pipeline", "agy"),
+        ("rss-pipeline", "human-ning"),
+    }
+    assert {(seed.project_id, seed.agent_id) for seed in PROJECT_GRANT_SEEDS} == expected_grants
+    assert {(grant["project_id"], grant["agent_id"]) for grant in snapshot["grants"]} == expected_grants
+    default_grant = ProjectAgentGrantRecord(
+        id="grant:unapproved", project_id="agent-todo", agent_id="cue",
+        permissions=[], user_id=DEFAULT_USER_ID, workspace_id=DEFAULT_WORKSPACE_ID,
+    )
+    assert default_grant.enabled is False
+    grants_by_pair = {(grant["project_id"], grant["agent_id"]): grant for grant in snapshot["grants"]}
+    for project_id, agent_id in expected_grants:
+        assert grants_by_pair[(project_id, agent_id)]["permissions"] == agents[agent_id]["permissions"]
+        assert grants_by_pair[(project_id, agent_id)]["enabled"] is True
     assert all(
         record["user_id"] == DEFAULT_USER_ID and record["workspace_id"] == DEFAULT_WORKSPACE_ID
         for collection in snapshot.values() for record in collection
@@ -127,12 +154,48 @@ def test_muse_gate_identity_and_resumable_backfill_mapping(settings):
             "VALUES ('attempt_agent_ownership',100,1) "
             "ON CONFLICT(name) DO UPDATE SET last_task_number=100,completed=1"
         )
-    db.agent_registry.start_attempt_backfill()
+    db.agent_registry.reset_attempt_backfill()
     db.agent_registry.backfill_legacy_attempt_ownership()
     attempt = db.get_task(task["id"])["stage_history"][0]
     assert attempt["agent_id"] == "wally-muse"
     assert attempt["agent_instance_id"] == "instance:wally-muse:muse"
     db.close()
+
+
+def test_attempt_backfill_start_resumes_cursor_and_reset_is_explicit(stack):
+    engine = stack.engine
+    tasks = [
+        engine.create_task(TaskCreate(title=f"backfill resume {index}", repo="agent-todo"))
+        for index in range(2)
+    ]
+    for task in tasks:
+        stack.db.update_task(task["id"], stage_history=[{
+            "stage": "execute", "attempt_id": f"attempt-{task['id']}",
+            "worker_id": "osaka-a1-01", "executor": "codex", "outcome": "completed",
+        }])
+
+    registry = stack.db.agent_registry
+    registry.start_attempt_backfill()
+    registry.backfill_legacy_attempt_ownership(batch_size=1)
+    first_cursor = stack.db.query_one(
+        "SELECT last_task_number, completed FROM agent_registry_backfill_state "
+        "WHERE name='attempt_agent_ownership'"
+    )
+    registry.start_attempt_backfill()
+    resumed_cursor = stack.db.query_one(
+        "SELECT last_task_number, completed FROM agent_registry_backfill_state "
+        "WHERE name='attempt_agent_ownership'"
+    )
+    assert resumed_cursor == first_cursor
+    registry.backfill_legacy_attempt_ownership(batch_size=1)
+    assert stack.db.get_task(tasks[1]["id"])["stage_history"][0]["agent_id"] == "codex-osaka"
+
+    registry.reset_attempt_backfill()
+    reset_cursor = stack.db.query_one(
+        "SELECT last_task_number, completed FROM agent_registry_backfill_state "
+        "WHERE name='attempt_agent_ownership'"
+    )
+    assert reset_cursor == {"last_task_number": 0, "completed": 0}
 
 
 def test_claim_records_legacy_self_reported_attempt_ownership(stack):
@@ -153,6 +216,23 @@ def test_claim_records_legacy_self_reported_attempt_ownership(stack):
     assert attempt["project_agent_grant_id"] == "grant:agent-todo:codex-osaka"
     assert attempt["effective_session_permissions"] == attempt["required_permissions"]
     assert set(ATTEMPT_AUDIT_FIELDS) <= set(attempt)
+
+
+def test_registry_claim_audit_failure_does_not_block_legacy_claim(stack, monkeypatch):
+    _heartbeat(stack.engine, "osaka-a1-01", ["codex", "linux", "server-ops"], 5)
+    task = stack.engine.create_task(TaskCreate(title="audit failure fallback", repo="agent-todo"))
+
+    def fail_audit(**kwargs):
+        raise RuntimeError("simulated registry read failure")
+
+    monkeypatch.setattr(stack.db.agent_registry, "attempt_audit_fields", fail_audit)
+    claimed = stack.engine.claim(
+        "osaka-a1-01", ["codex", "linux", "server-ops"], available_executors=["codex"],
+    )
+    assert claimed["id"] == task["id"]
+    assert claimed["status"] == "running"
+    assert claimed["stage_history"][-1]["outcome"] == "running"
+    assert "agent_id" not in claimed["stage_history"][-1]
 
 
 def test_unknown_worker_attempt_keeps_agent_ownership_null(stack):
@@ -295,6 +375,11 @@ def test_shadow_report_marks_tightening_expansion_and_human_gate_without_side_ef
         assert response.status_code == 200, response.text
         report = response.json()
         assert report["mode"] == "shadow_only"
+        assert report["report_version"] == 2
+        assert report["snapshot"]["consistent_read_transaction"] is True
+        assert report["snapshot"]["captured_at"] == report["generated_at"]
+        assert report["snapshot"]["worker_online_evaluated_at"] == report["generated_at"]
+        assert report["dot_routing_snapshot"]["captured_at"] == report["generated_at"]
         assert report["dispatch_authority"] == "legacy_worker_and_dot_routes"
         assert report["registry_mapping_used_for_authorization"] is False
         assert report["side_effects"] == {"claims": 0, "notifications": 0, "credentials": 0}
@@ -304,19 +389,28 @@ def test_shadow_report_marks_tightening_expansion_and_human_gate_without_side_ef
         assert review["difference_types"] == ["old_allowed_new_denied"]
         tightening = review["differences"]["old_allowed_new_denied"][0]
         assert tightening["new_reason"] == "missing_permissions"
-        assert tightening["classification"] == "intentional_tightening"
+        assert tightening["classification"] == "needs_review"
+        assert tightening["legacy_request_state"] == "unknown"
+        assert tightening["review_status"] == "needs_review"
+        assert review["legacy_request"]["missing_inputs"] == [
+            "claim.capabilities", "claim.available_executors",
+        ]
+        assert review["legacy_signals"]["dispatchability"]["state"] == "unknown"
         dot = by_task[dot_task["id"]]
         assert dot["difference_types"] == ["old_denied_new_allowed"]
         expansion = dot["differences"]["old_denied_new_allowed"][0]
         assert expansion["risk"] == "high"
         assert expansion["legacy_reason"] == "no_active_dot_dispatch"
+        assert dot["legacy_signals"]["dispatchability"]["state"] == "dispatchable"
+        assert dot["legacy_signals"]["notifiability"]["state"] == "subscription_active"
+        assert dot["legacy_signals"]["claimability"]["state"] == "not_claimable"
         cue_read = by_task[cue_read_task["id"]]
         assert cue_read["difference_types"] == []
         assert cue_read["shadow_candidates"][0]["agent_id"] == "cue"
         cue_write = by_task[cue_write_task["id"]]
         assert cue_write["difference_types"] == ["old_allowed_new_denied"]
         assert cue_write["differences"]["old_allowed_new_denied"][0]["missing_permissions"] == [
-            "code.push", "code.write",
+            "code.write",
         ]
         gate = by_task[gate_task["id"]]
         assert gate["comparison"] == "human_gate_baseline"
@@ -386,6 +480,71 @@ def test_shadow_pin_only_removes_new_candidates(stack):
     }
 
 
+def test_shadow_report_reads_registry_from_the_same_database_snapshot(stack, monkeypatch):
+    original_list_workers = stack.db.list_workers
+
+    def update_grant_between_domain_reads(*, as_of):
+        with sqlite3.connect(stack.settings.db_path) as writer:
+            writer.execute(
+                "UPDATE project_agent_grants SET enabled=0 "
+                "WHERE project_id='agent-todo' AND agent_id='cue'"
+            )
+        return original_list_workers(as_of=as_of)
+
+    monkeypatch.setattr(stack.db, "list_workers", update_grant_between_domain_reads)
+    report = stack.engine.agent_shadow_report()
+    report_grant = next(
+        grant for grant in report["registry_snapshot"]["grants"]
+        if grant["project_id"] == "agent-todo" and grant["agent_id"] == "cue"
+    )
+    assert report_grant["enabled"] is True
+
+    current_grant = next(
+        grant for grant in stack.db.agent_registry.snapshot()["grants"]
+        if grant["project_id"] == "agent-todo" and grant["agent_id"] == "cue"
+    )
+    assert current_grant["enabled"] is False
+
+
+def test_shadow_applies_online_preferred_worker_to_both_candidate_sets(stack):
+    _heartbeat(stack.engine, "osaka-a1-01", ["codex", "linux", "server-ops"], 5)
+    _heartbeat(stack.engine, "mac-local", ["codex", "macos", "local-dev"], 2)
+    task = stack.engine.create_task(TaskCreate(
+        title="preferred worker shadow parity", repo="agent-todo",
+        preferred_worker_id="osaka-a1-01",
+    ))
+
+    report = stack.engine.agent_shadow_report()
+    comparison = next(item for item in report["tasks"] if item["task_id"] == task["id"])
+    assert comparison["preferred_worker_online"] is True
+    assert {candidate["worker_id"] for candidate in comparison["legacy_candidates"]} == {
+        "osaka-a1-01",
+    }
+    assert {candidate["worker_id"] for candidate in comparison["shadow_candidates"]} == {
+        "osaka-a1-01",
+    }
+
+
+def test_shadow_dot_signals_mark_missing_subscription_and_unclaimable_dispatch(dot_app):
+    with TestClient(dot_app):
+        engine = dot_app.state.engine
+        engine.grant_dot_project("agent-todo", True)
+        task = engine.create_task(TaskCreate(
+            title="Dot without notify subscription", repo="agent-todo",
+            workflow_type=WorkflowType.RESEARCH,
+            stage_overrides={"research": {"executor": "dot", "required_capabilities": ["dot"]}},
+        ))
+
+        report = engine.agent_shadow_report()
+        comparison = next(item for item in report["tasks"] if item["task_id"] == task["id"])
+        assert comparison["legacy_signals"]["dispatchability"] == {
+            "state": "blocked", "reason": "active_subscription_missing",
+        }
+        assert comparison["legacy_signals"]["notifiability"]["state"] == "subscription_missing"
+        assert comparison["legacy_signals"]["claimability"]["state"] == "not_claimable"
+        assert comparison["legacy_request"]["state"] == "snapshot_evaluated"
+
+
 def test_shadow_reports_dependencies_and_design_approval_before_candidates(stack):
     engine = stack.engine
     _heartbeat(engine, "osaka-a1-01", ["codex", "linux", "server-ops"], 5)
@@ -437,6 +596,9 @@ def test_shadow_counts_pending_dot_dispatch_against_agent_concurrency(dot_app):
         assert waiting_result["shadow_candidates"] == []
         assert waiting_result["shadow_rejections"][0]["reason"] == "no_capacity"
         assert waiting_result["shadow_rejections"][0]["reserved_dispatches"] == 1
+        assigned_result = by_task[assigned["id"]]
+        assert assigned_result["legacy_signals"]["dispatchability"]["state"] == "already_dispatched"
+        assert assigned_result["legacy_signals"]["claimability"]["state"] == "claimable"
 
 
 def test_registry_switches_restore_legacy_attempt_shape_and_hide_shadow_report(settings):

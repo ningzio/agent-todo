@@ -46,6 +46,12 @@ class InstanceSeed:
     max_concurrency: int | None = None
 
 
+@dataclass(frozen=True)
+class ProjectGrantSeed:
+    project_id: str
+    agent_id: str
+
+
 AGENT_SEEDS = (
     AgentSeed(
         "wally-muse", "muse", "Wally", "cloud",
@@ -99,6 +105,26 @@ INSTANCE_SEEDS = (
 )
 
 
+# Explicitly approved by the user for the stage 0–1 shadow model. Keep each
+# project/Agent pair reviewable here instead of deriving a Cartesian product.
+PROJECT_GRANT_SEEDS = (
+    ProjectGrantSeed("agent-todo", "wally-muse"),
+    ProjectGrantSeed("agent-todo", "dot"),
+    ProjectGrantSeed("agent-todo", "cue"),
+    ProjectGrantSeed("agent-todo", "codex-osaka"),
+    ProjectGrantSeed("agent-todo", "codex-mac"),
+    ProjectGrantSeed("agent-todo", "agy"),
+    ProjectGrantSeed("agent-todo", "human-ning"),
+    ProjectGrantSeed("rss-pipeline", "wally-muse"),
+    ProjectGrantSeed("rss-pipeline", "dot"),
+    ProjectGrantSeed("rss-pipeline", "cue"),
+    ProjectGrantSeed("rss-pipeline", "codex-osaka"),
+    ProjectGrantSeed("rss-pipeline", "codex-mac"),
+    ProjectGrantSeed("rss-pipeline", "agy"),
+    ProjectGrantSeed("rss-pipeline", "human-ning"),
+)
+
+
 def seed_agents() -> list[AgentRecord]:
     return [
         AgentRecord(
@@ -135,15 +161,16 @@ def seed_instances() -> list[AgentInstanceRecord]:
 
 
 def seed_project_grants(agents: list[AgentRecord]) -> list[ProjectAgentGrantRecord]:
+    agents_by_id = {agent.id: agent for agent in agents}
     return [
         ProjectAgentGrantRecord(
-            id=f"grant:{project_id}:{agent.id}",
-            project_id=project_id,
-            agent_id=agent.id,
-            permissions=list(agent.permissions),
+            id=f"grant:{seed.project_id}:{seed.agent_id}",
+            project_id=seed.project_id,
+            agent_id=seed.agent_id,
+            permissions=list(agents_by_id[seed.agent_id].permissions),
+            enabled=True,
             user_id=DEFAULT_USER_ID,
             workspace_id=DEFAULT_WORKSPACE_ID,
         )
-        for project_id in REGISTERED_PROJECTS
-        for agent in agents
+        for seed in PROJECT_GRANT_SEEDS
     ]
