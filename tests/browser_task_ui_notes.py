@@ -51,6 +51,7 @@ def inside_strip(page):
 def target(page, selector, size):
     el = page.locator(selector)
     expect(el).to_be_visible()
+    el.scroll_into_view_if_needed()
     box = el.bounding_box()
     assert box["width"] >= size and box["height"] >= size, (selector, box, size)
     # Both horizontal edges must resolve to the same control, without forced clicks.
