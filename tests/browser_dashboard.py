@@ -288,6 +288,17 @@ def check_overview_and_spaces(page, fixture, width, output):
     expect(page.locator(".overview-distribution")).to_contain_text("314 个任务")
     capture(page, output, "overview", width)
 
+    if width <= 700:
+        page.locator("#nav-toggle").click()
+        expect(page.locator(".app-sidebar")).to_have_css("transform", "matrix(1, 0, 0, 1, 0, 0)")
+    page.locator("#space-switcher").press("Enter")
+    expect(page.locator(".space-menu")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.locator(".space-menu")).to_have_count(0)
+    expect(page.locator("#space-switcher")).to_have_attribute("aria-expanded", "false")
+    expect(page.locator("#space-switcher")).to_be_focused()
+    expect(page.locator(".overview-distribution")).to_contain_text("314 个任务")
+
     choose_space(page, "mandou")
     expect(page.locator(".overview-task-row")).to_have_count(2)
     expect(page.locator(".sidebar-worker")).to_have_count(2)
