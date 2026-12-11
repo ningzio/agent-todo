@@ -115,10 +115,10 @@ def main(output: Path):
                 expect(page.get_by_role("alert")).to_have_text("管理令牌无效，请重新输入。")
                 page.get_by_label("管理令牌").fill("synthetic-browser-admin")
                 page.get_by_role("button", name="登录并继续").click()
-                expect(page.get_by_role("heading", name="允许 Dot 只读访问？")).to_be_visible()
+                expect(page.get_by_role("heading", name="允许 Dot 访问？")).to_be_visible()
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 page.screenshot(path=str(output / f"oauth-consent-{width}.png"), full_page=True)
-                page.get_by_role("button", name="同意只读访问").click()
+                page.get_by_role("button", name="同意访问").click()
                 page.wait_for_url(redirect + "?**")
                 response = parse_qs(urlsplit(page.url).query)
                 assert response["state"] == ["browser-state"] and "code" in response

@@ -1183,6 +1183,7 @@ html[data-theme="dark"] .task-detail { --stage-green: #7dcc9e; --stage-green-bg:
 .app-topbar #new { flex: 0 0 auto; }
 .app-topbar .actions #theme-toggle { display: inline-flex; }
 .app-topbar .actions #theme-toggle::after { content: ""; }
+.nav-scrim { display: none; }
 .nav-scrim[hidden] { display: none !important; }
 .overlay.detail-route { left: var(--sidebar-width); }
 
@@ -1334,7 +1335,7 @@ html[data-theme="dark"] .task-detail { --stage-green: #7dcc9e; --stage-green-bg:
   .agent-shell .workspace-switch { justify-content: flex-start; width: 100%; min-height: 44px; padding: 4px 7px; }
   .agent-shell .workspace-switch > svg { transform: rotate(90deg); }
   .agent-shell .primary-nav { width: 100%; }
-  .agent-shell .nav-item { justify-content: flex-start; min-height: 40px; padding: 7px 9px; }
+  .agent-shell .nav-item { justify-content: flex-start; min-height: 44px; padding: 7px 9px; }
   .agent-shell .sidebar-workers > header { justify-content: space-between; min-height: 44px; padding-inline: 8px 3px; }
   .agent-shell .sidebar-workers > header button { width: 44px; height: 44px; }
   .agent-shell .sidebar-worker { display: grid; grid-template-columns: 7px minmax(0, 1fr) auto; min-height: 44px; padding: 3px 7px; }
@@ -1342,7 +1343,7 @@ html[data-theme="dark"] .task-detail { --stage-green: #7dcc9e; --stage-green-bg:
   .agent-shell .sidebar-version { justify-content: flex-start; padding-inline: 6px; }
   .agent-shell .sidebar-bottom .nav-item { justify-content: flex-start; padding-inline: 9px; }
   .agent-shell .sidebar-resizer { display: none; }
-  .nav-toggle { display: grid; flex: 0 0 auto; }
+  .nav-toggle { display: grid; flex: 0 0 auto; width: 44px; height: 44px; }
   .app-topbar { gap: 7px; padding-inline: 8px; }
   .app-topbar .global-search { min-width: 0; max-width: none; height: 36px; }
   .app-topbar #new { min-height: 34px; padding-inline: 8px; }
@@ -1350,7 +1351,7 @@ html[data-theme="dark"] .task-detail { --stage-green: #7dcc9e; --stage-green-bg:
   .app-topbar #menu { display: grid; }
   .app-topbar .actions { display: none; position: absolute; z-index: 16; top: 43px; right: 6px; flex-direction: column; align-items: stretch; min-width: 165px; padding: 5px; border: 1px solid var(--hub-line); border-radius: 6px; background: var(--hub-surface); box-shadow: 0 10px 25px #151a2524; }
   .app-topbar .actions.menu-open { display: flex; }
-  .app-topbar .actions .btn { justify-content: flex-start; min-height: 38px; padding-inline: 8px; font-size: 12px; }
+  .app-topbar .actions .btn { justify-content: flex-start; min-height: 44px; padding-inline: 8px; font-size: 12px; }
   .nav-scrim { position: fixed; z-index: 21; inset: 0; display: block; width: 100%; border: 0; background: #0d1421aa; }
   .overview-page, .analysis-placeholder-page { padding: 0 12px 14px; }
   .overview-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; padding-block: 10px; }
