@@ -1,29 +1,31 @@
-"""Dot MCP endpoint with MCP Events webhooks and readonly adviser tools.
+"""Dot MCP endpoint with task creation, MCP Events and readonly adviser tools.
 
 The legacy initialize/events framing is self-contained in the Hub. OAuth
 authentication lives in dot.oauth.
-Read tools have no side effects;
-the four collaboration tools are fenced to the authenticated node's own attempt.
+Read tools have no side effects; task creation is limited to authorized projects,
+while execution collaboration tools are fenced to the authenticated node's attempt.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import timedelta
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator, model_validator
 
 from server.auth import tokens_equal
 from server.db import iso, now_dt
 from server.engine import EngineError
 from server.task_queries import TaskQueries
+from shared.models import Priority, StageRouteOverride, TaskCreate
 from shared.workflows import pending_human_gate, next_task_stage
 from shared.version import get_runtime_version
 
 from .store import EVENTS
-from .oauth_store import DotOAuthStore, issuer
+from .oauth_store import CREATE_TASK_SCOPE, DotOAuthStore, issuer
 from .webhook import DotWebhookClient, WebhookError, decode_signing_secret, validate_callback_url
 
 
@@ -53,6 +55,39 @@ class SearchArgs(Arguments):
     status: Literal["draft", "queued", "running", "blocked", "in_review", "done", "failed", "cancelled"] | None = None
     limit: int = Field(default=20, ge=1, le=100)
     offset: int = Field(default=0, ge=0)
+
+
+class CreateTaskArgs(Arguments):
+    model_config = ConfigDict(extra="forbid", strict=True, json_schema_extra={
+        "anyOf": [{"required": ["repo"]}, {"required": ["project_key"]}],
+    })
+    title: str = Field(min_length=1, max_length=500)
+    description: str = Field(min_length=1, max_length=50000)
+    repo: str | None = Field(default=None, min_length=1)
+    project_key: str | None = Field(default=None, min_length=1)
+    workflow_type: str = "simple"
+    priority: Literal["P1", "P2"] = "P2"
+    executor: str | None = Field(default=None, min_length=1)
+    stage_overrides: dict[str, StageRouteOverride] = Field(default_factory=dict)
+
+    @field_validator("title", "description")
+    @classmethod
+    def nonblank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be blank")
+        return value
+
+    @model_validator(mode="after")
+    def resolve_project(self):
+        if not self.repo and not self.project_key:
+            raise ValueError("repo or project_key is required")
+        if self.repo and self.project_key and self.repo != self.project_key:
+            raise ValueError("repo and project_key must match")
+        return self
+
+    @property
+    def project(self) -> str:
+        return self.project_key or self.repo or ""
 
 
 class ReviewArgs(TaskArgs):
@@ -128,6 +163,7 @@ class UnsubscribeArgs(Arguments):
 # R0 reads and the minimum W1 collaboration subset from T-243 §3.2.
 # No attachment content, task-graph, code, shell, or generic admin tools.
 TOOLS = {
+    "create_task": (CreateTaskArgs, False, "Create a task in an authorized Dot project; duplicate normalized requests replay the existing task."),
     "get_task_detail": (DetailArgs, True, "Read an explicitly authorized project's task; never claims it."),
     "get_task_event": (EventArgs, True, "Read task history content without internal event payloads."),
     "search_tasks": (SearchArgs, True, "Search only explicitly authorized projects."),
@@ -138,6 +174,20 @@ TOOLS = {
     "request_clarification": (ClarifyArgs, False, "Block your own attempt and notify Muse; stop afterward."),
     "submit_stage_result": (SubmitArgs, False, "Submit only your own report/verdict; no workspace artifacts."),
 }
+
+
+def _created_task_result(task: dict, *, idempotent_replay: bool) -> dict:
+    return {
+        "id": task["id"],
+        "title": task["title"],
+        "status": task["status"],
+        "workflow_type": task["workflow_type"],
+        "stage": task["current_stage"],
+        "repo": task["repo"],
+        "priority": task.get("priority"),
+        "created_by": task.get("created_by"),
+        "idempotent_replay": idempotent_replay,
+    }
 
 
 def event_definition(name: str) -> dict:
@@ -175,6 +225,37 @@ def create_dot_router(engine) -> APIRouter:
         values = args.model_dump()
         with engine.db.transaction():
             q = queries()
+            if name == "create_task":
+                project = args.project
+                if project not in {"agent-todo", "rss-pipeline"}:
+                    raise EngineError("Dot can create tasks only in agent-todo and rss-pipeline")
+                if project not in store.projects(principal):
+                    raise EngineError(f"Dot project '{project}' is not authorized; an administrator must grant it first")
+                request_key = json.dumps(
+                    {"project": project, "title": args.title.strip(), "description": args.description.strip(),
+                     "workflow_type": args.workflow_type, "priority": args.priority,
+                     "executor": args.executor,
+                     "stage_overrides": {name: route.model_dump(exclude_unset=True)
+                                         for name, route in sorted(args.stage_overrides.items())}},
+                    ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                )
+                request_hash = hashlib.sha256(request_key.encode("utf-8")).hexdigest()
+                existing_id = store.requested_task(principal, project, request_hash)
+                if existing_id is not None:
+                    task = q.get_task_detail(existing_id)["task"]
+                    return _created_task_result(task, idempotent_replay=True)
+                task = engine.create_task(
+                    TaskCreate(
+                        title=args.title, description=args.description, repo=project,
+                        workflow_type=args.workflow_type, priority=Priority(args.priority),
+                        stage_executor=args.executor, stage_overrides=args.stage_overrides,
+                    ),
+                    actor="dot",
+                )
+                store.record_task_request(principal, project, request_hash, task["id"], task["created_at"])
+                # Read back through the project-scoped query path before returning.
+                stored = q.get_task_detail(task["id"])["task"]
+                return _created_task_result(stored, idempotent_replay=False)
             if name == "get_task_detail":
                 return q.get_task_detail(**values)
             if name == "get_task_event":
@@ -212,7 +293,9 @@ def create_dot_router(engine) -> APIRouter:
             return JSONResponse({"error": "not_found"}, status_code=404)
         auth = request.headers.get("authorization", "")
         supplied = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-        if not supplied or not (tokens_equal(supplied, settings.dot_mcp_token) or oauth.valid_access(supplied)):
+        access_scope = oauth.access_scope(supplied) if supplied else None
+        is_static_token = bool(supplied and tokens_equal(supplied, settings.dot_mcp_token))
+        if not supplied or not (is_static_token or access_scope is not None):
             challenge = "Bearer"
             if settings.dot_oauth_enabled:
                 challenge += f' resource_metadata="{issuer(settings)}/.well-known/oauth-protected-resource"'
@@ -293,14 +376,26 @@ def create_dot_router(engine) -> APIRouter:
                 return rpc_result(rid, {"tools": [{"name": name, "description": desc,
                     "inputSchema": model.model_json_schema(), "annotations": {
                         "readOnlyHint": read, "destructiveHint": False,
-                        "idempotentHint": read or name in {"list_assigned_tasks", "fetch_assigned_task", "submit_stage_result", "request_clarification"},
+                        "idempotentHint": read or name in {"create_task", "list_assigned_tasks", "fetch_assigned_task", "submit_stage_result", "request_clarification"},
                         "openWorldHint": False,
-                    }} for name, (model, read, desc) in TOOLS.items()]})
+                    }} for name, (model, read, desc) in TOOLS.items()
+                    if name != "create_task" or is_static_token
+                    or (access_scope is not None and CREATE_TASK_SCOPE in access_scope.split())]})
             if method == "tools/call":
                 name = params.get("name")
                 if not isinstance(name, str) or name not in TOOLS:
                     return rpc_error(rid, -32003, "forbidden")
-                args = TOOLS[name][0].model_validate(params.get("arguments", {}))
+                raw_arguments = params.get("arguments", {})
+                if name == "create_task" and isinstance(raw_arguments, dict):
+                    if raw_arguments.get("priority") == "P0":
+                        raise EngineError("P0 is not available to Dot; choose P1 or P2")
+                    if isinstance(raw_arguments.get("description"), str) and not raw_arguments["description"].strip():
+                        raise EngineError("description must not be blank")
+                if (name == "create_task" and access_scope is not None
+                        and CREATE_TASK_SCOPE not in access_scope.split()):
+                    return rpc_error(rid, -32010,
+                                     "OAuth scope dot.create_task is required; reconnect with dot.read dot.create_task")
+                args = TOOLS[name][0].model_validate(raw_arguments)
                 result = call_tool(name, args)
                 return rpc_result(rid, {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
                                         "structuredContent": result, "isError": False})

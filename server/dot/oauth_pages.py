@@ -77,17 +77,22 @@ def login_page(return_url: str) -> HTMLResponse:
 </form><noscript><p>请启用 JavaScript 后登录。</p></noscript>""", script=LOGIN_SCRIPT)
 
 
-def consent_page(client_id: str, redirect_uri: str, nonce: str) -> HTMLResponse:
+def consent_page(client_id: str, redirect_uri: str, scope: str, nonce: str) -> HTMLResponse:
     callback = urlsplit(redirect_uri)
-    return page("允许 Dot 只读访问？", f"""
-<p>申请方为 Dot 只读 adviser，权限范围为只读咨询与评审。</p>
+    create_tasks = "dot.create_task" in scope.split()
+    access = "读取已授权项目；认领咨询任务、报告进度并提交结论。"
+    if create_tasks:
+        access += "在 agent-todo 和 rss-pipeline 已授权项目创建任务。"
+    return page("允许 Dot 访问？", f"""
+<p>申请方为 Dot adviser。</p>
 <dl class="oauth-details">
 <dt>申请方标识</dt><dd>{escape(client_id)}</dd>
-<dt>权限</dt><dd>读取已授权项目；认领咨询任务、报告进度并提交结论。无仓库写入或管理员权限。</dd>
+<dt>权限</dt><dd>{escape(access)} 无工作区写入或管理员权限。</dd>
+<dt>Scope</dt><dd>{escape(scope)}</dd>
 <dt>回调地址</dt><dd>{escape(redirect_uri)}</dd>
 </dl>
 <form method="post" action="/oauth/authorize">
 <input type="hidden" name="consent_token" value="{escape(nonce, quote=True)}">
 <button class="btn" type="submit" name="decision" value="deny">拒绝</button>
-<button class="btn btn-primary" type="submit" name="decision" value="allow">同意只读访问</button>
+<button class="btn btn-primary" type="submit" name="decision" value="allow">同意访问</button>
 </form>""", callback_origin=f"{callback.scheme}://{callback.netloc}")
