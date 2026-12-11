@@ -355,12 +355,17 @@ async def test_create_task_scope_requires_explicit_oauth_consent_and_survives_re
         task_args = {"title": "OAuth Dot task", "description": "This is a complete request.",
                      "repo": "agent-todo"}
         readonly = await tokens(c)
+        readonly_tools = await rpc(c, readonly["access_token"], method="tools/list")
+        readonly_tool_names = {tool["name"] for tool in readonly_tools.json()["result"]["tools"]}
+        assert "create_task" in readonly_tool_names
+        assert {"get_task_detail", "get_task_event", "search_tasks"} <= readonly_tool_names
         denied = await rpc(c, readonly["access_token"], method="tools/call",
                            params={"name": "create_task", "arguments": task_args})
+        assert denied.status_code == 403
+        assert denied.headers["www-authenticate"] == (
+            'Bearer error="insufficient_scope", scope="dot.create_task"')
         assert denied.json()["error"]["message"].startswith("OAuth scope dot.create_task is required")
         assert oauth_app.state.db.list_tasks() == []
-        readonly_tools = await rpc(c, readonly["access_token"], method="tools/list")
-        assert "create_task" not in {tool["name"] for tool in readonly_tools.json()["result"]["tools"]}
 
         expanded = await tokens(c, scope="dot.create_task dot.read")
         assert expanded["scope"] == "dot.read dot.create_task"
@@ -381,7 +386,20 @@ async def test_create_task_scope_requires_explicit_oauth_consent_and_survives_re
         narrowed_create = await rpc(c, narrowed.json()["access_token"], method="tools/call",
                                     params={"name": "create_task", "arguments": {
                                         **task_args, "title": "Narrowed token task"}})
+        assert narrowed_create.status_code == 403
+        assert narrowed_create.headers["www-authenticate"] == (
+            'Bearer error="insufficient_scope", scope="dot.create_task"')
         assert "dot.create_task is required" in narrowed_create.json()["error"]["message"]
+
+
+async def test_task_creation_consent_explains_publish_permission_in_chinese(oauth_app):
+    async with connected(oauth_app) as c:
+        await login(c)
+        response = await c.get("/oauth/authorize", params=authorization(scope="dot.read dot.create_task"))
+        assert response.status_code == 200
+        assert "发布任务" in response.text
+        assert "在已授权的 agent-todo 与 rss-pipeline 项目中创建任务" in response.text
+        assert "无工作区写入或管理员权限" in response.text
 
 
 async def test_access_expiry_revocation_refresh_expiry_and_type_separation(oauth_app):

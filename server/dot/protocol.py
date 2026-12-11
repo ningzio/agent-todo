@@ -203,11 +203,13 @@ def rpc_result(request_id, result: dict) -> JSONResponse:
     return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": result})
 
 
-def rpc_error(request_id, code: int, message: str, data: dict | None = None) -> JSONResponse:
+def rpc_error(request_id, code: int, message: str, data: dict | None = None, *,
+              status_code: int = 200, headers: dict[str, str] | None = None) -> JSONResponse:
     error = {"code": code, "message": message}
     if data is not None:
         error["data"] = data
-    return JSONResponse({"jsonrpc": "2.0", "id": request_id, "error": error})
+    return JSONResponse({"jsonrpc": "2.0", "id": request_id, "error": error},
+                        status_code=status_code, headers=headers)
 
 
 def create_dot_router(engine) -> APIRouter:
@@ -378,23 +380,24 @@ def create_dot_router(engine) -> APIRouter:
                         "readOnlyHint": read, "destructiveHint": False,
                         "idempotentHint": read or name in {"create_task", "list_assigned_tasks", "fetch_assigned_task", "submit_stage_result", "request_clarification"},
                         "openWorldHint": False,
-                    }} for name, (model, read, desc) in TOOLS.items()
-                    if name != "create_task" or is_static_token
-                    or (access_scope is not None and CREATE_TASK_SCOPE in access_scope.split())]})
+                    }} for name, (model, read, desc) in TOOLS.items()]})
             if method == "tools/call":
                 name = params.get("name")
                 if not isinstance(name, str) or name not in TOOLS:
                     return rpc_error(rid, -32003, "forbidden")
+                if (name == "create_task" and access_scope is not None
+                        and CREATE_TASK_SCOPE not in access_scope.split()):
+                    return rpc_error(rid, -32010,
+                                     "OAuth scope dot.create_task is required; reconnect with dot.read dot.create_task",
+                                     status_code=403,
+                                     headers={"WWW-Authenticate":
+                                              f'Bearer error="insufficient_scope", scope="{CREATE_TASK_SCOPE}"'})
                 raw_arguments = params.get("arguments", {})
                 if name == "create_task" and isinstance(raw_arguments, dict):
                     if raw_arguments.get("priority") == "P0":
                         raise EngineError("P0 is not available to Dot; choose P1 or P2")
                     if isinstance(raw_arguments.get("description"), str) and not raw_arguments["description"].strip():
                         raise EngineError("description must not be blank")
-                if (name == "create_task" and access_scope is not None
-                        and CREATE_TASK_SCOPE not in access_scope.split()):
-                    return rpc_error(rid, -32010,
-                                     "OAuth scope dot.create_task is required; reconnect with dot.read dot.create_task")
                 args = TOOLS[name][0].model_validate(raw_arguments)
                 result = call_tool(name, args)
                 return rpc_result(rid, {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
