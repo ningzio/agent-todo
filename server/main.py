@@ -13,7 +13,7 @@ from urllib.parse import quote, urlsplit
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from shared.models import (
     StageRouteOverride,
@@ -98,6 +98,10 @@ class DotGrantBody(BaseModel):
 
 class StageRetryBody(StageRouteOverride):
     pass
+
+
+class MergeRetryBody(BaseModel):
+    job_id: int = Field(gt=0)
 
 
 class ApproveBody(BaseModel):
@@ -573,6 +577,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/ui/tasks/{task_id}/pr", dependencies=task_admin)
     def ui_set_task_pr(task_id: str, body: TaskPRUpdate) -> dict[str, Any]:
         return summarize(engine.set_task_pr(task_id, **body.model_dump(), actor="admin"))
+
+    @app.post("/api/ui/tasks/{task_id}/retry-merge", dependencies=task_admin)
+    def ui_retry_merge(task_id: str, body: MergeRetryBody) -> dict[str, Any]:
+        job = db.get_merge_job(body.job_id)
+        if job is None or job["task_id"] != task_id:
+            raise EngineError("merge job does not belong to this task")
+        return engine.retry_merge_job(body.job_id, actor="admin")
 
     @app.post("/api/ui/tasks/{task_id}/approve-design", dependencies=task_admin)
     def ui_approve_design(task_id: str) -> dict[str, Any]:

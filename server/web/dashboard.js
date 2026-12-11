@@ -208,12 +208,17 @@ const ICONS = {
 };
 const icon = name => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ICONS.clock}</svg>`;
 const STATUS = { draft: "待提议", blocked: "阻塞", in_review: "待验收", queued: "排队中", running: "运行中", done: "已完成", failed: "失败", cancelled: "已取消" };
-const WORKFLOW = { simple: "直接执行", research: "调研", dev_review: "开发与审查", design_first: "设计先行" };
-const STAGE = { execute: "执行", research: "调研", dev: "开发", review: "审查", design: "UI 设计", design_review: "待设计审批", develop: "开发" };
+const WORKFLOW = { simple: "直接执行", research: "调研", dev_review: "开发与审查", design_first: "设计先行", bug_ui: "界面修复" };
+const STAGE = { execute: "执行", research: "调研", dev: "开发", review: "审查", design: "UI 设计", design_review: "待设计审批", develop: "开发", qc_repro: "前置确认", qc_verify: "验收" };
+const pendingHumanGate = t => t.status === "in_review" && (t.human_gate ?? (t.stage_executor === "human"))
+  && !t.session_refs?.[t.current_stage || t.stage]?.approved_at;
 const isDesignGate = t => t.workflow_type === "design_first" && (t.current_stage || t.stage) === "design_review" && t.status === "in_review";
-const taskStatusLabel = t => isDesignGate(t) ? "待设计审批" : STATUS[t.status];
+const taskStatusLabel = t => isDesignGate(t) ? "待设计审批" : pendingHumanGate(t) ? "待人工验收" : STATUS[t.status];
 const PRIORITY = { P0: "紧急", P1: "常规", P2: "低优先级" };
+const PR_STATE = { none: "未创建", pending: "等待创建", open: "待合并", merged: "已合并", closed: "已关闭", not_required: "无需 PR（无代码差异）" };
+const MERGE_STATE = { pending: "等待预检", prechecking: "预检中", queued: "排队中", running: "合并中", succeeded: "合并成功", conflict: "合并冲突", failed: "合并失败" };
 const EVENT = { created: "创建任务", proposed: "提出建议", approved: "批准执行", claimed: "领取任务", progress: "进度更新", clarification_requested: "请求澄清", clarification_answered: "已答复", stage_completed: "阶段完成", stage_advanced: "进入下一阶段", stage_retried: "单独重试阶段", rework_requested: "打回重做", lease_expired: "执行租约到期", retry: "重新执行", finalized: "执行结束", completed: "确认完成", failed: "执行失败", cancelled: "取消任务", notified: "已发送通知", notification_suppressed: "通知已合并" };
+Object.assign(EVENT, { stage_submitted: "阶段结果已提交", gate_approved: "人工验收通过", gate_rejected: "人工验收退回", design_approved: "设计已批准", design_rework_requested: "设计需修改", pr_pending: "等待创建 PR", pr_not_required: "无需 PR", pr_diff_check_failed: "PR 差异校验失败", pr_created: "PR 已创建", pr_updated: "PR 已更新", pr_merged: "PR 已合并", pr_closed: "PR 已关闭", pr_sync_failed: "PR 同步失败", merge_pending: "合并等待预检", merge_prechecking: "合并预检中", merge_queued: "合并排队中", merge_running: "合并中", merge_succeeded: "合并成功", merge_conflict: "合并冲突", merge_failed: "合并失败", finalize_push_failed: "分支发布失败" });
 const BUCKETS = [
   { id: "draft", name: "草稿", statuses: ["draft"] },
   { id: "queued", name: "排队中", statuses: ["queued"] },
@@ -416,10 +421,11 @@ function bindSidebarResizer() {
 }
 function taskWorker(t) {
   if (isDesignGate(t)) return "等待设计决策";
+  if (pendingHumanGate(t)) return "等待人工验收";
   return t.worker_id || t.locked_by_worker_id || t.session_refs?.[t.current_stage || t.stage]?.worker_id || "待分配";
 }
 function executorLabel(t) {
-  if (isDesignGate(t)) return '<span class="engine">人工审批</span>';
+  if (isDesignGate(t) || pendingHumanGate(t)) return '<span class="engine">人工审批</span>';
   const executor = t.executor || t.stage_executor;
   if (!executor) return '<span class="engine">待分配执行端</span>';
   return `<span class="engine">${esc(executor)}</span>`;
@@ -439,6 +445,7 @@ function card(t) {
   return `<article data-id="${esc(t.id)}" data-status="${esc(t.status)}" class="card ${t.status === "in_review" ? "review-card" : ""}" tabindex="0" role="group" draggable="${movable}" aria-label="任务 ${esc(t.id)} ${esc(t.title)}" title="${esc(progressSentence(t))}">
     <div class="card-top"><span class="task-id">${esc(t.id)}</span><span class="priority ${t.priority === "P0" ? "urgent" : ""}">${esc(t.priority)}</span>${movable ? `<button type="button" class="card-move" aria-label="移动 ${esc(t.id)}" title="移动任务">${icon("more")}</button>` : ""}</div>
     <h3><button type="button" class="card-open">${esc(t.title)}</button></h3><code class="card-flow">${esc(t.workflow_type)}</code>
+    ${["failed", "conflict"].includes(t.merge_status) ? `<p class="card-merge-error">${esc(MERGE_STATE[t.merge_status])} · 查看详情</p>` : ""}
     <div class="card-bottom">${executorLabel(t)}<span class="card-worker" title="执行节点：${esc(taskWorker(t))}">${esc(taskWorker(t))}</span></div></article>`;
 }
 // A column move expresses an existing workflow action. The Hub remains the only
@@ -446,10 +453,11 @@ function card(t) {
 function boardAction(task, target) {
   if (target === task.status) return null;
   if (target === "cancelled" && !["done", "failed", "cancelled"].includes(task.status)) return { key: "cancel", label: "取消任务" };
-  if (target === "done" && task.status === "in_review" && !isDesignGate(task)) return { key: "done", label: "确认完成" };
+  if (target === "done" && task.status === "in_review" && !isDesignGate(task) && !pendingHumanGate(task)) return { key: "done", label: "确认完成" };
   if (target !== "queued") return null;
   if (task.status === "draft") return { key: "approve", label: "批准执行" };
   if (isDesignGate(task)) return { key: "approve-design", label: "批准设计并开发" };
+  if (pendingHumanGate(task)) return { key: "reject-gate", label: "退回修改" };
   if (["failed", "in_review"].includes(task.status)) return { key: "rework", label: "打回重做" };
   if (task.status === "blocked") return { key: "clarify", label: "答复问题" };
   return null;
@@ -474,7 +482,7 @@ function showBoardMove(task, target) {
     const action = boardAction(task, destination), button = action && $(`#a-${action.key}`);
     if (!button) { notify("任务状态已更新，请查看当前可用操作。"); return; }
     button.focus({ preventScroll: true });
-    if (["rework", "cancel", "clarify"].includes(action.key)) button.click();
+    if (["rework", "cancel", "clarify", "reject-gate"].includes(action.key)) button.click();
   });
   $("#board-move-target").focus();
 }
@@ -1223,10 +1231,12 @@ const WORKFLOW_STAGES = { simple: ["execute"], research: ["research"], dev_revie
 
 function stageChain(task) {
   const stage = task.current_stage || task.stage;
-  const stages = WORKFLOW_STAGES[task.workflow_type]?.filter(s => !(task.workflow_type === "design_first" && !task.include_review && s === "review"));
+  const planned = task.plan?.stages;
+  const stages = planned?.length ? planned.map(s => s.name)
+    : WORKFLOW_STAGES[task.workflow_type]?.filter(s => !(task.workflow_type === "design_first" && !task.include_review && s === "review"));
   const current = stages?.indexOf(stage) ?? -1;
   if (current < 0) return `<p class="muted">${esc(task.workflow_type)} / ${esc(stage)} · 阶段信息暂不可用</p>`;
-  const path = [...stages, "end"], finalWaiting = task.status === "in_review" && !isDesignGate(task);
+  const path = [...stages, "end"], finalWaiting = task.status === "in_review" && !isDesignGate(task) && !pendingHumanGate(task);
   return `<ol class="stage-chain" style="--nodes:${path.length}" aria-label="工作流阶段">${path.map((name, index) => {
     let tone = "", glyph = "pending", label = name === "end" ? "未结束" : "未开始";
     if (index < current || task.status === "done" || (finalWaiting && index <= current)) {
@@ -1236,7 +1246,7 @@ function stageChain(task) {
       tone = "current"; glyph = "dot"; label = "进行中";
       if (task.status === "queued") { glyph = "clock"; label = "排队中"; }
       if (task.status === "draft") { tone = ""; glyph = "pending"; label = "待批准"; }
-      if (isDesignGate(task)) { tone += " gate"; glyph = "lock"; label = "待批准"; }
+      if (isDesignGate(task) || pendingHumanGate(task)) { tone += " gate"; glyph = "lock"; label = isDesignGate(task) ? "待批准" : "待验收"; }
       if (task.status === "blocked") { tone += " blocked"; glyph = "alert"; label = "待答复"; }
       if (task.status === "failed") { tone += " failed"; glyph = "close"; label = "失败"; }
       if (task.status === "cancelled") { tone = "cancelled"; glyph = "close"; label = "已取消"; }
@@ -1245,8 +1255,8 @@ function stageChain(task) {
     if (name === "end" && task.status === "cancelled") { tone = "cancelled"; glyph = "close"; label = "已取消"; }
     if (task.status === "cancelled" && index > current && name !== "end") label = "未执行";
     const isCurrent = tone.includes("current") || (index === current && task.status === "cancelled") || (name === "end" && task.status === "done");
-    const title = { design: "设计", design_review: "评审", end: "结束" }[name] || STAGE[name];
-    return `<li class="stage-node ${tone}" data-stage="${name}"${isCurrent ? ' aria-current="step"' : ""}><span class="stage-symbol">${icon(glyph)}</span><span class="stage-name">${title}</span><span class="stage-state">${label}</span></li>`;
+    const title = planned?.find(s => s.name === name)?.label || { design: "设计", design_review: "评审", end: "结束" }[name] || STAGE[name] || name;
+    return `<li class="stage-node ${tone}" data-stage="${esc(name)}"${isCurrent ? ' aria-current="step"' : ""}><span class="stage-symbol">${icon(glyph)}</span><span class="stage-name">${esc(title)}</span><span class="stage-state">${label}</span></li>`;
   }).join("")}</ol>`;
 }
 const orderedEvents = events => [...events].sort((a, b) =>
@@ -1327,7 +1337,9 @@ async function showDetail(id, { background = false } = {}) {
   view.latestEvents = mergeEvents(view.latestEvents, events);
   if (!readingEvents) view.eventSnapshot = mergeEvents(view.eventSnapshot, view.latestEvents);
   view.eventsTotal = Math.max(view.eventsTotal, eventsTotal);
-  const prUrl = safeUrl(artifacts.pr_url), designGate = isDesignGate(t);
+  const prUrl = t.pr_state === "not_required" ? null : safeUrl(t.pr_url || artifacts.pr_url), designGate = isDesignGate(t), humanGate = pendingHumanGate(t);
+  const mergeJob = (d.merge_jobs || []).find(job => job.id === t.merge_job_id);
+  const canRetryMerge = t.status === "in_review" && !humanGate && mergeJob && ["failed", "conflict"].includes(mergeJob.status);
   const action = (key, label, symbol, style = "") => `<button id="a-${key}" class="btn ${style}"${key === "cancel" ? ' title="取消当前任务" aria-description="进入取消任务确认表单"' : ""}>${icon(symbol)}${label}</button>`;
   const actions = [];
   const devRef = (t.session_refs || {})[t.workflow_type === "design_first" ? "develop" : "dev"] || {};
@@ -1336,7 +1348,8 @@ async function showDetail(id, { background = false } = {}) {
     && (devRef.branch_name || devRef.commit_sha || artifacts.branch_name || artifacts.commit_sha);
   if (t.status === "draft") actions.push(action("approve", "批准执行", "check", "btn-primary"));
   if (t.status === "blocked") actions.push(action("clarify", "答复问题", "plus", canRetryReview ? "" : "btn-primary"));
-  if (!designGate && t.status === "in_review") actions.push(action("rework", "打回重做", "refresh"), action("done", "确认完成", "check", "btn-primary"));
+  if (!designGate && humanGate) actions.push(action("reject-gate", "退回修改", "refresh"), action("approve-gate", "通过验收", "check", "btn-primary"));
+  if (!designGate && !humanGate && t.status === "in_review") actions.push(action("rework", "打回重做", "refresh"), action("done", "确认完成", "check", "btn-primary"));
   if (t.status === "failed") actions.push(action("rework", "重新执行", "refresh", canRetryReview ? "" : "btn-primary"));
   if (canRetryReview) actions.push(action("retry-review", "仅重试审查", "refresh", "btn-primary"));
   const menuCancel = designGate || t.status === "in_review";
@@ -1348,11 +1361,15 @@ async function showDetail(id, { background = false } = {}) {
     ? `${formatTime(t.last_progress_at)}（${relativeTime(t.last_progress_at)}）${t.last_progress_message ? " · " + t.last_progress_message : ""}` : "暂无进度记录";
   const related = (title, tasks = []) => `<section class="detail-section"><h3>${title} · ${tasks.length}</h3>${tasks.length ? tasks.map(p => `<div class="related"><a href="#" data-open="${esc(p.id)}">${esc(p.id)} ${esc(p.title)}</a>${p.status ? ` ${statusBadge(p.status)}` : ""}</div>`).join("") : `<p class="muted">暂无${title}</p>`}</section>`;
   const refs = `<div class="artifacts">${t.repo ? `<div class="artifact"><span>仓库</span><code>${esc(t.repo)}</code></div>` : ""}${artifacts.branch_name ? `<div class="artifact"><span>分支</span><code>${esc(artifacts.branch_name)}</code></div>` : ""}${prUrl ? `<div class="artifact"><span>交付</span><a href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer">查看合并请求</a></div>` : ""}</div>`;
-  const meta = `<dl class="detail-meta"><div><dt>所属空间</dt><dd><span class="detail-space-owned"><span class="workspace-avatar">${esc(spaceForRepo(t.repo).mark)}</span>${esc(spaceForRepo(t.repo).name)}</span></dd></div><div><dt>任务状态</dt><dd>${statusBadge(t.status, taskStatusLabel(t))}<span class="enum">${esc(designGate ? "design_review" : t.status)}</span></dd></div>
+  const meta = `<dl class="detail-meta"><div><dt>所属空间</dt><dd><span class="detail-space-owned"><span class="workspace-avatar">${esc(spaceForRepo(t.repo).mark)}</span>${esc(spaceForRepo(t.repo).name)}</span></dd></div>
     ${t.created_by ? `<div><dt>创建来源</dt><dd>${esc(({ dot: "Dot", muse: "Muse", admin: "管理员" })[t.created_by] || t.created_by)}</dd></div>` : ""}
     <div><dt>工作流 / 当前阶段</dt><dd>${esc(WORKFLOW[t.workflow_type] || t.workflow_type)} / ${esc(STAGE[t.current_stage || t.stage] || t.current_stage || t.stage)}</dd></div>
     ${t.workflow_type === "design_first" ? `<div><dt>开发后独立审查</dt><dd>${t.include_review ? "已开启" : "未开启"}</dd></div>` : ""}
-    <div><dt>执行端 / worker</dt><dd>${esc(designGate ? "人工审批" : t.stage_executor || "尚未分配")} / ${esc(taskWorker(t))}</dd></div><div><dt>优先级 / 审查轮次</dt><dd>${esc(PRIORITY[t.priority] || t.priority)} · 审查 ${esc(t.review_round ?? 0)}/${esc(t.max_review_rounds ?? 0)} 轮</dd></div>
+    <div><dt>执行端 / worker</dt><dd>${esc(designGate || humanGate ? "人工审批" : t.stage_executor || "尚未分配")} / ${esc(taskWorker(t))}</dd></div><div><dt>优先级 / 审查轮次</dt><dd>${esc(PRIORITY[t.priority] || t.priority)} · 审查 ${esc(t.review_round ?? 0)}/${esc(t.max_review_rounds ?? 0)} 轮</dd></div>
+    ${t.pr_state && t.pr_state !== "none" ? `<div><dt>合并请求</dt><dd>${prUrl ? `<a href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer">PR #${esc(t.pr_number || "")} · ${esc(PR_STATE[t.pr_state] || t.pr_state)}</a>` : esc(PR_STATE[t.pr_state] || t.pr_state)}</dd></div>` : ""}
+    ${t.merge_status && t.merge_status !== "none" ? `<div class="detail-merge"><dt>合并状态</dt><dd>${esc(MERGE_STATE[t.merge_status] || t.merge_status)}${mergeJob?.error ? `<p class="form-error">${esc(mergeJob.error)}</p>` : ""}${mergeJob?.precheck?.conflict_files?.length ? `<p>${mergeJob.precheck.conflict_files.map(esc).join("<br>")}</p>` : ""}${canRetryMerge ? '<button id="a-retry-merge" class="btn" type="button">重试合并</button>' : ""}</dd></div>` : ""}
+    <div><dt>创建时间</dt><dd><time datetime="${esc(t.created_at)}">${esc(formatTime(t.created_at))}</time></dd></div>
+    <div><dt>更新时间</dt><dd><time datetime="${esc(t.updated_at)}">${esc(formatTime(t.updated_at))}</time></dd></div>
     <div class="detail-progress"><dt>最后进展</dt><dd class="${isStale ? "stale-progress" : ""}">${esc(progressText)}</dd></div></dl>`;
   const question = t.status === "blocked" && t.blocking_question;
   const clarifications = mergeEvents(view.eventSnapshot, view.latestEvents).filter(e => ["clarification_requested", "clarification_answered"].includes(e.event_type));
@@ -1411,7 +1428,7 @@ async function showDetail(id, { background = false } = {}) {
   const tab = (id, label, count = null) => `<button class="detail-tab" id="detail-tab-${id}" type="button" role="tab" data-detail-tab="${id}" aria-selected="${view.activeTab === id}" aria-controls="detail-panel-${id}" tabindex="${view.activeTab === id ? 0 : -1}">${label}${count === null ? "" : `<span>${count}</span>`}</button>`;
   const stageCount = Object.keys(t.session_refs || {}).length + (t.result_summary ? 1 : 0);
   const detailTabs = `<nav class="detail-tabs" role="tablist" aria-label="任务详情内容">${tab("overview", "概览")}${tab("stages", "阶段与结果", stageCount)}${tab("attachments", "附件", attachments.length)}${tab("related", "关联与子任务", (d.children || []).length + (d.proposals || []).length)}${tab("activity", "活动记录", view.eventsTotal)}</nav>`;
-  const workflow = `<section class="detail-workflow"><div class="detail-workflow-heading"><h3>阶段进度</h3><span class="muted">${esc(WORKFLOW[t.workflow_type] || t.workflow_type)}</span></div>${stageChain(t)}<p class="workflow-note">${designGate ? "请先查看设计结果与附件；批准后才会进入开发。" : question ? "当前阶段等待答复，请在澄清区补充说明。" : t.status === "failed" ? "当前阶段执行失败，可查看结果与事件了解详情。" : ""}${t.workflow_type === "design_first" ? (t.include_review ? "已开启开发后独立审查。" : "未开启开发后独立审查。") : ""}</p></section>`;
+  const workflow = `<section class="detail-workflow"><div class="detail-workflow-heading"><h3>阶段进度</h3><span class="muted">${esc(WORKFLOW[t.workflow_type] || t.workflow_type)}</span></div>${stageChain(t)}<p class="workflow-note">${designGate ? "请先查看设计结果与附件；批准后才会进入开发。" : humanGate ? "当前阶段等待人工验收，请查看阶段结果与附件后作出决定。" : question ? "当前阶段等待答复，请在澄清区补充说明。" : t.status === "failed" ? "当前阶段执行失败，可查看结果与事件了解详情。" : ""}${t.workflow_type === "design_first" ? (t.include_review ? "已开启开发后独立审查。" : "未开启开发后独立审查。") : ""}</p></section>`;
   const content = `<div class="detail-page-grid"><div class="detail-primary">${detailTabs}
       <section id="detail-panel-overview" class="detail-tab-panel" role="tabpanel" aria-labelledby="detail-tab-overview" tabindex="0"${view.activeTab === "overview" ? "" : " hidden"}><section id="detail-description" class="detail-description"><h3>任务说明</h3><div class="markdown">${md(t.description)}</div><div id="detail-criteria"><h4>验收标准</h4><div class="markdown">${md(t.acceptance_criteria)}</div></div></section></section>
       <section id="detail-panel-stages" class="detail-tab-panel" role="tabpanel" aria-labelledby="detail-tab-stages" tabindex="0"${view.activeTab === "stages" ? "" : " hidden"}>${workflow}<section id="detail-result" class="detail-section"><header class="detail-section-heading"><div><h3>阶段结果</h3><p class="muted">完整报告与交付引用</p></div><span class="tab-count">${t.result_summary ? "已提交" : "等待提交"}</span></header><div class="markdown detail-result">${t.result_summary ? md(t.result_summary) : '<p class="muted">执行器提交结果后会显示在这里。</p>'}</div>${refs}</section></section>
@@ -1421,12 +1438,12 @@ async function showDetail(id, { background = false } = {}) {
     </div><aside class="detail-sidebar"><section class="detail-properties"><h3>任务属性</h3>${meta}</section></aside></div>`;
   const act = async (path, body) => {
     const actionRequest = detailRequest;
-    $(".detail-actions")?.querySelectorAll("button").forEach(el => { el.disabled = true; });
+    $(".drawer")?.querySelectorAll(".detail-actions button, #a-retry-merge").forEach(el => { el.disabled = true; });
     try {
       await api(withSpace(`/api/ui/tasks/${encodeURIComponent(id)}/${path}`), { method: "POST", body });
       if (actionRequest !== detailRequest || !state.authenticated) { if (state.authenticated) await load(); return; }
       closeModal(false); await load(); focusTask(id); await showDetail(id); notify("任务已更新。");
-    } finally { $(".detail-actions")?.querySelectorAll("button").forEach(el => { el.disabled = false; }); }
+    } finally { $(".drawer")?.querySelectorAll(".detail-actions button, #a-retry-merge").forEach(el => { el.disabled = false; }); }
   };
   const footer = `<footer class="detail-footer"${designGate ? ' id="detail-design"' : ""}><p class="detail-footer-context${isStale ? " stale-progress" : ""}">${esc(designGate ? "用户批准后才会进入开发" : question ? "当前阶段等待你的答复" : t.last_progress_message || "最近进展 · " + (t.last_progress_at ? formatTime(t.last_progress_at) : "暂无记录"))}</p><div class="detail-actions" aria-label="任务操作">${designGate ? `<span class="design-approval-label">设计审批</span>${action("design-rework", "打回设计", "refresh")}${action("approve-design", "批准设计并开发", "check", "btn-primary")}` : actions.join("")}</div></footer>`;
   const header = `<div class="detail-status" aria-label="当前任务状态"><span class="drawer-kicker">${esc(t.id)}</span>${statusBadge(t.status, taskStatusLabel(t))}<span>${esc(WORKFLOW[t.workflow_type] || t.workflow_type)}</span><span class="detail-priority">${esc(t.priority)} ${esc(PRIORITY[t.priority] || "")}</span></div>`;
@@ -1499,6 +1516,9 @@ async function showDetail(id, { background = false } = {}) {
   });
   on("approve", () => act("approve", {}));
   on("approve-design", () => act("approve-design", {}));
+  on("approve-gate", () => act("approve-gate", {}));
+  on("reject-gate", () => showFeedback("退回修改", "写明当前阶段需要修改的内容。", "提交反馈", "feedback", act, "reject-gate", id, t.title));
+  on("retry-merge", () => act("retry-merge", { job_id: mergeJob.id }));
   on("design-rework", () => showFeedback("打回设计", "写明设计稿需要修改的内容。修改后将再次等待设计审批。", "提交设计反馈", "feedback", act, "design-rework", id, t.title));
   on("done", () => act("complete", { note: "" }));
   on("rework", () => showFeedback("打回重做", "写明需要修改的内容与预期结果。", "提交反馈", "feedback", act, "rework", id, t.title));
