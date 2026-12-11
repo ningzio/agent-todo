@@ -253,7 +253,7 @@ def navigate(page, view):
 
 def theme(page, value):
     if page.locator("html").get_attribute("data-theme") != value:
-        if page.viewport_size["width"] <= 700:
+        if page.locator("#menu").is_visible():
             page.locator("#menu").click()
         page.locator("#theme-toggle").click()
     expect(page.locator("html")).to_have_attribute("data-theme", value)
@@ -643,8 +643,8 @@ def check_forms_and_recovery(page, fixture):
     page.locator("#c-wf").select_option("design_first")
     expect(page.locator("#design-review-option")).to_be_visible()
     page.locator("#c-review").select_option("true")
-    expect(page.locator("#c-repo")).to_have_value("agent-todo")
-    expect(page.locator("#c-repo")).to_have_attribute("readonly", "")
+    expect(page.locator("#c-repo")).to_have_text("agent-todo")
+    expect(page.locator("input#c-repo")).to_have_count(0)
     page.locator("#c-caps").fill("codex, local-dev")
     page.locator("#c-go").click()
     expect(page.locator("#ov")).to_have_count(0)
