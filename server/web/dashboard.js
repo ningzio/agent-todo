@@ -745,7 +745,7 @@ function renderBoard({ revealMatches = false } = {}) {
     <aside class="app-sidebar" data-background aria-label="全局导航"><div class="sidebar-top"><div class="sidebar-brand">${brand(false)}</div><div class="space-switch-wrap"><button type="button" id="space-switcher" class="workspace-switch" aria-haspopup="listbox" aria-expanded="${state.spaceMenuOpen}" title="切换空间"><span class="workspace-avatar">${esc(activeSpace.mark)}</span><span class="workspace-name"><strong>${esc(activeSpace.name)}</strong><small>空间</small></span>${icon("chevron")}</button>${state.spaceMenuOpen ? `<div class="space-menu" role="listbox" aria-label="选择空间">${state.spaces.map(space => `<button type="button" role="option" data-space="${esc(space.id)}" aria-selected="${space.id === state.selectedSpace}"><span class="workspace-avatar">${esc(space.mark)}</span><span><strong>${esc(space.name)}</strong><small>${esc(space.source)}</small></span>${space.id === state.selectedSpace ? icon("check") : ""}</button>`).join("")}</div>` : ""}</div></div>
       <nav class="primary-nav" aria-label="主导航">${navItems.map(([id, label, glyph]) => `<button class="nav-item ${state.view === id || (id === "tasks" && state.view === "workers") ? "active" : ""}" data-view="${id}"${state.view === id || (id === "tasks" && state.view === "workers") ? ' aria-current="page"' : ""} title="${label}">${icon(glyph)}<span>${label}</span>${id === "tasks" ? `<small>${state.total}</small>` : ""}</button>`).join("")}</nav>
       ${workerSidebar()}<div class="sidebar-bottom"><button id="rail-ob" class="nav-item" title="通知发件箱">${icon("inbox")}<span>通知发件箱</span></button><div class="sidebar-version"><i></i><span>Hub <code>${esc(state.hubVersion?.sha || "未知")}</code></span><small>v${esc(state.hubVersion?.package_version || "—")}</small></div></div><button id="sidebar-resizer" class="sidebar-resizer" type="button" role="separator" aria-label="调整侧边栏宽度" aria-orientation="vertical" aria-valuemin="72" aria-valuemax="360" aria-valuenow="${state.sidebarCollapsed ? 72 : state.sidebarWidth}" title="拖动调整宽度，或用方向键调整"></button></aside>
-    <button id="nav-scrim" class="nav-scrim" aria-label="关闭导航" tabindex="-1" hidden></button><div class="app-main"><header class="app-topbar" data-background><button type="button" id="nav-toggle" class="btn icon-btn nav-toggle" aria-label="打开导航" aria-expanded="false">${icon("menu")}</button><label class="global-search">${icon("search")}<input type="search" id="board-search" value="${esc(state.search)}" placeholder="搜索全部历史任务号或标题" aria-label="全站搜索任务号或标题"><kbd>/</kbd></label><button id="new" class="btn btn-primary" aria-label="新建任务">${icon("plus")}<span>新建任务</span></button><button id="menu" class="btn icon-btn" aria-label="更多操作" aria-expanded="${state.menuOpen}">${icon("more")}</button><nav class="actions ${state.menuOpen ? "menu-open" : ""}" aria-label="工作台操作"><button id="theme-toggle" class="btn btn-quiet" aria-label="${state.theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}" title="切换明暗主题">${icon(state.theme === "dark" ? "sun" : "moon")}</button><button id="ob" class="btn btn-quiet">${icon("inbox")}发件箱</button><button id="refresh" class="btn btn-quiet">${icon("refresh")}刷新</button><button id="out" class="btn btn-quiet">${icon("logout")}退出</button></nav></header><main class="workspace" data-background>${page}</main></div><div id="modal"></div></div>`;
+    <button id="nav-scrim" class="nav-scrim" aria-label="关闭导航" tabindex="-1"${state.mobileNavOpen ? "" : " hidden"}></button><div class="app-main"><header class="app-topbar" data-background><button type="button" id="nav-toggle" class="btn icon-btn nav-toggle" aria-label="打开导航" aria-expanded="${Boolean(state.mobileNavOpen)}">${icon("menu")}</button><label class="global-search">${icon("search")}<input type="search" id="board-search" value="${esc(state.search)}" placeholder="搜索全部历史任务号或标题" aria-label="全站搜索任务号或标题"><kbd>/</kbd></label><button id="new" class="btn btn-primary" aria-label="新建任务">${icon("plus")}<span>新建任务</span></button><button id="menu" class="btn icon-btn" aria-label="更多操作" aria-expanded="${state.menuOpen}">${icon("more")}</button><nav class="actions ${state.menuOpen ? "menu-open" : ""}" aria-label="工作台操作"><button id="theme-toggle" class="btn btn-quiet" aria-label="${state.theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}" title="切换明暗主题">${icon(state.theme === "dark" ? "sun" : "moon")}</button><button id="ob" class="btn btn-quiet">${icon("inbox")}发件箱</button><button id="refresh" class="btn btn-quiet">${icon("refresh")}刷新</button><button id="out" class="btn btn-quiet">${icon("logout")}退出</button></nav></header><main class="workspace" data-background>${page}</main></div><div id="modal"></div></div>`;
   if (state.view === "tasks" && state.taskView === "board") renderBoardTasks();
   root.querySelectorAll("button[data-view]").forEach(el => el.onclick = () => {
     state.view = el.dataset.view;
@@ -977,6 +977,12 @@ document.addEventListener("keydown", event => {
       $(".space-menu")?.remove();
       $("#space-switcher")?.setAttribute("aria-expanded", "false");
       $("#space-switcher")?.focus({ preventScroll: true });
+      return;
+    }
+    if (event.key === "Escape" && state.mobileNavOpen) {
+      event.preventDefault();
+      $("#nav-scrim")?.click();
+      $("#nav-toggle")?.focus();
       return;
     }
     if (event.key === "Escape" && state.menuOpen) {
@@ -1695,6 +1701,10 @@ function showCreate() {
   $("#c-title").focus();
 }
 async function showOutbox() {
+  if (state.mobileNavOpen) {
+    $("#nav-scrim")?.click();
+    $("#nav-toggle")?.focus();
+  }
   modal("发件箱", '<div id="outbox-loading" class="detail-loading" role="status">正在加载通知…</div>', "任务通知");
   $(".drawer-body").setAttribute("aria-busy", "true");
   const request = detailRequest;
