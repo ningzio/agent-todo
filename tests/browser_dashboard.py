@@ -343,7 +343,7 @@ def check_views(page, fixture, width, output):
     navigate(page, "list")
     expect(page.locator(".task-row")).to_have_count(12)
     expect(page.locator("#board-count")).to_contain_text("12 / 33 条匹配 · 共 314 条需求")
-    expect(page.locator(".task-table thead th")).to_have_count(9)
+    expect(page.locator(".task-table thead th")).to_have_count(7)
     assert set(page.locator(".task-row").evaluate_all("rows => rows.map(r => r.dataset.status)")) == {"draft", "queued", "running", "blocked", "in_review", "done", "failed", "cancelled"}
     assert "205" in page.locator("#status-chip-done").inner_text()
     assert "57" in page.locator("#status-chip-cancelled").inner_text()
@@ -582,7 +582,8 @@ def check_attachments_and_safety(page, fixture, width, output):
       const image = cards[0].querySelector("img").getBoundingClientRect();
       const icon = cards[1].querySelector(".attachment-type-icon").getBoundingClientRect();
       const name = cards[1].querySelector(".attachment-name");
-      const nameStyle = getComputedStyle(name);
+      const head = name.querySelector('.filename-head'), tail = name.querySelector('.filename-tail');
+      const nameStyle = getComputedStyle(head);
       return {
         columns: getComputedStyle(list).gridTemplateColumns.split(" ").length,
         widths: cards.map(card => card.getBoundingClientRect().width),
@@ -591,7 +592,9 @@ def check_attachments_and_safety(page, fixture, width, output):
         icon: { width: icon.width, height: icon.height },
         name: {
           title: name.title,
-          overflow: name.scrollWidth > name.clientWidth,
+          overflow: head.scrollWidth > head.clientWidth,
+          tail: tail.textContent,
+          tailVisible: tail.scrollWidth <= tail.clientWidth,
           textOverflow: nameStyle.textOverflow,
           whiteSpace: nameStyle.whiteSpace,
         },
@@ -604,6 +607,8 @@ def check_attachments_and_safety(page, fixture, width, output):
     assert geometry["name"] == {
         "title": long_name,
         "overflow": True,
+        "tail": long_name[-12:],
+        "tailVisible": True,
         "textOverflow": "ellipsis",
         "whiteSpace": "nowrap",
     }, geometry

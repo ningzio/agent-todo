@@ -451,7 +451,7 @@ function card(t) {
   const movable = BUCKETS.some(bucket => boardAction(t, bucket.id));
   return `<article data-id="${esc(t.id)}" data-status="${esc(t.status)}" class="card ${t.status === "in_review" ? "review-card" : ""}" tabindex="0" role="group" draggable="${movable}" aria-label="任务 ${esc(t.id)} ${esc(t.title)}" title="${esc(progressSentence(t))}">
     <div class="card-top"><span class="task-id">${esc(t.id)}</span><span class="priority ${t.priority === "P0" ? "urgent" : ""}">${esc(t.priority)}</span>${movable ? `<button type="button" class="card-move" aria-label="移动 ${esc(t.id)}" title="移动任务">${icon("more")}</button>` : ""}</div>
-    <h3><button type="button" class="card-open">${esc(t.title)}</button></h3><code class="card-flow">${esc(t.workflow_type)}</code>
+    <h3><button type="button" class="card-open" title="${esc(t.title)}"><span class="card-title">${esc(t.title)}</span></button></h3><code class="card-flow" title="工作流：${esc(t.workflow_type)}">${esc(WORKFLOW[t.workflow_type] || t.workflow_type)}</code>
     ${["failed", "conflict"].includes(t.merge_status) ? `<p class="card-merge-error">${esc(MERGE_STATE[t.merge_status])} · 查看详情</p>` : ""}
     <div class="card-bottom">${executorLabel(t)}<span class="card-worker" title="执行节点：${esc(taskWorkerState(t))}">${esc(taskWorker(t))}</span></div></article>`;
 }
@@ -559,7 +559,7 @@ function renderBoardTasks() {
   const tasks = filteredTasks();
   const groups = BUCKETS.map(bucket => ({ ...bucket, items: tasks.filter(t => bucket.statuses.includes(t.status)) }));
   const columns = groups.map(group => `<section class="column ${state.column === group.id ? "mobile-active" : ""}" data-column-section="${group.id}" aria-label="${group.name}">
-      <div class="column-heading"><h2><span class="column-dot" aria-hidden="true"></span>${group.name}</h2><span class="column-count">${group.items.length}</span><code class="column-status">${group.id}</code></div>
+      <div class="column-heading" title="${esc(group.name)} · ${group.id}"><h2><span class="column-dot" aria-hidden="true"></span>${group.name}</h2><span class="column-count">${group.items.length}</span></div>
       <div class="column-list">${group.items.map(card).join("") || '<p class="column-empty">暂无任务</p>'}</div>
       ${group.id === "queued" ? `<button class="add-card" id="add-task">${icon("plus")}添加任务</button>` : ""}
       </section>`).join("");
@@ -587,11 +587,9 @@ function listRow(t) {
     <td class="task-title-cell"><strong title="${esc(t.title)}">${esc(t.title)}</strong></td>
     <td><span class="status-cell" title="${esc(taskStatusLabel(t))}">${statusBadge(t.status, taskStatusLabel(t))}</span></td>
     <td><code class="enum">${esc(t.workflow_type || "simple")}</code></td>
-    <td><span class="executor-cell"><i>${esc((t.executor || t.stage_executor || "—")[0].toUpperCase())}</i>${esc(t.executor || t.stage_executor || "待分配")}</span></td>
-    <td><span class="worker-cell" title="执行节点：${esc(taskWorkerState(t))}">${workerOnline(state.workers.find(w => w.id === taskWorker(t))) ? '<i class="online-dot"></i>' : ""}${esc(taskWorker(t))}</span></td>
+    <td class="task-node-cell"><span class="worker-cell" title="执行节点：${esc(taskWorkerState(t))}">${workerOnline(state.workers.find(w => w.id === taskWorker(t))) ? '<i class="online-dot"></i>' : ""}${esc(taskWorker(t))}</span><span class="executor-cell" title="执行端：${esc(t.executor || t.stage_executor || "待分配")}">${esc(t.executor || t.stage_executor || "待分配")}</span></td>
     <td><span class="priority ${t.priority === "P0" ? "urgent" : ""}">${esc(t.priority || "P2")}</span></td>
-    <td><span class="progress-cell" title="${esc(progressSentence(t))}">${t.status === "running" ? '<i class="running-dot"></i>' : ""}${esc(progressSentence(t))}</span></td>
-    <td><time class="updated-cell" datetime="${esc(updated)}" title="${esc(formatTime(updated))}">${esc(relativeTime(updated))}</time></td>
+    <td class="task-progress-cell"><span class="progress-cell" title="${esc(progressSentence(t))}">${t.status === "running" ? '<i class="running-dot"></i>' : ""}${esc(progressSentence(t))}</span><time class="updated-cell" datetime="${esc(updated)}" title="更新时间：${esc(formatTime(updated))}">更新 ${esc(relativeTime(updated))}</time></td>
   </tr>`;
 }
 function renderWorkersPage() {
@@ -633,7 +631,7 @@ function renderListPage() {
   const remaining = Math.max(0, tasks.length - visibleTasks.length);
   return `<section class="tasks-page" aria-labelledby="board-title"><header class="page-heading"><div><h1 id="board-title" tabindex="-1">需求</h1></div><div class="page-heading-actions"><button id="list-view" class="view-toggle selected" aria-pressed="true">${icon("queue")}列表</button><button id="board-view" class="view-toggle" aria-pressed="false">${icon("board")}看板</button></div></header>
     ${renderTaskFilters()}
-    <div class="task-table-wrap"><table class="task-table"><colgroup><col class="col-id"><col class="col-title"><col class="col-status"><col class="col-workflow"><col class="col-executor"><col class="col-worker"><col class="col-priority"><col class="col-progress"><col class="col-updated"></colgroup><thead><tr><th>任务号</th><th>标题</th><th>状态</th><th>工作流</th><th>执行者</th><th>所在 Worker</th><th>优先级</th><th>最近进度</th><th>更新时间</th></tr></thead><tbody>${rows}</tbody></table>
+    <div class="task-table-wrap"><table class="task-table"><colgroup><col class="col-id"><col class="col-title"><col class="col-status"><col class="col-workflow"><col class="col-node"><col class="col-priority"><col class="col-progress"></colgroup><thead><tr><th scope="col">任务号</th><th scope="col">标题</th><th scope="col">状态</th><th scope="col">工作流</th><th scope="col">Worker / 执行端</th><th scope="col">优先级</th><th scope="col">最近进度 / 更新</th></tr></thead><tbody>${rows}</tbody></table>
       ${!tasks.length ? `<div class="empty-state">${icon("inbox")}<p class="empty-title">${state.total ? "没有匹配的任务" : "暂无任务"}</p><p>${state.total ? "试试其他关键词或筛选条件。" : "新建任务后会显示在这里。"}</p>${state.total ? '<button id="clear-filters" class="btn">清除筛选</button>' : ""}</div>` : ""}</div>
     ${remaining ? `<div class="task-load-more"><span>显示 ${visibleTasks.length} / ${tasks.length} 条匹配 · 共 ${state.total} 条需求</span><button id="load-more-tasks" type="button" class="btn">加载更多 <span>剩余 ${remaining} 条</span></button></div>` : ""}
     <footer class="page-footer"><span id="board-count" role="status">显示 ${visibleTasks.length} / ${tasks.length} 条匹配 · 共 ${state.total} 条需求</span><span>${state.workers.filter(workerOnline).length} 个执行节点在线</span><span class="hub-version">Hub ${esc(versionText(state.hubVersion))}</span><span>最近同步 ${esc(formatTime(state.loadedAt))}</span></footer></section>`;
@@ -822,6 +820,12 @@ function renderBoard({ revealMatches = false } = {}) {
     if (selection && target.setSelectionRange) target.setSelectionRange(...selection);
   } else if (focusedTask) [...root.querySelectorAll(".card, .task-row, .worker-row")].find(el => (el.dataset.id || el.dataset.workerId) === focusedTask)?.focus({ preventScroll: true });
   savedScroll.forEach(({ selector, top, left }) => { const host = $(selector); if (host) { host.scrollTop = top; host.scrollLeft = left; } });
+  const tableScroll = $(".task-table-wrap");
+  if (tableScroll) {
+    const updateSeam = () => tableScroll.classList.toggle("is-scrolled", tableScroll.scrollLeft > 2);
+    tableScroll.addEventListener("scroll", updateSeam, { passive: true });
+    updateSeam();
+  }
   // Reveal results after an explicit filter/view change. Background snapshots
   // preserve the user's horizontal reading position, including empty columns.
   if (revealMatches && state.view === "tasks" && state.taskView === "board") {
@@ -859,6 +863,7 @@ function clearDetailTimer() {
 }
 function closeModal(restoreFocus = true) {
   clearDetailTimer();
+  $(".drawer")?.titleObserver?.disconnect();
   closeImagePreview(false);
   detailRequest++;
   state.dialogOpen = false;
@@ -879,6 +884,7 @@ function modal(title, content, kicker = "", { blocking = true } = {}) {
   detailRequest++;
   if (!$("#ov")) returnFocus = document.activeElement;
   state.dialogOpen = true;
+  $(".drawer")?.titleObserver?.disconnect();
   $("#modal").innerHTML = `<div class="overlay${blocking ? "" : " detail-route"}" id="ov"><section class="drawer" role="dialog" aria-modal="${blocking}" aria-labelledby="dialog-title" tabindex="-1">
     <header class="drawer-header"><div>${kicker ? `<p class="drawer-kicker">${esc(kicker)}</p>` : ""}<h2 id="dialog-title">${esc(title)}</h2></div>
     <button class="btn icon-btn" id="dialog-close" aria-label="关闭面板" title="关闭面板">${icon("close")}</button></header><div class="drawer-body">${content}</div></section></div>`;
@@ -903,14 +909,35 @@ function renderTaskDetail(title, content, taskId, hydrate, footer, header, more)
   const restoreFocus = drawer.contains(focused);
   const selection = focused instanceof HTMLTextAreaElement ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] : null;
   const focusKey = el => el.id ? `id:${el.id}` : JSON.stringify([el.getAttribute("href"), el.dataset.open]);
-  const matchingTargets = () => [...drawer.querySelectorAll('button[id], summary[id], a[href], textarea[id], input[id], [role="tabpanel"]')].filter(el => focusKey(el) === focusKey(focused));
+  const matchingTargets = () => [...drawer.querySelectorAll('button[id], summary[id], a[href], textarea[id], input[id], #detail-title-text, [role="tabpanel"]')].filter(el => focusKey(el) === focusKey(focused));
   const focusIndex = restoreFocus ? matchingTargets().indexOf(focused) : -1;
   const eventPanel = $("#detail-event-list", body);
   const eventAnchor = eventPanel && [...eventPanel.querySelectorAll("li[data-event-key]")].find(el => el.getBoundingClientRect().bottom > eventPanel.getBoundingClientRect().top);
   const anchorKey = eventAnchor?.dataset.eventKey, anchorTop = eventAnchor?.getBoundingClientRect().top;
   if (currentDetailView && eventPanel) currentDetailView.eventScroll = eventPanel.scrollTop;
-  $("#dialog-title", drawer).textContent = title;
+  const heading = $("#dialog-title", drawer);
+  const titleScroll = $("#detail-title-text", heading)?.scrollTop || 0;
+  const expanded = Boolean(currentDetailView?.titleExpanded);
+  heading.innerHTML = `<span id="detail-title-text" tabindex="${expanded ? 0 : -1}">${esc(title)}</span><button id="detail-title-toggle" class="detail-title-toggle" type="button" aria-controls="detail-title-text" aria-expanded="${expanded}">${expanded ? "收起标题" : "展开标题"}</button>`;
+  heading.classList.toggle("title-expanded", expanded);
+  const titleText = $("#detail-title-text", heading), titleToggle = $("#detail-title-toggle", heading);
+  const updateTitle = () => {
+    const open = heading.classList.contains("title-expanded");
+    titleToggle.hidden = !open && titleText.scrollHeight <= titleText.clientHeight + 1;
+  };
+  titleToggle.onclick = () => {
+    const open = heading.classList.toggle("title-expanded");
+    if (currentDetailView) currentDetailView.titleExpanded = open;
+    titleToggle.setAttribute("aria-expanded", String(open));
+    titleText.tabIndex = open ? 0 : -1;
+    titleToggle.textContent = open ? "收起标题" : "展开标题";
+    updateTitle();
+  };
+  drawer.titleObserver?.disconnect();
+  drawer.titleObserver = new ResizeObserver(updateTitle);
+  drawer.titleObserver.observe(titleText);
   drawer.classList.add("task-detail");
+  drawer.setAttribute("aria-labelledby", "detail-title-text");
   $(".drawer-kicker", drawer)?.remove();
   $(".detail-status", drawer)?.remove();
   $("#dialog-title", drawer).insertAdjacentHTML("afterend", header);
@@ -919,6 +946,8 @@ function renderTaskDetail(title, content, taskId, hydrate, footer, header, more)
   $(".detail-footer", drawer)?.remove();
   drawer.insertAdjacentHTML("beforeend", footer);
   body.innerHTML = content;
+  updateTitle();
+  titleText.scrollTop = titleScroll;
   body.removeAttribute("aria-busy");
   // Rehydrate expanded sections before restoring position or a link within them.
   hydrate?.();
@@ -986,6 +1015,12 @@ function closeImagePreview(restoreFocus = true) {
   if (restoreFocus) (document.getElementById(previewReturnId) || $("#dialog-close"))?.focus({ preventScroll: true });
   previewReturnId = null;
   scheduleLiveRefresh();
+}
+function attachmentFilename(name) {
+  // Split on Unicode code points so emoji and CJK tails stay intact. Keep the
+  // original text in adjacent spans for copying and the full accessible name.
+  const chars = Array.from(name), split = chars.length > 20 ? chars.length - 12 : 0;
+  return `<span class="attachment-name" title="${esc(name)}">${split ? `<span class="filename-head">${esc(chars.slice(0, split).join(""))}</span><span class="filename-tail">${esc(chars.slice(split).join(""))}</span>` : esc(name)}</span>`;
 }
 // Extension-first, like server.attachments.preview_media_type; never promote
 // an unsupported extension based on uploader-controlled MIME metadata.
@@ -1486,14 +1521,16 @@ async function showDetail(id, { background = false } = {}) {
     selectDetailTab(view.activeTab);
     const list = $(".attachment-list");
     if (list) {
+      view.expandedFilenames ||= new Set();
       const shown = attachments.slice(0, view.attachments);
       list.innerHTML = shown.map(attachment => {
-        const url = attachmentUrl(attachment), info = `<span class="attachment-info"><span class="attachment-name" title="${esc(attachment.name)}">${esc(attachment.name)}</span><span class="muted attachment-meta">${esc(attachment.size_bytes)} 字节 · ${esc(attachment.media_type)}</span></span>`;
+        const url = attachmentUrl(attachment), info = `<span class="attachment-info">${attachmentFilename(attachment.name)}<span class="muted attachment-meta">${esc(attachment.size_bytes)} 字节 · ${esc(attachment.media_type)}</span></span>`;
+        const filename = `<details class="attachment-filename" data-attachment-id="${esc(attachment.id)}"${view.expandedFilenames.has(attachment.id) ? " open" : ""}><summary id="filename-${esc(attachment.id)}">完整名称</summary><div class="attachment-filename-content"><span class="attachment-full-name">${esc(attachment.name)}</span><button id="copy-filename-${esc(attachment.id)}" type="button" class="btn copy-filename" data-attachment-id="${esc(attachment.id)}" aria-label="复制名称 ${esc(attachment.name)}">复制名称</button><span class="filename-copy-status" role="status"></span></div></details>`;
         const type = attachmentPreviewType(attachment);
-        if (!type) return `<li><a class="attachment-link" download href="${esc(url)}"><span class="attachment-type-icon" aria-hidden="true">${icon("file")}</span>${info}<span class="attachment-download">${icon("download")}下载</span></a></li>`;
+        if (!type) return `<li><div class="attachment-main"><a class="attachment-link" download href="${esc(url)}"><span class="attachment-type-icon" aria-hidden="true">${icon("file")}</span>${info}<span class="attachment-download">${icon("download")}下载</span></a></div>${filename}</li>`;
         const thumbnailUrl = attachmentPreviewUrl(url);
         const thumbnail = type === "image" ? `<img src="${esc(thumbnailUrl)}" loading="lazy" decoding="async" width="110" height="75" alt="">` : `<span class="attachment-type-icon" aria-hidden="true">${icon(type === "pdf" ? "file" : type === "audio" || type === "video" ? "review" : "file")}</span>`;
-        return `<li class="${type === "image" ? "attachment-image" : "attachment-previewable"}"><button type="button" id="preview-${esc(attachment.id)}" class="attachment-preview" aria-label="预览 ${esc(attachment.name)}">${thumbnail}${info}<span class="attachment-download">预览</span></button><a class="attachment-save" download href="${esc(url)}" aria-label="下载 ${esc(attachment.name)}">${icon("download")}</a></li>`;
+        return `<li class="${type === "image" ? "attachment-image" : "attachment-previewable"}"><div class="attachment-main"><button type="button" id="preview-${esc(attachment.id)}" class="attachment-preview" aria-label="预览 ${esc(attachment.name)}">${thumbnail}${info}<span class="attachment-download">预览</span></button><a class="attachment-save" download href="${esc(url)}" aria-label="下载 ${esc(attachment.name)}">${icon("download")}</a></div>${filename}</li>`;
       }).join("");
       shown.forEach(attachment => {
         const button = document.getElementById(`preview-${attachment.id}`);
@@ -1501,6 +1538,22 @@ async function showDetail(id, { background = false } = {}) {
           button.onclick = () => showAttachmentPreview(previewable, previewable.findIndex(item => item.id === attachment.id), attachmentUrl, button);
           $("img", button)?.addEventListener("error", event => { const fallback = document.createElement("span"); fallback.className = "thumbnail-error"; fallback.textContent = "无法加载"; event.target.replaceWith(fallback); });
         }
+      });
+      list.querySelectorAll(".attachment-filename").forEach(details => {
+        details.ontoggle = () => {
+          if (details.open) view.expandedFilenames.add(details.dataset.attachmentId);
+          else view.expandedFilenames.delete(details.dataset.attachmentId);
+        };
+      });
+      list.querySelectorAll(".copy-filename").forEach(button => {
+        button.onclick = async () => {
+          const name = shown.find(attachment => attachment.id === button.dataset.attachmentId)?.name;
+          const status = $(".filename-copy-status", button.parentElement);
+          try {
+            await navigator.clipboard.writeText(name);
+            status.textContent = "已复制";
+          } catch { status.textContent = "未能复制，请选中上方完整名称复制。"; }
+        };
       });
       const moreButton = $("#attachments-more");
       if (moreButton) {
