@@ -172,6 +172,8 @@ def run(output, baseline=None):
                     card.locator(".card-open").click()
                     expect(page.locator("#dialog-title")).to_contain_text(LONG_TITLE)
                     disclosure = page.locator("#detail-title-toggle")
+                    if not baseline:
+                        expect(disclosure).to_be_visible()
                     check(key+" full title entry",disclosure.is_visible(),geometry(page.locator("#dialog-title")))
                     if disclosure.is_visible():
                         disclosure.click()
