@@ -939,6 +939,14 @@ function renderTaskDetail(title, content, taskId, hydrate, footer, header, more)
 }
 document.addEventListener("keydown", event => {
   if (!$("#ov")) {
+    if (event.key === "Escape" && state.spaceMenuOpen) {
+      event.preventDefault();
+      state.spaceMenuOpen = false;
+      $(".space-menu")?.remove();
+      $("#space-switcher")?.setAttribute("aria-expanded", "false");
+      $("#space-switcher")?.focus({ preventScroll: true });
+      return;
+    }
     if (event.key === "Escape" && state.menuOpen) {
       state.menuOpen = false;
       $(".actions")?.classList.remove("menu-open");
