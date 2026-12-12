@@ -27,6 +27,8 @@ from shared.models import (
     WorkerProgressRequest,
     WorkerCleanupBegin,
     WorkerCleanupFinish,
+    WorkerCleanupPreserve,
+    WorkerWorkspaceRegister,
     WorkerMergeClaimRequest,
     WorkerMergeResult,
     WorkerMergeLease,
@@ -316,9 +318,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def worker_cleanup_candidates() -> dict[str, Any]:
         return engine.cleanup.candidates()
 
+    @app.get("/api/workers/cleanup/lifecycle", dependencies=[Depends(require_worker_token)])
+    def worker_lifecycle_candidates(worker_id: str) -> dict[str, Any]:
+        return engine.cleanup.lifecycle_candidates(worker_id)
+
+    @app.post("/api/workers/tasks/{task_id}/workspace", dependencies=[Depends(require_worker_token)])
+    def worker_workspace_register(task_id: str, req: WorkerWorkspaceRegister) -> dict[str, Any]:
+        return engine.cleanup.register_workspace(task_id, req.worker_id)
+
     @app.post("/api/workers/tasks/{task_id}/cleanup/begin", dependencies=[Depends(require_worker_token)])
     def worker_cleanup_begin(task_id: str, req: WorkerCleanupBegin) -> dict[str, Any]:
-        return engine.cleanup.begin_worker(task_id, req.worker_id, req.finished_at)
+        return engine.cleanup.begin_worker(task_id, req.worker_id, req.finished_at, lifecycle=req.lifecycle)
+
+    @app.post("/api/workers/tasks/{task_id}/cleanup/preserve", dependencies=[Depends(require_worker_token)])
+    def worker_cleanup_preserve(task_id: str, req: WorkerCleanupPreserve) -> dict[str, Any]:
+        return engine.cleanup.preserve_worker(task_id, req)
 
     @app.post("/api/workers/tasks/{task_id}/cleanup/finish", dependencies=[Depends(require_worker_token)])
     def worker_cleanup_finish(task_id: str, req: WorkerCleanupFinish) -> dict[str, Any]:

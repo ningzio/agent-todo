@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import hmac
+import json
 import shutil
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from shared.models import TERMINAL_STATUSES, EventType, WorkerCleanupFinish
+from shared.models import TERMINAL_STATUSES, EventType, WorkerCleanupFinish, WorkerCleanupPreserve
 from shared.storage import plan_confirmation, tree_bytes
 
 from .db import iso, now_dt, now_iso
@@ -24,6 +25,94 @@ class ArtifactCleanup:
         self.engine = engine
         self.db = engine.db
         self.settings = engine.settings
+
+    @staticmethod
+    def terminal(task: dict[str, Any]) -> bool:
+        try:
+            return (task["status"] in TERMINAL_STATUSES and bool(task.get("finished_at"))
+                    and datetime.fromisoformat(task["finished_at"]).tzinfo is not None)
+        except (ValueError, TypeError):
+            return False
+
+    def register_workspace(self, task_id: str, worker_id: str) -> dict[str, Any]:
+        """Record every worker that prepared files, including earlier stages."""
+        with self.db.transaction() as c:
+            task = self.engine._get(task_id)
+            owners = {h.get("worker_id") for h in task["stage_history"]}
+            owners.update(r.get("worker_id") for r in task["session_refs"].values() if isinstance(r, dict))
+            owners.add(task.get("locked_by_worker_id"))
+            if worker_id not in owners:
+                raise ValueError("only a recorded task owner may register its workspace")
+            if self.db.cleanup_reservation(task_id):
+                raise ValueError("artifact cleanup in progress")
+            c.execute(
+                "INSERT INTO worker_workspaces(task_id,worker_id,status,updated_at) VALUES(?,?,?,?) "
+                "ON CONFLICT(task_id,worker_id) DO UPDATE SET status=excluded.status, "
+                "attempts=0,next_retry_at=NULL,last_error=NULL,updated_at=excluded.updated_at",
+                (task_id, worker_id, "pending" if self.terminal(task) else "active", now_iso()),
+            )
+        return {"ok": True}
+
+    def mark_terminal(self, task_id: str) -> None:
+        """Called by TaskEngine at the terminal transition, never changes task state."""
+        task = self.engine._get(task_id)
+        if self.terminal(task):
+            with self.db.transaction() as c:
+                c.execute("UPDATE worker_workspaces SET status='pending',next_retry_at=NULL,updated_at=? "
+                          "WHERE task_id=? AND status='active'", (now_iso(), task_id))
+
+    def lifecycle_candidates(self, worker_id: str) -> dict[str, Any]:
+        with self.db.transaction() as c:
+            tasks = []
+            for workspace in self.db.worker_workspaces(worker_id=worker_id):
+                task = self.engine._get(workspace["task_id"])
+                if not self.terminal(task) or workspace["status"] == "cleaned":
+                    continue
+                if workspace["status"] == "active":
+                    c.execute("UPDATE worker_workspaces SET status='pending',updated_at=? "
+                              "WHERE task_id=? AND worker_id=?", (now_iso(), task["id"], worker_id))
+                if workspace["next_retry_at"] and workspace["next_retry_at"] > now_iso():
+                    continue
+                reservation = self.db.cleanup_reservation(task["id"])
+                if reservation and reservation["worker_id"] != worker_id:
+                    continue
+                # A same-owner reservation is recoverable only while the worker
+                # holds its host cleanup lock. Legacy manual reservations stay manual.
+                if reservation and workspace["status"] != "cleaning":
+                    continue
+                tasks.append({k: task[k] for k in ("id", "repo", "status", "finished_at", "base_branch")})
+            tasks.sort(key=lambda t: t["finished_at"])
+            return {"tasks": tasks, "retention_days": 0, "task_record_retention": "forever"}
+
+    def preserve_worker(self, task_id: str, req: WorkerCleanupPreserve) -> dict[str, Any]:
+        with self.db.transaction() as c:
+            self._reservation(task_id, req.worker_id, req.reservation_id)
+            if not self.terminal(self.engine._get(task_id)):
+                raise ValueError("task is no longer terminal")
+            records = self.db.worker_workspaces(task_id, req.worker_id)
+            if not records or records[0]["status"] != "cleaning":
+                raise ValueError("lifecycle cleanup reservation required")
+            refs = records[0]["preserved_refs"]
+            for ref in req.refs:
+                if ref not in refs:
+                    refs.append(ref)
+            c.execute("UPDATE worker_workspaces SET preserved_refs_json=?,updated_at=? "
+                      "WHERE task_id=? AND worker_id=?",
+                      (json.dumps(refs), now_iso(), task_id, req.worker_id))
+            task = self.engine._get(task_id)
+            artifacts = dict(task["artifacts"])
+            saved = list(artifacts.get("cleanup_preserved_refs", []))
+            saved.extend(r for r in req.refs if r not in saved)
+            self.db.update_task(task_id, artifacts={**artifacts, "cleanup_preserved_refs": saved})
+            self.db.add_event(task_id, f"worker:{req.worker_id}", EventType.ARTIFACT_CLEANUP,
+                              "Cleanup remote refs verified before local deletion", req.model_dump())
+        return {"ok": True}
+
+    def _reservation(self, task_id: str, worker_id: str, reservation_id: str) -> dict[str, Any]:
+        reservation = self.db.cleanup_reservation(task_id)
+        if not reservation or reservation["worker_id"] != worker_id or reservation["reservation_id"] != reservation_id:
+            raise ValueError("invalid artifact cleanup reservation")
+        return reservation
 
     def eligible(self, task: dict[str, Any]) -> bool:
         if task["status"] not in TERMINAL_STATUSES or not task.get("finished_at"):
@@ -110,32 +199,61 @@ class ArtifactCleanup:
                               "Hub cleanup executed", report)
             return report
 
-    def begin_worker(self, task_id: str, worker_id: str, finished_at: str) -> dict[str, Any]:
+    def begin_worker(self, task_id: str, worker_id: str, finished_at: str, *, lifecycle: bool = False) -> dict[str, Any]:
         with self.db.transaction() as c:
             task = self.engine._get(task_id)
-            if not self.eligible(task) or task["finished_at"] != finished_at:
+            if not (self.terminal(task) if lifecycle else self.eligible(task)) or task["finished_at"] != finished_at:
                 raise ValueError("task is no longer eligible for artifact cleanup; preview again")
-            if self.db.cleanup_reservation(task_id):
+            workspaces = self.db.worker_workspaces(task_id, worker_id) if lifecycle else []
+            if lifecycle and not workspaces:
+                raise ValueError("workspace must be registered by its owner first")
+            reservation = self.db.cleanup_reservation(task_id)
+            if (lifecycle and reservation and reservation["worker_id"] == worker_id
+                    and workspaces[0]["status"] == "cleaning"):
+                return {"reservation_id": reservation["reservation_id"]}
+            if reservation:
                 raise ValueError("artifact cleanup already reserved; finish/release the existing reservation first")
             reservation_id = uuid4().hex
             c.execute(
                 "INSERT INTO artifact_cleanup_reservations VALUES (?,?,?,?)",
                 (task_id, reservation_id, worker_id, now_iso()),
             )
+            if lifecycle:
+                c.execute("UPDATE worker_workspaces SET status='cleaning',attempts=attempts+1,updated_at=? "
+                          "WHERE task_id=? AND worker_id=?", (now_iso(), task_id, worker_id))
             self.db.add_event(task_id, f"worker:{worker_id}", EventType.ARTIFACT_CLEANUP,
                               "Worker artifact cleanup reserved", {"reservation_id": reservation_id})
             return {"reservation_id": reservation_id}
 
     def finish_worker(self, task_id: str, req: WorkerCleanupFinish) -> dict[str, Any]:
         with self.db.transaction() as c:
-            reservation = self.db.cleanup_reservation(task_id)
-            if not reservation or reservation["worker_id"] != req.worker_id or reservation["reservation_id"] != req.reservation_id:
-                raise ValueError("invalid artifact cleanup reservation")
+            self._reservation(task_id, req.worker_id, req.reservation_id)
             payload = req.model_dump()
             self.db.add_event(task_id, f"worker:{req.worker_id}", EventType.ARTIFACT_CLEANUP,
                               f"Worker cleanup: {req.released_bytes} bytes", payload)
             self.db.add_event(SYSTEM_EVENTS, f"worker:{req.worker_id}", EventType.ARTIFACT_CLEANUP,
                               f"Worker cleanup for {task_id}", {"task_id": task_id, **payload})
+            records = self.db.worker_workspaces(task_id, req.worker_id)
+            if records and records[0]["status"] == "cleaning":
+                retry = iso(now_dt() + timedelta(seconds=min(3600, 30 * 2 ** min(records[0]["attempts"], 7))))
+                c.execute("UPDATE worker_workspaces SET status=?,next_retry_at=?,last_error=?,updated_at=? "
+                          "WHERE task_id=? AND worker_id=?",
+                          ("retry_wait" if req.errors else "cleaned", retry if req.errors else None,
+                           "; ".join(req.errors) or None, now_iso(), task_id, req.worker_id))
+                # Resume IDs point at deleted files. Retain their history and
+                # worker affinity, but a later failed-task rework starts fresh.
+                task = self.engine._get(task_id)
+                artifacts = {**task["artifacts"], "worker_cleanup": {
+                    **task["artifacts"].get("worker_cleanup", {}),
+                    req.worker_id: {"status": "retry_wait" if req.errors else "cleaned", **payload},
+                }}
+                self.db.update_task(task_id, artifacts=artifacts)
+                if req.removed or not req.errors:
+                    artifacts = {**artifacts, "cleanup": payload,
+                                 "cleaned_session_refs": task["artifacts"].get("cleaned_session_refs", task["session_refs"])}
+                    self.db.update_task(task_id, artifacts=artifacts)
+                    for stage in task["session_refs"]:
+                        self.engine._clear_reusable_session_keys(self.engine._get(task_id), stage)
             c.execute("DELETE FROM artifact_cleanup_reservations WHERE task_id=?", (task_id,))
         return {"ok": True}
 

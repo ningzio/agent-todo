@@ -163,10 +163,27 @@ class HubClient:
         resp.raise_for_status()
         return resp.json()
 
-    async def begin_cleanup(self, task_id: str, *, worker_id: str, finished_at: str) -> str:
+    async def register_workspace(self, task_id: str, worker_id: str) -> None:
+        resp = await self._client.post(f"/api/workers/tasks/{task_id}/workspace", headers=self.headers,
+                                       json={"worker_id": worker_id})
+        resp.raise_for_status()
+
+    async def lifecycle_candidates(self, worker_id: str) -> dict[str, Any]:
+        resp = await self._client.get("/api/workers/cleanup/lifecycle", headers=self.headers,
+                                      params={"worker_id": worker_id})
+        resp.raise_for_status()
+        return resp.json()
+
+    async def preserve_cleanup(self, task_id: str, *, worker_id: str, reservation_id: str,
+                               refs: list[dict[str, str]]) -> None:
+        resp = await self._client.post(f"/api/workers/tasks/{task_id}/cleanup/preserve", headers=self.headers,
+                                       json={"worker_id": worker_id, "reservation_id": reservation_id, "refs": refs})
+        resp.raise_for_status()
+
+    async def begin_cleanup(self, task_id: str, *, worker_id: str, finished_at: str, lifecycle: bool = False) -> str:
         resp = await self._client.post(
             f"/api/workers/tasks/{task_id}/cleanup/begin", headers=self.headers,
-            json={"worker_id": worker_id, "finished_at": finished_at},
+            json={"worker_id": worker_id, "finished_at": finished_at, "lifecycle": lifecycle},
         )
         resp.raise_for_status()
         return resp.json()["reservation_id"]
@@ -174,11 +191,12 @@ class HubClient:
     async def finish_cleanup(
         self, task_id: str, *, worker_id: str, reservation_id: str,
         removed: list[dict[str, Any]], errors: list[str], released_bytes: int,
+        disk: list[dict[str, Any]] | None = None,
     ) -> None:
         resp = await self._client.post(
             f"/api/workers/tasks/{task_id}/cleanup/finish", headers=self.headers,
             json={"worker_id": worker_id, "reservation_id": reservation_id,
-                  "removed": removed, "errors": errors, "released_bytes": released_bytes},
+                  "removed": removed, "errors": errors, "released_bytes": released_bytes, "disk": disk or []},
         )
         resp.raise_for_status()
 

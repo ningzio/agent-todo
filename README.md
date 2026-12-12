@@ -161,6 +161,7 @@ from older workers appear as 未知（旧版本） without assuming a version mi
 | `/api/ui/*`, `/api/auth/*` | admin cookie or `Bearer ADMIN_TOKEN` | Dashboard API |
 | `/api/admin/cleanup`, `/api/admin/cleanup/events` | admin cookie or `Bearer ADMIN_TOKEN` | Preview/confirm Hub attachment cleanup and inspect audit events |
 | `/api/workers/cleanup/candidates`, `/api/workers/tasks/<id>/cleanup/{begin,finish}` | `Bearer WORKER_TOKEN` | Worker cleanup eligibility, reservation and audit |
+| `/api/workers/cleanup/lifecycle`, `/api/workers/tasks/<id>/workspace`, `/api/workers/tasks/<id>/cleanup/preserve` | `Bearer WORKER_TOKEN` | Owner registration, terminal retry queue and remote SHA preservation |
 | `/health` | none | Liveness |
 
 ## Reading and controlling tasks as an orchestrator
@@ -419,6 +420,32 @@ stage (dev for `dev_review`).
 
 ## Artifact retention and cleanup
 
+Workers register ownership before preparing task files. An independent cleanup
+loop runs after `done`, `failed` or `cancelled`, even when all agent slots are
+busy. It skips tasks still executing locally. `worker_workspaces` in task detail
+shows `pending`, `cleaning`, `retry_wait` or `cleaned`, attempts, errors and saved
+remote refs. Task completion remains terminal when cleanup fails. Retries use
+bounded exponential backoff; a host lock fences duplicate cleanup processes.
+A lost finish response or restart resumes the same owner reservation under that
+lock. Legacy manual reservations still require admin recovery.
+
+Before deleting worktrees, the cleaner fetches the current base branch and
+checks Git ancestry. For unmerged or cancelled/failed work, it commits tracked
+and nonignored write-stage changes, pushes the task branch without force, checks
+the remote SHA and records it on the Hub **before any local deletion**. Dirty
+detached worktrees, unexpected/locked worktrees, nested scratch repositories and
+directories with a live Linux process cwd/open file remain pending for review.
+It retains Git branches and objects; local worktrees and scratch are reclaimed.
+Task attachments on the Hub retain their separate retention policy below.
+Cleaned provider session IDs are archived in artifacts; later failed-task rework
+starts a fresh session and restores the task branch from origin.
+
+Worker TOML options: `terminal_cleanup_enabled=true`,
+`cleanup_interval_sec=60`, `cleanup_batch_size=10`,
+`disk_warning_percent=85`. Disk measurements and threshold warnings appear in
+logs, heartbeat metadata, finalized task artifacts and cleanup results. Upgrade
+the Hub before the worker so ownership and preservation endpoints are available.
+
 `ARTIFACT_RETENTION_DAYS=14` applies only to `done`, `failed`, `cancelled` tasks
 whose `finished_at` is **strictly older** than the retention period. All other
 states, including `in_review`, are excluded even if timestamps look old.
@@ -454,9 +481,30 @@ Hub attachments and remote worker files live on different hosts. Clean both:
    are removed through `git worktree remove`, without deleting branches or
    falling back to recursive deletion if Git refuses.
 
-Schedule the preview command/API with cron or a timer to review disk usage
-regularly, then execute the confirmed plan. There is no automatic unconfirmed
-deletion in the background loop. A changed plan requires a new preview.
+Schedule the retention preview command/API with cron or a timer to review disk
+usage regularly. These legacy retention commands remain explicitly confirmed;
+new registered workspaces use the terminal cleanup loop described above.
+
+For a historical scratch backlog on a Hub that predates workspace registration,
+use the compatibility command on its owner host. It inventories **all** task
+directories with state, apparent bytes and age since the newest local file or
+directory modification; selects the oldest batch; and saves a reviewable plan:
+
+```bash
+uv run agent-todo-scratch-backlog --config ~/.config/agent-todo/worker.toml \
+  --min-age-days 1 --batch-size 20 --report /path/outside/repo/plan.json
+uv run agent-todo-scratch-backlog --config ~/.config/agent-todo/worker.toml \
+  --execute --plan /path/outside/repo/plan.json --confirm <plan-confirmation> \
+  --report /path/outside/repo/result.json
+```
+
+Execution rechecks the live task state, inode and file metadata fingerprint.
+Only immutable `done/cancelled` tasks are eligible through this compatibility
+path. `failed` tasks require the lifecycle reservation because they can be
+requeued; nonterminal tasks, unknown tasks, symlinks, in-use directories and
+nested repositories stay untouched. Worktrees remain for the lifecycle cleaner.
+Results include apparent released bytes and before/after filesystem watermarks.
+Keep and attach both plan and result to the maintenance task.
 
 Immediately before deletion, a worker reserves each still-expired terminal task
 on the Hub. A failed task cannot be requeued until cleanup finishes and reports

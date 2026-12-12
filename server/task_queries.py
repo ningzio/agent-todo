@@ -126,6 +126,7 @@ class TaskQueries:
                 "scope": "Hub uploads only; worker-local output_files are not uploaded attachments",
             },
             "merge_jobs": [public_job(job) for job in self.db.list_merge_jobs(task_id)],
+            "worker_workspaces": self.db.worker_workspaces(task_id),
         }
 
     def get_task_event(

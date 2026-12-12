@@ -353,6 +353,13 @@ class Database:
                 "worker_id TEXT NOT NULL, created_at TEXT NOT NULL)"
             )
             c.execute(
+                "CREATE TABLE IF NOT EXISTS worker_workspaces ("
+                "task_id TEXT NOT NULL REFERENCES tasks(id), worker_id TEXT NOT NULL,"
+                "status TEXT NOT NULL DEFAULT 'active', attempts INTEGER NOT NULL DEFAULT 0,"
+                "next_retry_at TEXT, last_error TEXT, preserved_refs_json TEXT NOT NULL DEFAULT '[]',"
+                "updated_at TEXT NOT NULL, PRIMARY KEY(task_id, worker_id))"
+            )
+            c.execute(
                 "CREATE TABLE IF NOT EXISTS notifications_outbox ("
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,"
                 "trigger_event TEXT NOT NULL, recipient TEXT NOT NULL,"
@@ -697,6 +704,18 @@ class Database:
                 "SELECT * FROM artifact_cleanup_reservations WHERE task_id=?", (task_id,)
             ).fetchone()
         return dict(row) if row else None
+
+    def worker_workspaces(self, task_id: str | None = None, worker_id: str | None = None) -> list[dict[str, Any]]:
+        where, args = [], []
+        for key, value in (("task_id", task_id), ("worker_id", worker_id)):
+            if value is not None:
+                where.append(f"{key}=?")
+                args.append(value)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM worker_workspaces" + (" WHERE " + " AND ".join(where) if where else ""), args,
+            ).fetchall()
+        return [{**dict(row), "preserved_refs": json.loads(row["preserved_refs_json"])} for row in rows]
 
     # -------------------------------------------------------------- events
 

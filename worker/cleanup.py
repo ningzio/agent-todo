@@ -36,6 +36,10 @@ class WorkerArtifactCleaner:
             raise ValueError("refusing to clean a repository checkout or storage root")
         return path
 
+    async def _registered_worktrees(self, repo: Path) -> str:
+        _, output, _ = await self.manager._git(repo, "worktree", "list", "--porcelain", "-z")
+        return output
+
     async def _describe(self, task_id: str, product: dict[str, Any]) -> dict[str, Any]:
         root = self.manager.scratch_root if product["kind"] == "scratch" else self.manager.worktree_root
         path = self._safe_path(root, Path(product["path"]))
@@ -45,7 +49,7 @@ class WorkerArtifactCleaner:
             if not (path / ".git").is_file() or (path / ".git").is_symlink():
                 raise ValueError(f"not a managed linked worktree: {path}")
             repo = self.manager.repos[product["repo"]]
-            _, output, _ = await self.manager._git(repo, "worktree", "list", "--porcelain", "-z")
+            output = await self._registered_worktrees(repo)
             records: list[dict[str, str]] = []
             for field in output.split("\0"):
                 key, _, value = field.partition(" ")

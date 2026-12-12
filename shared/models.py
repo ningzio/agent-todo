@@ -146,6 +146,7 @@ class CleanupRequest(BaseModel):
 class WorkerCleanupBegin(BaseModel):
     worker_id: str
     finished_at: str
+    lifecycle: bool = False
 
 
 class WorkerCleanupFinish(BaseModel):
@@ -154,6 +155,17 @@ class WorkerCleanupFinish(BaseModel):
     removed: list[dict[str, Any]] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
     released_bytes: int = Field(default=0, ge=0)
+    disk: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class WorkerCleanupPreserve(BaseModel):
+    worker_id: str
+    reservation_id: str
+    refs: list[dict[str, str]] = Field(default_factory=list)
+
+
+class WorkerWorkspaceRegister(BaseModel):
+    worker_id: str
 
 
 class StageRouteOverride(BaseModel):

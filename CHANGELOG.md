@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Automatically clean owner worker worktrees and scratch after terminal task states, preserve unmerged/cancelled code on origin with a task-recorded SHA before deletion, and expose cleanup retries without blocking completion. Add confirmed scratch backlog batches with age/status/size inventories and 85% disk warnings in worker logs and task artifacts.
 - Make project-Agent seed grants an explicit approved matrix, infer legacy node permissions after final routing, and report shadow candidate evidence from one read snapshot with unknown legacy claim inputs identified.
 - Resume historical attempt backfills from their saved cursor, isolate optional claim-audit failures from legacy claims, and use public database snapshot queries for registry reads.
 - Add a versioned Agent registry and project grants for the existing agents, record optional self-reported attempt ownership, and expose an admin-only shadow matching report without changing the legacy dispatcher.

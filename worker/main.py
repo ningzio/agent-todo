@@ -24,6 +24,7 @@ from .adapters.cue_webhook import (
 )
 from .config import WorkerConfig, load_worker_config
 from .hub_client import HubClient
+from .lifecycle_cleanup import TerminalArtifactCleaner, disk_report
 from .merger import MergeCoordinator
 from .progress import ProgressReporter
 from .prompt import build_prompt
@@ -110,6 +111,7 @@ class WorkerDaemon:
         self.hub = hub
         self.worktrees = worktrees
         self.merger = MergeCoordinator(worktrees.repos, config.worktree_root, hub, config.worker_id)
+        self.cleaner = TerminalArtifactCleaner(config, hub)
         self.adapters = adapters
         self._running: dict[str, asyncio.Task[None]] = {}
         self._running_executors: dict[str, str] = {}
@@ -211,7 +213,7 @@ class WorkerDaemon:
             running_task_ids=running_task_ids,
             executor_concurrency=self.config.executor_concurrency,
             running_by_executor=self.running_by_executor(),
-            metadata={"platform": platform.system().lower()},
+            metadata={"platform": platform.system().lower(), "disk": disk_report(self.config)},
             draining=drain_started_at is not None,
             drain_started_at=drain_started_at,
             drain_timed_out=bool(running_task_ids)
@@ -488,6 +490,8 @@ class WorkerDaemon:
                 handle = None
                 prompt = ""
             else:
+                if self.config.terminal_cleanup_enabled:
+                    await self.hub.register_workspace(tid, self.config.worker_id)
                 handle = await self.worktrees.prepare(task)
                 prompt = build_prompt(task, handle, is_resume=is_resume)
             timeout = float(task.get("timeout_sec") or 3600)
@@ -573,6 +577,10 @@ class WorkerDaemon:
             if reporter is not None:
                 await reporter.stop()
             self._finalizing.add(tid)
+            try:
+                artifacts["disk"] = disk_report(self.config)
+            except OSError:
+                log.exception("could not measure task %s disk usage", tid)
             aborted = tid in self._remotely_aborted
             self._remotely_aborted.discard(tid)
             try:
@@ -644,6 +652,8 @@ class WorkerDaemon:
         pl = asyncio.create_task(self._poll_loop(stop_event))
         precheck = asyncio.create_task(self._merge_loop("precheck", stop_event))
         merge = asyncio.create_task(self._merge_loop("merge", stop_event))
+        cleanup = (asyncio.create_task(self.cleaner.run_loop(stop_event, self._running))
+                   if self.config.terminal_cleanup_enabled else None)
         try:
             await stop_event.wait()
         finally:
@@ -652,9 +662,12 @@ class WorkerDaemon:
             pl.cancel()
             precheck.cancel()
             merge.cancel()
+            if cleanup is not None:
+                cleanup.cancel()
             for t in list(self._running.values()):
                 t.cancel()
-            await asyncio.gather(hb, pl, precheck, merge, *self._running.values(), return_exceptions=True)
+            await asyncio.gather(hb, pl, precheck, merge, *([cleanup] if cleanup else []),
+                                 *self._running.values(), return_exceptions=True)
             for adapter in self.adapters.values():
                 await adapter.close()
             await self.hub.close()
