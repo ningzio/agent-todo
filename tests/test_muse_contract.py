@@ -56,6 +56,64 @@ def test_unknown_brief_rejected_before_creating_any_task(client):
     )
 
 
+def test_create_task_accepts_optional_node_declarations_and_rejects_unknown_permissions(client):
+    create_tool = next(
+        tool for tool in rpc(client, "/mcp/muse", "muse-tok", "tools/list").json()["result"]["tools"]
+        if tool["name"] == "create_task"
+    )
+
+    def find_stage_schema(value):
+        if isinstance(value, dict):
+            properties = value.get("properties", {})
+            if "pinned_agent_id" in properties:
+                return value
+            for child in value.values():
+                found = find_stage_schema(child)
+                if found is not None:
+                    return found
+        elif isinstance(value, list):
+            for child in value:
+                found = find_stage_schema(child)
+                if found is not None:
+                    return found
+        return None
+
+    stage_schema = find_stage_schema(create_tool["inputSchema"])
+    assert stage_schema is not None
+    declared_fields = {"required_permissions", "required_capabilities", "session_permissions_max"}
+    assert declared_fields <= set(stage_schema["properties"])
+    assert not declared_fields & set(stage_schema.get("required", []))
+
+    legacy = muse(client, "create_task", {"title": "legacy caller", "repo": "agent-todo"})
+    legacy_detail = muse(client, "get_task_detail", {"task_id": legacy["id"]})["task"]
+    legacy_stage = legacy_detail["plan"]["stages"][0]
+    assert legacy_stage["required_permissions"] == [
+        "task.claim", "task.submit", "code.read", "code.write", "project.view",
+    ]
+    assert legacy_stage["session_permissions_max"] == legacy_stage["required_permissions"]
+
+    declared = muse(client, "create_task", {
+        "title": "declared caller", "repo": "agent-todo",
+        "stage_overrides": {"execute": {
+            "required_permissions": ["code.read"],
+            "required_capabilities": ["server-ops"],
+        }},
+    })
+    declared_stage = muse(client, "get_task_detail", {"task_id": declared["id"]})[
+        "task"]["plan"]["stages"][0]
+    assert declared_stage["required_permissions"] == ["code.read"]
+    assert declared_stage["session_permissions_max"] == ["code.read"]
+    assert declared_stage["required_capabilities"] == ["server-ops"]
+
+    task_count_before_invalid_request = len(client.app.state.db.list_tasks())
+    message = error(client, "create_task", {
+        "title": "invalid declaration", "repo": "agent-todo",
+        "stage_overrides": {"execute": {"required_permissions": ["filesystem.admin"]}},
+    })
+    assert "unknown permission atom(s)" in message and "filesystem.admin" in message
+    assert len(client.app.state.db.list_tasks()) == task_count_before_invalid_request
+
+
 def test_every_muse_tool_rejects_unknown_arguments_and_advertises_it(client):
     tools = rpc(client, "/mcp/muse", "muse-tok", "tools/list").json()["result"]["tools"]
     for tool in tools:

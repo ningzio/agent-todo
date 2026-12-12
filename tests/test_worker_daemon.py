@@ -107,6 +107,44 @@ async def test_new_worker_heartbeat_is_compatible_with_old_hub(monkeypatch):
     assert seen == [{"worker_id": "new", "capabilities": ["codex"], "running_task_ids": []}]
 
 
+async def test_new_node_declaration_fields_are_ignored_by_old_mac_worker_schema(settings):
+    from pydantic import BaseModel
+
+    class LegacyStage(BaseModel):
+        name: str
+        default_executor: str
+        required_capabilities: list[str]
+
+    class LegacyPlan(BaseModel):
+        stages: list[LegacyStage]
+
+    class LegacyWorkerTask(BaseModel):
+        id: str
+        current_stage: str
+        stage_executor: str
+        permission_mode: str
+        plan: LegacyPlan
+
+    async with open_hub(settings) as (app, hub, _client):
+        app.state.engine.create_task(TaskCreate(
+            title="old Mac worker contract", repo="agent-todo",
+        ))
+        await hub.heartbeat(
+            worker_id="legacy-mac", name="Legacy Mac worker", capabilities=["codex"],
+            max_concurrency=1, running_task_ids=[],
+        )
+        payload = await hub.claim("legacy-mac", ["codex"])
+
+    assert payload is not None
+    stage_payload = payload["plan"]["stages"][0]
+    assert "required_permissions" in stage_payload
+    assert "session_permissions_max" in stage_payload
+    assert "pinned_agent_id" in stage_payload
+    legacy_task = LegacyWorkerTask.model_validate(payload)
+    assert legacy_task.current_stage == legacy_task.plan.stages[0].name == "execute"
+    assert legacy_task.stage_executor == "codex"
+
+
 def _make_repo(tmp_path: Path) -> Path:
     origin = tmp_path / "origin.git"
     subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)

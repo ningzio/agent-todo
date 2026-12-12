@@ -172,6 +172,11 @@ def route_stage(stage: StageDef, values: dict[str, Any]) -> StageDef:
         fields.update(default_executor=executor, human_gate=executor == "human")
     if values.get("required_capabilities") is None:
         values.pop("required_capabilities", None)
+    for field in ("required_permissions", "session_permissions_max"):
+        if values.get(field) is None:
+            values.pop(field, None)
+    if "required_permissions" in values and "session_permissions_max" not in values:
+        fields["session_permissions_max"] = list(values["required_permissions"])
     fields.update(values)
     if fields["human_gate"]:
         human_permissions = ["task.review", "project.view"]
@@ -179,10 +184,13 @@ def route_stage(stage: StageDef, values: dict[str, Any]) -> StageDef:
             default_permission="readonly",
             model=None,
             effort=None,
-            required_capabilities=[],
-            required_permissions=human_permissions,
-            session_permissions_max=human_permissions,
         )
+        if "required_capabilities" not in values:
+            fields["required_capabilities"] = []
+        if "required_permissions" not in values:
+            fields["required_permissions"] = human_permissions
+        if "session_permissions_max" not in values:
+            fields["session_permissions_max"] = list(fields["required_permissions"])
     return StageDef.model_validate(fields)
 
 

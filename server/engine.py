@@ -24,6 +24,7 @@ from shared.models import (
     WorkerProgressRequest,
     WorkflowType,
 )
+from shared.permissions import HUMAN_ONLY_PERMISSION_ATOMS
 from shared.workflows import (
     StageDef, WorkflowCatalog, build_plan, task_stage, next_task_stage,
     development_task_stage, pending_human_gate, route_stage, effective_capabilities,
@@ -529,6 +530,7 @@ class TaskEngine(MergeQueueMixin):
                 plan = build_plan(data, config.catalog)
             except ValueError as exc:
                 raise EngineError(str(exc)) from exc
+            self._validate_plan_pins(plan, data.repo)
             stage = StageDef.model_validate(plan["stages"][0])
             task_id = self.db.next_task_id()
             now = now_iso()
@@ -584,6 +586,69 @@ class TaskEngine(MergeQueueMixin):
                 before=None,
             )
         return self._get(task_id)
+
+    def _validate_plan_pins(self, plan: dict[str, Any], project_id: str | None) -> None:
+        pinned_stages = [
+            StageDef.model_validate(stage)
+            for stage in plan["stages"]
+            if stage.get("pinned_agent_id")
+        ]
+        if not pinned_stages:
+            return
+        if not self.settings.agent_registry_enabled:
+            raise EngineError("pinned_agent_id cannot be validated while the agent registry is disabled")
+
+        registry = self.db.agent_registry.snapshot()
+        agents = {agent["id"]: agent for agent in registry["agents"]}
+        grants = registry["grants"]
+        for stage in pinned_stages:
+            agent_id = stage.pinned_agent_id
+            agent = agents.get(agent_id)
+            if agent is None:
+                raise EngineError(f"pinned agent {agent_id!r} is not registered")
+
+            sensitive_permissions = set(stage.required_permissions) & HUMAN_ONLY_PERMISSION_ATOMS
+            if sensitive_permissions and agent["agent_type"] != "human":
+                permissions = ", ".join(sorted(sensitive_permissions))
+                raise EngineError(
+                    f"pinned agent {agent_id!r} is not a human agent; {permissions} requires a human agent"
+                )
+
+            grant = next((item for item in grants if (
+                item["project_id"] == project_id
+                and item["agent_id"] == agent_id
+                and item["workspace_id"] == agent["workspace_id"]
+                and item["enabled"]
+            )), None)
+            if grant is None:
+                raise EngineError(
+                    f"pinned agent {agent_id!r} has no enabled project grant for {project_id!r}"
+                )
+
+            missing_agent_permissions = sorted(
+                set(stage.required_permissions) - set(agent["permissions"])
+            )
+            if missing_agent_permissions:
+                raise EngineError(
+                    f"pinned agent {agent_id!r} lacks declared permission(s): "
+                    f"{', '.join(missing_agent_permissions)}"
+                )
+            missing_project_permissions = sorted(
+                set(stage.required_permissions) - set(grant["permissions"])
+            )
+            if missing_project_permissions:
+                raise EngineError(
+                    f"pinned agent {agent_id!r} lacks project permission(s): "
+                    f"{', '.join(missing_project_permissions)}"
+                )
+            missing_capabilities = sorted(
+                set(stage.required_capabilities) - set(agent["capabilities"])
+            )
+            if missing_capabilities:
+                raise EngineError(
+                    f"pinned agent {agent_id!r} lacks declared capability(ies): "
+                    f"{', '.join(missing_capabilities)}"
+                )
 
     def propose_followup_task(
         self, source_task_id: str, data: TaskCreate, actor: str = "executor"

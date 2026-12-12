@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from shared.permissions import validate_permissions
 from shared.version import VersionInfo
 
 
@@ -175,7 +176,16 @@ class StageRouteOverride(BaseModel):
     model: str | None = None
     effort: str | None = None
     required_capabilities: list[str] | None = None
+    required_permissions: list[str] | None = None
+    session_permissions_max: list[str] | None = None
     pinned_agent_id: str | None = Field(default=None, min_length=1)
+
+    @field_validator("required_permissions", "session_permissions_max")
+    @classmethod
+    def valid_permissions(cls, value: list[str] | None) -> list[str] | None:
+        if value is not None:
+            validate_permissions(value)
+        return value
 
     @field_validator("executor")
     @classmethod
