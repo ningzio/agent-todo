@@ -55,10 +55,12 @@ Workflow nodes carry `required_permissions`, `required_capabilities`, and `sessi
 
 | Node kind | Required permissions | Default session maximum |
 | --- | --- | --- |
-| Write stage | `task.claim`, `task.submit`, `code.read`, `code.write`, `project.view` | Same set |
+| New default write stage | `task.claim`, `task.submit`, `code.read`, `code.write`, `project.view` | Required set plus `code.push` |
 | Read-only execution or research | `task.claim`, `task.submit`, `code.read`, `project.view` | Same set |
 | Code review | `task.claim`, `task.submit`, `task.review`, `code.read`, `project.view` | Same set |
 | Human gate | `task.review`, `project.view` | Same set |
+
+New write stages with no permission declaration include optional `code.push` in their session maximum. Effective permissions remain the intersection of that maximum, Agent permissions, and the project grant; Agents without push permission cannot gain it. Explicit declarations keep their exact ceiling, with an omitted maximum following the declared required permissions. Frozen task plans are preserved.
 
 The stage history remains the attempt record. New attempt entries snapshot `agent_id`, `agent_instance_id`, mapping source and status, project grant ID, Agent and Project grant permissions, effective session permission ceiling, required permissions, required capabilities, and the Agent capability set. The snapshot describes authorization inputs only. It does not issue a credential. Historical backfill adds identity fields only because no per-Agent project grant existed at the time of those attempts.
 
@@ -76,7 +78,7 @@ The app backfills history in restartable batches of at most 100 task records. St
 
 The report compares candidate identities, not a winner. Tasks, workers, registry records, Dot project grants, subscriptions, and active dispatches are read inside one consistent database snapshot. Worker online status uses the report's captured timestamp. New candidates apply both Agent pinning and the existing preferred-worker affinity when its target is online. Pull Worker claim requests do not persist their request capabilities or `available_executors`, so their actual legacy claimability is `unknown`; heartbeat candidates are labeled estimates and differences require review. Dot reports separately expose dispatchability, active-subscription notification eligibility, claimability from an existing dispatch, and whether the dispatch/capacity signal comes from a snapshot. Notification delivery outcome remains unknown. New-only candidates are high-risk review items, not a switch gate.
 
-Legacy tasks without a frozen plan derive their permission contract after executor routing and permission mode are resolved. Known old values are marked `legacy_inferred`; missing or unsupported routing/mode inputs are marked `needs_review`. A workspace-write default requires `code.write`, while `code.push` must be explicitly requested by a stage.
+Legacy tasks without a frozen plan derive their permission contract after executor routing and permission mode are resolved. Known old values are marked `legacy_inferred`; missing or unsupported routing/mode inputs are marked `needs_review`. These legacy contracts keep their prior minimum ceiling, including `code.write` for workspace-write, without inferring `code.push`.
 
 The main synthetic regression samples are in `tests/test_agent_registry.py`. They cover Osaka, Mac Codex, Cue read-only eligibility and write restriction, Dot dispatch and attribution, an existing Human gate, an unknown worker mapping, permission tightening, high-risk expansion, and pin narrowing. They use temporary databases. They do not claim a production traffic observation.
 

@@ -90,7 +90,9 @@ def test_create_task_accepts_optional_node_declarations_and_rejects_unknown_perm
     assert legacy_stage["required_permissions"] == [
         "task.claim", "task.submit", "code.read", "code.write", "project.view",
     ]
-    assert legacy_stage["session_permissions_max"] == legacy_stage["required_permissions"]
+    assert legacy_stage["session_permissions_max"] == [
+        *legacy_stage["required_permissions"], "code.push",
+    ]
 
     declared = muse(client, "create_task", {
         "title": "declared caller", "repo": "agent-todo",

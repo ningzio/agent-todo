@@ -12,7 +12,7 @@ from server.engine import EngineError, TaskEngine
 from shared.models import (
     AttachmentUpload, StageCreateOverride, StageRouteOverride, TaskCreate, WorkerFinalizeRequest,
 )
-from shared.workflows import DEFAULT_CONFIG, legacy_plan, load_catalog, task_stage
+from shared.workflows import DEFAULT_CONFIG, StageDef, legacy_plan, load_catalog, task_stage
 
 
 def names(task):
@@ -51,6 +51,43 @@ def test_config_edits_change_new_tasks_only_even_after_restart(stack, tmp_path):
     assert review["plan"] == frozen
     engine.submit_stage_result(old["id"], "original review", verdict="approved")
     assert stack.db.get_task(old["id"])["status"] == "in_review"
+
+
+def test_default_ceiling_adds_push_only_to_new_undeclared_write_stages(stack, tmp_path):
+    config = tmp_path / "permissions.toml"
+    config.write_text(DEFAULT_CONFIG.read_text())
+    catalog = load_catalog(config)
+    for preset in catalog.workflows.values():
+        for template in preset.stages:
+            stage = catalog.resolve(template)
+            assert ("code.push" in stage.session_permissions_max) == (
+                stage.default_permission == "workspace-write"
+            )
+            assert "code.push" not in stage.required_permissions
+
+    for declaration in (
+        'required_permissions = ["code.read", "code.write"]',
+        'session_permissions_max = ["task.claim", "task.submit", "code.read", "code.write", "project.view"]',
+    ):
+        # Loaded role defaults can explicitly restrict a writable session too.
+        config.write_text(DEFAULT_CONFIG.read_text().replace(
+            '[roles.dev]', f'[roles.dev]\n{declaration}',
+        ))
+        catalog = load_catalog(config)
+        stage = catalog.resolve(catalog.workflows["simple"].stages[0])
+        assert "code.push" not in stage.session_permissions_max
+
+    # Parsing a saved contract never applies new-task publication defaults.
+    for contract in ({}, {"required_permissions": ["code.read", "code.write"]}):
+        stage = StageDef(name="execute", role="dev", default_permission="workspace-write",
+                         **contract)
+        assert "code.push" not in stage.session_permissions_max
+    frozen = stack.engine.create_task(TaskCreate(title="frozen old ceiling", repo="agent-todo",
+                                                stage_overrides={"execute": {
+                                                    "required_permissions": ["code.read", "code.write"],
+                                                }}))
+    assert "code.push" not in task_stage(frozen).session_permissions_max
+    assert stack.db.get_task(frozen["id"])["plan"] == frozen["plan"]
 
 
 def test_configured_custom_role_and_preset_need_no_enum_or_engine_changes(stack, tmp_path):
