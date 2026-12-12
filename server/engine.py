@@ -163,6 +163,43 @@ class TaskEngine(MergeQueueMixin):
                                                 "allowed_statuses": [s.value for s in allowed]},
             )
 
+    def _transition_event(
+        self, task_id: str, actor: str, event_type: str, content: str = "",
+        payload: dict[str, Any] | None = None, *, before: dict[str, Any] | None,
+    ) -> None:
+        """Add v1 state metadata without rewriting legacy events or their prose.
+
+        Call after the mutation, inside its transaction. Attempt IDs refer to
+        active claims; old resumable session refs are not new queued attempts.
+        """
+        after = self._get(task_id)
+
+        def active_attempt(task: dict[str, Any] | None) -> str | None:
+            if not task or task["status"] != TaskStatus.RUNNING.value:
+                return None
+            return (task["session_refs"].get(task["current_stage"]) or {}).get("claim_id")
+
+        status = after["status"]
+        if status in {TaskStatus.QUEUED.value, TaskStatus.RUNNING.value}:
+            owner = {"kind": "executor", "executor": after["stage_executor"]}
+            worker_id = after.get("locked_by_worker_id") or after.get("preferred_worker_id")
+            if worker_id:
+                owner["worker_id"] = worker_id
+        elif status in {TaskStatus.DONE.value, TaskStatus.CANCELLED.value}:
+            owner = {"kind": "none"}
+        else:
+            owner = {"kind": "human" if pending_human_gate(after) and status == "in_review" else "orchestrator"}
+        from_attempt, to_attempt = active_attempt(before), active_attempt(after)
+        transition = {
+            "schema_version": 1, "trigger": str(event_type),
+            "from_status": before["status"] if before else None, "to_status": status,
+            "from_stage": before["current_stage"] if before else None, "to_stage": after["current_stage"],
+            "from_attempt_id": from_attempt, "to_attempt_id": to_attempt,
+            "attempt_id": from_attempt or to_attempt, "next_owner": owner,
+        }
+        self.db.add_event(task_id, actor, event_type, content,
+                          {**(payload or {}), "transition": transition})
+
     def _release(self, task: dict[str, Any], **fields: Any) -> dict[str, Any]:
         self._ensure_no_running_merge(task)
         old_worker = task.get("locked_by_worker_id")
@@ -197,7 +234,7 @@ class TaskEngine(MergeQueueMixin):
         if pr.state == PRState.MERGED:
             self.invalidate_pending_merge_jobs(
                 task["id"], "Pull request was merged outside the Hub merge queue",
-                reject_running=False,
+                reject_running=False, superseded=True,
             )
         fields = {"pr_number": pr.number, "pr_url": pr.url, "pr_state": pr.state.value, "pr_base": pr.base}
         changed = any(task[key] != value for key, value in fields.items())
@@ -539,12 +576,11 @@ class TaskEngine(MergeQueueMixin):
                     "updated_at": now,
                 }
             )
-            self.db.add_event(
-                task_id,
-                actor,
-                EventType.PROPOSED if source_task_id else EventType.CREATED,
+            self._transition_event(
+                task_id, actor, EventType.PROPOSED if source_task_id else EventType.CREATED,
                 f"{initial_status.value}: {data.title}",
                 {"source_task_id": source_task_id, "workflow_config": config.status},
+                before=None,
             )
         return self._get(task_id)
 
@@ -593,6 +629,7 @@ class TaskEngine(MergeQueueMixin):
         with self.db.transaction():
             task = self._get(task_id)
             self._require_status(task, TaskStatus.DRAFT)
+            before = task
             fields: dict[str, Any] = {"status": TaskStatus.QUEUED.value}
             overrides = overrides or {}
             allowed = {
@@ -659,7 +696,7 @@ class TaskEngine(MergeQueueMixin):
             fields.update(self._stage_fields(task, stage))
             fields["status"] = TaskStatus.IN_REVIEW.value if stage.human_gate else TaskStatus.QUEUED.value
             self.db.update_task(task_id, **fields)
-            self.db.add_event(task_id, actor, EventType.APPROVED, "approved")
+            self._transition_event(task_id, actor, EventType.APPROVED, "approved", before=before)
         return self._get(task_id)
 
     # ------------------------------------------------------------- worker
@@ -794,13 +831,19 @@ class TaskEngine(MergeQueueMixin):
                 except Exception:  # noqa: BLE001 - audit must not block a legacy claim
                     log.exception("Agent registry claim audit failed for task %s", task["id"])
             history.append(attempt)
-            return self.db.update_task(
+            updated = self.db.update_task(
                 task["id"],
                 session_refs=refs,
                 stage_history=history,
                 agent_seen_at=None,
                 last_agent_activity_at=None,
             )
+            self._transition_event(
+                task["id"], f"worker:{worker_id}", EventType.CLAIMED,
+                f"claimed by {worker_id} (stage={stage})", {"attempt_id": claim_id},
+                before={**task, "status": TaskStatus.QUEUED.value, "locked_by_worker_id": None},
+            )
+            return updated
 
     @staticmethod
     def _task_state_snapshot(task: dict[str, Any]) -> dict[str, Any]:
@@ -901,6 +944,9 @@ class TaskEngine(MergeQueueMixin):
             "task_states": task_states,
         }
 
+    def reconcile_worker_liveness(self) -> int:
+        return self.db.reconcile_worker_liveness(self.settings.lease_seconds)
+
     def reclaim_expired_leases(self) -> int:
         n = 0
         for task in self.db.expired_running_tasks():
@@ -920,7 +966,10 @@ class TaskEngine(MergeQueueMixin):
                 self._retry_or_fail(fresh, retries, "lease expired")
         return n
 
-    def _retry_or_fail(self, task: dict[str, Any], retries: int, reason: str) -> None:
+    def _retry_or_fail(
+        self, task: dict[str, Any], retries: int, reason: str, *,
+        retry_content: str | None = None, retry_payload: dict[str, Any] | None = None,
+    ) -> None:
         self._finish_attempt(task, "failed", reason)
         if retries <= task["max_retries"]:
             self._release(
@@ -929,7 +978,11 @@ class TaskEngine(MergeQueueMixin):
                 retry_count=retries,
                 result_summary=None,
             )
+            self._transition_event(task["id"], "system", EventType.RETRY,
+                                   retry_content or reason, retry_payload, before=task)
         else:
+            if retry_content:
+                self.db.add_event(task["id"], "system", EventType.RETRY, retry_content, retry_payload)
             self._release(
                 task,
                 status=TaskStatus.FAILED.value,
@@ -938,7 +991,7 @@ class TaskEngine(MergeQueueMixin):
                 needs_human=True,
                 result_summary=(task["result_summary"] or "") or f"failed: {reason}",
             )
-            self.db.add_event(task["id"], "system", EventType.FAILED, reason)
+            self._transition_event(task["id"], "system", EventType.FAILED, reason, before=task)
             self._notify(task["id"], "failed")
 
     # --------------------------------------------------- agent-side updates
@@ -1105,7 +1158,8 @@ class TaskEngine(MergeQueueMixin):
                           (ts, ts, dispatch_id))
                 c.execute("UPDATE dot_event_outbox SET status='consumed' WHERE dispatch_id=? AND status='pending'", (dispatch_id,))
                 self.db._sync_running_count(dispatch["worker_id"])
-                self.db.add_event(task_id, f"dot:{principal}", EventType.CLAIMED, "Dot fetched assigned task", {"attempt_id": dispatch_id})
+                self._transition_event(task_id, f"dot:{principal}", EventType.CLAIMED,
+                                       "Dot fetched assigned task", {"attempt_id": dispatch_id}, before=task)
             context = self.my_task_context(task_id)
             # Dot has no checkout or local artifact directory. Rehydrate the
             # task and its history; never advertise workspace write instructions.
@@ -1232,8 +1286,8 @@ class TaskEngine(MergeQueueMixin):
             payload: dict[str, Any] = {"stage": stage}
             if expected:
                 payload["attempt_id"] = expected
-            self.db.add_event(
-                task_id, actor, EventType.CLARIFICATION_REQUESTED, question, payload
+            self._transition_event(
+                task_id, actor, EventType.CLARIFICATION_REQUESTED, question, payload, before=task,
             )
             self._notify(task_id, "blocked")
         return self._get(task_id)
@@ -1255,7 +1309,7 @@ class TaskEngine(MergeQueueMixin):
                 needs_human=False,
                 preferred_worker_id=home or task["preferred_worker_id"],
             )
-            self.db.add_event(task_id, actor, EventType.CLARIFICATION_ANSWERED, answer)
+            self._transition_event(task_id, actor, EventType.CLARIFICATION_ANSWERED, answer, before=task)
         return self._get(task_id)
 
     def _merge_artifacts(
@@ -1333,11 +1387,10 @@ class TaskEngine(MergeQueueMixin):
                 if current_claim_id:
                     event_payload["attempt_id"] = current_claim_id
                 pending_push = stage_ref.get("push_check_required", False)
-                self.db.add_event(
+                self._transition_event(
                     task_id, actor,
                     EventType.STAGE_SUBMITTED if pending_push else EventType.STAGE_COMPLETED,
-                    f"[{stage}] {summary}",
-                    event_payload,
+                    f"[{stage}] {summary}", event_payload, before=task,
                 )
                 if pending_push:
                     self.db.update_task(task_id, session_refs=self._merge_session_ref(
@@ -1364,13 +1417,15 @@ class TaskEngine(MergeQueueMixin):
             if verdict == ReviewVerdict.CHANGES_REQUESTED.value:
                 return self._request_changes(task)
             if verdict is None and allow_missing_verdict:
-                self.db.add_event(task["id"], "system", EventType.FINALIZED,
-                                  "review finished without an explicit verdict; needs a human look")
                 self._release(task, status=TaskStatus.IN_REVIEW.value, needs_human=True)
+                self._transition_event(task["id"], "system", EventType.FINALIZED,
+                                       "review finished without an explicit verdict; needs a human look", before=task)
                 return self._notify(task["id"], "in_review")
         nxt = next_task_stage(task)
         if nxt is None:
             self._release(task, status=TaskStatus.IN_REVIEW.value)
+            self._transition_event(task["id"], "system", EventType.STATUS_CHANGED,
+                                   "final stage finished; awaiting acceptance", before=task)
             return self._notify(task["id"], "in_review")
         refs = dict(task["session_refs"])
         if nxt.human_gate:
@@ -1383,9 +1438,10 @@ class TaskEngine(MergeQueueMixin):
             **self._stage_fields(task, nxt),
             preferred_worker_id=None,
         )
-        self.db.add_event(
+        self._transition_event(
             task["id"], "system", EventType.STAGE_ADVANCED,
             f"{stage} -> {nxt.name} ({nxt.default_executor})",
+            before=task,
         )
         if nxt.human_gate:
             self._notify(task["id"], nxt.name)
@@ -1395,10 +1451,14 @@ class TaskEngine(MergeQueueMixin):
         if policy.on_reject == "block_human":
             self._release(task, status=TaskStatus.BLOCKED.value, needs_human=True,
                           blocking_question="Pre-confirmation did not approve proceeding. Retry or reassign this stage after a human decision.")
+            self._transition_event(task["id"], "system", EventType.STATUS_CHANGED,
+                                   "stage rejection requires a human decision", before=task)
             return self._notify(task["id"], "blocked")
         if not policy.on_reject:
             self._release(task, status=TaskStatus.BLOCKED.value, needs_human=True,
                           blocking_question="Stage rejected. Retry or reassign after a human decision.")
+            self._transition_event(task["id"], "system", EventType.STATUS_CHANGED,
+                                   "stage rejection requires a human decision", before=task)
             return self._notify(task["id"], "blocked")
         if task["review_round"] >= task["max_review_rounds"]:
             self._release(
@@ -1410,6 +1470,8 @@ class TaskEngine(MergeQueueMixin):
                     "automatic limit. A human decision is needed."
                 ),
             )
+            self._transition_event(task["id"], "system", EventType.STATUS_CHANGED,
+                                   "review rework limit reached", before=task)
             return self._notify(task["id"], "blocked")
         first = task_stage(task, policy.on_reject) if policy.on_reject else development_task_stage(task)
         dev_ref = task["session_refs"].get(first.name, {})
@@ -1421,9 +1483,10 @@ class TaskEngine(MergeQueueMixin):
             **self._stage_fields(task, first, executor=dev_ref.get("executor")),
             preferred_worker_id=dev_ref.get("worker_id"),
         )
-        self.db.add_event(
+        self._transition_event(
             task["id"], "system", EventType.REWORK_REQUESTED,
             f"review round {task['review_round'] + 1}: changes requested -> {first.name}",
+            before=task,
         )
 
     def finalize_from_worker(
@@ -1553,12 +1616,12 @@ class TaskEngine(MergeQueueMixin):
                                          artifacts=task["artifacts"])
                     self._release(task, status=TaskStatus.BLOCKED.value, needs_human=True,
                                   blocking_question=reason)
-                    self.db.add_event(
+                    self._transition_event(
                         task_id, f"worker:{req.worker_id}", EventType.FINALIZE_PUSH_FAILED,
                         reason, {"stage": stage, "attempt_id": expected,
                                  "branch_name": branch,
                                  "local_sha": checkpoint.local_sha if checkpoint else None,
-                                 "remote_sha": checkpoint.remote_sha if checkpoint else None},
+                                 "remote_sha": checkpoint.remote_sha if checkpoint else None}, before=task,
                     )
                     self._notify(task_id, "blocked")
                     return self._get(task_id)
@@ -1610,11 +1673,10 @@ class TaskEngine(MergeQueueMixin):
                     reason = "fallback advance disabled: external executor did not submit via MCP"
                     self._finish_attempt(task, "failed", req.summary or reason, artifacts=req.artifacts)
                     self.db.update_task(task_id, result_summary=req.summary or reason)
-                    self.db.add_event(
-                        task_id, "system", EventType.RETRY,
-                        f"fallback advance blocked (exit_code=0); attempt {retries}",
+                    self._retry_or_fail(
+                        self._get(task_id), retries, reason,
+                        retry_content=f"fallback advance blocked (exit_code=0); attempt {retries}",
                     )
-                    self._retry_or_fail(self._get(task_id), retries, reason)
                 else:
                     self._finish_attempt(task, "failed", req.summary or f"exit code {req.exit_code}", artifacts=req.artifacts)
                     if req.summary:
@@ -1636,13 +1698,9 @@ class TaskEngine(MergeQueueMixin):
                             "cleared_session_keys": cleared_keys,
                             "retry_starts_new_thread": True,
                         }
-                    self.db.add_event(
-                        task_id, "system", EventType.RETRY,
-                        retry_message,
-                        retry_payload,
-                    )
                     self._retry_or_fail(
-                        self._get(task_id), retries, f"exit code {req.exit_code}"
+                        self._get(task_id), retries, f"exit code {req.exit_code}",
+                        retry_content=retry_message, retry_payload=retry_payload,
                     )
         return self._get(task_id)
 
@@ -1667,9 +1725,10 @@ class TaskEngine(MergeQueueMixin):
             refs = self._merge_session_ref(task, task["current_stage"], {
                 "approved_at": now_iso(), "approved_by": actor, "summary": note,
             })
+            before = task
             task = self.db.update_task(task_id, session_refs=refs, result_summary=note, needs_human=False)
-            self.db.add_event(task_id, actor, EventType.GATE_APPROVED, note or "human gate approved",
-                              {"stage": task["current_stage"], "verdict": "approved"})
+            self._transition_event(task_id, actor, EventType.GATE_APPROVED, note or "human gate approved",
+                                   {"stage": task["current_stage"], "verdict": "approved"}, before=before)
             self._advance(task, "approved", allow_missing_verdict=False)
         return self._get(task_id)
 
@@ -1708,9 +1767,9 @@ class TaskEngine(MergeQueueMixin):
                 needs_human=False, blocking_question=None, finished_at=None,
                 last_progress_at=None, last_progress_message=None,
             )
-            self.db.add_event(task_id, actor, EventType.DESIGN_APPROVED,
+            self._transition_event(task_id, actor, EventType.DESIGN_APPROVED,
                               "design_review -> develop: design approved",
-                              {"stage": "develop", "approval": refs["design_review"]})
+                              {"stage": "develop", "approval": refs["design_review"]}, before=task)
         return self._get(task_id)
 
     def request_design_rework(self, task_id: str, feedback: str, actor: str = "muse") -> dict[str, Any]:
@@ -1733,8 +1792,8 @@ class TaskEngine(MergeQueueMixin):
                 finished_at=None, result_summary=None,
                 last_progress_at=None, last_progress_message=None,
             )
-            self.db.add_event(task_id, actor, EventType.DESIGN_REWORK_REQUESTED, feedback,
-                              {"stage": "design", "previous_design": previous, "design_session_reset": True})
+            self._transition_event(task_id, actor, EventType.DESIGN_REWORK_REQUESTED, feedback,
+                              {"stage": "design", "previous_design": previous, "design_session_reset": True}, before=task)
         return self._get(task_id)
 
     def complete_task(self, task_id: str, note: str = "", actor: str = "muse") -> dict[str, Any]:
@@ -1770,7 +1829,7 @@ class TaskEngine(MergeQueueMixin):
                 task_id, status=TaskStatus.DONE.value, finished_at=now_iso(),
                 needs_human=False,
             )
-            self.db.add_event(task_id, actor, EventType.COMPLETED, note or "accepted")
+            self._transition_event(task_id, actor, EventType.COMPLETED, note or "accepted", before=task)
         return self._get(task_id)
 
     def request_rework(
@@ -1813,7 +1872,7 @@ class TaskEngine(MergeQueueMixin):
                 self.db.add_event(task_id, actor, EventType.PR_UPDATED,
                                   "Rework after merge: discover/create a PR for the next published commit",
                                   {"previous_pr_number": task["pr_number"], "previous_pr_url": task["pr_url"]})
-            self.db.add_event(task_id, actor, EventType.REWORK_REQUESTED, feedback)
+            self._transition_event(task_id, actor, EventType.REWORK_REQUESTED, feedback, before=task)
         return self._get(task_id)
 
     def retry_review(
@@ -1876,7 +1935,7 @@ class TaskEngine(MergeQueueMixin):
                 blocking_question=None,
                 finished_at=None,
             )
-            self.db.add_event(
+            self._transition_event(
                 task_id,
                 actor,
                 EventType.STAGE_RETRIED,
@@ -1892,6 +1951,7 @@ class TaskEngine(MergeQueueMixin):
                     "dev_commit_sha": dev_ref.get("commit_sha"),
                     "review_session_reset": True,
                 },
+                before=task,
             )
         return self._get(task_id)
 
@@ -1932,11 +1992,11 @@ class TaskEngine(MergeQueueMixin):
                 agent_seen_at=None, last_agent_activity_at=None,
                 last_progress_at=None, last_progress_message=None,
             )
-            self.db.add_event(task_id, actor, EventType.STAGE_RETRIED,
+            self._transition_event(task_id, actor, EventType.STAGE_RETRIED,
                               f"{stage.name} stage retried with {resolved.default_executor}; fresh session",
                               {"stage": stage.name, "routing": route, "executor": resolved.default_executor,
                                "reassigned": resolved.default_executor != task["stage_executor"],
-                               "session_reset": True})
+                               "session_reset": True}, before=task)
             if resolved.human_gate:
                 self._notify(task_id, stage.name)
         return self._get(task_id)
@@ -1952,7 +2012,7 @@ class TaskEngine(MergeQueueMixin):
             self._release(
                 task, status=TaskStatus.CANCELLED.value, finished_at=now_iso()
             )
-            self.db.add_event(task_id, actor, EventType.CANCELLED, reason or "cancelled")
+            self._transition_event(task_id, actor, EventType.CANCELLED, reason or "cancelled", before=task)
             # Cancellation settles a child too; it may be the last sibling
             # needed by parent_done. Ordinary cancellation stays silent.
             self.notifier.maybe_enqueue_for_task(self._get(task_id), "cancelled")

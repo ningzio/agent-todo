@@ -57,6 +57,7 @@ PRIORITY_RANK = {"P0": 0, "P1": 1, "P2": 2}
 
 
 class NotifyPolicy(StrEnum):
+    """Email policy only; DIGEST retains its legacy per-task delay semantics."""
     IMMEDIATE = "immediate"
     ON_ATTENTION = "on_attention"
     PARENT_DONE = "parent_done"
@@ -70,6 +71,7 @@ class ReviewVerdict(StrEnum):
 
 
 class EventType(StrEnum):
+    STATUS_CHANGED = "status_changed"
     CREATED = "created"
     PROPOSED = "proposed"
     APPROVED = "approved"
@@ -105,6 +107,7 @@ class EventType(StrEnum):
     MERGE_SUCCEEDED = "merge_succeeded"
     MERGE_CONFLICT = "merge_conflict"
     MERGE_FAILED = "merge_failed"
+    MERGE_SUPERSEDED = "merge_superseded"
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -201,7 +204,11 @@ class TaskCreate(BaseModel):
     priority: Priority = Priority.P1
     parent_id: str | None = None
     depends_on: list[str] = Field(default_factory=list)
-    notify_policy: NotifyPolicy = NotifyPolicy.IMMEDIATE
+    notify_policy: NotifyPolicy = Field(
+        default=NotifyPolicy.IMMEDIATE,
+        description="Email policy only; Dot subscriptions are independent. 'digest' delays each task's email "
+                    "without combining tasks; 'never' suppresses all email, including failures.",
+    )
     allow_subtasks: bool = False
     draft: bool = False
     max_retries: int = 2

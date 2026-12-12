@@ -18,6 +18,9 @@ from .base import EmailMessage, EmailProvider
 log = logging.getLogger("agent_todo.notifier")
 
 ATTENTION = {TaskStatus.BLOCKED.value, TaskStatus.FAILED.value}
+# Bound network I/O below the DB claim's 120s lease. Cancellation/crashes keep
+# ownership until expiry: the remote recipient may already have accepted mail.
+SEND_TIMEOUT_SECONDS = 60
 
 
 class NotificationDispatcher:
@@ -100,7 +103,8 @@ class NotificationDispatcher:
         scheduled = iso(now_dt() + timedelta(minutes=delay_minutes))
         subject, body = self._render(task, trigger, children)
 
-        # Cooldown guard (digest mails are exempt: they are already batched).
+        # Legacy digest means delayed per-task mail, not a combined digest.
+        # Keep its existing exemption from the immediate-mail cooldown.
         if delay_minutes == 0:
             window_start = iso(
                 now_dt() - timedelta(seconds=self.settings.notify_cooldown_seconds)
@@ -261,10 +265,11 @@ class NotificationDispatcher:
     ) -> None:
         next_attempt = (retry_at or iso(now_dt() + timedelta(minutes=10))) if retryable else None
         with self.db.transaction():
-            self.db.update_outbox(
-                row["id"], status="pending" if retryable else "failed", provider=provider,
+            if not self.db.update_outbox_claim(
+                row["id"], row["claim_token"], status="pending" if retryable else "failed", provider=provider,
                 error=error, scheduled_for=next_attempt or row["scheduled_for"],
-            )
+            ):
+                return
             # Transport diagnostics stay in the authenticated outbox. Events
             # carry a reference and safe metadata for the timeline/live stream.
             self.db.add_event(
@@ -287,13 +292,10 @@ class NotificationDispatcher:
             reason = f"status_changed:{expected_status}->{current_status}"
         else:
             reason = f"state_reentered:{expected_status}:revision_{expected_revision}->{current_revision}"
-        with self.db.transaction() as c:
-            changed = c.execute(
-                "UPDATE notifications_outbox SET status='superseded',superseded_reason=? "
-                "WHERE id=? AND status='pending'",
-                (reason, row["id"]),
-            )
-            if changed.rowcount:
+        with self.db.transaction():
+            if self.db.update_outbox_claim(
+                row["id"], row["claim_token"], status="superseded", superseded_reason=reason,
+            ):
                 self.db.add_event(
                     row["task_id"], "system", EventType.NOTIFICATION_SUPERSEDED,
                     "pending notification superseded because its task state changed",
@@ -309,7 +311,10 @@ class NotificationDispatcher:
 
     async def _process_outbox_once(self) -> int:
         sent = 0
-        for row in self.db.due_outbox():
+        for candidate in self.db.due_outbox():
+            row = self.db.claim_outbox(candidate["id"])
+            if row is None:
+                continue
             if row.get("state_bound_status"):
                 task = self.db.get_task(row["task_id"])
                 if (
@@ -322,7 +327,10 @@ class NotificationDispatcher:
                 # Keep the queued snapshot available for stale audit, while
                 # refreshing active reminders to exactly the task data sent.
                 subject, body = self._render(task, row["trigger_event"], None)
-                self.db.update_outbox(row["id"], subject=subject, body=body)
+                if not self.db.update_outbox_claim(
+                    row["id"], row["claim_token"], release=False, subject=subject, body=body,
+                ):
+                    continue
                 row = {**row, "subject": subject, "body": body}
             window_start = iso(
                 now_dt() - timedelta(seconds=self.settings.notify_cooldown_seconds)
@@ -334,8 +342,8 @@ class NotificationDispatcher:
             ):
                 # Keep recovery backlogs instead of dropping them or bursting past
                 # the per-task limit once the provider becomes available again.
-                self.db.update_outbox(
-                    row["id"], scheduled_for=iso(
+                self.db.update_outbox_claim(
+                    row["id"], row["claim_token"], scheduled_for=iso(
                         now_dt() + timedelta(seconds=self.settings.notify_cooldown_seconds)
                     ),
                 )
@@ -351,7 +359,7 @@ class NotificationDispatcher:
                 idempotency_key="agent-todo/" + hashlib.sha256(identity.encode()).hexdigest(),
             )
             try:
-                result = await self.provider.send(msg)
+                result = await asyncio.wait_for(self.provider.send(msg), SEND_TIMEOUT_SECONDS)
             except Exception as e:  # noqa: BLE001
                 if self.provider.name == "resend":
                     # Never persist an arbitrary exception that could echo a key.
@@ -362,21 +370,18 @@ class NotificationDispatcher:
                 log.exception("email send crashed")
                 continue
             if result.ok:
-                self.db.update_outbox(
-                    row["id"],
-                    status="sent",
-                    provider=result.provider,
-                    provider_msg_id=result.provider_msg_id,
-                    sent_at=now_iso(),
-                    error=None,
-                )
-                self.db.add_event(
-                    row["task_id"],
-                    "system",
-                    EventType.NOTIFIED,
-                    f"notification delivered by {result.provider}",
-                )
-                sent += 1
+                with self.db.transaction():
+                    if not self.db.update_outbox_claim(
+                        row["id"], row["claim_token"], status="sent",
+                        provider=result.provider, provider_msg_id=result.provider_msg_id,
+                        sent_at=now_iso(), error=None,
+                    ):
+                        continue
+                    self.db.add_event(
+                        row["task_id"], "system", EventType.NOTIFIED,
+                        f"notification delivered by {result.provider}",
+                    )
+                    sent += 1
             else:
                 self._record_failure(row, result.provider, result.error,
                                      retryable=result.retryable, retry_at=result.retry_at)

@@ -331,6 +331,65 @@ Review rework and final acceptance rework return to `develop`, preserving the
 approved design. Final `in_review` still waits for human acceptance; merging and
 deployment remain manual. The existing workflows keep their current behavior.
 
+## Event and notification contracts
+
+New lifecycle events carry `payload.transition` with `schema_version=1`,
+`from_status`/`to_status`, `from_stage`/`to_stage`, active claim IDs
+(`from_attempt_id`, `to_attempt_id`, `attempt_id`), the triggering event type,
+and `next_owner`. Owners are `executor`, `orchestrator`, `human` (an approval
+gate), or `none` (accepted/cancelled). An old resumable session is not an active
+queued attempt. Existing event names, prose and historical payloads remain
+readable; missing transition metadata means legacy/unspecified, not an inferred
+state. Dashboard SSE exposes only allowlisted state/stage/owner-kind metadata,
+without attempt fences, worker identities, report text or artifact bodies.
+
+A trusted PR record of an external merge ends pending/prechecking/queued merge
+jobs as `superseded`, with `merge_superseded` before `pr_merged`. The reason and
+precheck evidence remain auditable; these jobs cannot be retried and do not
+claim a queue-verified merge commit. Running merge jobs retain their owner and
+completion gate until the worker reconciles. Historical failed jobs are not
+rewritten. The legacy merge-job CHECK constraint is migrated transactionally.
+
+Pull workers emit durable `worker_offline` and recovery-only `worker_online`
+system events after the existing `LEASE_SECONDS` heartbeat window (normally
+90 seconds). Normal heartbeats and initial registration stay quiet. The
+background loop observes idle failures; late heartbeats also record missed
+gaps. Events distinguish effective timeout from observation time. Global
+dashboard events/SSE expose `worker.offline`/`worker.online`; system audit
+details are available through the admin system-events endpoint
+`/api/admin/cleanup/events`. Space-filtered streams include these safe global worker edges while keeping
+task events scoped to their space.
+Dot subscription liveness and email alert policies remain independent.
+
+`notify_policy` controls **email to the orchestrator only**:
+
+| Policy | Blocked / failed | Final review | Human approval gate |
+| --- | --- | --- | --- |
+| `immediate` | Immediate | Immediate | Immediate |
+| `on_attention` | Immediate | Silent | Immediate |
+| `parent_done` | Immediate | Child rollup after siblings settle; root immediate | Immediate |
+| `digest` | Immediate | Deferred per task | Deferred per task |
+| `never` | Silent | Silent | Silent |
+
+The persisted name `digest` is a compatibility name for **deferred individual
+emails**, not a combined summary; two tasks produce two emails after
+`DIGEST_INTERVAL_MINUTES`. Ordinary draft/queued/running/done/cancelled changes
+stay silent, except a final cancelled child can trigger `parent_done` rollup.
+`never` suppresses failure mail too; failure state, audit and dashboard signals
+remain visible. Dot sends subscribed assignment/resume/review events to its
+granted principal independently of email. A review can therefore produce both
+an email and a Dot event. Neither channel acknowledges or suppresses the other;
+there is no automatic primary/backup channel or combined digest protocol.
+
+Email dispatchers share SQLite delivery claims (120-second leases); provider
+sends are bounded to 60 seconds. Only the current owner can record success,
+failure or deferral. Cancellation/crashes leave the claim until expiry for
+restart recovery. Stable provider idempotency keys and RFC threading remain
+unchanged. This prevents concurrent delivery of one pending row by upgraded
+senders, but acceptance by SMTP followed by a local crash can still duplicate
+mail. Provider idempotency also depends on its retention window. During an
+upgrade, stop old Hub senders before starting senders that use DB claims.
+
 ## Retrying review without rerunning dev
 
 Muse can call `retry_review(task_id)` for a `dev_review` task in `failed` or

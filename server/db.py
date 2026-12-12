@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
+from uuid import uuid4
 
 from shared.models import PRIORITY_RANK, TaskStatus
 from shared.spaces import SPACES, is_space_id
@@ -312,7 +313,7 @@ class Database:
                 "repo TEXT NOT NULL, source_branch TEXT NOT NULL, target_branch TEXT NOT NULL,"
                 "source_sha TEXT, target_sha TEXT, review_entry_id TEXT,"
                 "status TEXT NOT NULL CHECK(status IN "
-                "('pending','prechecking','queued','running','succeeded','failed','conflict')),"
+                "('pending','prechecking','queued','running','succeeded','failed','conflict','superseded')),"
                 "precheck_json TEXT NOT NULL DEFAULT '{}', merge_commit_sha TEXT, error TEXT,"
                 "worker_id TEXT, claim_token TEXT, lease_expires_at TEXT, retry_of_id INTEGER,"
                 "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT)"
@@ -364,6 +365,9 @@ class Database:
                 "created_at TEXT NOT NULL)"
             )
             outbox_cols = {row["name"] for row in c.execute("PRAGMA table_info(notifications_outbox)")}
+            for col in ("claim_token", "claim_expires_at"):
+                if col not in outbox_cols:
+                    c.execute(f"ALTER TABLE notifications_outbox ADD COLUMN {col} TEXT")
             if "cooldown_exempt" not in outbox_cols:
                 c.execute(
                     "ALTER TABLE notifications_outbox ADD COLUMN cooldown_exempt INTEGER NOT NULL DEFAULT 0"
@@ -406,6 +410,27 @@ class Database:
                 "cooldown_until TEXT, last_error_type TEXT, updated_at TEXT NOT NULL)"
             )
         self._migrate_pr_state_check()
+        self._migrate_merge_status_check()
+
+    def _migrate_merge_status_check(self) -> None:
+        """Extend the legacy CHECK while retaining queue rows and unique indexes."""
+        with self.transaction() as c:
+            schema = c.execute("SELECT sql FROM sqlite_master WHERE name='merge_jobs' AND type='table'").fetchone()["sql"]
+            if "'superseded'" in schema:
+                return
+            indexes = [row["sql"] for row in c.execute(
+                "SELECT sql FROM sqlite_master WHERE tbl_name='merge_jobs' AND type='index' AND sql IS NOT NULL"
+            )]
+            definition = schema[schema.index("("):].replace("'conflict'", "'conflict','superseded'")
+            columns = ", ".join(row["name"] for row in c.execute("PRAGMA table_info(merge_jobs)"))
+            c.execute("CREATE TABLE merge_jobs_status_migration " + definition)
+            c.execute(f"INSERT INTO merge_jobs_status_migration ({columns}) SELECT {columns} FROM merge_jobs")
+            c.execute("DROP TABLE merge_jobs")
+            c.execute("ALTER TABLE merge_jobs_status_migration RENAME TO merge_jobs")
+            for statement in indexes:
+                c.execute(statement)
+            if c.execute("PRAGMA foreign_key_check").fetchall():
+                raise sqlite3.IntegrityError("merge status migration left foreign-key violations")
 
     def _migrate_pr_state_check(self) -> None:
         """Rebuild legacy tasks tables so the PR exemption is a valid stored state."""
@@ -703,7 +728,8 @@ class Database:
 
     def event_head(self, space_id: str | None = None) -> int:
         join, scope, arguments = _space_task_filter(space_id)
-        where = f" WHERE {scope}" if scope else ""
+        join = join.replace(" JOIN tasks AS ", " LEFT JOIN tasks AS ")
+        where = f" WHERE (({scope}) OR event.task_id='_system')" if scope else ""
         with self._lock:
             row = self._conn.execute(
                 "SELECT COALESCE(MAX(event.id), 0) FROM task_events AS event" + join + where,
@@ -722,9 +748,12 @@ class Database:
         if not 0 <= after_id <= 2**63 - 1 or not 1 <= limit <= 500:
             raise ValueError("invalid global event cursor or limit")
         join, scope, scope_arguments = _space_task_filter(space_id)
+        join = join.replace(" JOIN tasks AS ", " LEFT JOIN tasks AS ")
         conditions = ["event.id>?"]
         if scope:
-            conditions.append(scope)
+            # Safe system worker edges are global admin dashboard metadata;
+            # public_event applies the strict system-event allowlist.
+            conditions.append(f"(({scope}) OR event.task_id='_system')")
         where = " WHERE " + " AND ".join(conditions)
         arguments = [after_id, *scope_arguments]
         with self._lock:
@@ -846,6 +875,31 @@ class Database:
 
     # ------------------------------------------------------------- workers
 
+    def reconcile_worker_liveness(self, online_within_seconds: int = 90) -> int:
+        """Persist timeout edges once, using the same threshold as list_workers.
+
+        status is the last observed edge; reads still derive online from time.
+        Push nodes have subscription liveness and are deliberately excluded.
+        """
+        observed = now_dt()
+        cutoff = iso(observed - timedelta(seconds=online_within_seconds))
+        with self.transaction() as c:
+            rows = c.execute(
+                "SELECT id, last_heartbeat_at FROM workers WHERE node_kind='pull_worker' "
+                "AND status='online' AND last_heartbeat_at IS NOT NULL AND last_heartbeat_at<=?",
+                (cutoff,),
+            ).fetchall()
+            for row in rows:
+                c.execute("UPDATE workers SET status='offline' WHERE id=?", (row["id"],))
+                effective = datetime.fromisoformat(row["last_heartbeat_at"]) + timedelta(seconds=online_within_seconds)
+                self.add_event(
+                    "_system", "system", "worker_offline", "Worker heartbeat timed out",
+                    {"worker_id": row["id"], "from_status": "online", "to_status": "offline",
+                     "last_heartbeat_at": row["last_heartbeat_at"], "effective_at": iso(effective),
+                     "observed_at": iso(observed)},
+                )
+        return len(rows)
+
     def heartbeat(
         self,
         worker_id: str,
@@ -866,8 +920,11 @@ class Database:
         now = now_dt()
         lease = iso(now + timedelta(seconds=lease_seconds))
         with self.transaction() as c:
+            # Also observe a gap before a late heartbeat overwrites its evidence,
+            # even if the background scan was delayed or the Hub restarted.
+            self.reconcile_worker_liveness(lease_seconds)
             previous = c.execute(
-                "SELECT draining, drain_started_at, drain_timed_out FROM workers WHERE id=?",
+                "SELECT status, draining, drain_started_at, drain_timed_out FROM workers WHERE id=?",
                 (worker_id,),
             ).fetchone()
             previous_draining = bool(previous and previous["draining"])
@@ -931,6 +988,12 @@ class Database:
                     int(drain_timed_out),
                 ),
             )
+            if previous and previous["status"] == "offline":
+                self.add_event(
+                    "_system", f"worker:{worker_id}", "worker_online", "Worker heartbeat recovered",
+                    {"worker_id": worker_id, "from_status": "offline", "to_status": "online",
+                     "effective_at": iso(now), "observed_at": iso(now)},
+                )
             for tid in running_task_ids:
                 c.execute(
                     "UPDATE tasks SET lease_expires_at=?, updated_at=? "
@@ -1067,12 +1130,8 @@ class Database:
                     pick["id"],
                 ),
             )
-            self.add_event(
-                pick["id"],
-                f"worker:{worker_id}",
-                "claimed",
-                f"claimed by {worker_id} (stage={pick['current_stage']})",
-            )
+            # TaskEngine records the claim after persisting its attempt fence,
+            # in this same outer transaction, so the event contains that ID.
             self._sync_running_count(worker_id)
         return self.get_task(pick["id"])
 
@@ -1157,6 +1216,39 @@ class Database:
                 (*fields.values(), outbox_id),
             )
 
+    def claim_outbox(self, outbox_id: int, *, lease_seconds: int = 120) -> dict[str, Any] | None:
+        """Atomically fence one due delivery across connections/processes.
+
+        Keep status=pending while in flight so existing outbox readers and old
+        rows retain their meaning. A crashed owner can be replaced after expiry.
+        """
+        now = now_dt()
+        token = uuid4().hex
+        with self.transaction() as c:
+            changed = c.execute(
+                "UPDATE notifications_outbox SET claim_token=?, claim_expires_at=? "
+                "WHERE id=? AND status='pending' AND scheduled_for<=? "
+                "AND (claim_expires_at IS NULL OR claim_expires_at<=?)",
+                (token, iso(now + timedelta(seconds=lease_seconds)), outbox_id, iso(now), iso(now)),
+            ).rowcount
+            if not changed:
+                return None
+            return dict(c.execute("SELECT * FROM notifications_outbox WHERE id=?", (outbox_id,)).fetchone())
+
+    def update_outbox_claim(
+        self, outbox_id: int, claim_token: str, *, release: bool = True, **fields: Any,
+    ) -> bool:
+        """Only the unexpired owner may update a delivery; release after settling."""
+        if release:
+            fields = {**fields, "claim_token": None, "claim_expires_at": None}
+        sets = ", ".join(f"{key}=?" for key in fields)
+        with self.transaction() as c:
+            return bool(c.execute(
+                f"UPDATE notifications_outbox SET {sets} "
+                "WHERE id=? AND status='pending' AND claim_token=? AND claim_expires_at>?",
+                (*fields.values(), outbox_id, claim_token, now_iso()),
+            ).rowcount)
+
     def list_outbox(self, limit: int = 50, *, space_id: str | None = None) -> list[dict[str, Any]]:
         join, scope, arguments = _space_task_filter(space_id, "outbox")
         where = f" WHERE {scope}" if scope else ""
@@ -1166,7 +1258,10 @@ class Database:
                 "ORDER BY outbox.id DESC LIMIT ?",
                 (*arguments, limit),
             ).fetchall()
-        return [dict(r) for r in rows]
+        # Delivery fencing tokens are strictly dispatcher-private; never send
+        # them to an authenticated dashboard/API caller.
+        return [{k: v for k, v in dict(r).items()
+                 if k not in {"claim_token", "claim_expires_at"}} for r in rows]
 
     def list_notification_outbox(
         self, *, status: str | None = None, limit: int = 25, offset: int = 0,

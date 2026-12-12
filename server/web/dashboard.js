@@ -310,7 +310,7 @@ const isDesignGate = t => t.workflow_type === "design_first" && (t.current_stage
 const taskStatusLabel = t => isDesignGate(t) ? "待设计审批" : pendingHumanGate(t) ? "待人工验收" : STATUS[t.status];
 const PRIORITY = { P0: "紧急", P1: "常规", P2: "低优先级" };
 const PR_STATE = { none: "未创建", pending: "等待创建", open: "待合并", merged: "已合并", closed: "已关闭", not_required: "无需 PR（无代码差异）" };
-const MERGE_STATE = { pending: "等待预检", prechecking: "预检中", queued: "排队中", running: "合并中", succeeded: "合并成功", conflict: "合并冲突", failed: "合并失败" };
+const MERGE_STATE = { pending: "等待预检", prechecking: "预检中", queued: "排队中", running: "合并中", succeeded: "合并成功", conflict: "合并冲突", failed: "合并失败", superseded: "PR 已在队列外合并" };
 const EVENT = {
   created: "创建任务", proposed: "提出建议", approved: "批准执行", claimed: "领取任务", progress: "进度更新",
   clarification_requested: "请求澄清", clarification_answered: "已答复", stage_completed: "阶段完成",
@@ -324,12 +324,12 @@ const EVENT = {
   pr_pending: "等待创建 PR", pr_not_required: "无需 PR", pr_diff_check_failed: "PR 差异检查失败",
   pr_created: "已创建 PR", pr_updated: "PR 已更新", pr_merged: "PR 已合并", pr_closed: "PR 已关闭", pr_sync_failed: "PR 同步失败",
   merge_pending: "等待合并", merge_prechecking: "合并预检", merge_queued: "合并已排队", merge_running: "正在合并",
-  merge_succeeded: "合并成功", merge_conflict: "合并冲突", merge_failed: "合并失败",
+  merge_succeeded: "合并成功", merge_conflict: "合并冲突", merge_failed: "合并失败", merge_superseded: "队列已由外部合并结束",
   dot_assigned: "已派发给 Dot", dot_delivery_accepted: "Dot 已接收事件", dot_delivery_retry: "Dot 事件等待重试",
   dot_delivery_failed: "Dot 事件投递失败", dot_delivery_ack_lost: "Dot 已消费但回执丢失", dot_delivery_skipped: "Dot 事件已跳过",
   attachment_added: "已添加附件", artifact_cleanup: "已清理产物",
 };
-Object.assign(EVENT, { stage_submitted: "阶段结果已提交", gate_approved: "人工验收通过", gate_rejected: "人工验收退回", design_approved: "设计已批准", design_rework_requested: "设计需修改", pr_pending: "等待创建 PR", pr_not_required: "无需 PR", pr_diff_check_failed: "PR 差异校验失败", pr_created: "PR 已创建", pr_updated: "PR 已更新", pr_merged: "PR 已合并", pr_closed: "PR 已关闭", pr_sync_failed: "PR 同步失败", merge_pending: "合并等待预检", merge_prechecking: "合并预检中", merge_queued: "合并排队中", merge_running: "合并中", merge_succeeded: "合并成功", merge_conflict: "合并冲突", merge_failed: "合并失败", finalize_push_failed: "分支发布失败" });
+Object.assign(EVENT, { status_changed: "状态已变更", stage_submitted: "阶段结果已提交", gate_approved: "人工验收通过", gate_rejected: "人工验收退回", design_approved: "设计已批准", design_rework_requested: "设计需修改", pr_pending: "等待创建 PR", pr_not_required: "无需 PR", pr_diff_check_failed: "PR 差异校验失败", pr_created: "PR 已创建", pr_updated: "PR 已更新", pr_merged: "PR 已合并", pr_closed: "PR 已关闭", pr_sync_failed: "PR 同步失败", merge_pending: "合并等待预检", merge_prechecking: "合并预检中", merge_queued: "合并排队中", merge_running: "合并中", merge_succeeded: "合并成功", merge_conflict: "合并冲突", merge_failed: "合并失败", merge_superseded: "队列已由外部合并结束", finalize_push_failed: "分支发布失败" });
 const BUCKETS = [
   { id: "draft", name: "草稿", statuses: ["draft"] },
   { id: "queued", name: "排队中", statuses: ["queued"] },

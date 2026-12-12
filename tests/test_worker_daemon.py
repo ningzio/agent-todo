@@ -755,7 +755,10 @@ async def test_daemon_turn_limit_retry_starts_new_thread_but_other_failures_resu
                 if event["event_type"] == "retry"
             )
             assert "session turn limit detected" not in retry_event["content"]
-            assert retry_event["payload"] == {}
+        transition = retry_event["payload"]["transition"]
+        assert (transition["from_status"], transition["to_status"]) == ("running", "queued")
+        assert transition["from_stage"] == transition["to_stage"] == "execute"
+        assert transition["next_owner"] == {"kind": "executor", "executor": "codex"}
 
         assert await daemon.poll_once()
         await asyncio.gather(*list(daemon._running.values()))

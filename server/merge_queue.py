@@ -16,7 +16,7 @@ from .db import iso, now_dt, now_iso
 from .github import code_branch, target_base
 
 ACTIVE = ("pending", "prechecking", "queued", "running")
-STATUSES = (*ACTIVE, "succeeded", "failed", "conflict")
+STATUSES = (*ACTIVE, "succeeded", "failed", "conflict", "superseded")
 
 
 def public_job(job: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -46,7 +46,8 @@ class MergeQueueMixin:
         status = job["status"]
         event = {"pending": "merge_pending", "prechecking": "merge_prechecking",
                  "queued": "merge_queued", "running": "merge_running",
-                 "succeeded": "merge_succeeded", "conflict": "merge_conflict", "failed": "merge_failed"}[status]
+                 "succeeded": "merge_succeeded", "conflict": "merge_conflict", "failed": "merge_failed",
+                 "superseded": "merge_superseded"}[status]
         files = job["precheck"].get("conflict_files", [])
         content = f"Merge job #{job['id']} {status}: {job['source_branch']} -> {job['target_branch']}"
         if files:
@@ -55,6 +56,8 @@ class MergeQueueMixin:
             content += "\n" + job["error"]
         if job.get("merge_commit_sha"):
             content += "\nMerge commit: " + job["merge_commit_sha"]
+        if status == "superseded":
+            content += "\n" + job["precheck"].get("superseded_reason", "External PR merge superseded queue work")
         self.db.add_event(job["task_id"], actor, event, content, {"merge_job": public_job(job)})
         task = self._get(job["task_id"])
         if task["merge_job_id"] == job["id"]:
@@ -87,7 +90,7 @@ class MergeQueueMixin:
             raise ValueError("merge job is still pending or running; wait for it to finish before completing the task")
 
     def invalidate_pending_merge_jobs(self, task_id: str, reason: str,
-                                      *, reject_running: bool = True) -> None:
+                                      *, reject_running: bool = True, superseded: bool = False) -> None:
         jobs = self.db.list_merge_jobs(task_id, limit=100)
         for job in jobs:
             if job["status"] == "running":
@@ -95,9 +98,13 @@ class MergeQueueMixin:
                     raise ValueError("merge is running; wait for its owner to finish/reconcile before changing the task")
                 continue
             if job["status"] in {"pending", "prechecking", "queued"}:
+                fields = ({"claim_token": None,
+                           "precheck": {**job["precheck"], "superseded_reason": reason}}
+                          if superseded else {})
                 updated = self.db.update_merge_job(
-                    job["id"], status="failed", error=reason,
-                    lease_expires_at=None, finished_at=now_iso(),
+                    job["id"], status="superseded" if superseded else "failed",
+                    error=None if superseded else reason,
+                    lease_expires_at=None, finished_at=now_iso(), **fields,
                 )
                 self._merge_event(updated)
 
@@ -247,7 +254,7 @@ class MergeQueueMixin:
                 raise ValueError("merge job not found")
             if job["worker_id"] != req.worker_id or job["claim_token"] != req.claim_token:
                 raise ValueError("stale or foreign merge job claim")
-            if job["status"] in {"queued", "succeeded", "conflict", "failed"}:
+            if job["status"] in {"queued", "succeeded", "conflict", "failed", "superseded"}:
                 return public_job(job)  # lost response / repeated callback
             precheck = job["status"] == "prechecking"
             if (precheck and req.status not in {"clean", "conflict", "failed"}) or (

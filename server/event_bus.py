@@ -11,6 +11,7 @@ import asyncio
 import json
 import re
 import threading
+from datetime import datetime
 from typing import Any
 
 from starlette.responses import StreamingResponse
@@ -24,7 +25,7 @@ MAX_CONNECTIONS = 64
 # Explicit wire taxonomy, including T-206 gates without depending on its columns.
 EVENT_TYPES = {
     "created": "task.created", "proposed": "task.created",
-    **dict.fromkeys(("approved", "claimed", "lease_expired", "retry", "finalized",
+    **dict.fromkeys(("approved", "claimed", "lease_expired", "retry", "finalized", "status_changed",
                      "completed", "failed", "cancelled"), "task.status.changed"),
     "progress": "task.progress",
     **dict.fromkeys(("stage_completed", "stage_advanced", "stage_retried",
@@ -35,7 +36,7 @@ EVENT_TYPES = {
     "attachment_added": "task.attachment.changed",
     "artifact_cleanup": "task.attachment.changed",
     **dict.fromkeys(("merge_pending", "merge_prechecking", "merge_queued",
-                     "merge_running", "merge_succeeded", "merge_conflict", "merge_failed"),
+                     "merge_running", "merge_succeeded", "merge_conflict", "merge_failed", "merge_superseded"),
                     "task.merge.changed"),
     **dict.fromkeys(("notified", "notification_failed", "notification_retry"), "task.notification.changed"),
 }
@@ -49,16 +50,33 @@ def public_event(row: dict[str, Any]) -> dict[str, Any] | None:
     data = row.get("payload")
     data = data if isinstance(data, dict) else {}
     if row["task_id"] == "_system":
-        if source != "worker_drain_timeout":
+        worker_events = {"worker_drain_timeout": "worker.drain.timeout",
+                         "worker_offline": "worker.offline", "worker_online": "worker.online"}
+        if source not in worker_events:
             return None
         worker_id = data.get("worker_id")
         if not isinstance(worker_id, str) or not worker_id or len(worker_id) > 128:
             return None
         payload = {"worker_id": worker_id}
+        if source in {"worker_offline", "worker_online"}:
+            for field in ("from_status", "to_status"):
+                value = data.get(field)
+                if isinstance(value, str) and value in {"online", "offline"}:
+                    payload[field] = value
+            for field in ("effective_at", "observed_at", "last_heartbeat_at"):
+                value = data.get(field)
+                if isinstance(value, str) and len(value) <= 64:
+                    try:
+                        datetime.fromisoformat(value.replace("Z", "+00:00"))
+                    except ValueError:
+                        continue
+                    payload[field] = value
+            return {"id": row["id"], "type": worker_events[source],
+                    "task_id": "_system", "payload": payload}
         timeout = data.get("drain_timeout_sec")
         if isinstance(timeout, int) and not isinstance(timeout, bool) and timeout >= 0:
             payload["drain_timeout_sec"] = timeout
-        return {"id": row["id"], "type": "worker.drain.timeout",
+        return {"id": row["id"], "type": worker_events[source],
                 "task_id": "_system", "payload": payload}
     payload: dict[str, Any] = {}
     if source in EVENT_TYPES:
@@ -77,6 +95,23 @@ def public_event(row: dict[str, Any]) -> dict[str, Any] | None:
             payload[target] = value
     if isinstance(data.get("needs_human"), bool):
         payload["needs_human"] = data["needs_human"]
+    # Versioned task transitions stay metadata-only. Attempt fences, worker
+    # identities, prose and arbitrary future fields remain in authenticated APIs.
+    transition = data.get("transition")
+    if isinstance(transition, dict) and type(transition.get("schema_version")) is int and transition["schema_version"] == 1:
+        safe: dict[str, Any] = {"schema_version": 1}
+        for field in ("from_status", "to_status"):
+            value = transition.get(field)
+            if value is None or isinstance(value, str) and value in STATUSES:
+                safe[field] = value
+        for field in ("from_stage", "to_stage"):
+            value = transition.get(field)
+            if value is None or isinstance(value, str) and IDENTIFIER.fullmatch(value):
+                safe[field] = value
+        owner = transition.get("next_owner")
+        if isinstance(owner, dict) and isinstance(owner.get("kind"), str) and owner["kind"] in {"executor", "orchestrator", "human", "none"}:
+            safe["next_owner"] = {"kind": owner["kind"]}
+        payload["transition"] = safe
     return {"id": row["id"], "type": EVENT_TYPES.get(source, "task.event"),
             "task_id": row["task_id"], "payload": payload}
 
