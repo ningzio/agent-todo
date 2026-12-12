@@ -449,7 +449,7 @@ body:has(.workspace) { background: #f7f6f3; }
 .outbox-pagination .btn { min-height: 44px; }
 .outbox-item { padding: var(--space-4) 0; border-bottom: 1px solid var(--border); }
 .outbox-toolbar + .outbox-item { padding-top: 0; }
-.outbox-item:last-child { border-bottom: 0; }
+.outbox-item:last-of-type { border-bottom: 0; }
 .outbox-item header { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-2); }
 .outbox-item h3 { min-width: 0; overflow-wrap: anywhere; font-size: var(--text-base); font-weight: 600; }
 .outbox-task-link { min-height: 44px; padding: 0; border: 0; background: transparent; color: var(--blue); font: inherit; text-align: left; overflow-wrap: anywhere; }

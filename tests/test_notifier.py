@@ -7,6 +7,9 @@ from server.notifier.base import EmailMessage, SendResult
 from server.notifier.factory import create_email_provider
 from server.notifier.resend import ResendEmailProvider
 from server.notifier.smtp import SMTPEmailProvider
+from server.db import Database
+from server.engine import TaskEngine
+from server.notifier.dispatcher import NotificationDispatcher
 from shared.models import TaskCreate, WorkerFinalizeRequest
 
 CAPS = ["codex", "antigravity"]
@@ -15,6 +18,35 @@ CAPS = ["codex", "antigravity"]
 def mk(engine, **kw):
     kw.setdefault("title", "t")
     return engine.create_task(TaskCreate(**kw))
+
+
+def test_pending_legacy_reminders_are_tagged_but_parent_rollups_are_not(tmp_path, settings):
+    db_path = tmp_path / "legacy-outbox.db"
+    settings.db_path = str(db_path)
+    db = Database(str(db_path))
+    engine = TaskEngine(db, settings, NotificationDispatcher(db, settings, create_email_provider(settings)))
+    blocked = mk(engine, title="Legacy blocked", draft=True)
+    db.update_task(blocked["id"], status="blocked")
+    blocked_id = db.insert_outbox({
+        "task_id": blocked["id"], "trigger_event": "blocked", "recipient": "fixture@example.test",
+        "subject": f"[AgentTodo][BLOCKED][{blocked['id']}] Legacy blocked", "body": "old question",
+        "status": "pending", "scheduled_for": "2000-01-01T00:00:00+00:00",
+    })
+    parent = mk(engine, title="Legacy aggregate", draft=True)
+    aggregate_id = db.insert_outbox({
+        "task_id": parent["id"], "trigger_event": "children_settled", "recipient": "fixture@example.test",
+        "subject": f"[AgentTodo][DONE][{parent['id']}] Children settled", "body": "child summary",
+        "status": "pending", "scheduled_for": "2000-01-01T00:00:00+00:00",
+    })
+    db.close()
+
+    migrated = Database(str(db_path))
+    rows = {row["id"]: row for row in migrated.list_outbox()}
+    assert rows[blocked_id]["state_bound_status"] == "blocked"
+    assert rows[blocked_id]["state_revision"] == 1
+    assert rows[aggregate_id]["state_bound_status"] is None
+    assert rows[aggregate_id]["state_revision"] is None
+    migrated.close()
 
 
 def run_to_in_review(stack, tid):

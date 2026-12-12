@@ -1863,7 +1863,7 @@ async function showOutbox(page = 1, status = "") {
     $("#nav-scrim")?.click();
     $("#nav-toggle")?.focus();
   }
-  modal("发件箱", '<div id="outbox-loading" class="detail-loading" role="status">正在加载通知…</div>', "任务通知");
+  modal("发件箱", '<div id="outbox-loading" class="detail-loading" role="status">正在加载通知…</div>');
   $(".drawer-body").setAttribute("aria-busy", "true");
   const request = detailRequest;
   let data;
