@@ -229,8 +229,10 @@ class ArtifactCleanup:
         with self.db.transaction() as c:
             self._reservation(task_id, req.worker_id, req.reservation_id)
             payload = req.model_dump()
+            content = (f"Worker cleanup pending retry: {'; '.join(req.errors)}"
+                       if req.errors else f"Worker cleanup completed: {req.released_bytes} bytes")
             self.db.add_event(task_id, f"worker:{req.worker_id}", EventType.ARTIFACT_CLEANUP,
-                              f"Worker cleanup: {req.released_bytes} bytes", payload)
+                              content, payload)
             self.db.add_event(SYSTEM_EVENTS, f"worker:{req.worker_id}", EventType.ARTIFACT_CLEANUP,
                               f"Worker cleanup for {task_id}", {"task_id": task_id, **payload})
             records = self.db.worker_workspaces(task_id, req.worker_id)

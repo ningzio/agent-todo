@@ -127,6 +127,7 @@ async def test_failure_retry_backoff_and_lost_finish_recover_after_restart(tmp_p
         assert app.state.db.get_task(task["id"])["status"] == "done"
         record = app.state.db.worker_workspaces(task["id"])[0]
         assert record["status"] == "retry_wait" and record["next_retry_at"]
+        assert any("pending retry: disk error" in e["content"] for e in app.state.db.list_events(task["id"]))
         assert await cleaner.run_once(set()) == []
         with app.state.db.transaction() as c:
             c.execute("UPDATE worker_workspaces SET next_retry_at=NULL")
