@@ -1050,7 +1050,7 @@ class Database:
             d["status"] = "online" if d["online"] else "offline"
             d["draining"] = bool(d["draining"])
             d["drain_timed_out"] = bool(d["drain_timed_out"])
-            if d["draining"]:
+            if d["draining"] and d["online"]:
                 d["status"] = "draining"
             out.append(d)
         return out
