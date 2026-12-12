@@ -115,6 +115,7 @@ async def _background_loop(app: FastAPI) -> None:
     s: Settings = app.state.settings
     while True:
         try:
+            app.state.engine.reconcile_worker_liveness()
             app.state.engine.reclaim_expired_leases()
             await app.state.notifier.process_outbox_once()
             await app.state.dot_dispatcher.tick()
