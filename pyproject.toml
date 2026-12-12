@@ -26,6 +26,7 @@ dev = [
 [project.scripts]
 agent-todo-worker = "worker.main:cli"
 agent-todo-worker-cleanup = "worker.cleanup:cli"
+agent-todo-scratch-backlog = "worker.cleanup_backlog:cli"
 
 [build-system]
 requires = ["hatchling"]

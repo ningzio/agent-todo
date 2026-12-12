@@ -29,6 +29,7 @@ class MergeCoordinator:
         self.root = Path(root).expanduser().resolve() / ".merge-queue"
         self.hub = hub
         self.worker_id = worker_id
+        self.git_pass_fds: tuple[int, ...] = ()
         self._locks = {phase: asyncio.Lock() for phase in ("precheck", "merge")}
 
     @asynccontextmanager
@@ -54,6 +55,7 @@ class MergeCoordinator:
         proc = await asyncio.create_subprocess_exec(
             "git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
             *args, cwd=str(cwd), env=env, start_new_session=True,
+            pass_fds=self.git_pass_fds,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         try:

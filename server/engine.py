@@ -173,6 +173,7 @@ class TaskEngine(MergeQueueMixin):
         active claims; old resumable session refs are not new queued attempts.
         """
         after = self._get(task_id)
+        self.cleanup.mark_terminal(task_id)
 
         def active_attempt(task: dict[str, Any] | None) -> str | None:
             if not task or task["status"] != TaskStatus.RUNNING.value:
@@ -1536,6 +1537,9 @@ class TaskEngine(MergeQueueMixin):
                 return task
             updates: dict[str, Any] = {}
             session_ref = dict(req.session_ref or {})
+            if any(w["status"] == "cleaned" for w in self.db.worker_workspaces(task_id, req.worker_id)):
+                for key in _REUSABLE_SESSION_KEYS:
+                    session_ref.pop(key, None)
             for engine_owned in (
                 "claim_id",
                 "submitted_attempt_id",
@@ -2095,6 +2099,7 @@ class TaskEngine(MergeQueueMixin):
             "merge_jobs": self.list_merge_jobs(task_id),
             "attachments": self.list_attachments(task_id),
             "cleanup_reservation": self.db.cleanup_reservation(task_id),
+            "worker_workspaces": self.db.worker_workspaces(task_id),
             **page,
             "events_window": {
                 "limit": events_limit,

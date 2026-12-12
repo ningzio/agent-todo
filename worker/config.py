@@ -64,6 +64,10 @@ class WorkerConfig(BaseModel):
     drain_timeout_sec: int = Field(default=3600, ge=0)
     worktree_root: str = "~/.agent-todo/worktrees"
     scratch_root: str = "~/.agent-todo/scratch"
+    terminal_cleanup_enabled: bool = True
+    cleanup_interval_sec: float = Field(default=60.0, gt=0)
+    cleanup_batch_size: int = Field(default=10, gt=0)
+    disk_warning_percent: float = Field(default=85.0, gt=0, le=100)
     auto_push_branch: bool = True
     auto_commit: bool = True
     codex_bin: str = "codex"
