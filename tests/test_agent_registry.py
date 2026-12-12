@@ -215,7 +215,9 @@ def test_claim_records_legacy_self_reported_attempt_ownership(stack):
     assert attempt["identity_source"] == "legacy_self_reported"
     assert attempt["identity_mapping_status"] == "mapped"
     assert attempt["project_agent_grant_id"] == "grant:agent-todo:codex-osaka"
-    assert attempt["effective_session_permissions"] == attempt["required_permissions"]
+    assert set(attempt["effective_session_permissions"]) == {
+        *attempt["required_permissions"], "code.push",
+    }
     assert set(ATTEMPT_AUDIT_FIELDS) <= set(attempt)
 
 

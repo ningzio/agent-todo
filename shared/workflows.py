@@ -136,7 +136,16 @@ class WorkflowCatalog(BaseModel):
     def resolve(self, template: StageTemplate) -> StageDef:
         fields = self.roles[template.role].model_dump()
         fields.update(template.model_dump(exclude_unset=True))
-        return StageDef(**fields)
+        stage = StageDef(**fields)
+        if (fields.get("required_permissions") is None
+                and fields.get("session_permissions_max") is None
+                and stage.default_permission == "workspace-write"):
+            # New default write sessions may publish when both grants allow it.
+            # Keep it optional; explicit declarations and frozen plans stay exact.
+            stage = stage.model_copy(update={
+                "session_permissions_max": [*stage.required_permissions, "code.push"],
+            })
+        return stage
 
 
 DEFAULT_CONFIG = Path(__file__).with_name("workflows.toml")
