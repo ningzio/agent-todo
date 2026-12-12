@@ -265,3 +265,13 @@ async def test_mail_failure_emits_traceable_metadata_event(stack, failure):
     assert stack.db.get_task(task["id"])["status"] == "blocked"
     assert await stack.notifier.process_outbox_once() == 0
     assert stack.db.last_event_id(task["id"]) == event["id"]
+
+
+def test_human_attention_note_does_not_invent_a_retry_limit_reason(stack):
+    task = mk(stack.engine)
+    stack.engine.claim("w", CAPS)
+    stack.engine.request_clarification(task["id"], "A decision is required")
+    stack.db.update_task(task["id"], needs_human=True)
+    _, body = stack.notifier._render(stack.db.get_task(task["id"]), "blocked", None)
+    assert "flagged for human attention" in body
+    assert "auto-retry limit reached" not in body

@@ -194,7 +194,7 @@ class NotificationDispatcher:
             for p in proposals:
                 lines.append(f"- {p['id']}: {p['title']}")
         if task.get("needs_human"):
-            lines += ["", "NOTE: auto-retry limit reached; escalate to the user instead of retrying."]
+            lines += ["", "NOTE: this task is flagged for human attention; inspect its question and events before retrying."]
         lines += ["", "Suggested next step:", self._next_step(task)]
         return subject, "\n".join(lines)
 
