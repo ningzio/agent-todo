@@ -95,6 +95,7 @@ class NotificationDispatcher:
         dedup_suffix: str | None = None,
     ) -> int | None:
         tid = task["id"]
+        status = task["status"]
         domain = self.settings.email_domain
         root = task.get("email_thread_id") or f"<task-{tid}@{domain}>"
         suffix = dedup_suffix or f"{task['updated_at']}:{self.db.last_event_id(tid)}"
@@ -148,6 +149,17 @@ class NotificationDispatcher:
                 "dedup_key": dedup_key,
                 "scheduled_for": scheduled,
                 "cooldown_exempt": delay_minutes > 0,
+                "state_bound_status": (
+                    status if trigger != "children_settled" and status in {
+                        TaskStatus.BLOCKED.value, TaskStatus.FAILED.value, TaskStatus.IN_REVIEW.value,
+                    } else None
+                ),
+                "state_revision": (
+                    task.get("status_revision", 0)
+                    if trigger != "children_settled" and status in {
+                        TaskStatus.BLOCKED.value, TaskStatus.FAILED.value, TaskStatus.IN_REVIEW.value,
+                    } else None
+                ),
             }
         )
         if oid is not None and not task.get("email_thread_id"):
@@ -253,7 +265,7 @@ class NotificationDispatcher:
     ) -> None:
         next_attempt = (retry_at or iso(now_dt() + timedelta(minutes=10))) if retryable else None
         with self.db.transaction():
-            if not self.db.finish_outbox_claim(
+            if not self.db.update_outbox_claim(
                 row["id"], row["claim_token"], status="pending" if retryable else "failed", provider=provider,
                 error=error, scheduled_for=next_attempt or row["scheduled_for"],
             ):
@@ -267,6 +279,31 @@ class NotificationDispatcher:
                 {"outbox_id": row["id"], "provider": provider, "next_attempt_at": next_attempt},
             )
 
+    def _supersede_stale_reminder(
+        self, row: dict[str, Any], task: dict[str, Any] | None,
+    ) -> None:
+        expected_status = row["state_bound_status"]
+        current_status = task["status"] if task else None
+        expected_revision = row["state_revision"]
+        current_revision = task.get("status_revision", 0) if task else None
+        if task is None:
+            reason = "task_missing"
+        elif current_status != expected_status:
+            reason = f"status_changed:{expected_status}->{current_status}"
+        else:
+            reason = f"state_reentered:{expected_status}:revision_{expected_revision}->{current_revision}"
+        with self.db.transaction():
+            if self.db.update_outbox_claim(
+                row["id"], row["claim_token"], status="superseded", superseded_reason=reason,
+            ):
+                self.db.add_event(
+                    row["task_id"], "system", EventType.NOTIFICATION_SUPERSEDED,
+                    "pending notification superseded because its task state changed",
+                    {"outbox_id": row["id"], "expected_status": expected_status,
+                     "current_status": current_status, "expected_revision": expected_revision,
+                     "current_revision": current_revision, "reason": reason},
+                )
+
     async def process_outbox_once(self) -> int:
         # Overlapping drains must not send the same pending row twice.
         async with self._drain_lock:
@@ -278,6 +315,23 @@ class NotificationDispatcher:
             row = self.db.claim_outbox(candidate["id"])
             if row is None:
                 continue
+            if row.get("state_bound_status"):
+                task = self.db.get_task(row["task_id"])
+                if (
+                    task is None
+                    or task["status"] != row["state_bound_status"]
+                    or task.get("status_revision", 0) != row.get("state_revision", 0)
+                ):
+                    self._supersede_stale_reminder(row, task)
+                    continue
+                # Keep the queued snapshot available for stale audit, while
+                # refreshing active reminders to exactly the task data sent.
+                subject, body = self._render(task, row["trigger_event"], None)
+                if not self.db.update_outbox_claim(
+                    row["id"], row["claim_token"], release=False, subject=subject, body=body,
+                ):
+                    continue
+                row = {**row, "subject": subject, "body": body}
             window_start = iso(
                 now_dt() - timedelta(seconds=self.settings.notify_cooldown_seconds)
             )
@@ -288,7 +342,7 @@ class NotificationDispatcher:
             ):
                 # Keep recovery backlogs instead of dropping them or bursting past
                 # the per-task limit once the provider becomes available again.
-                self.db.finish_outbox_claim(
+                self.db.update_outbox_claim(
                     row["id"], row["claim_token"], scheduled_for=iso(
                         now_dt() + timedelta(seconds=self.settings.notify_cooldown_seconds)
                     ),
@@ -317,7 +371,7 @@ class NotificationDispatcher:
                 continue
             if result.ok:
                 with self.db.transaction():
-                    if not self.db.finish_outbox_claim(
+                    if not self.db.update_outbox_claim(
                         row["id"], row["claim_token"], status="sent",
                         provider=result.provider, provider_msg_id=result.provider_msg_id,
                         sent_at=now_iso(), error=None,

@@ -291,17 +291,22 @@ async def test_all_keys_fail_outbox_survives_without_consuming_guard_then_drains
 
         recovering[0] = True
         frozen_clock[0] += timedelta(minutes=10)
-        assert await stack.notifier.process_outbox_once() == 2
-        rows = stack.db.list_outbox()
-        assert [row["status"] for row in rows] == ["pending", "sent", "sent"]
-        assert stack.db.count_sent_since(tid, iso(frozen_clock[0] - timedelta(minutes=10))) == 2
-        assert all(row["error"] is None for row in rows if row["status"] == "sent")
-        assert attempts[0].headers["idempotency-key"] == attempts[2].headers["idempotency-key"]
-        frozen_clock[0] += timedelta(minutes=10)
+        # Earlier reminders belong to prior blocked-state revisions and are
+        # superseded; only the current clarification is useful to deliver.
         assert await stack.notifier.process_outbox_once() == 1
+        rows = stack.db.list_outbox()
+        assert [row["status"] for row in rows] == ["sent", "superseded", "superseded"]
+        assert rows[1]["superseded_reason"].startswith("state_reentered:blocked:")
+        assert rows[2]["superseded_reason"].startswith("state_reentered:blocked:")
+        assert stack.db.count_sent_since(tid, iso(frozen_clock[0] - timedelta(minutes=10))) == 1
+        assert all(row["error"] is None for row in rows if row["status"] == "sent")
+        superseded = [e for e in stack.db.list_events(tid) if e["event_type"] == "notification_superseded"]
+        assert len(superseded) == 2
+        frozen_clock[0] += timedelta(minutes=10)
         assert await stack.notifier.process_outbox_once() == 0
-        assert all(row["status"] == "sent" for row in stack.db.list_outbox())
-        assert len(attempts) == 5  # two failures and exactly three accepted sends
+        assert await stack.notifier.process_outbox_once() == 0
+        assert [row["status"] for row in stack.db.list_outbox()] == ["sent", "superseded", "superseded"]
+        assert len(attempts) == 3  # two key failures and only the current reminder accepted
 
 
 async def test_pending_outbox_and_idempotency_survive_dispatcher_restart(stack, frozen_clock):

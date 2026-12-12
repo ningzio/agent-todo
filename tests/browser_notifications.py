@@ -73,7 +73,7 @@ def checks(page, url, tid, width, output):
             return {client:e.clientWidth, scroll:e.scrollWidth, errorColor:getComputedStyle(error).color,
                 expectedError:getComputedStyle(document.documentElement).getPropertyValue('--red'),
                 minHeight:button.getBoundingClientRect().height,
-                lastBorder:getComputedStyle(e.querySelector('.outbox-item:last-child')).borderBottomWidth};
+                lastBorder:getComputedStyle(e.querySelector('.outbox-item:last-of-type')).borderBottomWidth};
         }""")
         assert metrics["scroll"] <= metrics["client"]
         assert metrics["minHeight"] >= 44 and metrics["lastBorder"] == "0px"

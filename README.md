@@ -357,7 +357,8 @@ background loop observes idle failures; late heartbeats also record missed
 gaps. Events distinguish effective timeout from observation time. Global
 dashboard events/SSE expose `worker.offline`/`worker.online`; system audit
 details are available through the admin system-events endpoint
-`/api/admin/cleanup/events`. Space-filtered streams retain their task scope.
+`/api/admin/cleanup/events`. Space-filtered streams include these safe global worker edges while keeping
+task events scoped to their space.
 Dot subscription liveness and email alert policies remain independent.
 
 `notify_policy` controls **email to the orchestrator only**:
