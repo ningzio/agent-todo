@@ -116,3 +116,37 @@ def test_dashboard_space_scopes_workers_details_and_live_events(settings):
         events = client.get("/api/ui/events?space_id=agenthub&after_id=0", headers=headers).json()
         assert {event["task_id"] for event in events["events"]} == {agenthub["id"]}
         assert all("mandou-only" not in str(event) for event in events["events"])
+
+
+def test_outbox_scopes_before_limiting_and_preserves_global_order(settings):
+    app = create_app(settings)
+    with TestClient(app) as client:
+        db, engine = app.state.db, app.state.engine
+        tasks = {
+            repo: engine.create_task(TaskCreate(title=f"Outbox {repo}", repo=repo, draft=True))
+            for repo in ("agent-todo", "rss-pipeline", "testbox", None, "legacy-repo")
+        }
+        expected = {}
+        for repo, task in tasks.items():
+            expected[repo] = db.insert_outbox({
+                "task_id": task["id"], "trigger_event": "blocked", "recipient": "fixture@example.test",
+                "subject": "Older failed notification", "body": "fixture", "status": "failed",
+                "scheduled_for": "2000-01-01T00:00:00+00:00",
+            })
+        for _ in range(101):
+            db.insert_outbox({
+                "task_id": tasks["rss-pipeline"]["id"], "trigger_event": "blocked",
+                "recipient": "fixture@example.test", "subject": "Newer other-space notification",
+                "body": "fixture", "scheduled_for": "2000-01-01T00:00:00+00:00",
+            })
+        headers = {"Authorization": "Bearer adm"}
+        for space, repos in (("agenthub", ["agent-todo"]), ("testbox", ["testbox"]),
+                            ("inbox", ["legacy-repo", None])):
+            response = client.get(f"/api/ui/outbox?space_id={space}", headers=headers)
+            assert response.status_code == 200
+            assert [row["id"] for row in response.json()["outbox"]] == [expected[repo] for repo in repos]
+        global_rows = client.get("/api/ui/outbox", headers=headers).json()["outbox"]
+        scoped_rows = client.get("/api/ui/outbox?space_id=mandou", headers=headers).json()["outbox"]
+        assert len(global_rows) == len(scoped_rows) == 100
+        assert global_rows == scoped_rows
+        assert client.get("/api/ui/outbox?space_id=unknown", headers=headers).status_code == 422

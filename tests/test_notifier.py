@@ -3,7 +3,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from server.notifier.base import EmailMessage
+from server.notifier.base import EmailMessage, SendResult
 from server.notifier.factory import create_email_provider
 from server.notifier.resend import ResendEmailProvider
 from server.notifier.smtp import SMTPEmailProvider
@@ -232,3 +232,36 @@ async def test_send_failure_marks_row_failed(stack):
     assert await stack.notifier.process_outbox_once() == 0
     row = stack.db.list_outbox()[0]
     assert row["status"] == "failed" and "smtp down" in row["error"]
+
+
+@pytest.mark.parametrize("failure", ["permanent", "retryable", "exception", "resend_exception"])
+async def test_mail_failure_emits_traceable_metadata_event(stack, failure):
+    class FailingProvider:
+        name = "resend" if failure == "resend_exception" else "fixture"
+
+        async def send(self, message):
+            if "exception" in failure:
+                raise RuntimeError("fixture diagnostic must stay out of event content")
+            return SendResult(provider=self.name, ok=False, error="fixture diagnostic",
+                              retryable=failure == "retryable")
+
+    stack.notifier.provider = FailingProvider()
+    task = mk(stack.engine)
+    stack.engine.claim("w", CAPS)
+    stack.engine.request_clarification(task["id"], "Need a decision")
+    before = stack.db.last_event_id(task["id"])
+    assert await stack.notifier.process_outbox_once() == 0
+    outbox = stack.db.list_outbox()[0]
+    retry = failure in {"retryable", "resend_exception"}
+    assert outbox["status"] == ("pending" if retry else "failed")
+    events = [event for event in stack.db.list_events(task["id"]) if event["id"] > before]
+    assert len(events) == 1
+    event = events[0]
+    assert event["event_type"] == ("notification_retry" if retry else "notification_failed")
+    assert event["actor"] == "system"
+    assert event["payload"] == {"outbox_id": outbox["id"], "provider": FailingProvider.name,
+                                "next_attempt_at": outbox["scheduled_for"] if retry else None}
+    assert "fixture diagnostic" not in event["content"]
+    assert stack.db.get_task(task["id"])["status"] == "blocked"
+    assert await stack.notifier.process_outbox_once() == 0
+    assert stack.db.last_event_id(task["id"]) == event["id"]

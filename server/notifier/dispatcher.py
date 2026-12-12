@@ -236,6 +236,25 @@ class NotificationDispatcher:
 
     # -------------------------------------------------------------- drain
 
+    def _record_failure(
+        self, row: dict[str, Any], provider: str, error: str | None,
+        *, retryable: bool = False, retry_at: str | None = None,
+    ) -> None:
+        next_attempt = (retry_at or iso(now_dt() + timedelta(minutes=10))) if retryable else None
+        with self.db.transaction():
+            self.db.update_outbox(
+                row["id"], status="pending" if retryable else "failed", provider=provider,
+                error=error, scheduled_for=next_attempt or row["scheduled_for"],
+            )
+            # Transport diagnostics stay in the authenticated outbox. Events
+            # carry a reference and safe metadata for the timeline/live stream.
+            self.db.add_event(
+                row["task_id"], "system",
+                EventType.NOTIFICATION_RETRY if retryable else EventType.NOTIFICATION_FAILED,
+                f"notification delivery failed by {provider}" + ("; retry scheduled" if retryable else ""),
+                {"outbox_id": row["id"], "provider": provider, "next_attempt_at": next_attempt},
+            )
+
     async def process_outbox_once(self) -> int:
         # Overlapping drains must not send the same pending row twice.
         async with self._drain_lock:
@@ -275,13 +294,10 @@ class NotificationDispatcher:
             except Exception as e:  # noqa: BLE001
                 if self.provider.name == "resend":
                     # Never persist an arbitrary exception that could echo a key.
-                    self.db.update_outbox(
-                        row["id"], status="pending", error="resend send exception",
-                        scheduled_for=iso(now_dt() + timedelta(minutes=10)),
-                    )
+                    self._record_failure(row, "resend", "resend send exception", retryable=True)
                     log.warning("Resend send crashed: error_type=%s", type(e).__name__)
                     continue
-                self.db.update_outbox(row["id"], status="failed", error=str(e))
+                self._record_failure(row, self.provider.name, str(e))
                 log.exception("email send crashed")
                 continue
             if result.ok:
@@ -301,12 +317,6 @@ class NotificationDispatcher:
                 )
                 sent += 1
             else:
-                self.db.update_outbox(
-                    row["id"],
-                    status="pending" if result.retryable else "failed",
-                    provider=result.provider,
-                    error=result.error,
-                    scheduled_for=(result.retry_at or iso(now_dt() + timedelta(minutes=10)))
-                    if result.retryable else row["scheduled_for"],
-                )
+                self._record_failure(row, result.provider, result.error,
+                                     retryable=result.retryable, retry_at=result.retry_at)
         return sent

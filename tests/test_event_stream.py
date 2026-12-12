@@ -70,6 +70,11 @@ def test_wire_contract_is_metadata_only_and_stage_compatible():
     event = public_event({**row, "event_type": "secret@example.com", "payload": invalid})
     assert event["type"] == "task.event" and event["payload"] == {}
     assert public_event({**row, "payload": {"stage_id": "qc_verify", "stage_role": "ui"}})["payload"]["stage_id"] == "qc_verify"
+    for source in ("notification_failed", "notification_retry"):
+        event = public_event({**row, "event_type": source,
+                              "payload": {"outbox_id": 5, "provider": "smtp", "error": "private diagnostic"}})
+        assert event["type"] == "task.notification.changed"
+        assert event["payload"] == {"source_event_type": source}
 
 
 async def test_bus_coalesces_thread_wakeups_and_releases_slots():
