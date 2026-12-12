@@ -154,6 +154,41 @@ def test_worker_liveness_follows_configured_task_lease(client, monkeypatch):
     assert overview_workers(client)[0]["online"] is True
 
 
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_expired_draining_worker_is_offline_until_heartbeat_recovers(client, monkeypatch, timed_out):
+    now = datetime(2026, 12, 9, 18, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr("server.db.now_dt", lambda: now)
+    request = {
+        "worker_id": "old-worker", "capabilities": ["codex"],
+        "draining": True, "drain_timed_out": timed_out,
+        "drain_started_at": iso(now - timedelta(minutes=10)),
+    }
+    assert client.post("/api/workers/heartbeat", headers=WORKER, json=request).status_code == 200
+
+    def snapshots():
+        response = client.post("/mcp/muse", headers={
+            "Authorization": "Bearer muse-tok", "Accept": "application/json, text/event-stream",
+        }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                 "params": {"name": "list_workers", "arguments": {}}})
+        assert response.status_code == 200
+        content = response.json()["result"]["structuredContent"]
+        return overview_workers(client)[0], content["result"][0]
+
+    monkeypatch.setattr("server.db.now_dt", lambda: now + timedelta(seconds=91))
+    for worker in snapshots():
+        assert worker["online"] is False
+        assert worker["status"] == "offline"
+        assert worker["draining"] is True
+        assert worker["drain_timed_out"] is timed_out
+
+    assert client.post("/api/workers/heartbeat", headers=WORKER, json=request).status_code == 200
+    for worker in snapshots():
+        assert worker["online"] is True
+        assert worker["status"] == "draining"
+        assert worker["draining"] is True
+        assert worker["drain_timed_out"] is timed_out
+
+
 def test_push_node_keeps_its_existing_liveness_contract(client, monkeypatch):
     heartbeat(client)
     now = datetime(2026, 12, 9, 18, 0, tzinfo=timezone.utc)
