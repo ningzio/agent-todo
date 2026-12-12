@@ -364,13 +364,13 @@ def _new_candidate_evaluations(
         if human_candidate:
             candidate["human_only_sensitive_candidate"] = True
         grant = _project_grant(grants, project_id, agent["id"])
-        if human_only_permissions and not human_candidate:
+        if grant is None:
+            candidate.update(reason="no_project_grant", missing_permissions=sorted(required_permissions))
+        elif human_only_permissions and not human_candidate:
             candidate.update(
                 reason="sensitive_permission_requires_human_agent",
                 sensitive_permissions=sorted(human_only_permissions),
             )
-        elif grant is None:
-            candidate.update(reason="no_project_grant", missing_permissions=sorted(required_permissions))
         else:
             available_permissions = set(agent["permissions"]) & set(grant["permissions"])
             missing_permissions = sorted(required_permissions - available_permissions)

@@ -13,7 +13,9 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, ContentBlock, TextContent, Tool
 from pydantic import Field, ValidationError
 
-from shared.models import NotifyPolicy, Priority, StageRouteOverride, TaskCreate, TaskStatus
+from shared.models import (
+    NotifyPolicy, Priority, StageCreateOverride, StageRouteOverride, TaskCreate, TaskStatus,
+)
 from shared.workflows import task_stage
 
 from .db import Database
@@ -157,7 +159,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         draft: bool = False,
         include_review: bool = False,
         stage_options: dict[str, bool] | None = None,
-        stage_overrides: dict[str, StageRouteOverride] | None = None,
+        stage_overrides: dict[str, StageCreateOverride] | None = None,
         bug_ui_triage: dict[str, bool] | None = None,
         acceptance_executor: str = "human",
     ) -> dict[str, Any]:

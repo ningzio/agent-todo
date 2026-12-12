@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import timedelta
 
@@ -439,7 +440,7 @@ def test_shadow_uses_node_declarations_and_limits_sensitive_candidates_to_humans
 
     sensitive_task = engine.create_task(TaskCreate(
         title="sensitive declared permission", repo="agent-todo",
-        stage_overrides={"execute": {"required_permissions": ["pr.merge"]}},
+        stage_overrides={"execute": {"required_permissions": ["pr.merge", "deploy"]}},
     ))
     permission_task = engine.create_task(TaskCreate(
         title="declared permission checked first", repo="agent-todo",
@@ -460,6 +461,24 @@ def test_shadow_uses_node_declarations_and_limits_sensitive_candidates_to_humans
         },
     ))
 
+    registered_agents = {
+        agent["id"]: agent for agent in stack.db.agent_registry.snapshot()["agents"]
+    }
+    with sqlite3.connect(stack.settings.db_path) as connection:
+        for agent_id in ("codex-osaka", "codex-mac"):
+            declared_permissions = json.dumps(
+                sorted(set(registered_agents[agent_id]["permissions"]) | {"pr.merge", "deploy"})
+            )
+            connection.execute(
+                "UPDATE agents SET permissions_json=? WHERE id=?",
+                (declared_permissions, agent_id),
+            )
+            connection.execute(
+                "UPDATE project_agent_grants SET permissions_json=? "
+                "WHERE project_id='agent-todo' AND agent_id=?",
+                (declared_permissions, agent_id),
+            )
+
     task_ids = [sensitive_task["id"], permission_task["id"], capability_task["id"]]
     before_tasks = {task_id: stack.db.get_task(task_id) for task_id in task_ids}
     before_events = {
@@ -471,9 +490,9 @@ def test_shadow_uses_node_declarations_and_limits_sensitive_candidates_to_humans
     report = engine.agent_shadow_report()
     by_task = {item["task_id"]: item for item in report["tasks"]}
     sensitive = by_task[sensitive_task["id"]]
-    assert sensitive["required_permissions"] == ["pr.merge"]
-    assert sensitive["session_permissions_max"] == ["pr.merge"]
-    assert sensitive["human_only_permissions"] == ["pr.merge"]
+    assert sensitive["required_permissions"] == ["deploy", "pr.merge"]
+    assert sensitive["session_permissions_max"] == ["deploy", "pr.merge"]
+    assert sensitive["human_only_permissions"] == ["deploy", "pr.merge"]
     assert {candidate["agent_id"] for candidate in sensitive["shadow_candidates"]} == {
         "human-ning",
     }

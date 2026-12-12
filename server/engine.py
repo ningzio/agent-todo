@@ -606,6 +606,8 @@ class TaskEngine(MergeQueueMixin):
             agent = agents.get(agent_id)
             if agent is None:
                 raise EngineError(f"pinned agent {agent_id!r} is not registered")
+            if agent["status"] != "active":
+                raise EngineError(f"pinned agent {agent_id!r} is paused")
 
             sensitive_permissions = set(stage.required_permissions) & HUMAN_ONLY_PERMISSION_ATOMS
             if sensitive_permissions and agent["agent_type"] != "human":
@@ -613,6 +615,13 @@ class TaskEngine(MergeQueueMixin):
                 raise EngineError(
                     f"pinned agent {agent_id!r} is not a human agent; {permissions} requires a human agent"
                 )
+            if sensitive_permissions and not any(
+                instance["agent_id"] == agent_id
+                and instance["executor"] == "human"
+                and instance["status"] == "active"
+                for instance in registry["instances"]
+            ):
+                raise EngineError(f"pinned human agent {agent_id!r} has no active human instance")
 
             grant = next((item for item in grants if (
                 item["project_id"] == project_id
@@ -644,11 +653,42 @@ class TaskEngine(MergeQueueMixin):
             missing_capabilities = sorted(
                 set(stage.required_capabilities) - set(agent["capabilities"])
             )
+            if not sensitive_permissions and stage.default_executor not in {"human", "auto"}:
+                if stage.default_executor not in agent["capabilities"]:
+                    missing_capabilities = sorted(set(missing_capabilities) | {stage.default_executor})
+            elif not sensitive_permissions and stage.default_executor == "auto":
+                supported_executors = {"antigravity", "codex", "cue"}
+                matching_instances = [
+                    instance for instance in registry["instances"]
+                    if instance["agent_id"] == agent_id
+                    and instance["status"] == "active"
+                    and instance["executor"] in supported_executors
+                ]
+                executor_capabilities = {
+                    instance["executor"] for instance in matching_instances
+                }
+                if not executor_capabilities & set(agent["capabilities"]):
+                    raise EngineError(
+                        f"pinned agent {agent_id!r} has no active worker executor capability"
+                    )
             if missing_capabilities:
                 raise EngineError(
                     f"pinned agent {agent_id!r} lacks declared capability(ies): "
                     f"{', '.join(missing_capabilities)}"
                 )
+
+            if not sensitive_permissions and stage.default_executor not in {"human", "auto"}:
+                has_executor_instance = any(
+                    instance["agent_id"] == agent_id
+                    and instance["status"] == "active"
+                    and instance["executor"] in {"*", stage.default_executor}
+                    for instance in registry["instances"]
+                )
+                if not has_executor_instance:
+                    raise EngineError(
+                        f"pinned agent {agent_id!r} has no active "
+                        f"{stage.default_executor!r} instance"
+                    )
 
     def propose_followup_task(
         self, source_task_id: str, data: TaskCreate, actor: str = "executor"
