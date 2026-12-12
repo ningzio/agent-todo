@@ -163,9 +163,11 @@ class Database:
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._init_schema(agent_registry_enabled=agent_registry_enabled)
+        from .agent_registry.assignment import AutoAssignmentStore
         from .agent_registry.store import AgentRegistryStore
 
         self.agent_registry = AgentRegistryStore(self)
+        self.auto_assignment = AutoAssignmentStore(self)
 
     # ------------------------------------------------------------ plumbing
 
@@ -300,6 +302,9 @@ class Database:
             for col_name, col_type in TASK_COLUMNS.items():
                 if col_name not in existing_cols:
                     c.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_type}")
+            from .agent_registry.assignment import initialize_schema as initialize_auto_assignment_schema
+
+            initialize_auto_assignment_schema(c)
             # Freeze pre-upgrade tasks against the packaged compatibility presets.
             for row in c.execute("SELECT * FROM tasks WHERE plan_json='{}'").fetchall():
                 task = _decode_task(row)
