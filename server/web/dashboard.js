@@ -320,6 +320,7 @@ const EVENT = {
   retry: "重新执行", finalized: "执行结束", finalize_push_failed: "分支发布失败", completed: "确认完成",
   failed: "执行失败", cancelled: "取消任务", notified: "已发送通知", notification_failed: "通知发送失败",
   notification_retry: "通知等待重试", notification_suppressed: "通知已抑制",
+  notification_superseded: "待办通知已作废",
   pr_pending: "等待创建 PR", pr_not_required: "无需 PR", pr_diff_check_failed: "PR 差异检查失败",
   pr_created: "已创建 PR", pr_updated: "PR 已更新", pr_merged: "PR 已合并", pr_closed: "PR 已关闭", pr_sync_failed: "PR 同步失败",
   merge_pending: "等待合并", merge_prechecking: "合并预检", merge_queued: "合并已排队", merge_running: "正在合并",
@@ -935,7 +936,7 @@ function renderBoard({ revealMatches = false } = {}) {
     el.onkeydown = event => { if (["Enter", " "].includes(event.key)) { event.preventDefault(); select(); } };
   });
   $("#new").onclick = showCreate;
-  $("#ob").onclick = $("#rail-ob").onclick = guard(showOutbox);
+  $("#ob").onclick = $("#rail-ob").onclick = guard(() => showOutbox());
   $("#menu").onclick = () => { state.menuOpen = !state.menuOpen; $("#menu").setAttribute("aria-expanded", String(state.menuOpen)); $(".actions").classList.toggle("menu-open", state.menuOpen); };
   $("#nav-toggle").onclick = () => setMobileNavigation(!state.mobileNavOpen);
   $("#nav-close").onclick = $("#nav-scrim").onclick = () => setMobileNavigation(false);
@@ -1857,7 +1858,7 @@ function showCreate() {
   $("#c-title").oninput = () => $("#c-title").setCustomValidity("");
   $("#c-title").focus();
 }
-async function showOutbox() {
+async function showOutbox(page = 1, status = "") {
   if (state.mobileNavOpen) {
     $("#nav-scrim")?.click();
     $("#nav-toggle")?.focus();
@@ -1866,22 +1867,43 @@ async function showOutbox() {
   $(".drawer-body").setAttribute("aria-busy", "true");
   const request = detailRequest;
   let data;
-  try { data = await api(withSpace("/api/ui/outbox")); }
+  const params = new URLSearchParams({ page: String(page), page_size: "25" });
+  if (status) params.set("status", status);
+  try { data = await api(withSpace(`/api/ui/outbox?${params}`)); }
   catch (error) {
     if (request !== detailRequest || !state.authenticated) return;
     $(".drawer-body").removeAttribute("aria-busy");
     $(".drawer-body").innerHTML = `<p class="form-error" role="alert">${esc(error.message)}</p><button id="outbox-retry" class="btn">重试加载</button>`;
-    $("#outbox-retry").onclick = guard(showOutbox);
+    $("#outbox-retry").onclick = guard(() => showOutbox(page, status));
     throw error;
   }
   if (request !== detailRequest || !state.authenticated) return;
-  const label = { pending: "待发送", sending: "发送中", sent: "已发送", failed: "发送失败", suppressed: "已抑制" };
+  const label = { pending: "待发送", sending: "发送中", sent: "已发送", accepted: "Dot 已接收", failed: "发送失败", superseded: "已作废", skipped: "已跳过", suppressed: "已抑制" };
   $(".drawer-body").removeAttribute("aria-busy");
   const items = data.outbox || [];
-  $(".drawer-body").innerHTML = `<div class="outbox-toolbar"><p class="muted">当前空间 · 最近 ${items.length} 条（最多 100 条）</p><button type="button" id="outbox-refresh" class="btn">刷新通知</button></div>` + (items.length ? items.map(o => `<article class="outbox-item"><header><h3><button type="button" class="outbox-task-link" data-open="${esc(o.task_id)}" aria-label="查看任务 ${esc(o.task_id)}：${esc(o.subject)}">${esc(o.subject)}</button></h3><span class="status ${o.status === "failed" ? "tone-failed" : "tone-queued"}">${esc(label[o.status] || "等待处理")}</span></header>
-    <time datetime="${esc(o.created_at)}">${esc(formatTime(o.created_at))}</time><p>收件人 ${esc(o.recipient)}</p>${o.error ? `<p class="form-error">${esc(o.error)}</p>` : ""}</article>`).join("") : `<div class="empty-state">${icon("inbox")}暂无通知</div>`);
+  const counts = data.status_counts || {};
+  const pageCount = Math.max(1, Math.ceil(data.total / 25));
+  $(".drawer-body").innerHTML = `<div class="outbox-toolbar">
+    <p class="muted">当前空间 · 共 ${data.total} 条 · 失败 ${counts.failed || 0} 条</p>
+    <label class="outbox-filter">状态<select id="outbox-status" aria-label="按状态筛选通知">
+      <option value="" ${status === "" ? "selected" : ""}>全部</option>
+      <option value="failed" ${status === "failed" ? "selected" : ""}>失败</option>
+      <option value="pending" ${status === "pending" ? "selected" : ""}>待处理</option>
+      <option value="superseded" ${status === "superseded" ? "selected" : ""}>已作废</option>
+      <option value="sent" ${status === "sent" ? "selected" : ""}>邮件已发送</option>
+      <option value="accepted" ${status === "accepted" ? "selected" : ""}>Dot 已接收</option>
+      <option value="skipped" ${status === "skipped" ? "selected" : ""}>已跳过</option>
+      <option value="suppressed" ${status === "suppressed" ? "selected" : ""}>已抑制</option>
+    </select></label>
+    <button type="button" id="outbox-refresh" class="btn">刷新</button>
+  </div>` + (items.length ? items.map(o => `<article class="outbox-item"><header><h3><button type="button" class="outbox-task-link" data-open="${esc(o.task_id)}" aria-label="查看任务 ${esc(o.task_id)}：${esc(o.subject)}">${esc(o.subject)}</button></h3><span class="status ${o.status === "failed" ? "tone-failed" : "tone-queued"}">${esc(label[o.status] || "等待处理")}</span></header>
+    <time datetime="${esc(o.created_at)}">${esc(formatTime(o.created_at))}</time>${o.channel === "dot" ? "<p>渠道 Dot</p>" : `<p>邮件收件人 ${esc(o.recipient)}</p>`}${o.attempt_count != null ? `<p>已尝试 ${o.attempt_count} 次</p>` : ""}${o.superseded_reason ? `<p>作废原因 ${esc(o.superseded_reason)}</p>` : ""}${o.error ? `<p class="form-error">${esc(o.error)}</p>` : ""}</article>`).join("") : `<div class="empty-state">${icon("inbox")}暂无符合条件的通知</div>`)
+    + `<nav class="outbox-pagination" aria-label="通知分页"><button type="button" id="outbox-previous" class="btn" ${page <= 1 ? "disabled" : ""}>上一页</button><span aria-live="polite">第 ${page} / ${pageCount} 页</span><button type="button" id="outbox-next" class="btn" ${page >= pageCount ? "disabled" : ""}>下一页</button></nav>`;
   $(".drawer-body").querySelectorAll("[data-open]").forEach(el => el.onclick = guard(() => showDetail(el.dataset.open)));
-  $("#outbox-refresh").onclick = guard(async () => { await showOutbox(); $("#outbox-refresh")?.focus(); });
+  $("#outbox-status").onchange = guard(event => showOutbox(1, event.target.value));
+  $("#outbox-previous").onclick = guard(() => showOutbox(page - 1, status));
+  $("#outbox-next").onclick = guard(() => showOutbox(page + 1, status));
+  $("#outbox-refresh").onclick = guard(async () => { await showOutbox(page, status); $("#outbox-refresh")?.focus(); });
 }
 async function loadAnalytics() {
   if (state.analyticsLoading || !state.authenticated) return;

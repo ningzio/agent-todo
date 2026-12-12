@@ -215,5 +215,6 @@ def test_notification_outbox_filters_and_pages_all_email_and_dot_failures(settin
         for status, expected_total in (("pending", 1), ("superseded", 1)):
             filtered = client.get(f"/api/ui/outbox?status={status}", headers=headers).json()
             assert filtered["total"] == expected_total
+            assert filtered["status_counts"]["failed"] == 103
             assert all(row["status"] == status for row in filtered["outbox"])
         assert client.get("/api/ui/outbox?status=failed&page_size=100").status_code == 401

@@ -1190,29 +1190,32 @@ class Database:
                    NULL AS state_bound_status, NULL AS superseded_reason
             FROM dot_event_outbox o
         )"""
-        args: list[Any] = []
-        clauses: list[str] = []
-        if status is not None:
-            clauses.append("n.status=?")
-            args.append(status)
+        scope_args: list[Any] = []
+        scope_clauses: list[str] = []
         if space_id == "inbox":
             known_repos = [space["source"] for space in SPACES if space["id"] != "inbox"]
             placeholders = ", ".join("?" for _ in known_repos)
-            clauses.append(f"(scoped_task.repo IS NULL OR scoped_task.repo NOT IN ({placeholders}))")
-            args.extend(known_repos)
+            scope_clauses.append(f"(scoped_task.repo IS NULL OR scoped_task.repo NOT IN ({placeholders}))")
+            scope_args.extend(known_repos)
         elif space_id is not None:
             source = next(space["source"] for space in SPACES if space["id"] == space_id)
-            clauses.append("scoped_task.repo=?")
-            args.append(source)
+            scope_clauses.append("scoped_task.repo=?")
+            scope_args.append(source)
+        scope_where = " WHERE " + " AND ".join(scope_clauses) if scope_clauses else ""
+        clauses = list(scope_clauses)
+        args = list(scope_args)
+        if status is not None:
+            clauses.append("n.status=?")
+            args.append(status)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         scope = " JOIN tasks AS scoped_task ON scoped_task.id=n.task_id"
         with self._lock:
             counts = self._conn.execute(
                 cte + " SELECT n.status,COUNT(*) AS total FROM notification_rows n "
-                + scope + where + " GROUP BY n.status", tuple(args),
+                + scope + scope_where + " GROUP BY n.status", tuple(scope_args),
             ).fetchall()
             count_map = {row["status"]: row["total"] for row in counts}
-            total = sum(count_map.values()) if status is None else count_map.get(status, 0)
+            total = (sum(count_map.values()) if status is None else count_map.get(status, 0))
             rows = self._conn.execute(
                 cte + " SELECT n.* FROM notification_rows n " + scope + where +
                 " ORDER BY n.created_at DESC,n.channel,n.row_id DESC LIMIT ? OFFSET ?",
