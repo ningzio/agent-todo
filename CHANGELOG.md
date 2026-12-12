@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add an opt-in per-project automatic assignment policy with grant-first candidate filtering, capacity-backed claim leases, refusal/assignment audit events, rollback to legacy claims, and actual-versus-shadow reporting.
 - Allow task nodes to declare required permissions and session permission ceilings, validate pinned agents against project grants and capabilities, and enforce human-only shadow candidates for PR merge/deploy permissions without changing dispatch authority.
 - Automatically clean owner worker worktrees and scratch after terminal task states, preserve unmerged/cancelled code on origin with a task-recorded SHA before deletion, and expose cleanup retries without blocking completion. Add confirmed scratch backlog batches with age/status/size inventories and 85% disk warnings in worker logs and task artifacts.
 - Make project-Agent seed grants an explicit approved matrix, infer legacy node permissions after final routing, and report shadow candidate evidence from one read snapshot with unknown legacy claim inputs identified.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import re
@@ -32,6 +33,7 @@ from shared.workflows import (
 
 from .config import Settings
 from .attachments import AttachmentStore
+from .agent_registry.assignment import ASSIGNMENT_POLICY_VERSION
 from .agent_registry.shadow import build_shadow_report
 from .cleanup import ArtifactCleanup, SYSTEM_EVENTS
 from .db import Database, now_iso, now_dt, iso
@@ -492,22 +494,485 @@ class TaskEngine(MergeQueueMixin):
             generated_at = now_iso()
             tasks = self.db.list_tasks(limit=-1)
             workers = self.db.list_workers(as_of=generated_at)
+            enabled_projects = {
+                setting["project_id"] for setting in self.db.auto_assignment.list_projects()
+                if setting["enabled"]
+            }
+            if enabled_projects:
+                workers = self._workers_with_authoritative_load(workers)
             registry = self.db.agent_registry.snapshot()
             dot_routing = self.dot.shadow_routing_snapshot(
                 self.settings.dot_principal_id,
                 self.settings.dot_worker_id,
             )
-        return build_shadow_report(
-            tasks=tasks,
-            workers=workers,
-            registry=registry,
-            dot_routing=dot_routing,
-            generated_at=generated_at,
-            lease_seconds=self.settings.lease_seconds,
-            dot_enabled=self.settings.dot_enabled,
-            dot_worker_id=self.settings.dot_worker_id,
+            report = build_shadow_report(
+                tasks=tasks,
+                workers=workers,
+                registry=registry,
+                dot_routing=dot_routing,
+                generated_at=generated_at,
+                lease_seconds=self.settings.lease_seconds,
+                dot_enabled=self.settings.dot_enabled,
+                dot_worker_id=self.settings.dot_worker_id,
+            )
+            assignments = {
+                (assignment["task_id"], assignment["stage"]): assignment
+                for assignment in self.db.auto_assignment.list_assignments()
+            }
+
+            compared = 0
+            consistent = 0
+            mismatched_task_ids = []
+            for task in report["tasks"]:
+                project_id = task.get("project_id") or "_none"
+                enabled = project_id in enabled_projects
+                assignment = assignments.get((task["task_id"], task["stage"]))
+                task["auto_assignment"] = {
+                    "enabled": enabled,
+                    "status": assignment["status"] if assignment else "not_evaluated",
+                    "reason": assignment["decision_reason"] if assignment else None,
+                    "selected": self._assignment_candidate(assignment) if assignment else None,
+                    "lease_expires_at": assignment["lease_expires_at"] if assignment else None,
+                }
+                if not enabled:
+                    continue
+
+                if task.get("executor") == "dot":
+                    task["actual_vs_shadow"] = {
+                        "consistent": None,
+                        "state": "dot_path_out_of_scope",
+                        "selected_is_shadow_candidate": None,
+                    }
+                    continue
+
+                actual = self._assignment_candidate(assignment) if assignment else None
+                shadow_candidates = task.get("shadow_candidates", [])
+                matches = bool(actual and any(
+                    self._candidate_identity(actual) == self._candidate_identity(candidate)
+                    for candidate in shadow_candidates
+                ))
+                if assignment and assignment["status"] in {"assigned", "assigned_human", "claimed"}:
+                    is_consistent = matches
+                    state = "selected_candidate_matches_shadow" if matches else "selected_candidate_missing_from_shadow"
+                elif assignment and assignment["status"] == "refused":
+                    is_consistent = not shadow_candidates
+                    state = "no_candidate_in_shadow" if is_consistent else "shadow_candidate_not_assigned"
+                else:
+                    is_consistent = None
+                    state = "not_evaluated"
+                task["actual_vs_shadow"] = {
+                    "consistent": is_consistent,
+                    "state": state,
+                    "selected_is_shadow_candidate": matches if actual else None,
+                    "shadow_candidate_count": len(shadow_candidates),
+                }
+                if is_consistent is not None:
+                    compared += 1
+                    if is_consistent:
+                        consistent += 1
+                    else:
+                        mismatched_task_ids.append(task["task_id"])
+
+            if enabled_projects:
+                report["mode"] = "actual_vs_shadow"
+                report["report_version"] = 4
+                report["dispatch_authority"] = "per_project_auto_assignment_and_legacy_routes"
+            report["auto_assignment_consistency"] = {
+                "policy_version": ASSIGNMENT_POLICY_VERSION,
+                "enabled_projects": sorted(enabled_projects),
+                "tasks_compared": compared,
+                "consistent_tasks": consistent,
+                "mismatched_task_ids": mismatched_task_ids,
+            }
+            return report
+
+    @staticmethod
+    def _assignment_candidate(assignment: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not assignment or not assignment.get("agent_id"):
+            return None
+        return {
+            "agent_id": assignment["agent_id"],
+            "agent_instance_id": assignment["agent_instance_id"],
+            "worker_id": assignment["worker_id"],
+            "executor": assignment["executor"],
+        }
+
+    @staticmethod
+    def _candidate_identity(candidate: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            candidate.get("agent_id"),
+            candidate.get("agent_instance_id"),
+            candidate.get("worker_id"),
+            candidate.get("executor"),
         )
 
+    def _workers_with_authoritative_load(self, workers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Use Hub-owned task locks for assignment capacity, never heartbeat claims."""
+        result = []
+        for worker in workers:
+            current = dict(worker)
+            counts = self.db.running_counts_by_executor(worker["id"], worker["capabilities"])
+            current["running_count"] = sum(counts.values())
+            current["running_by_executor"] = counts
+            result.append(current)
+        return result
+
+    def auto_assign_queued(self) -> dict[str, Any]:
+        """Reserve eligible queued nodes for enabled projects with an expiring lease."""
+        if not self.settings.agent_registry_enabled:
+            return {"assigned": 0, "refused": 0, "skipped": 0, "enabled": False}
+
+        counts = {"assigned": 0, "refused": 0, "skipped": 0}
+        with self.db.transaction():
+            generated_at = now_iso()
+            enabled_projects = {
+                setting["project_id"] for setting in self.db.auto_assignment.list_projects()
+                if setting["enabled"]
+            }
+            if not enabled_projects:
+                return {**counts, "enabled": True, "enabled_projects": []}
+
+            tasks = self.db.list_tasks(limit=-1)
+            workers = self._workers_with_authoritative_load(
+                self.db.list_workers(self.settings.lease_seconds, as_of=generated_at)
+            )
+            registry = self.db.agent_registry.snapshot()
+            dot_routing = self.dot.shadow_routing_snapshot(
+                self.settings.dot_principal_id, self.settings.dot_worker_id,
+            )
+            report = build_shadow_report(
+                tasks=tasks,
+                workers=workers,
+                registry=registry,
+                dot_routing=dot_routing,
+                generated_at=generated_at,
+                lease_seconds=self.settings.lease_seconds,
+                dot_enabled=self.settings.dot_enabled,
+                dot_worker_id=self.settings.dot_worker_id,
+            )
+            evaluations = {item["task_id"]: item for item in report["tasks"]}
+            task_by_id = {task["id"]: task for task in tasks}
+            worker_by_id = {worker["id"]: worker for worker in workers}
+            reserved_by_agent: dict[str, int] = {}
+            reserved_by_worker: dict[str, int] = {}
+            reserved_by_worker_executor: dict[tuple[str, str], int] = {}
+            for assignment in self.db.auto_assignment.active_assignments(as_of=generated_at):
+                assigned_task = task_by_id.get(assignment["task_id"])
+                if (not assigned_task or assigned_task["status"] != TaskStatus.QUEUED.value
+                        or assigned_task["current_stage"] != assignment["stage"]):
+                    self.db.auto_assignment.release_stale_assignment(
+                        assignment["task_id"], assignment["stage"],
+                        reason="task_not_queued_or_stage_changed",
+                    )
+                    continue
+                if assignment["project_id"] not in enabled_projects or assignment["executor"] == "human":
+                    continue
+                reserved_by_agent[assignment["agent_id"]] = reserved_by_agent.get(assignment["agent_id"], 0) + 1
+                reserved_by_worker[assignment["worker_id"]] = reserved_by_worker.get(assignment["worker_id"], 0) + 1
+                key = (assignment["worker_id"], assignment["executor"])
+                reserved_by_worker_executor[key] = reserved_by_worker_executor.get(key, 0) + 1
+
+            queued = [task for task in tasks if (
+                task["status"] == TaskStatus.QUEUED.value
+                and (task.get("repo") or "_none") in enabled_projects
+            )]
+            queued.sort(key=lambda task: (task.get("created_at") or "", task["id"]))
+            for task in queued:
+                stage = task_stage(task)
+                project_id = task.get("repo") or "_none"
+                evaluation = evaluations.get(task["id"], {})
+                current = self.db.auto_assignment.get_assignment(task["id"], stage.name)
+                if current and current["status"] in {"assigned", "assigned_human"}:
+                    if current["status"] == "assigned_human":
+                        candidate_set = evaluation.get("shadow_candidates", [])
+                        if any(self._candidate_identity(current) == self._candidate_identity(candidate)
+                               for candidate in candidate_set):
+                            counts["skipped"] += 1
+                            continue
+                    elif current["lease_expires_at"] and current["lease_expires_at"] > generated_at:
+                        candidate_set = evaluation.get("shadow_candidates", [])
+                        if any(self._candidate_identity(current) == self._candidate_identity(candidate)
+                               for candidate in candidate_set):
+                            counts["skipped"] += 1
+                            continue
+                        self._remove_assignment_reservation(
+                            current, reserved_by_agent, reserved_by_worker,
+                            reserved_by_worker_executor,
+                        )
+                    else:
+                        self.db.auto_assignment.mark_expired(
+                            task["id"], stage.name, lease_token=current["claim_token"],
+                        )
+                        self._remove_assignment_reservation(
+                            current, reserved_by_agent, reserved_by_worker,
+                            reserved_by_worker_executor,
+                        )
+
+                if stage.default_executor == "dot":
+                    self._record_assignment_refusal(
+                        task,
+                        stage,
+                        project_id,
+                        "dot_dispatch_path_out_of_scope",
+                        self._reported_candidates(evaluation),
+                    )
+                    counts["refused"] += 1
+                    continue
+
+                if stage.default_executor == "human" or stage.human_gate:
+                    reason = "human_node_not_in_auto_assignment_scope"
+                    self._record_assignment_refusal(
+                        task, stage, project_id, reason, self._reported_candidates(evaluation),
+                    )
+                    counts["refused"] += 1
+                    continue
+
+                candidate_evaluations = [
+                    {**candidate, "shadow_allowed": False}
+                    for candidate in evaluation.get("shadow_rejections", [])
+                ]
+                eligible = []
+                for candidate in evaluation.get("shadow_candidates", []):
+                    if stage.default_executor == "auto":
+                        worker = worker_by_id.get(candidate["worker_id"])
+                        legacy_executor = next((name for name in ("codex", "antigravity")
+                                                if worker and name in worker["capabilities"]), None)
+                        if candidate["executor"] != legacy_executor:
+                            candidate_evaluations.append({
+                                **candidate,
+                                "allowed": False,
+                                "shadow_allowed": True,
+                                "reason": "legacy_auto_executor_mismatch",
+                                "legacy_executor": legacy_executor,
+                            })
+                            continue
+                    rejection = self._assignment_capacity_rejection(
+                        candidate,
+                        worker_by_id,
+                        reserved_by_agent,
+                        reserved_by_worker,
+                        reserved_by_worker_executor,
+                    )
+                    if rejection:
+                        candidate_evaluations.append({
+                            **candidate, **rejection, "shadow_allowed": True,
+                        })
+                    else:
+                        eligible.append(candidate)
+                        candidate_evaluations.append({
+                            **candidate, "allowed": True, "shadow_allowed": True,
+                        })
+
+                if eligible:
+                    eligible.sort(key=lambda candidate: self._assignment_candidate_rank(
+                        candidate, worker_by_id, reserved_by_agent, reserved_by_worker,
+                        reserved_by_worker_executor,
+                    ))
+                    selected = {
+                        key: eligible[0][key]
+                        for key in ("agent_id", "agent_instance_id", "worker_id", "executor")
+                    }
+                    human_assignment = selected["executor"] == "human"
+                    lease_token = None if human_assignment else uuid4().hex
+                    lease_expires_at = None if human_assignment else iso(
+                        now_dt() + timedelta(seconds=self.settings.lease_seconds)
+                    )
+                    fingerprint = self._assignment_fingerprint(
+                        task["id"], stage.name, project_id, candidate_evaluations, selected, None,
+                    )
+                    self.db.auto_assignment.record_decision(
+                        task_id=task["id"], stage=stage.name, project_id=project_id,
+                        status="assigned_human" if human_assignment else "assigned",
+                        candidates=candidate_evaluations,
+                        fingerprint=fingerprint,
+                        selected=selected,
+                        lease_token=lease_token,
+                        lease_expires_at=lease_expires_at,
+                    )
+                    if not human_assignment:
+                        self._add_assignment_reservation(
+                            selected, reserved_by_agent, reserved_by_worker,
+                            reserved_by_worker_executor,
+                        )
+                    counts["assigned"] += 1
+                else:
+                    reason = self._assignment_refusal_reason(evaluation, candidate_evaluations)
+                    self._record_assignment_refusal(
+                        task, stage, project_id, reason, candidate_evaluations,
+                    )
+                    counts["refused"] += 1
+
+        return {
+            **counts,
+            "enabled": True,
+            "enabled_projects": sorted(enabled_projects),
+            "policy_version": ASSIGNMENT_POLICY_VERSION,
+        }
+
+    @staticmethod
+    def _reported_candidates(evaluation: dict[str, Any]) -> list[dict[str, Any]]:
+        return [
+            *evaluation.get("shadow_candidates", []),
+            *evaluation.get("shadow_rejections", []),
+        ]
+
+    @staticmethod
+    def _remove_assignment_reservation(
+        assignment: dict[str, Any],
+        reserved_by_agent: dict[str, int],
+        reserved_by_worker: dict[str, int],
+        reserved_by_worker_executor: dict[tuple[str, str], int],
+    ) -> None:
+        if assignment["executor"] == "human":
+            return
+        for counter, key in (
+            (reserved_by_agent, assignment["agent_id"]),
+            (reserved_by_worker, assignment["worker_id"]),
+            (reserved_by_worker_executor, (assignment["worker_id"], assignment["executor"])),
+        ):
+            counter[key] = max(0, counter.get(key, 0) - 1)
+
+    @staticmethod
+    def _add_assignment_reservation(
+        selected: dict[str, Any],
+        reserved_by_agent: dict[str, int],
+        reserved_by_worker: dict[str, int],
+        reserved_by_worker_executor: dict[tuple[str, str], int],
+    ) -> None:
+        reserved_by_agent[selected["agent_id"]] = reserved_by_agent.get(selected["agent_id"], 0) + 1
+        reserved_by_worker[selected["worker_id"]] = reserved_by_worker.get(selected["worker_id"], 0) + 1
+        key = (selected["worker_id"], selected["executor"])
+        reserved_by_worker_executor[key] = reserved_by_worker_executor.get(key, 0) + 1
+
+    @staticmethod
+    def _assignment_capacity_rejection(
+        candidate: dict[str, Any],
+        workers: dict[str, dict[str, Any]],
+        reserved_by_agent: dict[str, int],
+        reserved_by_worker: dict[str, int],
+        reserved_by_worker_executor: dict[tuple[str, str], int],
+    ) -> dict[str, Any] | None:
+        if candidate["executor"] == "human":
+            return None
+        worker = workers.get(candidate["worker_id"])
+        if worker is None:
+            return {"allowed": False, "reason": "offline"}
+        worker_used = int(worker.get("running_count", 0)) + reserved_by_worker.get(worker["id"], 0)
+        worker_limit = worker.get("max_concurrency")
+        if worker_limit is not None and worker_used >= int(worker_limit):
+            return {
+                "allowed": False, "reason": "no_capacity", "capacity_scope": "worker",
+                "running": worker_used, "limit": int(worker_limit),
+            }
+        limits = candidate.get("capacity_limits") or {}
+        agent_limit = limits.get("agent")
+        agent_used = int(candidate.get("agent_running", 0)) + reserved_by_agent.get(candidate["agent_id"], 0)
+        if agent_limit is not None and agent_used >= int(agent_limit):
+            return {
+                "allowed": False, "reason": "no_capacity", "capacity_scope": "agent",
+                "running": agent_used, "limit": int(agent_limit),
+            }
+        executor_limits = [
+            int(value) for value in (limits.get("executor"), limits.get("instance"))
+            if value is not None
+        ]
+        if executor_limits:
+            key = (worker["id"], candidate["executor"])
+            executor_used = int(worker.get("running_by_executor", {}).get(candidate["executor"], 0))
+            executor_used += reserved_by_worker_executor.get(key, 0)
+            executor_limit = min(executor_limits)
+            if executor_used >= executor_limit:
+                return {
+                    "allowed": False, "reason": "no_capacity", "capacity_scope": "executor",
+                    "running": executor_used, "limit": executor_limit,
+                }
+        return None
+
+    @staticmethod
+    def _assignment_candidate_rank(
+        candidate: dict[str, Any],
+        workers: dict[str, dict[str, Any]],
+        reserved_by_agent: dict[str, int],
+        reserved_by_worker: dict[str, int],
+        reserved_by_worker_executor: dict[tuple[str, str], int],
+    ) -> tuple[Any, ...]:
+        worker = workers.get(candidate["worker_id"], {})
+        executor_key = (candidate["worker_id"], candidate["executor"])
+        return (
+            int(candidate.get("agent_running", 0)) + reserved_by_agent.get(candidate["agent_id"], 0),
+            int(worker.get("running_count", 0)) + reserved_by_worker.get(candidate["worker_id"], 0),
+            int(worker.get("running_by_executor", {}).get(candidate["executor"], 0))
+            + reserved_by_worker_executor.get(executor_key, 0),
+            candidate["agent_id"],
+            candidate["agent_instance_id"],
+        )
+
+    @staticmethod
+    def _assignment_refusal_reason(
+        evaluation: dict[str, Any], candidates: list[dict[str, Any]],
+    ) -> str:
+        task_rejection = evaluation.get("task_rejection")
+        if task_rejection:
+            return task_rejection
+        reasons = {candidate.get("reason") for candidate in candidates}
+        if "no_capacity" in reasons:
+            return "capacity_full"
+        if reasons & {"offline", "draining", "preferred_worker_online"}:
+            return "all_candidates_offline_or_deferred"
+        if "agent_paused" in reasons:
+            return "all_candidates_paused"
+        if reasons & {"missing_capabilities", "missing_live_capabilities", "legacy_auto_executor_mismatch"}:
+            return "missing_capabilities"
+        if reasons & {"no_project_grant", "missing_permissions", "session_permissions_max_excludes_required"}:
+            return "missing_permissions"
+        if "sensitive_permission_requires_human_agent" in reasons:
+            return "human_only_candidate_required"
+        if "pin_mismatch" in reasons or "pinned_agent_not_registered_for_executor" in reasons:
+            return "pinned_agent_unavailable"
+        if "executor_unavailable" in reasons:
+            return "executor_unavailable"
+        return "no_eligible_candidate"
+
+    def _record_assignment_refusal(
+        self,
+        task: dict[str, Any],
+        stage,
+        project_id: str,
+        reason: str,
+        candidates: list[dict[str, Any]],
+    ) -> None:
+        fingerprint = self._assignment_fingerprint(
+            task["id"], stage.name, project_id, candidates, None, reason,
+        )
+        self.db.auto_assignment.record_decision(
+            task_id=task["id"],
+            stage=stage.name,
+            project_id=project_id,
+            status="refused",
+            candidates=candidates,
+            fingerprint=fingerprint,
+            reason=reason,
+        )
+
+    @staticmethod
+    def _assignment_fingerprint(
+        task_id: str,
+        stage: str,
+        project_id: str,
+        candidates: list[dict[str, Any]],
+        selected: dict[str, Any] | None,
+        reason: str | None,
+    ) -> str:
+        raw = json.dumps({
+            "policy_version": ASSIGNMENT_POLICY_VERSION,
+            "task_id": task_id,
+            "stage": stage,
+            "project_id": project_id,
+            "candidates": candidates,
+            "selected": selected,
+            "reason": reason,
+        }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
     # -------------------------------------------------------------- create
 
     def create_task(
@@ -866,7 +1331,13 @@ class TaskEngine(MergeQueueMixin):
         *, available_executors: list[str] | None = None,
         finalize_push_check: bool = False,
     ) -> dict[str, Any] | None:
+        validated_assignments: dict[tuple[str, str], dict[str, Any]] = {}
+        assignment_registry: dict[str, Any] | None = None
+        reserved_by_worker = 0
+        reserved_by_worker_executor: dict[str, int] = {}
+
         def eligible(task: dict[str, Any]) -> bool:
+            nonlocal assignment_registry
             if task["stage_executor"] == "dot":
                 return False  # Push nodes claim only a fenced, explicit dispatch.
             if not self._claimable_stage(task):
@@ -877,10 +1348,43 @@ class TaskEngine(MergeQueueMixin):
                                  if name in executor_capabilities), None)
             if available_executors is not None and executor not in available_executors:
                 return False
-            limit = worker["executor_concurrency"].get(executor) if worker else None
-            if limit is not None and running.get(executor, 0) >= limit:
-                full_executors[executor] = (running[executor], limit)
-                return False
+            assignment = None
+            if (self.settings.agent_registry_enabled
+                    and self.db.auto_assignment.is_enabled(task.get("repo") or "_none")):
+                if assignment_registry is None:
+                    assignment_registry = self.db.agent_registry.snapshot()
+                assignment = self.db.auto_assignment.get_assignment(
+                    task["id"], task["current_stage"],
+                )
+                if not self._auto_assignment_claim_allowed(
+                    task,
+                    assignment,
+                    worker_id=worker_id,
+                    worker=worker,
+                    executor=executor,
+                    registry=assignment_registry,
+                ):
+                    return False
+                validated_assignments[(task["id"], task["current_stage"])] = assignment
+            if worker:
+                current_worker_load = sum(running.values()) + reserved_by_worker
+                current_executor_load = (
+                    running.get(executor, 0) + reserved_by_worker_executor.get(executor, 0)
+                )
+                worker_limit = worker["max_concurrency"]
+                executor_limit = worker["executor_concurrency"].get(executor)
+                uses_reserved_slot = assignment is not None
+                if worker_limit is not None and (
+                    current_worker_load > worker_limit if uses_reserved_slot
+                    else current_worker_load >= worker_limit
+                ):
+                    return False
+                if executor_limit is not None and (
+                    current_executor_load > executor_limit if uses_reserved_slot
+                    else current_executor_load >= executor_limit
+                ):
+                    full_executors[executor] = (current_executor_load, executor_limit)
+                    return False
             return True
 
         with self.db.transaction():
@@ -900,6 +1404,25 @@ class TaskEngine(MergeQueueMixin):
                     f"max_concurrency={worker['max_concurrency']}",
                     code="worker_capacity_exceeded",
                 )
+            if worker and self.settings.agent_registry_enabled:
+                enabled_projects = {
+                    setting["project_id"] for setting in self.db.auto_assignment.list_projects()
+                    if setting["enabled"]
+                }
+                for assignment in self.db.auto_assignment.active_assignments(as_of=now_iso()):
+                    if (assignment["project_id"] not in enabled_projects
+                            or assignment["worker_id"] != worker_id
+                            or assignment["executor"] == "human"):
+                        continue
+                    reserved_task = self.db.get_task(assignment["task_id"])
+                    if (not reserved_task or reserved_task["status"] != TaskStatus.QUEUED.value
+                            or reserved_task["current_stage"] != assignment["stage"]):
+                        continue
+                    reserved_by_worker += 1
+                    executor_name = assignment["executor"]
+                    reserved_by_worker_executor[executor_name] = (
+                        reserved_by_worker_executor.get(executor_name, 0) + 1
+                    )
             full_executors: dict[str, tuple[int, int]] = {}
             task = self.db.claim_next_task(
                 worker_id, capabilities, self.settings.lease_seconds,
@@ -971,12 +1494,80 @@ class TaskEngine(MergeQueueMixin):
                 agent_seen_at=None,
                 last_agent_activity_at=None,
             )
+            assignment = validated_assignments.get((task["id"], stage))
+            if assignment and not self.db.auto_assignment.mark_claimed(
+                task_id=task["id"],
+                stage=stage,
+                worker_id=worker_id,
+                lease_token=assignment["claim_token"],
+                attempt_id=claim_id,
+                lease_expires_at=updated["lease_expires_at"],
+            ):
+                raise EngineError("automatic assignment lease expired before claim", code="state_conflict")
             self._transition_event(
                 task["id"], f"worker:{worker_id}", EventType.CLAIMED,
                 f"claimed by {worker_id} (stage={stage})", {"attempt_id": claim_id},
                 before={**task, "status": TaskStatus.QUEUED.value, "locked_by_worker_id": None},
             )
             return updated
+
+    @staticmethod
+    def _auto_assignment_claim_allowed(
+        task: dict[str, Any],
+        assignment: dict[str, Any] | None,
+        *,
+        worker_id: str,
+        worker: dict[str, Any] | None,
+        executor: str,
+        registry: dict[str, Any],
+    ) -> bool:
+        if not assignment or assignment["status"] != "assigned":
+            return False
+        if (assignment["worker_id"] != worker_id or assignment["executor"] != executor
+                or not assignment["claim_token"]
+                or not assignment["lease_expires_at"]
+                or assignment["lease_expires_at"] <= now_iso()):
+            return False
+        if not worker or worker["node_kind"] == "push_mcp" or not worker["online"] or worker["draining"]:
+            return False
+
+        agent = next((item for item in registry["agents"]
+                      if item["id"] == assignment["agent_id"]), None)
+        instance = next((item for item in registry["instances"]
+                         if item["id"] == assignment["agent_instance_id"]), None)
+        project_id = task.get("repo") or "_none"
+        grant = next((item for item in registry["grants"] if (
+            item["project_id"] == project_id
+            and item["agent_id"] == assignment["agent_id"]
+            and item["workspace_id"] == (agent or {}).get("workspace_id")
+            and item["enabled"]
+        )), None)
+        if (agent is None or instance is None or grant is None
+                or agent["status"] != "active" or instance["status"] != "active"
+                or instance["agent_id"] != agent["id"]
+                or instance["worker_id"] != worker_id
+                or instance["executor"] not in {executor, "*"}):
+            return False
+
+        stage = task_stage(task)
+        if stage.pinned_agent_id and stage.pinned_agent_id != agent["id"]:
+            return False
+        required_permissions = set(stage.required_permissions)
+        if not required_permissions <= set(agent["permissions"]):
+            return False
+        if not required_permissions <= set(grant["permissions"]):
+            return False
+        if not required_permissions <= set(stage.session_permissions_max):
+            return False
+        if required_permissions & HUMAN_ONLY_PERMISSION_ATOMS and agent["agent_type"] != "human":
+            return False
+        required_capabilities = set(stage.required_capabilities)
+        if executor != "human":
+            required_capabilities.add(executor)
+        return (
+            required_capabilities <= set(agent["capabilities"])
+            and required_capabilities <= set(worker["capabilities"])
+        )
 
     @staticmethod
     def _task_state_snapshot(task: dict[str, Any]) -> dict[str, Any]:

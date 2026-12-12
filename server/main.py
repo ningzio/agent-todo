@@ -98,6 +98,10 @@ class DotGrantBody(BaseModel):
     enabled: bool = True
 
 
+class AutoAssignmentProjectBody(BaseModel):
+    enabled: bool
+
+
 class StageRetryBody(StageRouteOverride):
     pass
 
@@ -119,6 +123,7 @@ async def _background_loop(app: FastAPI) -> None:
         try:
             app.state.engine.reconcile_worker_liveness()
             app.state.engine.reclaim_expired_leases()
+            app.state.engine.auto_assign_queued()
             await app.state.notifier.process_outbox_once()
             await app.state.dot_dispatcher.tick()
         except asyncio.CancelledError:
@@ -364,6 +369,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             engine.agent_shadow_report(),
             headers={"Cache-Control": "no-store"},
         )
+
+    @app.get("/api/admin/auto-assignment/projects", dependencies=admin)
+    def auto_assignment_projects() -> dict[str, Any]:
+        return {"projects": db.auto_assignment.list_projects()}
+
+    @app.get("/api/admin/auto-assignment/projects/{project_id}", dependencies=admin)
+    def auto_assignment_project(project_id: str) -> dict[str, Any]:
+        return db.auto_assignment.get_project(project_id)
+
+    @app.put("/api/admin/auto-assignment/projects/{project_id}", dependencies=admin)
+    def set_auto_assignment_project(
+        project_id: str, body: AutoAssignmentProjectBody,
+    ) -> dict[str, Any]:
+        if not project_id or project_id != project_id.strip():
+            raise HTTPException(status_code=422, detail="project_id must be nonempty and trimmed")
+        return db.auto_assignment.set_project_enabled(
+            project_id, body.enabled, actor="admin",
+        )
+
+    @app.get("/api/admin/auto-assignment/events", dependencies=admin)
+    def auto_assignment_events(
+        project_id: str | None = Query(default=None),
+        task_id: str | None = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        return {
+            "events": db.auto_assignment.list_events(
+                project_id=project_id, task_id=task_id, limit=limit,
+            ),
+        }
 
     @app.put("/api/ui/dot/projects/{project_key}", dependencies=admin)
     def dot_project_grant(project_key: str, body: DotGrantBody) -> dict[str, Any]:
