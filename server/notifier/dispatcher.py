@@ -165,12 +165,16 @@ class NotificationDispatcher:
             f"Task: {tid}  |  {task['title']}",
             f"Status: {task['status']}  (stage: {task['current_stage']}, "
             f"workflow: {task['workflow_type']})",
+            f"Recorded at: {task['updated_at']} (check current task state before acting)",
+            f"Dashboard: {self.settings.hub_public_url.rstrip('/')} (search {tid})",
         ]
         if task.get("repo"):
             branch = (task["artifacts"] or {}).get("branch_name") or f"agent/{tid}"
             lines.append(f"Repo: {task['repo']}  |  Branch: {branch}")
         if task.get("result_summary"):
             lines += ["", "Summary:", task["result_summary"][:1200]]
+            if len(task["result_summary"]) > 1200:
+                lines.append("[Summary truncated; read the full report via get_task_detail or the dashboard.]")
         attachment_count = len(self.db.list_attachments(tid))
         if attachment_count:
             lines.append(f"Attachments: {attachment_count} (retrieve via MCP or dashboard)")

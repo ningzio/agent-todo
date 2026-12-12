@@ -275,3 +275,14 @@ def test_human_attention_note_does_not_invent_a_retry_limit_reason(stack):
     _, body = stack.notifier._render(stack.db.get_task(task["id"]), "blocked", None)
     assert "flagged for human attention" in body
     assert "auto-retry limit reached" not in body
+
+
+def test_mail_identifies_snapshot_dashboard_and_truncated_report(stack):
+    task = mk(stack.engine)
+    stack.engine.claim("w", CAPS)
+    stack.engine.submit_stage_result(task["id"], "Report " + "x" * 1300)
+    body = stack.db.list_outbox()[0]["body"]
+    current = stack.db.get_task(task["id"])
+    assert f"Recorded at: {current['updated_at']}" in body
+    assert f"Dashboard: {stack.settings.hub_public_url} (search {task['id']})" in body
+    assert "[Summary truncated; read the full report" in body
