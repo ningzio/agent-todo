@@ -1055,6 +1055,23 @@ class Database:
             out.append(d)
         return out
 
+    def running_counts_by_executor(self, worker_id: str, capabilities: list[str]) -> dict[str, int]:
+        """Count Hub-owned running locks, independent of reported heartbeat load."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT stage_executor, COUNT(*) AS n FROM tasks "
+                "WHERE status='running' AND locked_by_worker_id=? GROUP BY stage_executor",
+                (worker_id,),
+            ).fetchall()
+        counts: dict[str, int] = {}
+        for row in rows:
+            executor = row["stage_executor"]
+            if not executor or executor == "auto":
+                executor = next((name for name in ("codex", "antigravity")
+                                 if name in capabilities), "auto")
+            counts[executor] = counts.get(executor, 0) + row["n"]
+        return counts
+
     def _sync_running_count(self, worker_id: str) -> None:
         with self.transaction() as c:
             worker = c.execute("SELECT * FROM workers WHERE id=?", (worker_id,)).fetchone()
@@ -1064,17 +1081,9 @@ class Database:
                 *json.loads(worker["executor_concurrency_json"]),
                 *json.loads(worker["running_by_executor_json"]),
             }, 0)
-            caps = json.loads(worker["capabilities_json"])
-            for row in c.execute(
-                "SELECT stage_executor, COUNT(*) AS n FROM tasks "
-                "WHERE status='running' AND locked_by_worker_id=? GROUP BY stage_executor",
-                (worker_id,),
-            ).fetchall():
-                executor = row["stage_executor"]
-                if not executor or executor == "auto":
-                    executor = next((name for name in ("codex", "antigravity")
-                                     if name in caps), "auto")
-                counts[executor] = counts.get(executor, 0) + row["n"]
+            counts.update(self.running_counts_by_executor(
+                worker_id, json.loads(worker["capabilities_json"]),
+            ))
             c.execute(
                 "UPDATE workers SET running_count=?, running_by_executor_json=? WHERE id=?",
                 (sum(counts.values()), json.dumps(counts), worker_id),
@@ -1091,8 +1100,6 @@ class Database:
             for row in rows:
                 t = _decode_task(row)
                 assert t is not None
-                if eligible is not None and not eligible(t):
-                    continue
                 if not effective_capabilities(
                     t["required_capabilities"],
                     t["stage_executor"],
@@ -1124,6 +1131,8 @@ class Database:
                         bool(w["last_heartbeat_at"] and w["last_heartbeat_at"] >= cutoff)
                     ):
                         continue
+                if eligible is not None and not eligible(t):
+                    continue
                 candidates.append(t)
             if not candidates:
                 return None

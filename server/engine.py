@@ -866,28 +866,55 @@ class TaskEngine(MergeQueueMixin):
         *, available_executors: list[str] | None = None,
         finalize_push_check: bool = False,
     ) -> dict[str, Any] | None:
-        if any(w["id"] == worker_id and w["node_kind"] == "push_mcp"
-               for w in self.db.list_workers()):
-            raise EngineError("push nodes must fetch an assigned dispatch")
         def eligible(task: dict[str, Any]) -> bool:
             if task["stage_executor"] == "dot":
                 return False  # Push nodes claim only a fenced, explicit dispatch.
             if not self._claimable_stage(task):
                 return False
-            if available_executors is None:
-                return True  # legacy worker: no per-executor filter
             executor = task["stage_executor"]
             if not executor or executor == "auto":
                 executor = next((name for name in ("codex", "antigravity")
-                                 if name in capabilities), None)
-            return executor in available_executors
+                                 if name in executor_capabilities), None)
+            if available_executors is not None and executor not in available_executors:
+                return False
+            limit = worker["executor_concurrency"].get(executor) if worker else None
+            if limit is not None and running.get(executor, 0) >= limit:
+                full_executors[executor] = (running[executor], limit)
+                return False
+            return True
 
         with self.db.transaction():
+            # The outer BEGIN IMMEDIATE fences quota reads and the claim write,
+            # including claims arriving through other Hub database connections.
+            worker = next((w for w in self.db.list_workers() if w["id"] == worker_id), None)
+            if worker and worker["node_kind"] == "push_mcp":
+                raise EngineError("push nodes must fetch an assigned dispatch")
+            # Unregistered clients retain the legacy claim contract. Registered
+            # workers without executor limits share only max_concurrency.
+            executor_capabilities = worker["capabilities"] if worker else capabilities
+            running = self.db.running_counts_by_executor(worker_id, executor_capabilities)
+            total = sum(running.values())
+            if worker and total >= worker["max_concurrency"]:
+                raise EngineError(
+                    f"worker {worker_id} capacity exhausted: running={total}, "
+                    f"max_concurrency={worker['max_concurrency']}",
+                    code="worker_capacity_exceeded",
+                )
+            full_executors: dict[str, tuple[int, int]] = {}
             task = self.db.claim_next_task(
                 worker_id, capabilities, self.settings.lease_seconds,
                 eligible=eligible,
             )
             if task is None:
+                if full_executors:
+                    detail = "; ".join(
+                        f"{executor}: running={count}, executor_concurrency={limit}"
+                        for executor, (count, limit) in sorted(full_executors.items())
+                    )
+                    raise EngineError(
+                        f"worker {worker_id} executor capacity exhausted: {detail}",
+                        code="executor_capacity_exceeded",
+                    )
                 return None
             stage = task["current_stage"]
             # Remember which worker ran this stage -> affinity for resume/rework,

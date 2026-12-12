@@ -179,6 +179,7 @@ async def test_machine_ceiling_gates_every_executor_including_legacy_pool(tmp_pa
             opts = ({"executor_concurrency": {"codex": 2, "antigravity": 1, "cue": 1},
                      "global_concurrency": 2} if per_executor else {})
             daemon, adapters = daemon_for(config(tmp_path, max_concurrency=2, **opts), hub)
+            await daemon.heartbeat_once()
             codex = [app.state.engine.create_task(TaskCreate(title="codex")) for _ in range(2)]
             agy = app.state.engine.create_task(TaskCreate(title="agy", stage_executor="antigravity"))
             cue = app.state.engine.create_task(TaskCreate(title="cue", stage_executor="cue"))
