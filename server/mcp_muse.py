@@ -13,7 +13,9 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, ContentBlock, TextContent, Tool
 from pydantic import Field, ValidationError
 
-from shared.models import NotifyPolicy, Priority, StageRouteOverride, TaskCreate, TaskStatus
+from shared.models import (
+    NotifyPolicy, Priority, StageCreateOverride, StageRouteOverride, TaskCreate, TaskStatus,
+)
 from shared.workflows import task_stage
 
 from .db import Database
@@ -157,7 +159,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         draft: bool = False,
         include_review: bool = False,
         stage_options: dict[str, bool] | None = None,
-        stage_overrides: dict[str, dict[str, Any]] | None = None,
+        stage_overrides: dict[str, StageCreateOverride] | None = None,
         bug_ui_triage: dict[str, bool] | None = None,
         acceptance_executor: str = "human",
     ) -> dict[str, Any]:
@@ -171,8 +173,9 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         (so the second task starts after the first is merged) or specify an
         explicit base_branch, avoiding parallel baseline drift.
         required_capabilities e.g. ["macos"] or ["server-ops"] picks the first-stage
-        machine (also for rework); bug_ui pins development. stage_overrides adds
-        per-stage executor/model/effort/required_capabilities routing.
+        machine (also for rework); bug_ui pins development. stage_overrides can
+        set per-stage executor/model/effort/capabilities, permission declarations,
+        a session permission ceiling, and a pinned agent.
         executor optionally overrides the first stage's agent (codex|antigravity).
         draft=true parks it until approve_proposal. bug_ui keeps acceptance at a
         human gate by default; set acceptance_executor=cue for important UI changes.

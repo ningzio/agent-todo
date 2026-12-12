@@ -9,7 +9,9 @@ import pytest
 
 from server.db import Database, iso, now_dt
 from server.engine import EngineError, TaskEngine
-from shared.models import AttachmentUpload, StageRouteOverride, TaskCreate, WorkerFinalizeRequest
+from shared.models import (
+    AttachmentUpload, StageCreateOverride, StageRouteOverride, TaskCreate, WorkerFinalizeRequest,
+)
 from shared.workflows import DEFAULT_CONFIG, legacy_plan, load_catalog, task_stage
 
 
@@ -73,6 +75,124 @@ role = "investigator"
     assert claimed["model"] == "custom-model"
     engine.submit_stage_result(task["id"], "investigated")
     assert stack.db.get_task(task["id"])["status"] == "in_review"
+
+
+def test_node_permission_declarations_are_frozen_and_pins_are_validated(stack):
+    engine = stack.engine
+    declared_permissions = ["task.claim", "code.read"]
+    task = engine.create_task(TaskCreate(
+        title="declared node contract", repo="agent-todo",
+        stage_overrides={"execute": {
+            "required_permissions": declared_permissions,
+            "session_permissions_max": ["code.read", "task.claim"],
+            "required_capabilities": ["server-ops"],
+            "pinned_agent_id": "codex-osaka",
+        }},
+    ))
+
+    stage = task["plan"]["stages"][0]
+    assert stage["required_permissions"] == declared_permissions
+    assert stage["session_permissions_max"] == ["code.read", "task.claim"]
+    assert stage["required_capabilities"] == ["server-ops"]
+    assert stage["pinned_agent_id"] == "codex-osaka"
+    assert stack.db.get_task(task["id"])["plan"] == task["plan"]
+
+    with pytest.raises(EngineError, match="lacks declared permission.*code.write"):
+        engine.create_task(TaskCreate(
+            title="permission pin rejection", repo="agent-todo",
+            stage_overrides={"execute": {
+                "required_permissions": ["code.write"],
+                "pinned_agent_id": "cue",
+            }},
+        ))
+
+    with pytest.raises(EngineError, match="included in session_permissions_max"):
+        engine.create_task(TaskCreate(
+            title="session permission ceiling rejection", repo="agent-todo",
+            stage_overrides={"execute": {
+                "required_permissions": ["code.read", "task.claim"],
+                "session_permissions_max": ["code.read"],
+            }},
+        ))
+
+    with pytest.raises(EngineError, match="lacks declared capability.*macos"):
+        engine.create_task(TaskCreate(
+            title="capability pin rejection", repo="agent-todo",
+            stage_overrides={"execute": {
+                "required_permissions": ["task.claim"],
+                "required_capabilities": ["macos"],
+                "pinned_agent_id": "codex-osaka",
+            }},
+        ))
+
+    with pytest.raises(EngineError, match="lacks declared capability.*codex"):
+        engine.create_task(TaskCreate(
+            title="executor pin rejection", repo="agent-todo",
+            stage_overrides={"execute": {
+                "required_permissions": ["task.claim"],
+                "pinned_agent_id": "cue",
+            }},
+        ))
+
+    with pytest.raises(EngineError, match="is paused"):
+        engine.create_task(TaskCreate(
+            title="paused pin rejection", repo="agent-todo",
+            stage_overrides={"execute": {
+                "required_permissions": ["task.claim"],
+                "pinned_agent_id": "agy",
+            }},
+        ))
+
+    with pytest.raises(EngineError, match="requires a human agent"):
+        engine.create_task(TaskCreate(
+            title="sensitive permission pin rejection", repo="agent-todo",
+            stage_overrides={"execute": {
+                "required_permissions": ["pr.merge"],
+                "pinned_agent_id": "codex-osaka",
+            }},
+        ))
+
+    human_task = engine.create_task(TaskCreate(
+        title="human-only sensitive pin", repo="agent-todo",
+        stage_overrides={"execute": {
+            "required_permissions": ["deploy"],
+            "pinned_agent_id": "human-ning",
+        }},
+    ))
+    assert human_task["plan"]["stages"][0]["pinned_agent_id"] == "human-ning"
+
+
+def test_old_node_plan_without_declaration_fields_keeps_executor_defaults(stack):
+    task = {
+        "workflow_type": "simple",
+        "current_stage": "execute",
+        "plan": {"stages": [{
+            "name": "execute",
+            "role": "dev",
+            "default_executor": "codex",
+            "default_permission": "workspace-write",
+            "human_gate": False,
+        }]},
+        "stage_routes": {},
+    }
+    stage = task_stage(task)
+    assert stage.required_permissions == [
+        "task.claim", "task.submit", "code.read", "code.write", "project.view",
+    ]
+    assert stage.session_permissions_max == stage.required_permissions
+    assert stage.required_capabilities == []
+    assert stage.pinned_agent_id is None
+
+
+def test_node_declaration_fields_are_create_time_only():
+    assert "required_permissions" not in StageRouteOverride.model_fields
+    assert "session_permissions_max" not in StageRouteOverride.model_fields
+    assert "required_permissions" in StageCreateOverride.model_fields
+    assert "session_permissions_max" in StageCreateOverride.model_fields
+    task = TaskCreate(
+        title="compatibility", stage_overrides={"execute": StageRouteOverride(executor="cue")},
+    )
+    assert task.stage_overrides["execute"].executor == "cue"
 
 
 def test_first_human_gate_creation_audits_the_actual_initial_state(stack, tmp_path):

@@ -5,8 +5,9 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from shared.permissions import validate_permissions
 from shared.version import VersionInfo
 
 
@@ -177,6 +178,28 @@ class StageRouteOverride(BaseModel):
     required_capabilities: list[str] | None = None
     pinned_agent_id: str | None = Field(default=None, min_length=1)
 
+
+class StageCreateOverride(StageRouteOverride):
+    """Creation-time node declarations layered on top of stage routing."""
+
+    model_config = ConfigDict(extra="forbid")
+    required_permissions: list[str] | None = None
+    session_permissions_max: list[str] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_routing_override(cls, value):
+        if isinstance(value, StageRouteOverride):
+            return value.model_dump(exclude_unset=True)
+        return value
+
+    @field_validator("required_permissions", "session_permissions_max")
+    @classmethod
+    def valid_permissions(cls, value: list[str] | None) -> list[str] | None:
+        if value is not None:
+            validate_permissions(value)
+        return value
+
     @field_validator("executor")
     @classmethod
     def valid_executor(cls, value: str | None) -> str | None:
@@ -205,7 +228,7 @@ class TaskCreate(BaseModel):
     workflow_type: str = WorkflowType.SIMPLE  # validated against the configured catalog
     include_review: bool = False  # optional cross-review after design_first develop
     stage_options: dict[str, bool] = Field(default_factory=dict)
-    stage_overrides: dict[str, StageRouteOverride] = Field(default_factory=dict)
+    stage_overrides: dict[str, StageCreateOverride] = Field(default_factory=dict)
     bug_ui_triage: BugUITriage | None = None
     acceptance_executor: str = "human"
     required_capabilities: list[str] = Field(default_factory=list)  # first-stage machine pin

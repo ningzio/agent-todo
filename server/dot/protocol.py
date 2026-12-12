@@ -20,7 +20,7 @@ from server.auth import tokens_equal
 from server.db import iso, now_dt
 from server.engine import EngineError
 from server.task_queries import TaskQueries
-from shared.models import Priority, StageRouteOverride, TaskCreate
+from shared.models import Priority, StageCreateOverride, TaskCreate
 from shared.workflows import pending_human_gate, next_task_stage
 from shared.version import get_runtime_version
 
@@ -68,7 +68,7 @@ class CreateTaskArgs(Arguments):
     workflow_type: str = "simple"
     priority: Literal["P1", "P2"] = "P2"
     executor: str | None = Field(default=None, min_length=1)
-    stage_overrides: dict[str, StageRouteOverride] = Field(default_factory=dict)
+    stage_overrides: dict[str, StageCreateOverride] = Field(default_factory=dict)
 
     @field_validator("title", "description")
     @classmethod

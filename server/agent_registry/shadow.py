@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from shared.models import TaskStatus, WorkflowType
-from shared.permissions import PERMISSION_GROUPS
+from shared.permissions import HUMAN_ONLY_PERMISSION_ATOMS, PERMISSION_GROUPS
 from shared.workflows import effective_capabilities, pending_human_gate, task_stage
 
 from .catalog import DEFAULT_WORKSPACE_ID, legacy_identity_pair
@@ -327,6 +327,7 @@ def _new_candidate_evaluations(
     required_permissions = set(stage.required_permissions)
     session_max = set(stage.session_permissions_max)
     required_capabilities = set(stage.required_capabilities)
+    human_only_permissions = required_permissions & HUMAN_ONLY_PERMISSION_ATOMS
     agent_by_id = {agent["id"]: agent for agent in agents}
     evaluated: list[dict[str, Any]] = []
     allowed: list[dict[str, Any]] = []
@@ -335,19 +336,24 @@ def _new_candidate_evaluations(
         return allowed, [{"agent_id": "human-ning", "reason": "human_node_not_in_scope"}]
 
     for instance in instances:
-        actual_executor = executor if instance["executor"] == "*" else instance["executor"]
-        if executor != "auto" and actual_executor != executor:
-            continue
-        if executor == "auto" and actual_executor not in EXECUTOR_CAPABILITIES - {"dot"}:
-            continue
-
         agent = agent_by_id.get(instance["agent_id"])
         if agent is None:
             continue
-        worker = workers_by_id.get(instance["worker_id"])
+        human_candidate = bool(human_only_permissions) and agent["agent_type"] == "human"
+        actual_executor = "human" if human_candidate else (
+            executor if instance["executor"] == "*" else instance["executor"]
+        )
+        if not human_candidate:
+            if executor != "auto" and actual_executor != executor:
+                continue
+            if executor == "auto" and actual_executor not in EXECUTOR_CAPABILITIES - {"dot"}:
+                continue
+
+        worker = None if human_candidate else workers_by_id.get(instance["worker_id"])
         candidate = {
             "candidate": _worker_key(instance["worker_id"], actual_executor),
             "agent_id": agent["id"],
+            "agent_type": agent["agent_type"],
             "agent_instance_id": instance["id"],
             "display_name": agent["display_name"],
             "identity_source": instance["identity_source"],
@@ -355,9 +361,16 @@ def _new_candidate_evaluations(
             "executor": actual_executor,
             "preferred_worker_id": preferred_worker_id,
         }
+        if human_candidate:
+            candidate["human_only_sensitive_candidate"] = True
         grant = _project_grant(grants, project_id, agent["id"])
         if grant is None:
             candidate.update(reason="no_project_grant", missing_permissions=sorted(required_permissions))
+        elif human_only_permissions and not human_candidate:
+            candidate.update(
+                reason="sensitive_permission_requires_human_agent",
+                sensitive_permissions=sorted(human_only_permissions),
+            )
         else:
             available_permissions = set(agent["permissions"]) & set(grant["permissions"])
             missing_permissions = sorted(required_permissions - available_permissions)
@@ -369,11 +382,13 @@ def _new_candidate_evaluations(
                     missing_permissions=sorted(required_permissions - session_max),
                 )
             else:
-                needed_capabilities = required_capabilities | {actual_executor}
+                needed_capabilities = set(required_capabilities)
+                if not human_candidate:
+                    needed_capabilities.add(actual_executor)
                 missing_capabilities = sorted(needed_capabilities - set(agent["capabilities"]))
                 missing_live_capabilities = sorted(
                     needed_capabilities - set(worker["capabilities"])
-                ) if worker else []
+                ) if worker and not human_candidate else []
                 if missing_capabilities:
                     candidate.update(reason="missing_capabilities", missing_capabilities=missing_capabilities)
                 elif missing_live_capabilities:
@@ -383,12 +398,26 @@ def _new_candidate_evaluations(
                     candidate.update(reason="agent_paused")
                 elif pinned_agent_id and agent["id"] != pinned_agent_id:
                     candidate.update(reason="pin_mismatch", pinned_agent_id=pinned_agent_id)
-                elif preferred_worker_online and instance["worker_id"] != preferred_worker_id:
+                elif (
+                    preferred_worker_online
+                    and not human_candidate
+                    and instance["worker_id"] != preferred_worker_id
+                ):
                     candidate.update(reason="preferred_worker_online")
                 elif task_rejection:
                     candidate.update(reason=task_rejection)
-                elif worker is None or not worker.get("online") or worker.get("draining"):
+                elif not human_candidate and (
+                    worker is None or not worker.get("online") or worker.get("draining")
+                ):
                     candidate.update(reason="offline")
+                elif human_candidate:
+                    candidate.update(
+                        allowed=True,
+                        permissions_snapshot=sorted(available_permissions),
+                        effective_session_permissions=sorted(available_permissions & session_max),
+                        required_capabilities=sorted(needed_capabilities),
+                    )
+                    allowed.append(candidate)
                 else:
                     reserved_dispatches = sum(
                         1 for dispatch in dot_dispatches
@@ -448,12 +477,15 @@ def _candidate_differences(
         reason = result.get("reason", "agent_instance_not_registered")
         policy_reason = reason in {
             "no_project_grant", "missing_permissions", "session_permissions_max_excludes_required",
-            "agent_paused", "pin_mismatch",
+            "agent_paused", "pin_mismatch", "sensitive_permission_requires_human_agent",
         }
         intentional = (
             policy_reason
             and permission_contract_status == "declared"
-            and legacy_request_state == "snapshot_evaluated"
+            and (
+                legacy_request_state == "snapshot_evaluated"
+                or reason == "sensitive_permission_requires_human_agent"
+            )
         )
         denied_by_new.append({
             **old_by_key[key],
@@ -462,7 +494,7 @@ def _candidate_differences(
             "missing_capabilities": result.get("missing_capabilities", []),
             "classification": "intentional_tightening" if intentional else "needs_review",
             "classification_basis": (
-                "declared_permission_grant_status_or_pin_policy" if intentional else
+                "declared_permission_grant_pin_or_human_only_policy" if intentional else
                 "legacy_request_or_permission_contract_is_incomplete"
             ),
             "review_status": "policy_explained" if intentional else "needs_review",
@@ -666,6 +698,7 @@ def build_shadow_report(
             "required_permissions": sorted(stage.required_permissions),
             "session_permissions_max": sorted(stage.session_permissions_max),
             "required_capabilities": sorted(stage.required_capabilities),
+            "human_only_permissions": sorted(set(stage.required_permissions) & HUMAN_ONLY_PERMISSION_ATOMS),
             "task_rejection": task_rejection,
             "legacy_request": legacy_signals["request"],
             "legacy_signals": {key: value for key, value in legacy_signals.items() if key != "request"},
@@ -682,7 +715,7 @@ def build_shadow_report(
         })
 
     return {
-        "report_version": 2,
+        "report_version": 3,
         "generated_at": generated_at,
         "snapshot": {
             "captured_at": generated_at,
@@ -697,7 +730,7 @@ def build_shadow_report(
         "dispatch_authority": "legacy_worker_and_dot_routes",
         "registry_mapping_trust": "legacy_self_reported",
         "registry_mapping_used_for_authorization": False,
-        "policy_version": "agent_registry_v1_shadow_snapshot_v2",
+        "policy_version": "agent_registry_v1_shadow_snapshot_v3",
         "permission_groups": PERMISSION_GROUPS,
         "registry_snapshot": registry,
         "worker_snapshots": [{key: worker.get(key) for key in (

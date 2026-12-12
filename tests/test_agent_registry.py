@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import timedelta
 
@@ -375,7 +376,7 @@ def test_shadow_report_marks_tightening_expansion_and_human_gate_without_side_ef
         assert response.status_code == 200, response.text
         report = response.json()
         assert report["mode"] == "shadow_only"
-        assert report["report_version"] == 2
+        assert report["report_version"] == 3
         assert report["snapshot"]["consistent_read_transaction"] is True
         assert report["snapshot"]["captured_at"] == report["generated_at"]
         assert report["snapshot"]["worker_online_evaluated_at"] == report["generated_at"]
@@ -430,6 +431,94 @@ def test_shadow_report_marks_tightening_expansion_and_human_gate_without_side_ef
         assert dot_attempt["agent_id"] == "dot"
         assert dot_attempt["agent_instance_id"] == "instance:dot:dot"
         assert dot_attempt["identity_source"] == "legacy_self_reported"
+
+
+def test_shadow_uses_node_declarations_and_limits_sensitive_candidates_to_humans(stack):
+    engine = stack.engine
+    _heartbeat(engine, "osaka-a1-01", ["codex", "linux", "server-ops"], 5)
+    _heartbeat(engine, "mac-local", ["codex", "macos", "local-dev"], 2)
+
+    sensitive_task = engine.create_task(TaskCreate(
+        title="sensitive declared permission", repo="agent-todo",
+        stage_overrides={"execute": {"required_permissions": ["pr.merge", "deploy"]}},
+    ))
+    permission_task = engine.create_task(TaskCreate(
+        title="declared permission checked first", repo="agent-todo",
+        stage_overrides={
+            "execute": {
+                "required_permissions": ["agent.manage"],
+                "required_capabilities": ["missing-capability"],
+            },
+        },
+    ))
+    capability_task = engine.create_task(TaskCreate(
+        title="declared capability checked after permission", repo="agent-todo",
+        stage_overrides={
+            "execute": {
+                "required_permissions": ["task.claim"],
+                "required_capabilities": ["missing-capability"],
+            },
+        },
+    ))
+
+    registered_agents = {
+        agent["id"]: agent for agent in stack.db.agent_registry.snapshot()["agents"]
+    }
+    with sqlite3.connect(stack.settings.db_path) as connection:
+        for agent_id in ("codex-osaka", "codex-mac"):
+            declared_permissions = json.dumps(
+                sorted(set(registered_agents[agent_id]["permissions"]) | {"pr.merge", "deploy"})
+            )
+            connection.execute(
+                "UPDATE agents SET permissions_json=? WHERE id=?",
+                (declared_permissions, agent_id),
+            )
+            connection.execute(
+                "UPDATE project_agent_grants SET permissions_json=? "
+                "WHERE project_id='agent-todo' AND agent_id=?",
+                (declared_permissions, agent_id),
+            )
+
+    task_ids = [sensitive_task["id"], permission_task["id"], capability_task["id"]]
+    before_tasks = {task_id: stack.db.get_task(task_id) for task_id in task_ids}
+    before_events = {
+        task_id: stack.db.list_events(task_id, limit=100) for task_id in task_ids
+    }
+    before_outbox = stack.db.list_outbox(limit=100)
+    before_dispatches = engine.dot.rows("SELECT * FROM dot_dispatches")
+
+    report = engine.agent_shadow_report()
+    by_task = {item["task_id"]: item for item in report["tasks"]}
+    sensitive = by_task[sensitive_task["id"]]
+    assert sensitive["required_permissions"] == ["deploy", "pr.merge"]
+    assert sensitive["session_permissions_max"] == ["deploy", "pr.merge"]
+    assert sensitive["human_only_permissions"] == ["deploy", "pr.merge"]
+    assert {candidate["agent_id"] for candidate in sensitive["shadow_candidates"]} == {
+        "human-ning",
+    }
+    assert sensitive["shadow_candidates"][0]["human_only_sensitive_candidate"] is True
+    assert {candidate["reason"] for candidate in sensitive["shadow_rejections"]} == {
+        "sensitive_permission_requires_human_agent",
+    }
+    assert all(
+        item["classification"] == "intentional_tightening"
+        for item in sensitive["differences"]["old_allowed_new_denied"]
+    )
+    assert sensitive["differences"]["old_denied_new_allowed"][0]["risk"] == "high"
+
+    permission_rejections = by_task[permission_task["id"]]["shadow_rejections"]
+    assert {item["reason"] for item in permission_rejections} == {"missing_permissions"}
+    capability_rejections = by_task[capability_task["id"]]["shadow_rejections"]
+    assert {item["reason"] for item in capability_rejections} == {"missing_capabilities"}
+
+    assert report["mode"] == "shadow_only"
+    assert report["side_effects"] == {"claims": 0, "notifications": 0, "credentials": 0}
+    assert {task_id: stack.db.get_task(task_id) for task_id in task_ids} == before_tasks
+    assert {
+        task_id: stack.db.list_events(task_id, limit=100) for task_id in task_ids
+    } == before_events
+    assert stack.db.list_outbox(limit=100) == before_outbox
+    assert engine.dot.rows("SELECT * FROM dot_dispatches") == before_dispatches
 
 
 def test_existing_ui_gate_audit_maps_to_human_ning(stack):
