@@ -144,9 +144,77 @@ def test_outbox_scopes_before_limiting_and_preserves_global_order(settings):
                             ("inbox", ["legacy-repo", None])):
             response = client.get(f"/api/ui/outbox?space_id={space}", headers=headers)
             assert response.status_code == 200
-            assert [row["id"] for row in response.json()["outbox"]] == [expected[repo] for repo in repos]
-        global_rows = client.get("/api/ui/outbox", headers=headers).json()["outbox"]
-        scoped_rows = client.get("/api/ui/outbox?space_id=mandou", headers=headers).json()["outbox"]
+            assert [(row["channel"], row["row_id"]) for row in response.json()["outbox"]] == [
+                ("email", expected[repo]) for repo in repos
+            ]
+        global_rows = client.get("/api/ui/outbox?page_size=100", headers=headers).json()["outbox"]
+        scoped_rows = client.get("/api/ui/outbox?space_id=mandou&page_size=100", headers=headers).json()["outbox"]
         assert len(global_rows) == len(scoped_rows) == 100
         assert global_rows == scoped_rows
         assert client.get("/api/ui/outbox?space_id=unknown", headers=headers).status_code == 422
+
+
+def test_notification_outbox_filters_and_pages_all_email_and_dot_failures(settings):
+    from server.db import now_iso
+
+    app = create_app(settings)
+    with TestClient(app) as client:
+        db, engine = app.state.db, app.state.engine
+        task = engine.create_task(TaskCreate(title="Unified outbox fixture", repo="agent-todo", draft=True))
+        email_ids = []
+        for index in range(102):
+            email_ids.append(db.insert_outbox({
+                "task_id": task["id"], "trigger_event": "blocked", "recipient": "fixture@example.test",
+                "subject": f"Synthetic failed email {index}", "body": "fixture", "status": "failed",
+                "scheduled_for": "2000-01-01T00:00:00+00:00",
+            }))
+        db.insert_outbox({
+            "task_id": task["id"], "trigger_event": "blocked", "recipient": "fixture@example.test",
+            "subject": "Pending notification", "body": "fixture", "status": "pending",
+            "scheduled_for": "2999-01-01T00:00:00+00:00",
+        })
+        db.insert_outbox({
+            "task_id": task["id"], "trigger_event": "in_review", "recipient": "fixture@example.test",
+            "subject": "Superseded notification", "body": "fixture", "status": "superseded",
+            "scheduled_for": "2000-01-01T00:00:00+00:00",
+        })
+        created = now_iso()
+        with db.transaction() as c:
+            c.execute(
+                "INSERT INTO dot_subscriptions(id,principal_id,worker_id,project_key,event_name,status,"
+                "expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                ("outbox-sub", "dot", "fixture-worker", "agent-todo", "task.assigned", "active",
+                 "2999-01-01T00:00:00+00:00", created, created),
+            )
+            c.execute(
+                "INSERT INTO dot_event_outbox(event_id,dedup_key,subscription_id,task_id,event_name,"
+                "payload_json,status,attempt_count,created_at,last_error,last_status_code,finished_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("outbox-dot-failed", "outbox-dot-failed", "outbox-sub", task["id"],
+                 "task.assigned", "{}", "failed", 6, created, "callback_unavailable", 503, created),
+            )
+
+        headers = {"Authorization": "Bearer adm"}
+        first = client.get("/api/ui/outbox?status=failed&page=1&page_size=100", headers=headers)
+        assert first.status_code == 200
+        first_data = first.json()
+        assert first_data["total"] == first_data["status_counts"]["failed"] == 103
+        assert len(first_data["outbox"]) == 100
+        assert {row["channel"] for row in first_data["outbox"]} == {"email", "dot"}
+        dot_row = next(row for row in first_data["outbox"] if row["channel"] == "dot")
+        assert dot_row["error"] == "callback_unavailable" and dot_row["attempt_count"] == 6
+        second = client.get("/api/ui/outbox?status=failed&page=2&page_size=100", headers=headers).json()
+        assert second["total"] == 103 and len(second["outbox"]) == 3
+        assert any(row["row_id"] == email_ids[0] for row in second["outbox"])
+        assert client.get("/api/ui/outbox?status=unknown", headers=headers).status_code == 422
+        assert client.get("/api/ui/outbox?page=0", headers=headers).status_code == 422
+        assert client.get("/api/ui/outbox?page_size=101", headers=headers).status_code == 422
+        all_rows = client.get("/api/ui/outbox?page_size=100", headers=headers).json()
+        assert all_rows["total"] == 105
+        assert all_rows["status_counts"] == {"failed": 103, "pending": 1, "superseded": 1}
+        for status, expected_total in (("pending", 1), ("superseded", 1)):
+            filtered = client.get(f"/api/ui/outbox?status={status}", headers=headers).json()
+            assert filtered["total"] == expected_total
+            assert filtered["status_counts"]["failed"] == 103
+            assert all(row["status"] == status for row in filtered["outbox"])
+        assert client.get("/api/ui/outbox?status=failed&page_size=100").status_code == 401

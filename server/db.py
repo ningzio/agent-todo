@@ -76,6 +76,7 @@ TASK_COLUMNS: dict[str, str] = {
     "priority": "TEXT NOT NULL DEFAULT 'P1'",
     "allow_subtasks": "INTEGER NOT NULL DEFAULT 0",
     "status": "TEXT NOT NULL",
+    "status_revision": "INTEGER NOT NULL DEFAULT 0",
     "locked_by_worker_id": "TEXT",
     "lease_expires_at": "TEXT",
     "session_refs_json": "TEXT NOT NULL DEFAULT '{}'",
@@ -359,6 +360,7 @@ class Database:
                 "status TEXT NOT NULL DEFAULT 'pending',"
                 "dedup_key TEXT UNIQUE, provider TEXT, provider_msg_id TEXT,"
                 "scheduled_for TEXT NOT NULL, sent_at TEXT, error TEXT,"
+                "state_bound_status TEXT, state_revision INTEGER, superseded_reason TEXT,"
                 "created_at TEXT NOT NULL)"
             )
             outbox_cols = {row["name"] for row in c.execute("PRAGMA table_info(notifications_outbox)")}
@@ -372,6 +374,32 @@ class Database:
                     "UPDATE notifications_outbox SET cooldown_exempt=1 "
                     "WHERE status='pending' AND scheduled_for > created_at"
                 )
+            for name, definition in {
+                "state_bound_status": "TEXT",
+                "state_revision": "INTEGER",
+                "superseded_reason": "TEXT",
+            }.items():
+                if name not in outbox_cols:
+                    c.execute(f"ALTER TABLE notifications_outbox ADD COLUMN {name} {definition}")
+            # Tag legacy state reminders so pending work from before this
+            # migration is checked before delivery. Aggregate parent notices
+            # are explicitly not tied to the parent's current status.
+            c.execute(
+                "UPDATE notifications_outbox SET state_bound_status=CASE "
+                "WHEN trigger_event IN ('blocked','failed') THEN trigger_event "
+                "WHEN trigger_event!='children_settled' AND (subject LIKE '%[IN_REVIEW]%' "
+                "OR subject LIKE '%[HUMAN_GATE]%' OR subject LIKE '%[DESIGN_REVIEW]%') "
+                "THEN 'in_review' END, "
+                "state_revision=(SELECT status_revision FROM tasks WHERE tasks.id=notifications_outbox.task_id) "
+                "WHERE status='pending' AND state_bound_status IS NULL "
+                "AND (trigger_event IN ('blocked','failed') OR trigger_event!='children_settled' "
+                "AND (subject LIKE '%[IN_REVIEW]%' OR subject LIKE '%[HUMAN_GATE]%' "
+                "OR subject LIKE '%[DESIGN_REVIEW]%'))"
+            )
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_notification_outbox_status_id "
+                "ON notifications_outbox(status,id)"
+            )
             c.execute(
                 "CREATE TABLE IF NOT EXISTS resend_key_health ("
                 "key_fingerprint TEXT PRIMARY KEY, status TEXT NOT NULL,"
@@ -442,9 +470,15 @@ class Database:
 
     def update_task(self, task_id: str, **fields: Any) -> dict[str, Any]:
         fields["updated_at"] = now_iso()
-        enc = _encode_fields(fields)
-        sets = ", ".join(f"{k}=?" for k in enc)
         with self.transaction() as c:
+            if "status" in fields:
+                current = c.execute(
+                    "SELECT status,status_revision FROM tasks WHERE id=?", (task_id,)
+                ).fetchone()
+                if current and current["status"] != fields["status"]:
+                    fields["status_revision"] = current["status_revision"] + 1
+            enc = _encode_fields(fields)
+            sets = ", ".join(f"{k}=?" for k in enc)
             c.execute(
                 f"UPDATE tasks SET {sets} WHERE id=?", (*enc.values(), task_id)
             )
@@ -1083,7 +1117,8 @@ class Database:
                 cur = c.execute(
                     "INSERT INTO notifications_outbox(task_id, trigger_event, recipient,"
                     " subject, body, message_id, in_reply_to, status, dedup_key,"
-                    " scheduled_for, created_at, cooldown_exempt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " scheduled_for, created_at, cooldown_exempt, state_bound_status, state_revision) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         row["task_id"],
                         row["trigger_event"],
@@ -1097,6 +1132,8 @@ class Database:
                         row["scheduled_for"],
                         now_iso(),
                         int(row.get("cooldown_exempt", False)),
+                        row.get("state_bound_status"),
+                        row.get("state_revision"),
                     ),
                 )
             except sqlite3.IntegrityError:
@@ -1130,6 +1167,62 @@ class Database:
                 (*arguments, limit),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def list_notification_outbox(
+        self, *, status: str | None = None, limit: int = 25, offset: int = 0,
+        space_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Page authenticated email and Dot delivery history in one view."""
+        if space_id is not None and not is_space_id(space_id):
+            raise ValueError(f"unknown space id: {space_id}")
+        cte = """WITH notification_rows AS (
+            SELECT 'email' AS channel, printf('email:%d',o.id) AS id, o.id AS row_id,
+                   o.task_id, o.trigger_event, o.subject, o.recipient,
+                   o.status, o.created_at, o.sent_at AS delivered_at, o.error,
+                   NULL AS attempt_count, o.state_bound_status, o.superseded_reason
+            FROM notifications_outbox o
+            UNION ALL
+            SELECT 'dot' AS channel, printf('dot:%d',o.id) AS id, o.id AS row_id,
+                   o.task_id, o.event_name AS trigger_event,
+                   'Dot · ' || o.event_name AS subject, 'Dot' AS recipient,
+                   o.status, o.created_at, o.accepted_at AS delivered_at,
+                   o.last_error AS error, o.attempt_count,
+                   NULL AS state_bound_status, NULL AS superseded_reason
+            FROM dot_event_outbox o
+        )"""
+        scope_args: list[Any] = []
+        scope_clauses: list[str] = []
+        if space_id == "inbox":
+            known_repos = [space["source"] for space in SPACES if space["id"] != "inbox"]
+            placeholders = ", ".join("?" for _ in known_repos)
+            scope_clauses.append(f"(scoped_task.repo IS NULL OR scoped_task.repo NOT IN ({placeholders}))")
+            scope_args.extend(known_repos)
+        elif space_id is not None:
+            source = next(space["source"] for space in SPACES if space["id"] == space_id)
+            scope_clauses.append("scoped_task.repo=?")
+            scope_args.append(source)
+        scope_where = " WHERE " + " AND ".join(scope_clauses) if scope_clauses else ""
+        clauses = list(scope_clauses)
+        args = list(scope_args)
+        if status is not None:
+            clauses.append("n.status=?")
+            args.append(status)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        scope = " JOIN tasks AS scoped_task ON scoped_task.id=n.task_id"
+        with self._lock:
+            counts = self._conn.execute(
+                cte + " SELECT n.status,COUNT(*) AS total FROM notification_rows n "
+                + scope + scope_where + " GROUP BY n.status", tuple(scope_args),
+            ).fetchall()
+            count_map = {row["status"]: row["total"] for row in counts}
+            total = (sum(count_map.values()) if status is None else count_map.get(status, 0))
+            rows = self._conn.execute(
+                cte + " SELECT n.* FROM notification_rows n " + scope + where +
+                " ORDER BY n.created_at DESC,n.channel,n.row_id DESC LIMIT ? OFFSET ?",
+                (*args, limit, offset),
+            ).fetchall()
+        return {"outbox": [dict(row) for row in rows], "total": total,
+                "status_counts": count_map}
 
     def count_outbox_for_task(self, task_id: str) -> int:
         with self._lock:
