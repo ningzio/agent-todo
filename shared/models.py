@@ -109,6 +109,8 @@ class EventType(StrEnum):
     FAILED = "failed"
     CANCELLED = "cancelled"
     NOTIFIED = "notified"
+    NOTIFICATION_FAILED = "notification_failed"
+    NOTIFICATION_RETRY = "notification_retry"
     NOTIFICATION_SUPPRESSED = "notification_suppressed"
     ATTACHMENT_ADDED = "attachment_added"
     ARTIFACT_CLEANUP = "artifact_cleanup"

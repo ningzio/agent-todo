@@ -47,6 +47,9 @@ class NotificationDispatcher:
         if status in ATTENTION:
             return self._enqueue(task, trigger_event or status, delay_minutes=0)
 
+        if status == TaskStatus.CANCELLED.value and policy == NotifyPolicy.PARENT_DONE.value and task.get("parent_id"):
+            return self._maybe_enqueue_parent_rollup(task)
+
         if status != TaskStatus.IN_REVIEW.value:
             return None  # draft/queued/running/done/cancelled stay silent
 
@@ -165,12 +168,16 @@ class NotificationDispatcher:
             f"Task: {tid}  |  {task['title']}",
             f"Status: {task['status']}  (stage: {task['current_stage']}, "
             f"workflow: {task['workflow_type']})",
+            f"Recorded at: {task['updated_at']} (check current task state before acting)",
+            f"Dashboard: {self.settings.hub_public_url.rstrip('/')} (search {tid})",
         ]
         if task.get("repo"):
             branch = (task["artifacts"] or {}).get("branch_name") or f"agent/{tid}"
             lines.append(f"Repo: {task['repo']}  |  Branch: {branch}")
         if task.get("result_summary"):
             lines += ["", "Summary:", task["result_summary"][:1200]]
+            if len(task["result_summary"]) > 1200:
+                lines.append("[Summary truncated; read the full report via get_task_detail or the dashboard.]")
         attachment_count = len(self.db.list_attachments(tid))
         if attachment_count:
             lines.append(f"Attachments: {attachment_count} (retrieve via MCP or dashboard)")
@@ -194,7 +201,7 @@ class NotificationDispatcher:
             for p in proposals:
                 lines.append(f"- {p['id']}: {p['title']}")
         if task.get("needs_human"):
-            lines += ["", "NOTE: auto-retry limit reached; escalate to the user instead of retrying."]
+            lines += ["", "NOTE: this task is flagged for human attention; inspect its question and events before retrying."]
         lines += ["", "Suggested next step:", self._next_step(task)]
         return subject, "\n".join(lines)
 
@@ -236,6 +243,25 @@ class NotificationDispatcher:
 
     # -------------------------------------------------------------- drain
 
+    def _record_failure(
+        self, row: dict[str, Any], provider: str, error: str | None,
+        *, retryable: bool = False, retry_at: str | None = None,
+    ) -> None:
+        next_attempt = (retry_at or iso(now_dt() + timedelta(minutes=10))) if retryable else None
+        with self.db.transaction():
+            self.db.update_outbox(
+                row["id"], status="pending" if retryable else "failed", provider=provider,
+                error=error, scheduled_for=next_attempt or row["scheduled_for"],
+            )
+            # Transport diagnostics stay in the authenticated outbox. Events
+            # carry a reference and safe metadata for the timeline/live stream.
+            self.db.add_event(
+                row["task_id"], "system",
+                EventType.NOTIFICATION_RETRY if retryable else EventType.NOTIFICATION_FAILED,
+                f"notification delivery failed by {provider}" + ("; retry scheduled" if retryable else ""),
+                {"outbox_id": row["id"], "provider": provider, "next_attempt_at": next_attempt},
+            )
+
     async def process_outbox_once(self) -> int:
         # Overlapping drains must not send the same pending row twice.
         async with self._drain_lock:
@@ -275,13 +301,10 @@ class NotificationDispatcher:
             except Exception as e:  # noqa: BLE001
                 if self.provider.name == "resend":
                     # Never persist an arbitrary exception that could echo a key.
-                    self.db.update_outbox(
-                        row["id"], status="pending", error="resend send exception",
-                        scheduled_for=iso(now_dt() + timedelta(minutes=10)),
-                    )
+                    self._record_failure(row, "resend", "resend send exception", retryable=True)
                     log.warning("Resend send crashed: error_type=%s", type(e).__name__)
                     continue
-                self.db.update_outbox(row["id"], status="failed", error=str(e))
+                self._record_failure(row, self.provider.name, str(e))
                 log.exception("email send crashed")
                 continue
             if result.ok:
@@ -301,12 +324,6 @@ class NotificationDispatcher:
                 )
                 sent += 1
             else:
-                self.db.update_outbox(
-                    row["id"],
-                    status="pending" if result.retryable else "failed",
-                    provider=result.provider,
-                    error=result.error,
-                    scheduled_for=(result.retry_at or iso(now_dt() + timedelta(minutes=10)))
-                    if result.retryable else row["scheduled_for"],
-                )
+                self._record_failure(row, result.provider, result.error,
+                                     retryable=result.retryable, retry_at=result.retry_at)
         return sent

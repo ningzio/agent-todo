@@ -37,7 +37,7 @@ EVENT_TYPES = {
     **dict.fromkeys(("merge_pending", "merge_prechecking", "merge_queued",
                      "merge_running", "merge_succeeded", "merge_conflict", "merge_failed"),
                     "task.merge.changed"),
-    "notified": "task.notification.changed",
+    **dict.fromkeys(("notified", "notification_failed", "notification_retry"), "task.notification.changed"),
 }
 STATUSES = frozenset(("draft", "queued", "running", "blocked", "in_review", "done", "failed", "cancelled"))
 STAGE_FIELDS = ("stage", "stage_id", "stage_role", "from_stage", "to_stage")

@@ -28,12 +28,12 @@ JSON_FIELDS = (
 )
 
 
-def _space_event_filter(space_id: str | None) -> tuple[str, str, list[str]]:
+def _space_task_filter(space_id: str | None, row_alias: str = "event") -> tuple[str, str, list[str]]:
     if space_id is None:
         return "", "", []
     if not is_space_id(space_id):
         raise ValueError(f"unknown space id: {space_id}")
-    join = " JOIN tasks AS scoped_task ON scoped_task.id=event.task_id"
+    join = f" JOIN tasks AS scoped_task ON scoped_task.id={row_alias}.task_id"
     if space_id == "inbox":
         known_repos = [space["source"] for space in SPACES if space["id"] != "inbox"]
         placeholders = ", ".join("?" for _ in known_repos)
@@ -668,7 +668,7 @@ class Database:
         return event_id
 
     def event_head(self, space_id: str | None = None) -> int:
-        join, scope, arguments = _space_event_filter(space_id)
+        join, scope, arguments = _space_task_filter(space_id)
         where = f" WHERE {scope}" if scope else ""
         with self._lock:
             row = self._conn.execute(
@@ -687,7 +687,7 @@ class Database:
         """
         if not 0 <= after_id <= 2**63 - 1 or not 1 <= limit <= 500:
             raise ValueError("invalid global event cursor or limit")
-        join, scope, scope_arguments = _space_event_filter(space_id)
+        join, scope, scope_arguments = _space_task_filter(space_id)
         conditions = ["event.id>?"]
         if scope:
             conditions.append(scope)
@@ -1120,11 +1120,14 @@ class Database:
                 (*fields.values(), outbox_id),
             )
 
-    def list_outbox(self, limit: int = 50) -> list[dict[str, Any]]:
+    def list_outbox(self, limit: int = 50, *, space_id: str | None = None) -> list[dict[str, Any]]:
+        join, scope, arguments = _space_task_filter(space_id, "outbox")
+        where = f" WHERE {scope}" if scope else ""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM notifications_outbox ORDER BY id DESC LIMIT ?",
-                (limit,),
+                f"SELECT outbox.* FROM notifications_outbox AS outbox{join}{where} "
+                "ORDER BY outbox.id DESC LIMIT ?",
+                (*arguments, limit),
             ).fetchall()
         return [dict(r) for r in rows]
 

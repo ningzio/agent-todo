@@ -3,7 +3,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from server.notifier.base import EmailMessage
+from server.notifier.base import EmailMessage, SendResult
 from server.notifier.factory import create_email_provider
 from server.notifier.resend import ResendEmailProvider
 from server.notifier.smtp import SMTPEmailProvider
@@ -207,6 +207,29 @@ def test_parent_done_aggregates_into_one_mail(stack):
     assert s1["id"] in rows[0]["body"] and s2["id"] in rows[0]["body"]
 
 
+@pytest.mark.parametrize("policy,expected", [("parent_done", 1), ("never", 0), ("immediate", 0)])
+def test_last_child_cancellation_completes_only_parent_rollup(stack, policy, expected):
+    e = stack.engine
+    parent = mk(e, title="parent", allow_subtasks=True)
+    first = e.create_subtask(parent["id"], TaskCreate(title="first"))
+    last = e.create_subtask(parent["id"], TaskCreate(title="last", notify_policy=policy))
+    # Explicit policies other than the default parent_done can be configured on
+    # existing child tasks. Keep the parent's own running notification silent.
+    stack.db.update_task(last["id"], notify_policy=policy)
+    assert e.claim("w", CAPS)["id"] == parent["id"]
+    assert e.claim("w", CAPS)["id"] == first["id"]
+    e.submit_stage_result(first["id"], "ready")
+    assert not stack.db.list_outbox()
+    e.cancel_task(last["id"], "no longer required")
+    rows = stack.db.list_outbox()
+    assert len(rows) == expected
+    if expected:
+        assert rows[0]["task_id"] == parent["id"]
+        assert f"{last['id']} [cancelled]" in rows[0]["body"]
+        assert stack.notifier.maybe_enqueue_for_task(stack.db.get_task(last["id"]), "cancelled") is None
+        assert len(stack.db.list_outbox()) == 1
+
+
 def test_followup_proposals_listed_in_review_mail(stack):
     e = stack.engine
     t = mk(e)
@@ -232,3 +255,57 @@ async def test_send_failure_marks_row_failed(stack):
     assert await stack.notifier.process_outbox_once() == 0
     row = stack.db.list_outbox()[0]
     assert row["status"] == "failed" and "smtp down" in row["error"]
+
+
+@pytest.mark.parametrize("failure", ["permanent", "retryable", "exception", "resend_exception"])
+async def test_mail_failure_emits_traceable_metadata_event(stack, failure):
+    class FailingProvider:
+        name = "resend" if failure == "resend_exception" else "fixture"
+
+        async def send(self, message):
+            if "exception" in failure:
+                raise RuntimeError("fixture diagnostic must stay out of event content")
+            return SendResult(provider=self.name, ok=False, error="fixture diagnostic",
+                              retryable=failure == "retryable")
+
+    stack.notifier.provider = FailingProvider()
+    task = mk(stack.engine)
+    stack.engine.claim("w", CAPS)
+    stack.engine.request_clarification(task["id"], "Need a decision")
+    before = stack.db.last_event_id(task["id"])
+    assert await stack.notifier.process_outbox_once() == 0
+    outbox = stack.db.list_outbox()[0]
+    retry = failure in {"retryable", "resend_exception"}
+    assert outbox["status"] == ("pending" if retry else "failed")
+    events = [event for event in stack.db.list_events(task["id"]) if event["id"] > before]
+    assert len(events) == 1
+    event = events[0]
+    assert event["event_type"] == ("notification_retry" if retry else "notification_failed")
+    assert event["actor"] == "system"
+    assert event["payload"] == {"outbox_id": outbox["id"], "provider": FailingProvider.name,
+                                "next_attempt_at": outbox["scheduled_for"] if retry else None}
+    assert "fixture diagnostic" not in event["content"]
+    assert stack.db.get_task(task["id"])["status"] == "blocked"
+    assert await stack.notifier.process_outbox_once() == 0
+    assert stack.db.last_event_id(task["id"]) == event["id"]
+
+
+def test_human_attention_note_does_not_invent_a_retry_limit_reason(stack):
+    task = mk(stack.engine)
+    stack.engine.claim("w", CAPS)
+    stack.engine.request_clarification(task["id"], "A decision is required")
+    stack.db.update_task(task["id"], needs_human=True)
+    _, body = stack.notifier._render(stack.db.get_task(task["id"]), "blocked", None)
+    assert "flagged for human attention" in body
+    assert "auto-retry limit reached" not in body
+
+
+def test_mail_identifies_snapshot_dashboard_and_truncated_report(stack):
+    task = mk(stack.engine)
+    stack.engine.claim("w", CAPS)
+    stack.engine.submit_stage_result(task["id"], "Report " + "x" * 1300)
+    body = stack.db.list_outbox()[0]["body"]
+    current = stack.db.get_task(task["id"])
+    assert f"Recorded at: {current['updated_at']}" in body
+    assert f"Dashboard: {stack.settings.hub_public_url} (search {task['id']})" in body
+    assert "[Summary truncated; read the full report" in body

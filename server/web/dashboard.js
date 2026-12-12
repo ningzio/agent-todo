@@ -311,7 +311,23 @@ const taskStatusLabel = t => isDesignGate(t) ? "待设计审批" : pendingHumanG
 const PRIORITY = { P0: "紧急", P1: "常规", P2: "低优先级" };
 const PR_STATE = { none: "未创建", pending: "等待创建", open: "待合并", merged: "已合并", closed: "已关闭", not_required: "无需 PR（无代码差异）" };
 const MERGE_STATE = { pending: "等待预检", prechecking: "预检中", queued: "排队中", running: "合并中", succeeded: "合并成功", conflict: "合并冲突", failed: "合并失败" };
-const EVENT = { created: "创建任务", proposed: "提出建议", approved: "批准执行", claimed: "领取任务", progress: "进度更新", clarification_requested: "请求澄清", clarification_answered: "已答复", stage_completed: "阶段完成", stage_advanced: "进入下一阶段", stage_retried: "单独重试阶段", rework_requested: "打回重做", lease_expired: "执行租约到期", retry: "重新执行", finalized: "执行结束", completed: "确认完成", failed: "执行失败", cancelled: "取消任务", notified: "已发送通知", notification_suppressed: "通知已合并" };
+const EVENT = {
+  created: "创建任务", proposed: "提出建议", approved: "批准执行", claimed: "领取任务", progress: "进度更新",
+  clarification_requested: "请求澄清", clarification_answered: "已答复", stage_completed: "阶段完成",
+  stage_submitted: "已提交阶段结果", stage_advanced: "进入下一阶段", stage_retried: "单独重试阶段",
+  rework_requested: "打回重做", gate_approved: "人工验收通过", gate_rejected: "人工验收退回",
+  design_approved: "设计审批通过", design_rework_requested: "设计退回修改", lease_expired: "执行租约到期",
+  retry: "重新执行", finalized: "执行结束", finalize_push_failed: "分支发布失败", completed: "确认完成",
+  failed: "执行失败", cancelled: "取消任务", notified: "已发送通知", notification_failed: "通知发送失败",
+  notification_retry: "通知等待重试", notification_suppressed: "通知已抑制",
+  pr_pending: "等待创建 PR", pr_not_required: "无需 PR", pr_diff_check_failed: "PR 差异检查失败",
+  pr_created: "已创建 PR", pr_updated: "PR 已更新", pr_merged: "PR 已合并", pr_closed: "PR 已关闭", pr_sync_failed: "PR 同步失败",
+  merge_pending: "等待合并", merge_prechecking: "合并预检", merge_queued: "合并已排队", merge_running: "正在合并",
+  merge_succeeded: "合并成功", merge_conflict: "合并冲突", merge_failed: "合并失败",
+  dot_assigned: "已派发给 Dot", dot_delivery_accepted: "Dot 已接收事件", dot_delivery_retry: "Dot 事件等待重试",
+  dot_delivery_failed: "Dot 事件投递失败", dot_delivery_ack_lost: "Dot 已消费但回执丢失", dot_delivery_skipped: "Dot 事件已跳过",
+  attachment_added: "已添加附件", artifact_cleanup: "已清理产物",
+};
 Object.assign(EVENT, { stage_submitted: "阶段结果已提交", gate_approved: "人工验收通过", gate_rejected: "人工验收退回", design_approved: "设计已批准", design_rework_requested: "设计需修改", pr_pending: "等待创建 PR", pr_not_required: "无需 PR", pr_diff_check_failed: "PR 差异校验失败", pr_created: "PR 已创建", pr_updated: "PR 已更新", pr_merged: "PR 已合并", pr_closed: "PR 已关闭", pr_sync_failed: "PR 同步失败", merge_pending: "合并等待预检", merge_prechecking: "合并预检中", merge_queued: "合并排队中", merge_running: "合并中", merge_succeeded: "合并成功", merge_conflict: "合并冲突", merge_failed: "合并失败", finalize_push_failed: "分支发布失败" });
 const BUCKETS = [
   { id: "draft", name: "草稿", statuses: ["draft"] },
@@ -1859,10 +1875,13 @@ async function showOutbox() {
     throw error;
   }
   if (request !== detailRequest || !state.authenticated) return;
-  const label = { pending: "待发送", sending: "发送中", sent: "已发送", failed: "发送失败", suppressed: "已合并" };
+  const label = { pending: "待发送", sending: "发送中", sent: "已发送", failed: "发送失败", suppressed: "已抑制" };
   $(".drawer-body").removeAttribute("aria-busy");
-  $(".drawer-body").innerHTML = data.outbox?.length ? data.outbox.map(o => `<article class="outbox-item"><header><h3>${esc(o.subject)}</h3><span class="status ${o.status === "failed" ? "tone-failed" : "tone-queued"}">${esc(label[o.status] || "等待处理")}</span></header>
-    <time datetime="${esc(o.created_at)}">${esc(formatTime(o.created_at))}</time><p>收件人 ${esc(o.recipient)}</p>${o.error ? `<p class="form-error">${esc(o.error)}</p>` : ""}</article>`).join("") : `<div class="empty-state">${icon("inbox")}暂无通知</div>`;
+  const items = data.outbox || [];
+  $(".drawer-body").innerHTML = `<div class="outbox-toolbar"><p class="muted">当前空间 · 最近 ${items.length} 条（最多 100 条）</p><button type="button" id="outbox-refresh" class="btn">刷新通知</button></div>` + (items.length ? items.map(o => `<article class="outbox-item"><header><h3><button type="button" class="outbox-task-link" data-open="${esc(o.task_id)}" aria-label="查看任务 ${esc(o.task_id)}：${esc(o.subject)}">${esc(o.subject)}</button></h3><span class="status ${o.status === "failed" ? "tone-failed" : "tone-queued"}">${esc(label[o.status] || "等待处理")}</span></header>
+    <time datetime="${esc(o.created_at)}">${esc(formatTime(o.created_at))}</time><p>收件人 ${esc(o.recipient)}</p>${o.error ? `<p class="form-error">${esc(o.error)}</p>` : ""}</article>`).join("") : `<div class="empty-state">${icon("inbox")}暂无通知</div>`);
+  $(".drawer-body").querySelectorAll("[data-open]").forEach(el => el.onclick = guard(() => showDetail(el.dataset.open)));
+  $("#outbox-refresh").onclick = guard(async () => { await showOutbox(); $("#outbox-refresh")?.focus(); });
 }
 async function loadAnalytics() {
   if (state.analyticsLoading || !state.authenticated) return;

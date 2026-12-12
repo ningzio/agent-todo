@@ -653,13 +653,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/ui/outbox", dependencies=admin)
     def ui_outbox(space_id: str | None = Query(default=None)) -> dict[str, Any]:
         require_known_space(space_id)
-        outbox = db.list_outbox(100)
-        if space_id is not None:
-            scoped_task_ids = {
-                task["id"] for task in tasks_in_space(db.list_tasks(limit=-1), space_id)
-            }
-            outbox = [item for item in outbox if item.get("task_id") in scoped_task_ids]
-        return {"outbox": outbox}
+        return {"outbox": db.list_outbox(100, space_id=space_id)}
 
     # ----------------------------------------------------------------- MCP
 
