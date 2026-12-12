@@ -207,6 +207,29 @@ def test_parent_done_aggregates_into_one_mail(stack):
     assert s1["id"] in rows[0]["body"] and s2["id"] in rows[0]["body"]
 
 
+@pytest.mark.parametrize("policy,expected", [("parent_done", 1), ("never", 0), ("immediate", 0)])
+def test_last_child_cancellation_completes_only_parent_rollup(stack, policy, expected):
+    e = stack.engine
+    parent = mk(e, title="parent", allow_subtasks=True)
+    first = e.create_subtask(parent["id"], TaskCreate(title="first"))
+    last = e.create_subtask(parent["id"], TaskCreate(title="last", notify_policy=policy))
+    # Explicit policies other than the default parent_done can be configured on
+    # existing child tasks. Keep the parent's own running notification silent.
+    stack.db.update_task(last["id"], notify_policy=policy)
+    assert e.claim("w", CAPS)["id"] == parent["id"]
+    assert e.claim("w", CAPS)["id"] == first["id"]
+    e.submit_stage_result(first["id"], "ready")
+    assert not stack.db.list_outbox()
+    e.cancel_task(last["id"], "no longer required")
+    rows = stack.db.list_outbox()
+    assert len(rows) == expected
+    if expected:
+        assert rows[0]["task_id"] == parent["id"]
+        assert f"{last['id']} [cancelled]" in rows[0]["body"]
+        assert stack.notifier.maybe_enqueue_for_task(stack.db.get_task(last["id"]), "cancelled") is None
+        assert len(stack.db.list_outbox()) == 1
+
+
 def test_followup_proposals_listed_in_review_mail(stack):
     e = stack.engine
     t = mk(e)

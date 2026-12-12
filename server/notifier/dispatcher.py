@@ -47,6 +47,9 @@ class NotificationDispatcher:
         if status in ATTENTION:
             return self._enqueue(task, trigger_event or status, delay_minutes=0)
 
+        if status == TaskStatus.CANCELLED.value and policy == NotifyPolicy.PARENT_DONE.value and task.get("parent_id"):
+            return self._maybe_enqueue_parent_rollup(task)
+
         if status != TaskStatus.IN_REVIEW.value:
             return None  # draft/queued/running/done/cancelled stay silent
 

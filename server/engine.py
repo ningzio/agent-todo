@@ -1953,6 +1953,9 @@ class TaskEngine(MergeQueueMixin):
                 task, status=TaskStatus.CANCELLED.value, finished_at=now_iso()
             )
             self.db.add_event(task_id, actor, EventType.CANCELLED, reason or "cancelled")
+            # Cancellation settles a child too; it may be the last sibling
+            # needed by parent_done. Ordinary cancellation stays silent.
+            self.notifier.maybe_enqueue_for_task(self._get(task_id), "cancelled")
         return self._get(task_id)
 
     # --------------------------------------------------------- attachments
