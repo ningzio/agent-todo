@@ -1877,9 +1877,11 @@ async function showOutbox() {
   if (request !== detailRequest || !state.authenticated) return;
   const label = { pending: "待发送", sending: "发送中", sent: "已发送", failed: "发送失败", suppressed: "已抑制" };
   $(".drawer-body").removeAttribute("aria-busy");
-  $(".drawer-body").innerHTML = data.outbox?.length ? data.outbox.map(o => `<article class="outbox-item"><header><h3><button type="button" class="outbox-task-link" data-open="${esc(o.task_id)}" aria-label="查看任务 ${esc(o.task_id)}：${esc(o.subject)}">${esc(o.subject)}</button></h3><span class="status ${o.status === "failed" ? "tone-failed" : "tone-queued"}">${esc(label[o.status] || "等待处理")}</span></header>
-    <time datetime="${esc(o.created_at)}">${esc(formatTime(o.created_at))}</time><p>收件人 ${esc(o.recipient)}</p>${o.error ? `<p class="form-error">${esc(o.error)}</p>` : ""}</article>`).join("") : `<div class="empty-state">${icon("inbox")}暂无通知</div>`;
+  const items = data.outbox || [];
+  $(".drawer-body").innerHTML = `<div class="outbox-toolbar"><p class="muted">当前空间 · 最近 ${items.length} 条（最多 100 条）</p><button type="button" id="outbox-refresh" class="btn">刷新通知</button></div>` + (items.length ? items.map(o => `<article class="outbox-item"><header><h3><button type="button" class="outbox-task-link" data-open="${esc(o.task_id)}" aria-label="查看任务 ${esc(o.task_id)}：${esc(o.subject)}">${esc(o.subject)}</button></h3><span class="status ${o.status === "failed" ? "tone-failed" : "tone-queued"}">${esc(label[o.status] || "等待处理")}</span></header>
+    <time datetime="${esc(o.created_at)}">${esc(formatTime(o.created_at))}</time><p>收件人 ${esc(o.recipient)}</p>${o.error ? `<p class="form-error">${esc(o.error)}</p>` : ""}</article>`).join("") : `<div class="empty-state">${icon("inbox")}暂无通知</div>`);
   $(".drawer-body").querySelectorAll("[data-open]").forEach(el => el.onclick = guard(() => showDetail(el.dataset.open)));
+  $("#outbox-refresh").onclick = guard(async () => { await showOutbox(); $("#outbox-refresh")?.focus(); });
 }
 async function loadAnalytics() {
   if (state.analyticsLoading || !state.authenticated) return;

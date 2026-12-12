@@ -441,8 +441,10 @@ body:has(.workspace) { background: #f7f6f3; }
 .login-panel .btn { width: 100%; min-height: 44px; }
 .login-note { color: var(--muted); font-size: var(--text-xs); border-top: 1px solid var(--border); padding-top: var(--space-4); }
 .form-error { color: var(--red); font-size: var(--text-sm); }
+.outbox-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-4); }
+.outbox-toolbar p { font-size: var(--text-xs); }
 .outbox-item { padding: var(--space-4) 0; border-bottom: 1px solid var(--border); }
-.outbox-item:first-child { padding-top: 0; }
+.outbox-toolbar + .outbox-item { padding-top: 0; }
 .outbox-item:last-child { border-bottom: 0; }
 .outbox-item header { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-2); }
 .outbox-item h3 { min-width: 0; overflow-wrap: anywhere; font-size: var(--text-base); font-weight: 600; }

@@ -114,6 +114,25 @@ def run(output):
                     print(f"PASS notification recovery and timeline {width}px", flush=True)
                 finally:
                     context.close()
+            context = browser.new_context(viewport={"width": 390, "height": 844})
+            try:
+                page = context.new_page()
+                assert page.request.post(url + "/api/auth/login", data={"token": "pagination-fixture"}).ok
+                task = app.state.engine.create_task(TaskCreate(title="Pending delivery refresh", repo="agent-todo"))
+                app.state.engine.claim("fixture-worker", ["codex"])
+                app.state.engine.request_clarification(task["id"], "Refresh after delivery")
+                page.goto(url)
+                expect(page.locator(".agent-shell")).to_be_visible()
+                page.locator("#nav-toggle").click()
+                page.locator("#rail-ob").click()
+                expect(page.locator(".outbox-item .status").first).to_have_text("待发送")
+                assert drain(app.state.notifier) == 1
+                page.locator("#outbox-refresh").click()
+                expect(page.locator(".outbox-item .status").first).to_have_text("已发送")
+                expect(page.locator("#outbox-refresh")).to_be_focused()
+                results.append({"check": "refresh after provider recovery", "passed": True})
+            finally:
+                context.close()
         finally:
             browser.close()
         assert not errors, errors
