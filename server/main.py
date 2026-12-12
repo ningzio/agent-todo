@@ -651,9 +651,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return summarize(engine.cancel_task(task_id, body.reason, actor="admin"))
 
     @app.get("/api/ui/outbox", dependencies=admin)
-    def ui_outbox(space_id: str | None = Query(default=None)) -> dict[str, Any]:
+    def ui_outbox(
+        space_id: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+        page: int = Query(default=1, ge=1),
+        page_size: int = Query(default=25, ge=1, le=100),
+    ) -> dict[str, Any]:
         require_known_space(space_id)
-        return {"outbox": db.list_outbox(100, space_id=space_id)}
+        allowed_statuses = {"pending", "failed", "superseded", "sent", "accepted", "skipped", "suppressed"}
+        if status is not None and status not in allowed_statuses:
+            raise HTTPException(status_code=422, detail="unsupported notification status")
+        return db.list_notification_outbox(
+            status=status, limit=page_size, offset=(page - 1) * page_size, space_id=space_id,
+        )
 
     # ----------------------------------------------------------------- MCP
 

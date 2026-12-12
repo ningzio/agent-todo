@@ -98,7 +98,7 @@ def test_factory_selects_provider(settings):
         create_email_provider(settings.model_copy(update={"email_provider": "nope"}))
 
 
-async def test_outbox_is_sent_and_thread_headers_chain(stack):
+async def test_outbox_supersedes_old_blocked_notice_and_keeps_thread_chain(stack):
     e = stack.engine
     t = mk(e)
     e.claim("w", CAPS)
@@ -107,16 +107,81 @@ async def test_outbox_is_sent_and_thread_headers_chain(stack):
     e.claim("w", CAPS)
     e.request_clarification(t["id"], "q2")
 
-    assert await stack.notifier.process_outbox_once() == 2
-    first, second = stack.provider.sent
+    assert await stack.notifier.process_outbox_once() == 1
+    first = stack.provider.sent[0]
     root = f"<task-{t['id']}@todo.test>"
-    assert first.message_id == root and first.in_reply_to is None
-    assert second.in_reply_to == root and second.references == [root]
-    assert second.message_id != root
+    assert first.in_reply_to == root and first.references == [root]
+    assert first.message_id != root
     assert "[AgentTodo][BLOCKED]" in first.subject and t["id"] in first.subject
-    assert "answer_clarification" in first.text_body
-    assert all(o["status"] == "sent" for o in stack.db.list_outbox())
+    assert "answer_clarification" in first.text_body and "q2" in first.text_body
+    rows = stack.db.list_outbox()
+    assert [o["status"] for o in reversed(rows)] == ["superseded", "sent"]
+    assert "q1" in rows[-1]["body"] and "q2" not in rows[-1]["body"]
+    assert rows[0]["body"] == first.text_body
     assert any(ev["event_type"] == "notified" for ev in stack.db.list_events(t["id"]))
+
+
+async def test_stale_blocked_notice_is_audited_once(stack):
+    task = mk(stack.engine)
+    stack.engine.claim("w", CAPS)
+    stack.engine.request_clarification(task["id"], "old question")
+    queued = stack.db.list_outbox()[0]
+
+    stack.engine.answer_clarification(task["id"], "already answered")
+    assert await stack.notifier.process_outbox_once() == 0
+    stale = stack.db.list_outbox()[0]
+    assert stale["status"] == "superseded"
+    assert stale["superseded_reason"].startswith("status_changed:blocked->")
+    assert stale["subject"] == queued["subject"] and stale["body"] == queued["body"]
+    events = [e for e in stack.db.list_events(task["id"]) if e["event_type"] == "notification_superseded"]
+    assert len(events) == 1 and events[0]["payload"]["outbox_id"] == stale["id"]
+    assert await stack.notifier.process_outbox_once() == 0
+    assert len([e for e in stack.db.list_events(task["id"]) if e["event_type"] == "notification_superseded"]) == 1
+
+
+async def test_blocked_round_trip_supersedes_older_revision_and_sends_current_question(stack):
+    task = mk(stack.engine)
+    stack.engine.claim("w", CAPS)
+    stack.engine.request_clarification(task["id"], "first question")
+    stack.engine.answer_clarification(task["id"], "answered")
+    stack.engine.claim("w", CAPS)
+    stack.engine.request_clarification(task["id"], "current question")
+
+    assert await stack.notifier.process_outbox_once() == 1
+    rows = {row["id"]: row for row in stack.db.list_outbox()}
+    assert rows[1]["status"] == "superseded"
+    assert rows[1]["superseded_reason"].startswith("state_reentered:blocked:")
+    assert rows[2]["status"] == "sent"
+    assert "current question" in stack.provider.sent[0].text_body
+    assert "first question" not in stack.provider.sent[0].text_body
+
+
+async def test_delayed_review_notice_after_done_is_superseded(stack):
+    task = mk(stack.engine, notify_policy="digest")
+    run_to_in_review(stack, task["id"])
+    row = stack.db.list_outbox()[0]
+    assert row["state_bound_status"] == "in_review"
+    stack.engine.complete_task(task["id"])
+    stack.db.update_outbox(row["id"], scheduled_for="2000-01-01T00:00:00+00:00")
+
+    assert await stack.notifier.process_outbox_once() == 0
+    stale = stack.db.list_outbox()[0]
+    assert stale["status"] == "superseded"
+    assert "complete_task" in stale["body"]  # queued snapshot remains available for audit
+    assert stale["superseded_reason"].startswith("status_changed:in_review->done")
+
+
+async def test_active_review_notice_uses_current_task_snapshot(stack):
+    task = mk(stack.engine, notify_policy="digest")
+    run_to_in_review(stack, task["id"])
+    row = stack.db.list_outbox()[0]
+    stack.db.update_task(task["id"], result_summary="latest review result")
+    stack.db.update_outbox(row["id"], scheduled_for="2000-01-01T00:00:00+00:00")
+
+    assert await stack.notifier.process_outbox_once() == 1
+    delivered = stack.db.list_outbox()[0]
+    assert delivered["status"] == "sent"
+    assert "latest review result" in delivered["body"]
 
 
 def test_dedup_key_makes_enqueue_idempotent(stack):
@@ -187,7 +252,7 @@ async def test_digest_is_delayed(stack):
     assert await stack.notifier.process_outbox_once() == 1
 
 
-def test_parent_done_aggregates_into_one_mail(stack):
+async def test_parent_done_aggregates_into_one_mail_even_after_parent_status_change(stack):
     e = stack.engine
     parent = mk(e, title="parent", allow_subtasks=True)
     s1 = e.create_subtask(parent["id"], TaskCreate(title="s1"))
@@ -205,6 +270,10 @@ def test_parent_done_aggregates_into_one_mail(stack):
     assert len(rows) == 1
     assert parent["id"] in rows[0]["subject"]
     assert s1["id"] in rows[0]["body"] and s2["id"] in rows[0]["body"]
+    assert rows[0]["trigger_event"] == "children_settled"
+    assert rows[0]["state_bound_status"] is None
+    assert await stack.notifier.process_outbox_once() == 1
+    assert stack.db.list_outbox()[0]["status"] == "sent"
 
 
 @pytest.mark.parametrize("policy,expected", [("parent_done", 1), ("never", 0), ("immediate", 0)])
