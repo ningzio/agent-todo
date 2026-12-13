@@ -14,7 +14,7 @@ from mcp.types import CallToolResult, ContentBlock, TextContent, Tool
 from pydantic import Field, ValidationError
 
 from shared.models import (
-    NotifyPolicy, Priority, StageCreateOverride, StageRouteOverride, TaskCreate, TaskStatus,
+    BugUITriage, NotifyPolicy, Priority, StageCreateOverride, StageRouteOverride, TaskCreate, TaskStatus,
 )
 from shared.workflows import task_stage
 
@@ -160,7 +160,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         include_review: bool = False,
         stage_options: dict[str, bool] | None = None,
         stage_overrides: dict[str, StageCreateOverride] | None = None,
-        bug_ui_triage: dict[str, bool] | None = None,
+        bug_ui_triage: BugUITriage | None = None,
         acceptance_executor: str = "human",
     ) -> dict[str, Any]:
         """Register a task from a configured preset (list_workflow_presets lists them).
@@ -287,10 +287,10 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
     @mcp.tool()
     def get_task_detail(
         task_id: str,
-        events_limit: int = 20,
-        events_before_id: int | None = None,
-        events_cursor: int | None = None,
-        events_offset: int = 0,
+        events_limit: Annotated[int, Field(ge=0, le=100)] = 20,
+        events_before_id: Annotated[int, Field(ge=1)] | None = None,
+        events_cursor: Annotated[int, Field(ge=1)] | None = None,
+        events_offset: Annotated[int, Field(ge=0)] = 0,
         view: Literal["full", "summary"] = "full",
         result_offset: Annotated[int, Field(ge=0)] | None = None,
         result_length: Annotated[int, Field(ge=1, le=20000)] | None = None,
@@ -307,13 +307,19 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         bodies, previews events (500 characters, no payloads), and returns result
         text in 12000-character pages (max 20000). In summary mode, follow
         result.next_offset as result_offset; sha256 verifies the complete text.
+        Summary keeps the current worker lock, progress and relationship IDs.
+        events_window.read_content_tool/read_content_arguments retrieve the same
+        event window with full content. Read view=full for artifact metadata,
+        the full spec, frozen plan, children and proposals.
         result_offset/result_length require view=summary. Full audit data remains
         available with view=full. eligibility explains current claim blockers,
         using reported worker inputs; it never reserves a worker or changes state.
         """
+        if (events_before_id is not None and events_cursor is not None
+                and events_before_id != events_cursor):
+            raise EngineError("events_before_id and events_cursor must match when both are provided",
+                              code="invalid_arguments", field="events_cursor")
         if view == "summary":
-            if not 0 <= events_limit <= 100:
-                raise EngineError("events_limit must be 0..100", code="invalid_arguments", field="events_limit")
             # The executor query already provides bounded, hash-verifiable result
             # pages and explicit event previews without loading audit projections.
             detail = TaskQueries(db).get_task_detail(
@@ -326,7 +332,19 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
                 raise EngineError(f"task {task_id} not found", code="not_found")
             detail["task"].update({key: task[key] for key in (
                 "stage_executor", "permission_mode", "required_capabilities", "blocking_question", "needs_human",
+                "locked_by_worker_id", "last_progress_at", "last_progress_message", "parent_id", "source_task_id",
             )})
+            # The shared executor projection points at get_task_event, which is
+            # not a Muse tool. Freeze the upper event ID so a new event cannot
+            # shift this full-content read to a different window.
+            events = detail["events"]
+            detail["events_window"].update({
+                "read_content_tool": "get_task_detail",
+                "read_content_arguments": {
+                    "task_id": task_id, "view": "full", "events_limit": len(events),
+                    "events_before_id": events[-1]["id"] + 1 if events else None,
+                },
+            })
             detail["task"]["required_capabilities"] = task_stage(task).required_capabilities
             detail["task"]["description"] = task["description"][:500]
             detail["task"]["acceptance_criteria"] = task["acceptance_criteria"][:500]
