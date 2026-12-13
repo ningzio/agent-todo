@@ -88,7 +88,7 @@ def test_mcp_structured_pr_fields_visible_to_muse_and_other_agents(client):
 @pytest.mark.parametrize("endpoint", ["/mcp/muse", "/api/ui"])
 def test_complete_surfaces_gate_and_closed_state_with_actionable_error(client, endpoint):
     tid = ready(client)["id"]
-    for state in ("pending", "closed", "merged"):
+    for state in ("pending", "open", "closed", "merged"):
         if state != "pending":
             client.app.state.engine.set_task_pr(tid, 12, state)
         if endpoint == "/mcp/muse":
@@ -97,6 +97,8 @@ def test_complete_surfaces_gate_and_closed_state_with_actionable_error(client, e
             }).json()["result"]
             if state != "merged":
                 assert result["isError"] is True
+                error = result["structuredContent"]["error"]
+                assert error["code"] == "pr_not_merged" and error["pr_state"] == state
                 assert "pr_state=merged" in str(result) and "in_review" in str(result)
                 if state == "closed":
                     assert "Reopen" in str(result) and "request_rework" in str(result)
@@ -107,7 +109,35 @@ def test_complete_surfaces_gate_and_closed_state_with_actionable_error(client, e
             assert result.status_code == (200 if state == "merged" else 400)
             if state != "merged":
                 assert "pr_state=merged" in result.text
+                error = result.json()["error"]
+                assert error["code"] == "pr_not_merged" and error["pr_state"] == state
         assert client.app.state.db.get_task(tid)["status"] == ("done" if state == "merged" else "in_review")
+
+
+@pytest.mark.parametrize("status,action,body,allowed", [
+    ("done", "complete", {"note": "duplicate"}, ["in_review"]),
+    ("cancelled", "rework", {"feedback": "stale request"}, ["in_review", "failed"]),
+])
+def test_ui_transition_conflict_preserves_state_and_exposes_expected_statuses(client, status, action, body, allowed):
+    engine, db = client.app.state.engine, client.app.state.db
+    task = engine.create_task(TaskCreate(title="disposable conflict", notify_policy="never"))
+    tid = task["id"]
+    if status == "done":
+        engine.claim("dev", ["codex"])
+        engine.submit_stage_result(tid, "accepted report")
+        engine.complete_task(tid)
+    else:
+        engine.cancel_task(tid)
+    before, events = db.get_task(tid), db.list_events(tid, 100)
+    response = client.post(f"/api/ui/tasks/{tid}/{action}", json=body,
+                           headers={"Authorization": "Bearer adm"})
+    assert response.status_code == 400
+    data = response.json()
+    assert isinstance(data["detail"], str)  # Existing REST clients keep their message.
+    assert data["error"]["code"] == "state_conflict"
+    assert data["error"]["current_status"] == status
+    assert data["error"]["allowed_statuses"] == allowed
+    assert db.get_task(tid) == before and db.list_events(tid, 100) == events
 
 
 def test_pr_backfill_is_admin_or_muse_only_and_validates_reference(client):

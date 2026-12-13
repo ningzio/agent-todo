@@ -301,7 +301,7 @@ const ICONS = {
   more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
 };
 const icon = name => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ICONS.clock}</svg>`;
-const STATUS = { draft: "待提议", blocked: "阻塞", in_review: "待验收", queued: "排队中", running: "运行中", done: "已完成", failed: "失败", cancelled: "已取消" };
+const STATUS = { draft: "草稿", blocked: "阻塞", in_review: "待验收", queued: "排队中", running: "运行中", done: "已完成", failed: "失败", cancelled: "已取消" };
 const WORKFLOW = { simple: "直接执行", research: "调研", dev_review: "开发与审查", design_first: "设计先行", bug_ui: "界面修复" };
 const STAGE = { execute: "执行", research: "调研", dev: "开发", review: "审查", design: "UI 设计", design_review: "待设计审批", develop: "开发", qc_repro: "前置确认", qc_verify: "验收" };
 const pendingHumanGate = t => t.status === "in_review" && (t.human_gate ?? (t.stage_executor === "human"))
@@ -402,8 +402,22 @@ async function api(path, options = {}) {
   } catch { throw new Error("网络连接失败，请检查连接后重试。"); }
   if (response.status === 401) { renderLogin(state.authenticated ? "登录已过期，请重新输入管理令牌。" : ""); throw new Error("登录已过期"); }
   if (!response.ok && options.errorMessages?.[response.status]) throw new Error(options.errorMessages[response.status]);
-  if (!response.ok) throw new Error(response.status === 400 || response.status === 422
-    ? "操作未完成。请检查填写内容；若任务状态已更新，请返回任务后重试。" : "服务暂时不可用，请稍后刷新重试。");
+  if (!response.ok) {
+    if (response.status === 400 || response.status === 422) {
+      const failure = await response.json().catch(() => null), error = failure?.error;
+      if (error?.code === "pr_not_merged") {
+        throw new Error(error.pr_state === "closed"
+          ? "PR 已关闭，任务仍待验收。请重新打开并合并 PR，或打回重做。"
+          : "PR 尚未合并，任务仍待验收。请先合并 PR，再确认完成。");
+      }
+      if (error?.code === "state_conflict" && STATUS[error.current_status]) {
+        const allowed = Array.isArray(error.allowed_statuses) ? error.allowed_statuses.map(status => STATUS[status]).filter(Boolean) : [];
+        throw new Error(`任务当前为「${STATUS[error.current_status]}」${allowed.length ? `，此操作需要「${allowed.join(" / ")}」状态` : ""}。请刷新任务后重试。`);
+      }
+      throw new Error("操作未完成。请检查填写内容；若任务状态已更新，请返回任务后重试。");
+    }
+    throw new Error("服务暂时不可用，请稍后刷新重试。");
+  }
   return response.json();
 }
 function withSpace(path) {
@@ -1645,8 +1659,7 @@ async function showDetail(id, { background = false } = {}) {
   };
   view.renderTimeline = renderTimeline;
   const tab = (id, label, count = null) => `<button class="detail-tab" id="detail-tab-${id}" type="button" role="tab" data-detail-tab="${id}" aria-selected="${view.activeTab === id}" aria-controls="detail-panel-${id}" tabindex="${view.activeTab === id ? 0 : -1}">${label}${count === null ? "" : `<span>${count}</span>`}</button>`;
-  const stageCount = Object.keys(t.session_refs || {}).length + (t.result_summary ? 1 : 0);
-  const detailTabs = `<nav class="detail-tabs" role="tablist" aria-label="任务详情内容">${tab("overview", "概览")}${tab("stages", "阶段与结果", stageCount)}${tab("attachments", "附件", attachments.length)}${tab("related", "关联与子任务", (d.children || []).length + (d.proposals || []).length)}${tab("activity", "活动记录", view.eventsTotal)}</nav>`;
+  const detailTabs = `<nav class="detail-tabs" role="tablist" aria-label="任务详情内容">${tab("overview", "概览")}${tab("stages", "阶段与结果")}${tab("attachments", "附件", attachments.length)}${tab("related", "关联与子任务", (d.children || []).length + (d.proposals || []).length)}${tab("activity", "活动记录", view.eventsTotal)}</nav>`;
   const workflow = `<section class="detail-workflow"><div class="detail-workflow-heading"><h3>阶段进度</h3><span class="muted">${esc(WORKFLOW[t.workflow_type] || t.workflow_type)}</span></div>${stageChain(t)}<p class="workflow-note">${designGate ? "请先查看设计结果与附件；批准后才会进入开发。" : humanGate ? "当前阶段等待人工验收，请查看阶段结果与附件后作出决定。" : question ? "当前阶段等待答复，请在澄清区补充说明。" : t.status === "failed" ? "当前阶段执行失败，可查看结果与事件了解详情。" : ""}${t.workflow_type === "design_first" ? (t.include_review ? "已开启开发后独立审查。" : "未开启开发后独立审查。") : ""}</p></section>`;
   const content = `<div class="detail-page-grid"><div class="detail-primary">${detailTabs}
       <section id="detail-panel-overview" class="detail-tab-panel" role="tabpanel" aria-labelledby="detail-tab-overview" tabindex="0"${view.activeTab === "overview" ? "" : " hidden"}><section id="detail-description" class="detail-description"><h3>任务说明</h3><div class="markdown">${md(t.description)}</div><div id="detail-criteria"><h4>验收标准</h4><div class="markdown">${md(t.acceptance_criteria)}</div></div></section></section>
