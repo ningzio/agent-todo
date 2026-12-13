@@ -33,6 +33,11 @@ class Settings(BaseSettings):
     dot_idle_lease_seconds: int = Field(default=600, gt=0)
     dot_max_runtime_seconds: int = Field(default=1800, gt=0)
     dot_subscription_seconds: int = Field(default=3600, gt=0)
+    # Experimental, manually-triggered status probes stay disabled unless an
+    # isolated test Hub opts in explicitly. This is deliberately separate from
+    # the readonly Dot adviser switch and has no worker/lease side effects.
+    dot_status_probe_enabled: bool = False
+    dot_status_probe_observation_seconds: int = Field(default=120, gt=0)
 
     @model_validator(mode="after")
     def independent_dot_credential(self):

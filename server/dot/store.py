@@ -13,7 +13,7 @@ from uuid import uuid4
 from server.db import Database, now_iso
 
 ACTIVE = ("assigned", "wake_accepted", "claimed")
-EVENTS = ("task.assigned", "task.resumed", "task.review_ready")
+EVENTS = ("task.assigned", "task.resumed", "task.review_ready", "task.status_requested")
 
 
 def init_schema(c) -> None:
@@ -45,8 +45,24 @@ def init_schema(c) -> None:
         "status TEXT NOT NULL DEFAULT 'pending', attempt_count INTEGER NOT NULL DEFAULT 0, "
         "created_at TEXT NOT NULL, accepted_at TEXT)",
         "CREATE INDEX IF NOT EXISTS idx_dot_outbox_pending ON dot_event_outbox(status,id)",
+        "CREATE TABLE IF NOT EXISTS dot_status_queries ("
+        "request_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), "
+        "attempt_id TEXT NOT NULL, principal_id TEXT NOT NULL, worker_id TEXT NOT NULL, "
+        "subscription_id TEXT NOT NULL REFERENCES dot_subscriptions(id), project_key TEXT NOT NULL, "
+        "event_id TEXT UNIQUE NOT NULL, deadline_at TEXT NOT NULL, created_at TEXT NOT NULL, "
+        "delivery_status TEXT NOT NULL DEFAULT 'pending' CHECK(delivery_status IN ('pending','accepted','failed','skipped')), "
+        "delivery_attempts INTEGER NOT NULL DEFAULT 0, delivery_failed_at TEXT, "
+        "transport_accepted_at TEXT, reply_status TEXT NOT NULL DEFAULT 'pending' "
+        "CHECK(reply_status IN ('pending','progress','no_new_evidence','timeout','invalidated')), "
+        "reply_outcome TEXT, evidence TEXT, reply_received_at TEXT, invalidated_at TEXT)",
+        "CREATE INDEX IF NOT EXISTS idx_dot_status_task_attempt ON dot_status_queries(task_id,attempt_id)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_dot_status_pending_attempt "
+        "ON dot_status_queries(task_id,attempt_id) WHERE reply_status='pending'",
     ):
         c.execute(sql)
+    columns = {row["name"] for row in c.execute("PRAGMA table_info(dot_status_queries)")}
+    if "timeout_at" not in columns:
+        c.execute("ALTER TABLE dot_status_queries ADD COLUMN timeout_at TEXT")
 
 
 class DotStore:
@@ -132,11 +148,13 @@ class DotStore:
             c.execute("UPDATE dot_dispatches SET status=?,settled_at=?,updated_at=? "
                       "WHERE task_id=? AND status IN ('assigned','wake_accepted','claimed')",
                       (status, now_iso(), now_iso(), task_id))
+            c.execute("UPDATE dot_status_queries SET reply_status='invalidated',invalidated_at=? "
+                      "WHERE task_id=? AND reply_status='pending'", (now_iso(), task_id))
             c.execute("UPDATE dot_event_outbox SET status='skipped' WHERE task_id=? AND status='pending' "
                       "AND dispatch_id IS NOT NULL", (task_id,))
 
     def enqueue(self, subscription: dict, task_id: str, name: str, data: dict,
-                dedup_key: str, dispatch_id: str | None = None) -> None:
+                dedup_key: str, dispatch_id: str | None = None) -> dict:
         event = {"eventId": "evt_" + uuid4().hex, "name": name,
                  "timestamp": now_iso(), "data": data, "cursor": None}
         with self.db.transaction() as c:
@@ -144,6 +162,105 @@ class DotStore:
                       "dispatch_id,event_name,payload_json,created_at) VALUES(?,?,?,?,?,?,?,?)",
                       (event["eventId"], dedup_key, subscription["id"], task_id, dispatch_id,
                        name, json.dumps(event, ensure_ascii=False, separators=(",", ":")), now_iso()))
+        return event
+
+    def status_query(self, request_id: str) -> dict | None:
+        rows = self.rows("SELECT * FROM dot_status_queries WHERE request_id=?", (request_id,))
+        return rows[0] if rows else None
+
+    def status_query_for_event(self, event_id: str) -> dict | None:
+        rows = self.rows("SELECT * FROM dot_status_queries WHERE event_id=?", (event_id,))
+        return rows[0] if rows else None
+
+    def pending_status_query(self, task_id: str, attempt_id: str) -> dict | None:
+        rows = self.rows(
+            "SELECT * FROM dot_status_queries WHERE task_id=? AND attempt_id=? AND reply_status='pending'",
+            (task_id, attempt_id),
+        )
+        return rows[0] if rows else None
+
+    def insert_status_query(self, *, request_id: str, task_id: str, attempt_id: str,
+                            principal_id: str, worker_id: str, subscription_id: str,
+                            project_key: str, event: dict, deadline_at: str,
+                            created_at: str) -> None:
+        with self.db.transaction() as c:
+            c.execute(
+                "INSERT INTO dot_status_queries(request_id,task_id,attempt_id,principal_id,worker_id,"
+                "subscription_id,project_key,event_id,deadline_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (request_id, task_id, attempt_id, principal_id, worker_id, subscription_id,
+                 project_key, event["eventId"], deadline_at, created_at),
+            )
+
+    def mark_status_delivery_attempt(self, request_id: str, *, accepted: bool) -> None:
+        with self.db.transaction() as c:
+            if accepted:
+                c.execute(
+                    "UPDATE dot_status_queries SET delivery_status='accepted',"
+                    "transport_accepted_at=?,delivery_attempts=delivery_attempts+1 "
+                    "WHERE request_id=? AND delivery_status IN ('pending','failed')",
+                    (now_iso(), request_id),
+                )
+            else:
+                c.execute(
+                    "UPDATE dot_status_queries SET delivery_status='failed',"
+                    "delivery_failed_at=?,delivery_attempts=delivery_attempts+1 "
+                    "WHERE request_id=? AND delivery_status IN ('pending','failed')",
+                    (now_iso(), request_id),
+                )
+
+    def mark_status_delivery_unavailable(self, request_id: str) -> None:
+        """Expose that no transport is configured without pretending a send occurred."""
+        with self.db.transaction() as c:
+            c.execute(
+                "UPDATE dot_status_queries SET delivery_status='failed',delivery_failed_at=? "
+                "WHERE request_id=? AND delivery_status IN ('pending','failed')",
+                (now_iso(), request_id),
+            )
+
+    def expire_status_queries(self, now: str | None = None) -> None:
+        now = now or now_iso()
+        with self.db.transaction() as c:
+            c.execute(
+                "UPDATE dot_status_queries SET reply_status='timeout',timeout_at=? "
+                "WHERE reply_status='pending' AND deadline_at<=?", (now, now)
+            )
+            c.execute(
+                "UPDATE dot_event_outbox SET status='skipped' WHERE status='pending' AND "
+                "event_id IN (SELECT event_id FROM dot_status_queries WHERE reply_status='timeout')"
+            )
+
+    def invalidate_status_query(self, request_id: str) -> None:
+        with self.db.transaction() as c:
+            c.execute(
+                "UPDATE dot_status_queries SET reply_status='invalidated',invalidated_at=? "
+                "WHERE request_id=? AND reply_status='pending'", (now_iso(), request_id)
+            )
+            c.execute(
+                "UPDATE dot_event_outbox SET status='skipped' WHERE status='pending' AND event_id "
+                "IN (SELECT event_id FROM dot_status_queries WHERE request_id=?)", (request_id,)
+            )
+
+    def record_status_reply(self, request_id: str, outcome: str, evidence: str | None) -> dict | None:
+        with self.db.transaction() as c:
+            row = c.execute("SELECT * FROM dot_status_queries WHERE request_id=?", (request_id,)).fetchone()
+            if row is None:
+                return None
+            if row["reply_status"] != "pending":
+                return {**dict(row), "idempotent_replay": True}
+            ts = now_iso()
+            c.execute(
+                "UPDATE dot_status_queries SET reply_status=?,reply_outcome=?,evidence=?,reply_received_at=? "
+                "WHERE request_id=? AND reply_status='pending'",
+                (outcome, outcome, evidence, ts, request_id),
+            )
+            updated = c.execute("SELECT * FROM dot_status_queries WHERE request_id=?", (request_id,)).fetchone()
+            return {**dict(updated), "idempotent_replay": False}
+
+    def status_probe_result(self, request_id: str) -> dict | None:
+        row = self.status_query(request_id)
+        if not row:
+            return None
+        return row
 
     def review_ready(self, task: dict) -> None:
         project = task["repo"] or "_none"

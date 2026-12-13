@@ -20,7 +20,8 @@ from shared.models import TaskCreate, WorkerFinalizeRequest, WorkerHeartbeatRequ
 
 @pytest.fixture
 def dot_app(settings):
-    s = Settings(**{**settings.model_dump(), "dot_enabled": True, "dot_mcp_token": "dot-tok"}, _env_file=None)
+    s = Settings(**{**settings.model_dump(), "dot_enabled": True, "dot_mcp_token": "dot-tok",
+                    "dot_status_probe_enabled": True}, _env_file=None)
     app = create_app(s)
     yield app
     app.state.db.close()
@@ -62,6 +63,11 @@ async def subscribe(client, name="task.assigned", project="public"):
     return r.json()["result"]
 
 
+async def status_probe(client, task_id, attempt_id):
+    return await client.post("/api/admin/dot/status-probes", headers={"Authorization": "Bearer adm"},
+                             json={"task_id": task_id, "attempt_id": attempt_id})
+
+
 def task(app, **kwargs):
     return app.state.engine.create_task(TaskCreate(**{
         "title": "advice", "description": "private task body", "workflow_type": "research",
@@ -96,6 +102,22 @@ def test_dot_is_opt_in_and_requires_independent_credentials(settings):
     with pytest.raises(ValidationError) as exc:
         Settings(dot_enabled=True, dot_mcp_token="synthetic-secret", admin_token="synthetic-secret", _env_file=None)
     assert "synthetic-secret" not in str(exc.value)
+
+
+async def test_status_probe_is_separately_opt_in(settings):
+    app = create_app(Settings(**{**settings.model_dump(), "db_path": settings.db_path + ".probe-disabled",
+                                "dot_enabled": True, "dot_mcp_token": "dot-tok",
+                                "dot_status_probe_enabled": False}, _env_file=None))
+    try:
+        async with connected(app) as c:
+            events = (await rpc(c, "events/list")).json()["result"]["events"]
+            assert "task.status_requested" not in {event["name"] for event in events}
+            tools = (await rpc(c, "tools/list")).json()["result"]["tools"]
+            assert "reply_status_query" not in {tool["name"] for tool in tools}
+            assert (await c.post("/api/admin/dot/status-probes", headers={"Authorization": "Bearer adm"},
+                                 json={"task_id": "T-1", "attempt_id": "a"})).status_code == 404
+    finally:
+        app.state.db.close()
 
 
 async def test_disabled_endpoint_and_auth_separation(settings, dot_app):
@@ -145,7 +167,7 @@ async def test_tools_have_honest_annotations_and_no_write_surface(dot_app):
         by_name = {t["name"]: t for t in tools}
         assert set(by_name) == {"get_task_detail", "get_task_event", "search_tasks", "get_review_context",
                                 "list_assigned_tasks", "fetch_assigned_task", "report_progress",
-                                "request_clarification", "submit_stage_result"}
+                                "request_clarification", "submit_stage_result", "reply_status_query"}
         for name, tool in by_name.items():
             assert tool["annotations"]["readOnlyHint"] == (name in {
                 "get_task_detail", "get_task_event", "search_tasks", "get_review_context", "list_assigned_tasks"})
@@ -357,13 +379,182 @@ async def test_local_delivery_retry_preserves_event_and_does_not_touch_email(dot
         await dot_app.state.notifier.process_outbox_once()
         assert db.get_task(other["id"])["status"] == "in_review"
         assert db.count_outbox_for_task(t["id"]) == 0
+
         async def accepted(sub, event):
             seen.append(event)
             return True
+
         dispatcher.deliver = accepted
         assert await dispatcher.tick() == 1
         assert seen[-1] == seen[0]
         assert await dispatcher.tick() == 0
+
+
+async def test_status_query_positive_receipt_is_separate_and_does_not_touch_attempt(dot_app):
+    engine, db, dispatcher = dot_app.state.engine, dot_app.state.db, dot_app.state.dot_dispatcher
+    async with connected(dot_app) as c:
+        t, attempt, _ = await assigned(dot_app, c)
+        await call(c, "fetch_assigned_task", {"task_id": t["id"], "dispatch_id": attempt})
+        await subscribe(c, "task.status_requested")
+        delivered = []
+
+        async def accept(sub, event):
+            delivered.append(event)
+            return True
+
+        dispatcher.deliver = accept
+        before = db.get_task(t["id"])
+        assert (await c.post("/api/admin/dot/status-probes", json={
+            "task_id": t["id"], "attempt_id": attempt,
+        })).status_code == 401
+        created = await status_probe(
+            c,
+            t["id"],
+            attempt,
+        )
+        # The protected endpoint requires the existing admin session/token.
+        assert created.status_code == 200, created.text
+        request = created.json()
+        request_id = request["request_id"]
+        assert request["delivery_result"] == "pending"
+        with pytest.raises(EngineError, match="status_query_pending"):
+            engine.create_status_query(t["id"], attempt)
+
+        assert await dispatcher.tick() == 1
+        assert len(delivered) == 1
+        event = delivered[0]
+        assert event["name"] == "task.status_requested"
+        assert set(event["data"]) == {"task_id", "attempt_id", "request_id", "deadline_at"}
+        assert event["data"] == {
+            "task_id": t["id"], "attempt_id": attempt, "request_id": request_id,
+            "deadline_at": request["deadline_at"],
+        }
+        assert "private task body" not in json.dumps(event)
+        delivered_result = (await c.get(f"/api/admin/dot/status-probes/{request_id}",
+                                         headers={"Authorization": "Bearer adm"})).json()
+        assert delivered_result["delivery_result"] == "accepted"
+        assert delivered_result["reply_result"] == "pending"
+        assert delivered_result["delivery_delay_ms"] is not None
+
+        receipt = await call(c, "reply_status_query", {
+            "request_id": request_id, "attempt_id": attempt, "outcome": "progress",
+            "evidence": "independent checkpoint evidence",
+        })
+        assert receipt["reply_result"] == "progress"
+        assert receipt["reply_outcome"] == "progress"
+        assert receipt["evidence"] == "independent checkpoint evidence"
+        assert receipt["reply_received_at"] and receipt["reply_delay_ms"] is not None
+        after = db.get_task(t["id"])
+        for field in ("status", "locked_by_worker_id", "lease_expires_at", "last_progress_at",
+                      "last_progress_message", "agent_seen_at", "last_agent_activity_at"):
+            assert after[field] == before[field]
+        assert not [e for e in db.list_events(t["id"]) if e["event_type"] == "progress"]
+        assert len(engine.dot.rows("SELECT * FROM dot_status_queries WHERE request_id=?", (request_id,))) == 1
+
+
+async def test_status_query_delivery_without_receipt_times_out_without_lease_change(dot_app):
+    engine, db, dispatcher = dot_app.state.engine, dot_app.state.db, dot_app.state.dot_dispatcher
+    async with connected(dot_app) as c:
+        t, attempt, _ = await assigned(dot_app, c)
+        await call(c, "fetch_assigned_task", {"task_id": t["id"], "dispatch_id": attempt})
+        await subscribe(c, "task.status_requested")
+        dispatcher.deliver = lambda sub, event: asyncio.sleep(0, result=True)
+        before = db.get_task(t["id"])
+        request = (await status_probe(c, t["id"], attempt)).json()
+        assert await dispatcher.tick() == 1
+        now = iso(now_dt() - timedelta(seconds=1))
+        with db.transaction() as sql:
+            sql.execute("UPDATE dot_status_queries SET deadline_at=? WHERE request_id=?",
+                        (now, request["request_id"]))
+        timed_out = (await c.get(f"/api/admin/dot/status-probes/{request['request_id']}",
+                                 headers={"Authorization": "Bearer adm"})).json()
+        assert timed_out["delivery_result"] == "accepted"
+        assert timed_out["reply_result"] == "timeout"
+        assert timed_out["reply_received_at"] is None
+        assert timed_out["timeout_at"] is not None
+        after = db.get_task(t["id"])
+        assert after["status"] == before["status"] == "running"
+        assert after["lease_expires_at"] == before["lease_expires_at"]
+        assert after["last_progress_at"] == before["last_progress_at"]
+
+
+async def test_status_query_without_transport_is_explicitly_unavailable(dot_app):
+    engine, db = dot_app.state.engine, dot_app.state.db
+    async with connected(dot_app) as c:
+        t, attempt, _ = await assigned(dot_app, c)
+        await call(c, "fetch_assigned_task", {"task_id": t["id"], "dispatch_id": attempt})
+        await subscribe(c, "task.status_requested")
+        dispatcher = dot_app.state.dot_dispatcher
+        dispatcher.deliver = None
+        request = (await status_probe(c, t["id"], attempt)).json()
+        assert await dispatcher.tick() == 0
+        result = (await c.get(f"/api/admin/dot/status-probes/{request['request_id']}",
+                              headers={"Authorization": "Bearer adm"})).json()
+        assert result["delivery_result"] == "failed"
+        assert result["delivery_failed_at"] is not None
+        assert result["transport_accepted_at"] is None
+        assert result["reply_result"] == "pending"
+        assert db.get_task(t["id"])["status"] == "running"
+
+
+async def test_status_query_retry_identity_duplicate_and_stale_reply_fences(dot_app):
+    engine, db, dispatcher = dot_app.state.engine, dot_app.state.db, dot_app.state.dot_dispatcher
+    async with connected(dot_app) as c:
+        t, attempt, _ = await assigned(dot_app, c)
+        await call(c, "fetch_assigned_task", {"task_id": t["id"], "dispatch_id": attempt})
+        await subscribe(c, "task.status_requested")
+        seen = []
+
+        async def fail_once(sub, event):
+            seen.append(event)
+            if len(seen) == 1:
+                return False
+            return True
+
+        dispatcher.deliver = fail_once
+        request = (await status_probe(c, t["id"], attempt)).json()
+        request_id = request["request_id"]
+        assert await dispatcher.tick() == 0
+        assert await dispatcher.tick() == 1
+        assert seen[0] == seen[1]
+        assert seen[0]["eventId"] == seen[1]["eventId"]
+        assert engine.dot.status_query(request_id)["delivery_attempts"] == 2
+
+        with pytest.raises(EngineError, match="not_found"):
+            engine.reply_status_query(request_id, "wrong-attempt", "dot", "progress")
+        with pytest.raises(EngineError, match="not_found"):
+            engine.reply_status_query(request_id, attempt, "other-project-principal", "progress")
+        first = await call(c, "reply_status_query", {
+            "request_id": request_id, "attempt_id": attempt, "outcome": "no_new_evidence",
+        })
+        duplicate = await call(c, "reply_status_query", {
+            "request_id": request_id, "attempt_id": attempt, "outcome": "progress",
+            "evidence": "duplicate must not replace the first receipt",
+        })
+        assert first["reply_result"] == "no_new_evidence"
+        assert duplicate["reply_result"] == "no_new_evidence"
+        assert duplicate["evidence"] is None
+        assert engine.dot.rows("SELECT COUNT(*) AS n FROM dot_status_queries WHERE request_id=?", (request_id,))[0]["n"] == 1
+
+        stale = (await status_probe(c, t["id"], attempt)).json()
+        with db.transaction() as sql:
+            sql.execute("UPDATE tasks SET lease_expires_at=? WHERE id=?", (iso(now_dt() - timedelta(seconds=1)), t["id"]))
+        assert engine.reclaim_expired_leases() == 1
+        assert engine.dot.status_query(stale["request_id"])["reply_status"] == "invalidated"
+        assert await dispatcher.tick() == 1
+        new_attempt = engine.dot.latest_dispatch(t["id"])["dispatch_id"]
+        assert new_attempt != attempt
+        await call(c, "fetch_assigned_task", {"task_id": t["id"], "dispatch_id": new_attempt})
+        new_before = db.get_task(t["id"])
+        stale_reply = await call(c, "reply_status_query", {
+            "request_id": stale["request_id"], "attempt_id": attempt,
+            "outcome": "progress", "evidence": "late response",
+        })
+        assert stale_reply["reply_result"] == "invalidated"
+        new_after = db.get_task(t["id"])
+        assert new_after["session_refs"][new_after["current_stage"]]["claim_id"] == new_attempt
+        assert new_after["lease_expires_at"] == new_before["lease_expires_at"]
+        assert new_after["status"] == "running"
 
 
 def test_writable_dot_routing_rejected_and_dependencies_enforced(dot_app):

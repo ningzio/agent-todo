@@ -865,6 +865,137 @@ class TaskEngine(MergeQueueMixin):
             raise EngineError("a nonempty project key is required; use _none for non-repo tasks")
         self.dot.grant(self.settings.dot_principal_id, project_key, enabled)
 
+    def create_status_query(self, task_id: str, attempt_id: str) -> dict[str, Any]:
+        """Create one manually-triggered status request for an active Dot attempt.
+
+        This is an experiment seam. It records an opaque event and never changes
+        task state, progress, lease timestamps, or the formal report stream.
+        """
+        if not self.settings.dot_status_probe_enabled:
+            raise EngineError("status_probe_disabled")
+        with self.db.transaction():
+            self.dot.expire_status_queries()
+            task = self._get(task_id)
+            stage = task["current_stage"]
+            ref = task["session_refs"].get(stage, {})
+            principal = self.settings.dot_principal_id
+            project = task["repo"] or "_none"
+            if (
+                task["status"] != TaskStatus.RUNNING.value
+                or task["stage_executor"] != "dot"
+                or task["permission_mode"] != "readonly"
+                or task["locked_by_worker_id"] != self.settings.dot_worker_id
+                or not isinstance(ref, dict)
+                or ref.get("claim_id") != attempt_id
+                or ref.get("principal_id", principal) != principal
+                or project not in self.dot.projects(principal)
+            ):
+                raise EngineError("stale_dispatch")
+            latest = self.dot.latest_dispatch(task_id)
+            if (not latest or latest["dispatch_id"] != attempt_id
+                    or latest["status"] != "claimed"
+                    or latest["principal_id"] != principal
+                    or latest["worker_id"] != self.settings.dot_worker_id):
+                raise EngineError("stale_dispatch")
+            if self.dot.pending_status_query(task_id, attempt_id):
+                raise EngineError("status_query_pending")
+            now = now_dt()
+            deadline = now + timedelta(seconds=self.settings.dot_status_probe_observation_seconds)
+            lease = task.get("lease_expires_at")
+            if not lease or datetime.fromisoformat(lease) < deadline:
+                raise EngineError("attempt_window_too_short")
+            subscriptions = self.dot.rows(
+                "SELECT * FROM dot_subscriptions WHERE principal_id=? AND worker_id=? "
+                "AND project_key=? AND event_name='task.status_requested' "
+                "AND status='active' AND expires_at>=? ORDER BY created_at LIMIT 1",
+                (principal, self.settings.dot_worker_id, project, iso(deadline)),
+            )
+            if not subscriptions:
+                raise EngineError("no_status_subscription")
+            sub = subscriptions[0]
+            request_id = "req_" + uuid4().hex
+            created_at = iso(now)
+            event = self.dot.enqueue(
+                sub, task_id, "task.status_requested",
+                {"task_id": task_id, "attempt_id": attempt_id,
+                 "request_id": request_id, "deadline_at": iso(deadline)},
+                f"status_query:{request_id}",
+            )
+            self.dot.insert_status_query(
+                request_id=request_id, task_id=task_id, attempt_id=attempt_id,
+                principal_id=principal, worker_id=self.settings.dot_worker_id,
+                subscription_id=sub["id"], project_key=project, event=event,
+                deadline_at=iso(deadline), created_at=created_at,
+            )
+            return self.status_probe_result(request_id)
+
+    def reply_status_query(self, request_id: str, attempt_id: str, principal: str,
+                           outcome: str, evidence: str | None = None) -> dict[str, Any]:
+        """Record Dot's independent receipt without touching task state or lease."""
+        with self.db.transaction():
+            self.dot.expire_status_queries()
+            query = self.dot.status_query(request_id)
+            if (
+                not query or query["principal_id"] != principal
+                or query["project_key"] not in self.dot.projects(principal)
+                or query["attempt_id"] != attempt_id
+            ):
+                raise EngineError("not_found")
+            if query["reply_status"] != "pending":
+                return self.status_probe_result(request_id) | {"idempotent_replay": True}
+            task = self.db.get_task(query["task_id"])
+            ref = task["session_refs"].get(task["current_stage"], {}) if task else {}
+            sub = self.dot.subscription(query["subscription_id"])
+            latest = self.dot.latest_dispatch(query["task_id"])
+            if (
+                not task or task["status"] != TaskStatus.RUNNING.value
+                or task["stage_executor"] != "dot"
+                or task["permission_mode"] != "readonly"
+                or task["locked_by_worker_id"] != query["worker_id"]
+                or not isinstance(ref, dict) or ref.get("claim_id") != attempt_id
+                or ref.get("principal_id", principal) != principal
+                or not latest or latest["dispatch_id"] != attempt_id or latest["status"] != "claimed"
+                or latest["principal_id"] != principal or latest["worker_id"] != query["worker_id"]
+                or not sub or sub["status"] != "active"
+                or query["deadline_at"] <= now_iso()
+            ):
+                self.dot.invalidate_status_query(request_id)
+                raise EngineError("stale_dispatch")
+            self.dot.record_status_reply(request_id, outcome, evidence)
+            return self.status_probe_result(request_id) | {"idempotent_replay": False}
+
+    def status_probe_result(self, request_id: str) -> dict[str, Any]:
+        self.dot.expire_status_queries()
+        row = self.dot.status_probe_result(request_id)
+        if not row:
+            raise EngineError("not_found")
+
+        def delay_ms(end: str | None) -> int | None:
+            if not end:
+                return None
+            return max(0, round((datetime.fromisoformat(end) - datetime.fromisoformat(row["created_at"])).total_seconds() * 1000))
+
+        return {
+            "request_id": row["request_id"],
+            "task_id": row["task_id"],
+            "attempt_id": row["attempt_id"],
+            "event_id": row["event_id"],
+            "deadline_at": row["deadline_at"],
+            "created_at": row["created_at"],
+            "delivery_result": row["delivery_status"],
+            "delivery_attempts": row["delivery_attempts"],
+            "transport_accepted_at": row["transport_accepted_at"],
+            "delivery_failed_at": row["delivery_failed_at"],
+            "delivery_delay_ms": delay_ms(row["transport_accepted_at"]),
+            "reply_result": row["reply_status"],
+            "reply_outcome": row["reply_outcome"],
+            "evidence": row["evidence"],
+            "reply_received_at": row["reply_received_at"],
+            "timeout_at": row["timeout_at"],
+            "invalidated_at": row["invalidated_at"],
+            "reply_delay_ms": delay_ms(row["reply_received_at"]),
+        }
+
     @staticmethod
     def _dot_capable(task: dict) -> bool:
         return effective_capabilities(

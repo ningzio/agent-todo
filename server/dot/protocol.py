@@ -82,6 +82,13 @@ class SubmitArgs(AttemptArgs):
     verdict: Literal["approved", "changes_requested"] | None = None
 
 
+class StatusQueryReplyArgs(Arguments):
+    request_id: str = Field(min_length=1)
+    attempt_id: str = Field(min_length=1)
+    outcome: Literal["progress", "no_new_evidence"]
+    evidence: str | None = Field(default=None, max_length=2000)
+
+
 class ProjectArgs(Arguments):
     project_key: str = Field(min_length=1)
 
@@ -91,7 +98,7 @@ class LocalMode(Arguments):
 
 
 class SubscribeArgs(Arguments):
-    name: Literal["task.assigned", "task.resumed", "task.review_ready"]
+    name: Literal["task.assigned", "task.resumed", "task.review_ready", "task.status_requested"]
     arguments: ProjectArgs
     delivery: LocalMode
 
@@ -112,12 +119,19 @@ TOOLS = {
     "report_progress": (ProgressArgs, False, "Report progress on your own current attempt."),
     "request_clarification": (ClarifyArgs, False, "Block your own attempt and notify Muse; stop afterward."),
     "submit_stage_result": (SubmitArgs, False, "Submit only your own report/verdict; no workspace artifacts."),
+    "reply_status_query": (StatusQueryReplyArgs, False, "Record one reply to a manual status request; never changes task state."),
 }
 
 
 def event_definition(name: str) -> dict:
-    fields = ("review_entry_id",) if name == "task.review_ready" else ("stage", "dispatch_id")
-    keys = ("project_key", "task_id", *fields)
+    if name == "task.review_ready":
+        fields = ("review_entry_id",)
+    elif name == "task.status_requested":
+        fields = ("attempt_id", "request_id", "deadline_at")
+    else:
+        fields = ("stage", "dispatch_id")
+    keys = (("task_id", *fields) if name == "task.status_requested"
+            else ("project_key", "task_id", *fields))
     return {"name": name, "description": "Local Dot control-plane event; data contains IDs only.",
             "delivery": ["local"], "inputSchema": ProjectArgs.model_json_schema(),
             "payloadSchema": {"type": "object", "properties": {key: {"type": "string"} for key in keys},
@@ -168,6 +182,9 @@ def create_dot_router(engine) -> APIRouter:
                 return engine.claim_for_push_node(args.task_id, args.dispatch_id, principal)
             if name == "submit_stage_result":
                 return engine.submit_dot_result(args.task_id, args.attempt_id, principal, args.summary, args.verdict)
+            if name == "reply_status_query":
+                return engine.reply_status_query(args.request_id, args.attempt_id, principal,
+                                                 args.outcome, args.evidence)
             if name == "request_clarification":
                 return engine.clarify_from_dot(args.task_id, args.attempt_id, principal, args.question)
             if name == "report_progress":
@@ -212,9 +229,13 @@ def create_dot_router(engine) -> APIRouter:
             if method == "ping":
                 return rpc_result(rid, {})
             if method == "events/list":
-                return rpc_result(rid, {"events": [event_definition(name) for name in EVENTS]})
+                visible_events = [name for name in EVENTS
+                                  if name != "task.status_requested" or settings.dot_status_probe_enabled]
+                return rpc_result(rid, {"events": [event_definition(name) for name in visible_events]})
             if method == "events/subscribe":
                 args = SubscribeArgs.model_validate(params)
+                if args.name == "task.status_requested" and not settings.dot_status_probe_enabled:
+                    raise EngineError("not_found")
                 with engine.db.transaction():
                     if args.arguments.project_key not in store.projects(settings.dot_principal_id):
                         raise EngineError("not_found")
@@ -227,15 +248,18 @@ def create_dot_router(engine) -> APIRouter:
                     raise EngineError("not_found")
                 return rpc_result(rid, {"id": args.id})
             if method == "tools/list":
+                visible_tools = {name: tool for name, tool in TOOLS.items()
+                                 if name != "reply_status_query" or settings.dot_status_probe_enabled}
                 return rpc_result(rid, {"tools": [{"name": name, "description": desc,
                     "inputSchema": model.model_json_schema(), "annotations": {
                         "readOnlyHint": read, "destructiveHint": False,
-                        "idempotentHint": read or name in {"fetch_assigned_task", "submit_stage_result", "request_clarification"},
+                        "idempotentHint": read or name in {"fetch_assigned_task", "submit_stage_result", "request_clarification", "reply_status_query"},
                         "openWorldHint": False,
-                    }} for name, (model, read, desc) in TOOLS.items()]})
+                    }} for name, (model, read, desc) in visible_tools.items()]})
             if method == "tools/call":
                 name = params.get("name")
-                if not isinstance(name, str) or name not in TOOLS:
+                if (not isinstance(name, str) or name not in TOOLS
+                        or (name == "reply_status_query" and not settings.dot_status_probe_enabled)):
                     return rpc_error(rid, -32003, "forbidden")
                 args = TOOLS[name][0].model_validate(params.get("arguments", {}))
                 result = call_tool(name, args)

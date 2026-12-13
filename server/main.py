@@ -94,6 +94,11 @@ class DotGrantBody(BaseModel):
     enabled: bool = True
 
 
+class DotStatusProbeBody(BaseModel):
+    task_id: str
+    attempt_id: str
+
+
 class StageRetryBody(StageRouteOverride):
     pass
 
@@ -305,6 +310,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Dot is disabled")
         engine.grant_dot_project(project_key, body.enabled)
         return {"project_key": project_key, "enabled": body.enabled}
+
+    @app.post("/api/admin/dot/status-probes", dependencies=admin)
+    def create_dot_status_probe(body: DotStatusProbeBody) -> dict[str, Any]:
+        if not settings.dot_enabled or not settings.dot_status_probe_enabled:
+            raise HTTPException(status_code=404, detail="Dot status probe is disabled")
+        return engine.create_status_query(body.task_id, body.attempt_id)
+
+    @app.get("/api/admin/dot/status-probes/{request_id}", dependencies=admin)
+    def get_dot_status_probe(request_id: str) -> dict[str, Any]:
+        if not settings.dot_enabled or not settings.dot_status_probe_enabled:
+            raise HTTPException(status_code=404, detail="Dot status probe is disabled")
+        return engine.status_probe_result(request_id)
 
     @app.post("/api/admin/cleanup", dependencies=admin)
     def admin_cleanup(body: CleanupRequest = CleanupRequest()) -> dict[str, Any]:
