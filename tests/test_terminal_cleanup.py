@@ -9,6 +9,7 @@ import pytest
 
 from server.db import now_dt, iso, Database
 from server.engine import EngineError
+from server.cleanup import CLEANUP_MAX_ATTEMPTS
 from shared.models import TaskCreate, WorkerFinalizeRequest
 from worker.lifecycle_cleanup import TerminalArtifactCleaner, disk_report
 
@@ -144,6 +145,57 @@ async def test_failure_retry_backoff_and_lost_finish_recover_after_restart(tmp_p
         assert (await restarted.run_once(set()))[0]["errors"] == []
         assert app.state.db.cleanup_reservation(task["id"]) is None
         assert app.state.db.worker_workspaces(task["id"])[0]["status"] == "cleaned"
+
+
+async def test_legacy_terminal_workspaces_are_discovered_only_for_recorded_owners(tmp_path, settings):
+    async with open_hub(settings) as (app, hub, _):
+        cleaner = TerminalArtifactCleaner(config_for(tmp_path), hub)
+        legacy = app.state.engine.create_task(TaskCreate(title="legacy terminal"))
+        app.state.db.update_task(legacy["id"], status="failed", finished_at=iso(now_dt()),
+                                 stage_history=[{"worker_id": "mac"}], session_refs={})
+        locked_owner = app.state.engine.create_task(TaskCreate(title="legacy locked owner"))
+        app.state.db.update_task(locked_owner["id"], status="cancelled", finished_at=iso(now_dt()),
+                                 stage_history=[], session_refs={}, locked_by_worker_id="mac")
+        session_owner = app.state.engine.create_task(TaskCreate(title="legacy session owner"))
+        app.state.db.update_task(session_owner["id"], status="done", finished_at=iso(now_dt()),
+                                 stage_history=[], session_refs={"execute": {"worker_id": "mac"}})
+        queued = app.state.engine.create_task(TaskCreate(title="legacy queued"))
+        app.state.db.update_task(queued["id"], status="queued", stage_history=[{"worker_id": "mac"}])
+
+        candidates = await hub.lifecycle_candidates("mac")
+        assert {task["id"] for task in candidates["tasks"]} == {
+            legacy["id"], locked_owner["id"], session_owner["id"]
+        }
+        assert app.state.db.worker_workspaces(legacy["id"], "mac")[0]["status"] == "pending"
+        assert app.state.db.worker_workspaces(locked_owner["id"], "mac")[0]["status"] == "pending"
+        assert app.state.db.worker_workspaces(session_owner["id"], "mac")[0]["status"] == "pending"
+        assert await hub.lifecycle_candidates("someone-else") == {
+            "tasks": [], "retention_days": 0, "task_record_retention": "forever"
+        }
+        assert app.state.db.worker_workspaces(queued["id"]) == []
+
+
+async def test_cleanup_retry_limit_is_terminal_and_visible(tmp_path, settings, monkeypatch):
+    async with open_hub(settings) as (app, hub, _):
+        cleaner = TerminalArtifactCleaner(config_for(tmp_path), hub)
+        task, handle = await owned(app, cleaner)
+        finish(app, task)
+        with app.state.db.transaction() as c:
+            c.execute("UPDATE worker_workspaces SET attempts=? WHERE task_id=? AND worker_id=?",
+                      (CLEANUP_MAX_ATTEMPTS - 1, task["id"], cleaner.config.worker_id))
+        monkeypatch.setattr("worker.lifecycle_cleanup.shutil.rmtree",
+                            lambda p: (_ for _ in ()).throw(OSError("disk error")))
+
+        result = (await cleaner.run_once(set()))[0]
+        assert result["errors"] == ["disk error"] and handle.workdir.exists()
+        record = app.state.db.worker_workspaces(task["id"])[0]
+        assert record["status"] == "cleanup_failed"
+        assert record["attempts"] == CLEANUP_MAX_ATTEMPTS
+        assert record["next_retry_at"] is None and "disk error" in record["last_error"]
+        saved = app.state.db.get_task(task["id"])["artifacts"]["worker_cleanup"][cleaner.config.worker_id]
+        assert saved["status"] == "cleanup_failed" and saved["max_attempts"] == CLEANUP_MAX_ATTEMPTS
+        assert any("exhausted retry limit" in event["content"] for event in app.state.db.list_events(task["id"]))
+        assert await cleaner.run_once(set()) == []
 
 
 async def test_preserve_network_failure_blocks_deletion_and_rework_gets_fresh_session(tmp_path, settings, monkeypatch):
@@ -331,3 +383,13 @@ def test_disk_warning_and_additive_migration(tmp_path, caplog):
     db = Database(str(tmp_path / "migrate.db"))
     assert db.worker_workspaces() == []
     db.close()
+
+
+def test_disk_warning_uses_configured_85_percent_threshold(tmp_path, caplog, monkeypatch):
+    config = config_for(tmp_path)
+    config.disk_warning_percent = 85.0
+    monkeypatch.setattr("worker.lifecycle_cleanup.shutil.disk_usage",
+                        lambda _path: shutil._ntuple_diskusage(100, 86, 14))
+    report = disk_report(config)
+    assert report and report[0]["used_percent"] == 86.0 and report[0]["warning"] is True
+    assert "86.00% >= 85.00%" in caplog.text

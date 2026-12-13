@@ -703,6 +703,15 @@ class Database:
             ).fetchall()
         return [_decode_task(r) for r in rows]  # type: ignore[misc]
 
+    def terminal_tasks(self) -> list[dict[str, Any]]:
+        """Return terminal task history for owner-side cleanup discovery."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM tasks WHERE status IN ('done','failed','cancelled') "
+                "AND finished_at IS NOT NULL ORDER BY CAST(SUBSTR(id, 3) AS INTEGER)"
+            ).fetchall()
+        return [_decode_task(r) for r in rows]  # type: ignore[misc]
+
     def cleanup_reservation(self, task_id: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(

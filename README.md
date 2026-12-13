@@ -422,10 +422,14 @@ stage (dev for `dev_review`).
 
 Workers register ownership before preparing task files. An independent cleanup
 loop runs after `done`, `failed` or `cancelled`, even when all agent slots are
-busy. It skips tasks still executing locally. `worker_workspaces` in task detail
-shows `pending`, `cleaning`, `retry_wait` or `cleaned`, attempts, errors and saved
-remote refs. Task completion remains terminal when cleanup fails. Retries use
-bounded exponential backoff; a host lock fences duplicate cleanup processes.
+busy. It skips tasks still executing locally. Each owner loop also backfills
+terminal tasks from historical stage/session ownership, so old task directories
+do not need a new execution to become cleanup candidates. `worker_workspaces` in
+task detail shows `pending`, `cleaning`, `retry_wait`, `cleanup_failed` or
+`cleaned`, attempts, errors and saved remote refs. Task completion remains
+terminal when cleanup fails. Retries use bounded exponential backoff for at most
+eight attempts; exhaustion is visible and stops automatic retries. A host lock
+fences duplicate cleanup processes.
 A lost finish response or restart resumes the same owner reservation under that
 lock. Legacy manual reservations still require admin recovery.
 
@@ -485,10 +489,11 @@ Schedule the retention preview command/API with cron or a timer to review disk
 usage regularly. These legacy retention commands remain explicitly confirmed;
 new registered workspaces use the terminal cleanup loop described above.
 
-For a historical scratch backlog on a Hub that predates workspace registration,
-use the compatibility command on its owner host. It inventories **all** task
-directories with state, apparent bytes and age since the newest local file or
-directory modification; selects the oldest batch; and saves a reviewable plan:
+For a historical scratch backlog on a Hub that predates lifecycle workspace
+registration, use the compatibility command on its owner host. It inventories
+**all** task directories with state, apparent bytes and age since the newest
+local file or directory modification; selects the oldest batch; and saves a
+reviewable plan:
 
 ```bash
 uv run agent-todo-scratch-backlog --config ~/.config/agent-todo/worker.toml \
