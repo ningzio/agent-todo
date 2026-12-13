@@ -73,6 +73,28 @@ class MergeCoordinator:
             raise MergeError(f"git {args[0]} failed (exit {proc.returncode})")
         return proc.returncode or 0, result
 
+    async def _init_repository(self, cwd: Path, repo_path: Path) -> None:
+        """Create the isolated merge checkout with the repository SSH identity.
+
+        Merge jobs run from a fresh temporary repository.  A remote URL alone
+        is insufficient for private GitHub remotes: the allowlisted checkout
+        may pin its deploy key via ``core.sshCommand``, which Git would
+        otherwise never see in the temporary repository.
+        """
+        _, remote = await self._git(repo_path, "remote", "get-url", "origin")
+        rc, ssh_command = await self._git(
+            repo_path, "config", "--null", "--get", "core.sshCommand", check=False
+        )
+        if rc not in (0, 1):
+            raise MergeError(f"git config failed (exit {rc})")
+        await self._git(cwd, "init", "-q")
+        await self._git(cwd, "remote", "add", "origin", remote.strip())
+        if rc == 0:
+            # Copy only the effective SSH command.  Other local settings (for
+            # example hooks and credential helpers) must stay out of the
+            # isolated merge checkout.
+            await self._git(cwd, "config", "core.sshCommand", ssh_command.removesuffix("\0"))
+
     async def _fetch(self, cwd: Path, job: dict[str, Any]) -> tuple[str, str]:
         for key in ("source_branch", "target_branch"):
             branch = job[key]
@@ -120,9 +142,7 @@ class MergeCoordinator:
             cwd = Path(tmp)
             original = None
             try:
-                _, remote = await self._git(repo_path, "remote", "get-url", "origin")
-                await self._git(cwd, "init", "-q")
-                await self._git(cwd, "remote", "add", "origin", remote.strip())
+                await self._init_repository(cwd, repo_path)
                 source, target = await self._fetch(cwd, job)
                 original = target
                 result.update(source_sha=source, target_sha=target)

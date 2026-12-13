@@ -18,4 +18,5 @@
 
 ### 修复
 
+- Merge queue temporary checkouts now preserve each allowlisted repository's SSH command, so private-repository fetches use the configured deploy key.
 - 会话轮次上限导致执行失败时，自动重试会清除已耗尽的会话引用并新开 thread；普通失败仍续接原会话。
