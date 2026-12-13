@@ -286,12 +286,102 @@ def test_nested_validation_and_business_errors_use_same_envelope(client):
     assert client.app.state.db.list_tasks() == []
 
 
+def test_triage_schema_advertises_only_the_accepted_field_names(client):
+    tools = rpc(client, "/mcp/muse", "muse-tok", "tools/list").json()["result"]["tools"]
+    schema = next(tool for tool in tools if tool["name"] == "create_task")["inputSchema"]
+    triage = schema["properties"]["bug_ui_triage"]["anyOf"][0]
+    if "$ref" in triage:
+        triage = schema["$defs"][triage["$ref"].rsplit("/", 1)[-1]]
+    assert set(triage["properties"]) == {"trivial", "user_screenshot", "code_verified"}
+    assert triage["additionalProperties"] is False
+    err = failure(client, "create_task", title="triage typo", bug_ui_triage={"trival": True})
+    assert err["code"] == "invalid_arguments"
+    assert err["fields"][0]["field"] == "bug_ui_triage.trival"
+    assert client.app.state.db.list_tasks() == []
+    created = muse(client, "create_task", title="triage", draft=True,
+                   bug_ui_triage={"trivial": True, "user_screenshot": False, "code_verified": True})
+    assert client.app.state.db.get_task(created["id"])["plan"]["triage"] == {
+        "trivial": True, "user_screenshot": False, "code_verified": True,
+    }
+
+
 def test_sdk_argument_coercion_still_works(client):
     task = muse(client, "create_task", title="legacy coercion", draft="true",
                 required_capabilities='["server-ops"]')
     assert task["status"] == "draft" and task["required_capabilities"] == ["server-ops"]
     page = muse(client, "list_tasks", paginated="true", limit="1", offset="0")
     assert page["total"] == 1
+
+
+def test_summary_keeps_live_lock_progress_and_task_relationships(client):
+    engine = client.app.state.engine
+    parent = engine.create_task(TaskCreate(title="parent", draft=True))
+    task = engine.create_task(TaskCreate(title="running child", parent_id=parent["id"]))
+    engine.claim("synthetic", ["codex"])
+    engine.report_progress(task["id"], "已完成接口核验")
+    fields = ("locked_by_worker_id", "last_progress_at", "last_progress_message", "parent_id", "source_task_id")
+    before = engine.task_detail(task["id"])
+    detail = muse(client, "get_task_detail", task_id=task["id"], view="summary")
+    assert {key: detail["task"][key] for key in fields} == {key: before["task"][key] for key in fields}
+    assert detail["task"]["locked_by_worker_id"] == "synthetic"
+    assert detail["task"]["last_progress_message"] == "已完成接口核验"
+    assert detail["task"]["parent_id"] == parent["id"]
+    assert engine.task_detail(task["id"]) == before
+
+    engine.request_clarification(task["id"], "请选择方案")
+    detail = muse(client, "get_task_detail", task_id=task["id"], view="summary")
+    assert detail["task"]["locked_by_worker_id"] is None
+    assert detail["task"]["blocking_question"] == "请选择方案"
+    assert not {"session_refs", "stage_history", "plan", "artifacts"} & detail["task"].keys()
+    proposal = engine.propose_followup_task(task["id"], TaskCreate(title="follow-up"))
+    detail = muse(client, "get_task_detail", task_id=proposal["id"], view="summary")
+    assert detail["task"]["source_task_id"] == task["id"]
+
+
+@pytest.mark.parametrize("window_arguments", [
+    {"events_limit": 2}, {"events_limit": 2, "events_offset": 1},
+    {"events_limit": 100}, {"events_limit": 2, "events_before_id": 1}, {"events_limit": 0},
+])
+def test_summary_event_body_guidance_uses_available_muse_tool_and_stable_window(client, window_arguments):
+    engine = client.app.state.engine
+    task = engine.create_task(TaskCreate(title="event preview"))
+    engine.claim("synthetic", ["codex"])
+    question = "需要完整正文🙂" * 200
+    engine.request_clarification(task["id"], question)
+    detail = muse(client, "get_task_detail", task_id=task["id"], view="summary", **window_arguments)
+    window = detail["events_window"]
+    tools = rpc(client, "/mcp/muse", "muse-tok", "tools/list").json()["result"]["tools"]
+    assert window["read_content_tool"] in {tool["name"] for tool in tools}
+    assert window["read_content_arguments"]["view"] == "full"
+    if detail["events"] and "events_offset" not in window_arguments:
+        assert detail["events"][-1]["content_truncated"] is True
+    engine.answer_clarification(task["id"], "使用方案 A")
+    full = muse(client, window["read_content_tool"], **window["read_content_arguments"])
+    assert [event["id"] for event in full["events"]] == [event["id"] for event in detail["events"]]
+    if full["events"] and "events_offset" not in window_arguments:
+        assert full["events"][-1]["content"] == question
+
+    # Executor clients retain their endpoint's existing bounded event reader.
+    agent_detail = call(client, "/mcp/agent", "agent-tok", "get_task_detail", {"task_id": task["id"]})
+    assert agent_detail["events_window"]["read_content_tool"] == "get_task_event"
+
+
+@pytest.mark.parametrize("view", ["full", "summary"])
+@pytest.mark.parametrize("arguments, field", [
+    ({"events_limit": -1}, "events_limit"),
+    ({"events_limit": 101}, "events_limit"),
+    ({"events_before_id": 0}, "events_before_id"),
+    ({"events_cursor": 0}, "events_cursor"),
+    ({"events_offset": -1}, "events_offset"),
+    ({"events_before_id": 1, "events_cursor": 2}, "events_cursor"),
+])
+def test_detail_event_validation_has_consistent_fields_in_both_views(client, view, arguments, field):
+    task = muse(client, "create_task", title="preserve history", draft=True)
+    before = client.app.state.engine.task_detail(task["id"])
+    err = failure(client, "get_task_detail", task_id=task["id"], view=view, **arguments)
+    assert err["code"] == "invalid_arguments"
+    assert err["fields"][0]["field"] == field
+    assert client.app.state.engine.task_detail(task["id"]) == before
 
 
 def test_push_diagnostics_report_configuration_and_subscription(client):
