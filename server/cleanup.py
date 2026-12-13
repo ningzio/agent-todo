@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from .engine import TaskEngine
 
 SYSTEM_EVENTS = "_system"
+CLEANUP_MAX_ATTEMPTS = 8
 
 
 class ArtifactCleanup:
@@ -63,14 +64,45 @@ class ArtifactCleanup:
 
     def lifecycle_candidates(self, worker_id: str) -> dict[str, Any]:
         with self.db.transaction() as c:
+            # Event hooks only register tasks that pass through a worker after
+            # the lifecycle cleaner is deployed. Discover legacy terminal workspaces
+            # from immutable ownership history so the periodic owner loop can
+            # drain their already-existing local scratch/worktrees too.
+            for task in self.db.terminal_tasks():
+                if not self.terminal(task):
+                    continue
+                owners = {
+                    row.get("worker_id")
+                    for row in task.get("stage_history", [])
+                    if isinstance(row, dict)
+                }
+                owners.update(
+                    ref.get("worker_id")
+                    for ref in task.get("session_refs", {}).values()
+                    if isinstance(ref, dict)
+                )
+                owners.add(task.get("locked_by_worker_id"))
+                if worker_id not in owners:
+                    continue
+                c.execute(
+                    "INSERT OR IGNORE INTO worker_workspaces(task_id,worker_id,status,updated_at) "
+                    "VALUES(?,?,?,?)",
+                    (task["id"], worker_id, "pending", now_iso()),
+                )
+
             tasks = []
             for workspace in self.db.worker_workspaces(worker_id=worker_id):
                 task = self.engine._get(workspace["task_id"])
-                if not self.terminal(task) or workspace["status"] == "cleaned":
+                if not self.terminal(task) or workspace["status"] in {"cleaned", "cleanup_failed"}:
                     continue
                 if workspace["status"] == "active":
                     c.execute("UPDATE worker_workspaces SET status='pending',updated_at=? "
                               "WHERE task_id=? AND worker_id=?", (now_iso(), task["id"], worker_id))
+                if workspace["attempts"] >= CLEANUP_MAX_ATTEMPTS and workspace["status"] != "cleaning":
+                    c.execute("UPDATE worker_workspaces SET status='cleanup_failed',next_retry_at=NULL,updated_at=? "
+                              "WHERE task_id=? AND worker_id=?",
+                              (now_iso(), task["id"], worker_id))
+                    continue
                 if workspace["next_retry_at"] and workspace["next_retry_at"] > now_iso():
                     continue
                 reservation = self.db.cleanup_reservation(task["id"])
@@ -211,6 +243,8 @@ class ArtifactCleanup:
             if (lifecycle and reservation and reservation["worker_id"] == worker_id
                     and workspaces[0]["status"] == "cleaning"):
                 return {"reservation_id": reservation["reservation_id"]}
+            if lifecycle and workspaces[0]["attempts"] >= CLEANUP_MAX_ATTEMPTS:
+                raise ValueError("worker cleanup retry limit reached")
             if reservation:
                 raise ValueError("artifact cleanup already reserved; finish/release the existing reservation first")
             reservation_id = uuid4().hex
@@ -229,25 +263,34 @@ class ArtifactCleanup:
         with self.db.transaction() as c:
             self._reservation(task_id, req.worker_id, req.reservation_id)
             payload = req.model_dump()
-            content = (f"Worker cleanup pending retry: {'; '.join(req.errors)}"
-                       if req.errors else f"Worker cleanup completed: {req.released_bytes} bytes")
+            records = self.db.worker_workspaces(task_id, req.worker_id)
+            attempts = records[0]["attempts"] if records else 0
+            exhausted = bool(req.errors) and attempts >= CLEANUP_MAX_ATTEMPTS
+            if exhausted:
+                content = (f"Worker cleanup exhausted retry limit ({CLEANUP_MAX_ATTEMPTS} attempts): "
+                           f"{' ; '.join(req.errors)}")
+            elif req.errors:
+                content = f"Worker cleanup pending retry: {'; '.join(req.errors)}"
+            else:
+                content = f"Worker cleanup completed: {req.released_bytes} bytes"
             self.db.add_event(task_id, f"worker:{req.worker_id}", EventType.ARTIFACT_CLEANUP,
                               content, payload)
             self.db.add_event(SYSTEM_EVENTS, f"worker:{req.worker_id}", EventType.ARTIFACT_CLEANUP,
                               f"Worker cleanup for {task_id}", {"task_id": task_id, **payload})
-            records = self.db.worker_workspaces(task_id, req.worker_id)
             if records and records[0]["status"] == "cleaning":
+                status = "cleanup_failed" if exhausted else ("retry_wait" if req.errors else "cleaned")
                 retry = iso(now_dt() + timedelta(seconds=min(3600, 30 * 2 ** min(records[0]["attempts"], 7))))
                 c.execute("UPDATE worker_workspaces SET status=?,next_retry_at=?,last_error=?,updated_at=? "
                           "WHERE task_id=? AND worker_id=?",
-                          ("retry_wait" if req.errors else "cleaned", retry if req.errors else None,
+                          (status, retry if req.errors and not exhausted else None,
                            "; ".join(req.errors) or None, now_iso(), task_id, req.worker_id))
                 # Resume IDs point at deleted files. Retain their history and
                 # worker affinity, but a later failed-task rework starts fresh.
                 task = self.engine._get(task_id)
                 artifacts = {**task["artifacts"], "worker_cleanup": {
                     **task["artifacts"].get("worker_cleanup", {}),
-                    req.worker_id: {"status": "retry_wait" if req.errors else "cleaned", **payload},
+                    req.worker_id: {"status": status, "attempts": records[0]["attempts"],
+                                    "max_attempts": CLEANUP_MAX_ATTEMPTS, **payload},
                 }}
                 self.db.update_task(task_id, artifacts=artifacts)
                 if req.removed or not req.errors:
