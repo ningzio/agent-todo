@@ -1090,7 +1090,7 @@ html[data-theme="dark"] .task-detail { --stage-green: #7dcc9e; --stage-green-bg:
 #clarification-answer { border-color: var(--hub-control-border); }
 .terminal-controls select:disabled { opacity: .6; cursor: not-allowed; }
 .filter-hint { flex-basis: 100%; margin: 0; color: var(--hub-muted); font-size: 12px; }
-.task-load-more { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 8px; border-top: 1px solid var(--hub-line); color: var(--hub-muted); font-size: 11px; }
+.task-load-more { display: flex; align-items: center; justify-content: flex-end; gap: 12px; padding: 10px 8px; border-top: 1px solid var(--hub-line); color: var(--hub-muted); font-size: 11px; }
 .task-load-more .btn { min-height: 30px; }
 .task-load-more .btn span { margin-left: 4px; color: var(--hub-muted); font-size: 10px; }
 @media (max-width: 700px) {

@@ -7,36 +7,30 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from urllib.parse import urlparse
 from playwright.sync_api import expect, sync_playwright
 from browser_dashboard import DashboardFixture, login, navigate, theme
 
 
-def check_groups(page, width):
-    page.locator('#group-by').select_option('status')
-    expect(page.locator('[data-group]')).to_have_count(8)
-    page.locator('[data-group="running"]').click()
-    expect(page.locator('[data-group="running"]')).to_have_attribute('aria-expanded','false')
+def check_filters(page, width):
+    navigate(page, 'list')
     expect(page.locator('.task-row')).to_have_count(12)
-    page.locator('[data-group="running"]').press('Enter')
-    expect(page.locator('.task-row')).to_have_count(14)
-    page.locator('#group-by').select_option('none')
-    expect(page.locator('[data-group]')).to_have_count(0)
-    expect(page.locator('.task-row')).to_have_count(14)
-    if width > 700:
-        page.locator('[data-executor="cue"]').click()
-        page.locator('[data-executor="antigravity"]').click()
-        expect(page.locator('.task-row')).to_have_count(4)
-        expect(page.locator('#executor-filter')).to_have_value('selected')
-        page.locator('#status-chip-running').click()
-        expect(page.locator('.task-row')).to_have_count(1)
-        page.locator('#board-search').fill('T-12')
-        expect(page.locator('.task-row')).to_have_count(1)
-        page.locator('#board-search').fill('T-7')
-        expect(page.locator('.task-row')).to_have_count(0)
-        page.locator('#clear-filters').click()
-        expect(page.locator('.task-row')).to_have_count(14)
-    page.locator('#group-by').select_option('attention')
-    assert abs(page.locator('.task-row').first.bounding_box()['height'] - (36 if width > 700 else 54)) < 1
+    expect(page.locator('#status-chip-running .filter-count')).to_have_text('6')
+    page.locator('#status-chip-blocked').click()
+    expect(page.locator('.task-row')).to_have_count(2)
+    page.locator('#status-chip-in_review').click()
+    expect(page.locator('.task-row')).to_have_count(10)
+    expect(page.locator('#status-chip-blocked')).to_have_attribute('aria-pressed', 'true')
+    expect(page.locator('#status-chip-in_review')).to_have_attribute('aria-pressed', 'true')
+    page.locator('#status-chip-all').click()
+    page.locator('#board-search').fill('T-314')
+    expect(page.locator('.task-row')).to_have_count(1)
+    expect(page.locator('.task-row').first).to_have_attribute('data-id', 'T-314')
+    page.locator('#board-search').fill('no matching task')
+    expect(page.locator('.empty-title')).to_have_text('没有匹配的任务')
+    page.locator('#clear-filters').click()
+    expect(page.locator('.task-row')).to_have_count(12)
+    expect(page.locator('.task-load-more span')).to_have_text('剩余 21 条')
 
 
 def contrast(page, width):
@@ -85,18 +79,17 @@ def contrast(page, width):
             assert all(item['ratio']>=4.5 for item in ratios),(view,scheme,ratios)
             measurements.append(dict(view=view,theme=scheme,ratios=ratios))
         if view=='detail':page.keyboard.press('Escape')
-    theme(page,'light');navigate(page,'list')
-    if width>700:
-        navigate(page,'workers');page.locator('[data-status-filter="running"]').click()
-        expect(page.locator('.task-row')).to_have_count(2)
-        page.locator('#status-chip-all').click()
-        navigate(page,'workers');page.locator('#board-search').fill('T-8')
-        expect(page.locator('.task-row')).to_have_count(1)
-        page.locator('#board-search').fill('')
     return measurements
 
 
+def activate_card_column(page, tid):
+    if page.viewport_size['width'] <= 700:
+        status = page.locator(f'.card[data-id="{tid}"]').get_attribute('data-status')
+        page.locator(f'.mobile-columns [data-column="{status}"]').click()
+
+
 def move_dialog(page, tid, target):
+    activate_card_column(page, tid)
     page.locator(f'.card[data-id="{tid}"] .card-move').click()
     page.locator('#board-move-target').select_option(target)
     page.locator('#board-move-form [type=submit]').click()
@@ -129,6 +122,7 @@ def check_moves(page, fixture, width):
     navigate(page,'board')
     expect(page.locator('[data-column-section="queued"] .card[data-id="T-9"]')).to_have_count(1)
     # Keyboard path reaches the same flow and lets the user abandon a move.
+    activate_card_column(page, 'T-8')
     button=page.locator('.card[data-id="T-8"] .card-move')
     button.focus(); button.press('Enter')
     page.keyboard.press('Escape')
@@ -144,7 +138,7 @@ def check_moves(page, fixture, width):
     # Failed API calls leave the task in its actual column and support retry.
     move_dialog(page,'T-10','queued')
     expect(page.locator('#a-done')).to_have_count(0)
-    fixture.fail_once=lambda request: request.url.endswith('/approve-design')
+    fixture.fail_once=lambda request: urlparse(request.url).path.endswith('/approve-design')
     page.locator('#a-approve-design').click()
     expect(page.locator('#notice')).to_contain_text('服务暂时不可用')
     assert fixture.task('T-10')['status']=='in_review'
@@ -186,16 +180,17 @@ def check_real_hub(output):
     from shared.models import TaskCreate
     with local_hub() as (app,url), sync_playwright() as p:
         engine,db=app.state.engine,app.state.db
-        draft=engine.create_task(TaskCreate(title="拖拽批准 · 合成任务",draft=True))
-        review=engine.create_task(TaskCreate(title="拖拽验收 · 合成任务"))
+        draft=engine.create_task(TaskCreate(title="拖拽批准 · 合成任务",repo="agent-todo",draft=True))
+        review=engine.create_task(TaskCreate(title="拖拽验收 · 合成任务",repo="agent-todo"))
         assert engine.claim('drag-browser',['codex'])['id']==review['id']
         engine.submit_stage_result(review['id'],'合成任务已执行，等待验收。')
-        design=engine.create_task(TaskCreate(title="拖拽设计审批 · 合成任务",workflow_type='design_first'))
+        design=engine.create_task(TaskCreate(title="拖拽设计审批 · 合成任务",repo="agent-todo",workflow_type='design_first'))
         assert engine.claim('drag-browser',['codex'])['id']==design['id']
         engine.submit_stage_result(design['id'],'合成设计稿已就绪。')
         browser=p.chromium.launch();page=browser.new_page(viewport=dict(width=1440,height=960))
         errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
         page.goto(url);page.locator('#tok').fill('pagination-fixture');page.locator('#go').click()
+        navigate(page, 'list')
         page.locator('#board-view').click()
         def drag(tid,target):
             page.locator(f'.card[data-id="{tid}"]').drag_to(page.locator(f'[data-column-section="{target}"]'),target_position=dict(x=25,y=20))
@@ -243,7 +238,7 @@ def run(output,widths):
             page.on('pageerror',lambda e:errors.append(str(e)))
             fixture=DashboardFixture();page.route('**/*',fixture.route)
             page.goto('http://dashboard.test/');login(page)
-            check_groups(page,width)
+            check_filters(page,width)
             ratios=contrast(page,width)
             check_moves(page,fixture,width)
             assert not errors,errors

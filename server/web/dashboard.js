@@ -797,7 +797,7 @@ function renderListPage() {
     ${renderTaskFilters()}
     <div class="task-table-wrap"><table class="task-table"><colgroup><col class="col-id"><col class="col-title"><col class="col-status"><col class="col-workflow"><col class="col-node"><col class="col-priority"><col class="col-progress"></colgroup><thead><tr><th scope="col">任务号</th><th scope="col">标题</th><th scope="col">状态</th><th scope="col">工作流</th><th scope="col">Worker / 执行端</th><th scope="col">优先级</th><th scope="col">最近进度 / 更新</th></tr></thead><tbody>${rows}</tbody></table>
       ${!tasks.length ? `<div class="empty-state">${icon("inbox")}<p class="empty-title">${state.total ? "没有匹配的任务" : "暂无任务"}</p><p>${state.total ? "试试其他关键词或筛选条件。" : "新建任务后会显示在这里。"}</p>${state.total ? '<button id="clear-filters" class="btn">清除筛选</button>' : ""}</div>` : ""}</div>
-    ${remaining ? `<div class="task-load-more"><span>显示 ${visibleTasks.length} / ${tasks.length} 条匹配 · 共 ${state.total} 条需求</span><button id="load-more-tasks" type="button" class="btn">加载更多 <span>剩余 ${remaining} 条</span></button></div>` : ""}
+    ${remaining ? `<div class="task-load-more"><button id="load-more-tasks" type="button" class="btn">加载更多 <span>剩余 ${remaining} 条</span></button></div>` : ""}
     <footer class="page-footer"><span id="board-count" role="status">显示 ${visibleTasks.length} / ${tasks.length} 条匹配 · 共 ${state.total} 条需求</span><span>${state.workers.filter(workerOnline).length} 个执行节点在线</span><span class="hub-version">Hub ${esc(versionText(state.hubVersion))}</span><span>最近同步 ${esc(formatTime(state.loadedAt))}</span></footer></section>`;
 }
 function renderKanbanPage() {
