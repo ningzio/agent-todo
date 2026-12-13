@@ -155,9 +155,71 @@ def run(output):
     with sync_playwright() as p:
         browser = p.chromium.launch()
         results = [check(browser, output, width) for width in (1440, 390)]
+        for result in results:
+            result["lifecycle_feedback"] = check_feedback(browser, output, result["width"])
         browser.close()
     (output / "checks.json").write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n")
     print(json.dumps(results, ensure_ascii=False))
+
+
+def check_feedback(browser, output, width):
+    with local_hub() as (app, url), browser.new_context(viewport={"width": width, "height": 1000}) as context:
+        engine, db = app.state.engine, app.state.db
+        draft = engine.create_task(TaskCreate(title="走查测试 · 草稿", repo="agent-todo", draft=True, notify_policy="never"))
+        task = engine.create_task(TaskCreate(title="走查测试 · PR 闸门", repo="agent-todo", notify_policy="never"))
+        tid = task["id"]
+        engine.claim("feedback-worker", ["codex"])
+        engine.github.compare_branches = lambda *args: BranchComparison(True, "a" * 40, "b" * 40)
+        engine.submit_stage_result(tid, "合成报告", {"branch_name": f"agent/{tid}", "commit_sha": "b" * 40})
+        page = context.new_page()
+        errors, writes = [], []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("request", lambda request: writes.append({"url": request.url, "body": request.post_data_json})
+                if request.method == "POST" and "/api/ui/tasks/" in request.url else None)
+        page.goto(url)
+        page.locator("#tok").fill("pagination-fixture")
+        page.locator("#go").click()
+        page.wait_for_function("live.connected")
+        navigate(page, "board")
+        expect(page.locator('[data-column-section="draft"] .column-heading h2')).to_have_text("草稿")
+        expect(page.locator("#status-chip-draft")).to_contain_text("草稿")
+        navigate(page, "list")
+        expect(page.locator(f'.task-row[data-id="{draft["id"]}"] .status')).to_have_text("草稿")
+        open_task(page, draft["id"])
+        expect(page.locator(".detail-status .status")).to_have_text("草稿")
+        expect(page.locator("#detail-tab-stages span")).to_have_count(0)
+        open_task(page, tid)
+        expect(page.locator("#detail-tab-stages span")).to_have_count(0)
+        page.locator("#detail-tab-stages").click()
+        expect(page.locator(".detail-result")).to_contain_text("合成报告")
+        messages = []
+        for state in ("open", "closed"):
+            engine.set_task_pr(tid, 463, state)
+            page.locator("#a-done").click()
+            expected = ("PR 尚未合并，任务仍待验收。请先合并 PR，再确认完成。" if state == "open"
+                        else "PR 已关闭，任务仍待验收。请重新打开并合并 PR，或打回重做。")
+            expect(page.locator("#notice")).to_have_text(expected)
+            expect(page.locator("#a-done")).to_be_enabled()
+            assert db.get_task(tid)["status"] == "in_review"
+            messages.append(expected)
+            page.screenshot(path=str(output / f"feedback-{state}-{width}.png"))
+        open_task(page, draft["id"])
+        # A second operator cancels while approval is in flight. The actual HTTP
+        # request reaches the real engine; neither its response nor UI data is mocked.
+        def cancel_before_approve(route):
+            engine.cancel_task(draft["id"], "另一个操作者取消")
+            route.continue_()
+        page.route(f"**/api/ui/tasks/{draft['id']}/approve?*", cancel_before_approve)
+        page.locator("#a-approve").click()
+        expect(page.locator("#notice")).to_have_text("任务当前为「已取消」，此操作需要「草稿」状态。请刷新任务后重试。")
+        assert db.get_task(draft["id"])["status"] == "cancelled"
+        assert writes[-1]["body"] == {} and "/approve?" in writes[-1]["url"]
+        assert all(write["body"] == {"note": ""} for write in writes[:-1])
+        page.screenshot(path=str(output / f"feedback-state-conflict-{width}.png"))
+        assert not errors, errors
+        engine.cancel_task(tid, "一次性测试收尾")
+        return {"draft_label": "草稿", "pr_errors": messages, "conflict": "cancelled rejects approve",
+                "removed_stage_count": True, "writes": writes, "page_errors": errors}
 
 
 if __name__ == "__main__":

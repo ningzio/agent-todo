@@ -230,7 +230,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.exception_handler(ValueError)
     @app.exception_handler(EngineError)
     async def _engine_error(_: Request, exc: EngineError):
-        return JSONResponse({"detail": str(exc)}, status_code=400)
+        body = {"detail": str(exc)}
+        if isinstance(exc, EngineError):
+            body["error"] = {
+                "code": exc.code, "message": str(exc),
+                "fields": [{"field": exc.field}] if exc.field else [],
+                **exc.context,
+            }
+        return JSONResponse(body, status_code=400)
 
     # ---------------------------------------------------------------- misc
 

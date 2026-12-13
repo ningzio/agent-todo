@@ -2548,7 +2548,8 @@ class TaskEngine(MergeQueueMixin):
                 )
                 raise EngineError(
                     f"task {task_id} requires pr_state=merged; PR is {task['pr_state']}. "
-                    f"Task remains in_review. {guidance}"
+                    f"Task remains in_review. {guidance}",
+                    code="pr_not_merged", context={"pr_state": task["pr_state"]},
                 )
             if code_branch(task):
                 self._ensure_no_active_merge(task)
