@@ -1172,7 +1172,7 @@ html[data-theme="dark"] .task-detail { --stage-green: #7dcc9e; --stage-green-bg:
 .sidebar-workers > header button { display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 4px; color: var(--hub-muted); background: transparent; cursor: pointer; }
 .sidebar-workers > header button:hover { color: var(--hub-ink); background: var(--hub-hover); }
 .sidebar-workers > header button svg { width: 13px; height: 13px; }
-.sidebar-worker-summary { display: flex; justify-content: space-between; gap: 7px; margin: 0 7px 5px; color: var(--hub-muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.sidebar-worker-summary { display: flex; justify-content: space-between; gap: 7px; margin: 0 7px 5px 8px; color: var(--hub-muted); font-size: 10px; font-variant-numeric: tabular-nums; }
 .sidebar-worker-list { max-height: min(38vh, 320px); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .sidebar-worker { position: relative; display: grid; grid-template-columns: 7px minmax(0, 1fr) auto; grid-template-rows: 19px 16px; align-items: center; column-gap: 7px; width: 100%; min-height: 38px; padding: 3px 7px; border: 0; border-radius: 4px; color: var(--hub-ink); background: transparent; text-align: left; cursor: pointer; }
 .sidebar-worker:hover, .sidebar-worker:focus-visible { background: var(--hub-hover); }

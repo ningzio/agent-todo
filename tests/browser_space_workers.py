@@ -97,6 +97,20 @@ def check_workers(page, fixture, output, label, width):
     expect(page.locator(".worker-table th")).to_have_count(6)
     expect(page.locator(".alignment-row")).to_have_count(4)
     assert page.locator(".alignment-row").evaluate_all("es=>es.every(e=>getComputedStyle(e).borderBottomWidth==='0px')")
+    if width == 390:
+        if not page.locator(".agent-shell").evaluate("e=>e.classList.contains('mobile-nav-open')"):
+            page.locator("#nav-toggle").click()
+        expect(page.locator(".app-sidebar")).to_have_css("transform", "matrix(1, 0, 0, 1, 0, 0)")
+    sidebar_alignment = page.evaluate("""() => {
+      const heading=document.querySelector('.sidebar-workers > header h2').getBoundingClientRect();
+      const summary=document.querySelector('.sidebar-worker-summary').getBoundingClientRect();
+      return {heading_x:heading.x,summary_x:summary.x,delta:summary.x-heading.x};
+    }""")
+    assert abs(sidebar_alignment["delta"]) < .02, sidebar_alignment
+    if width == 390:
+        page.locator("#nav-scrim").click(position={"x": 380, "y": 400})
+        expect(page.locator(".agent-shell")).not_to_have_class("agent-shell mobile-nav-open")
+        page.wait_for_timeout(220)
     for row in page.locator(".worker-row").all():
         assert row.locator("td").nth(1).inner_text().strip()  # status and heartbeat
         assert row.locator("td").nth(4).inner_text().strip()  # capabilities retained
@@ -135,7 +149,8 @@ def check_workers(page, fixture, output, label, width):
     long_geometry = page.locator(f'.worker-row[data-worker-id="{long_id}"] .worker-identity').evaluate("e=>({text:e.innerText,width:e.clientWidth,height:e.clientHeight,scrollWidth:e.scrollWidth})")
     assert long_geometry["scrollWidth"] <= long_geometry["width"]
     page.screenshot(path=str(output / f"workers-long-{label}.png"), full_page=width==390)
-    return {"geometry": geometry, "long_identity": long_geometry, "columns_retained": 6, "alignment_rows": 4}
+    return {"geometry": geometry, "long_identity": long_geometry, "columns_retained": 6,
+            "alignment_rows": 4, "sidebar_alignment": sidebar_alignment}
 
 
 def check_analysis(page, fixture, output, label, width):
