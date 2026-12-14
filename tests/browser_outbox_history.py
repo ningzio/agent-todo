@@ -127,7 +127,8 @@ def inspect_view(page, url: str, width: int, output: Path) -> dict:
     assert metrics["documentWidth"] <= metrics["pageWidth"]
     assert metrics["selectHeight"] >= 44 and all(height >= 44 for height in metrics["pageButtonHeights"])
     return {"width": width, "metrics": metrics, "failed_pages": 5, "failed_total": 103,
-            "dot_failed_attempts": 6, "status_filters": ["failed", "superseded", "pending"]}
+            "dot_failed_attempts": 6,
+            "status_filters": ["failed", "superseded", "consumed", "sending", "pending"]}
 
 
 def run(output: Path) -> None:
