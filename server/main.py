@@ -715,7 +715,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         page_size: int = Query(default=25, ge=1, le=100),
     ) -> dict[str, Any]:
         require_known_space(space_id)
-        allowed_statuses = {"pending", "failed", "superseded", "sent", "accepted", "skipped", "suppressed"}
+        allowed_statuses = {"pending", "sending", "consumed", "failed", "superseded", "sent",
+                            "accepted", "skipped", "suppressed"}
         if status is not None and status not in allowed_statuses:
             raise HTTPException(status_code=422, detail="unsupported notification status")
         return db.list_notification_outbox(

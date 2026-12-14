@@ -45,10 +45,11 @@ def checks(app, url, browser, output, width):
         assert page.request.post(url + "/api/auth/login", data={"token": "pagination-fixture"}).ok
         page.goto(url)
         page.wait_for_function("live.connected")
+        navigate(page, "list")
     try:
         latencies = []
         for i in range(20):
-            task = engine.create_task(TaskCreate(title=f"SSE latency {width} {i}", draft=True))
+            task = engine.create_task(TaskCreate(title=f"SSE latency {width} {i}", repo="agent-todo", draft=True))
             row = two.locator(f'.task-row[data-id="{task["id"]}"]')
             expect(row).to_be_visible()
             # A browser-context API request is the same authenticated transition as a UI action.
@@ -68,7 +69,7 @@ def checks(app, url, browser, output, width):
         two.locator("#c-title").fill("Unsubmitted live draft")
         two.locator("#c-desc").fill("Keep this form and focus")
         two.evaluate("window.formBefore = document.querySelector('#create-form')")
-        deferred = engine.create_task(TaskCreate(title=f"Deferred modal {width}", draft=True))
+        deferred = engine.create_task(TaskCreate(title=f"Deferred modal {width}", repo="agent-todo", draft=True))
         deferred_id = db.last_event_id(deferred["id"])
         two.wait_for_function("id => live.cursor >= id", arg=deferred_id)
         two.wait_for_timeout(250)
@@ -83,7 +84,7 @@ def checks(app, url, browser, output, width):
         search = two.locator("#board-search")
         search.fill("SSE latency")
         search.evaluate("el => el.setSelectionRange(2, 7)")
-        searched = engine.create_task(TaskCreate(title=f"SSE latency search {width}", draft=True))
+        searched = engine.create_task(TaskCreate(title=f"SSE latency search {width}", repo="agent-todo", draft=True))
         expect(two.locator(f'.task-row[data-id="{searched["id"]}"]')).to_be_visible()
         expect(search).to_be_focused()
         expect(search).to_have_value("SSE latency")
@@ -109,7 +110,7 @@ def checks(app, url, browser, output, width):
         two.mouse.move(box["x"] + 75, box["y"] + 45, steps=12)
         two.wait_for_function("state.boardDragging !== null")
         two.evaluate("window.dragBefore = document.querySelector('.is-dragging')")
-        dragging = engine.create_task(TaskCreate(title=f"Arrived during drag {width}", draft=True))
+        dragging = engine.create_task(TaskCreate(title=f"Arrived during drag {width}", repo="agent-todo", draft=True))
         two.wait_for_function("id=>live.cursor>=id", arg=db.last_event_id(dragging["id"]))
         two.wait_for_timeout(250)
         assert two.evaluate("window.dragBefore === document.querySelector('.is-dragging')")
@@ -121,7 +122,7 @@ def checks(app, url, browser, output, width):
         messages.append({"check": "create modal, search selection, IME and native drag preserve state", "passed": True})
 
         # Only the detail for the affected task refreshes, preserving its draft and anchor.
-        blocked = engine.create_task(TaskCreate(title=f"Draft and detail {width}", draft=True))
+        blocked = engine.create_task(TaskCreate(title=f"Draft and detail {width}", repo="agent-todo", draft=True))
         engine.approve_proposal(blocked["id"], {})
         # The seed is the only queued task with this unique capability.
         with db.transaction():
@@ -133,6 +134,7 @@ def checks(app, url, browser, output, width):
         engine.request_clarification(blocked["id"], "Fixture question")
         two.wait_for_function("id=>state.tasks.some(t=>t.id===id && t.status==='blocked')", arg=blocked["id"])
         two.locator(f'.task-row[data-id="{blocked["id"]}"]').click()
+        two.locator("#detail-tab-related").click()
         answer = two.locator("#clarification-answer")
         answer.fill("Unsubmitted answer remains")
         answer.evaluate("el=>el.setSelectionRange(4, 9)")
@@ -193,7 +195,7 @@ def checks(app, url, browser, output, width):
         # behind a paused Playwright clock.
         wait_idle(two)
         two.evaluate("window.savedEventSource=window.EventSource; window.EventSource=null; stopLive()")
-        polled = engine.create_task(TaskCreate(title=f"Polling fallback {width}", draft=True))
+        polled = engine.create_task(TaskCreate(title=f"Polling fallback {width}", repo="agent-todo", draft=True))
         expect(two.locator(f'.task-row[data-id="{polled["id"]}"]')).to_be_visible(timeout=18000)
         assert not two.evaluate("live.connected || live.source")
         two.evaluate("window.EventSource=window.savedEventSource; startLive()")
@@ -202,10 +204,12 @@ def checks(app, url, browser, output, width):
         # Worker heartbeat changes do not create task_events.
         two.clock.install()
         head = db.event_head()
-        db.heartbeat(f"reconcile-{width}", "worker", ["codex"], 1, [], {}, 120)
+        # The current space only includes workers related to its tasks.
+        worker_id = f"browser-{width}"
+        db.heartbeat(worker_id, "worker", ["codex"], 2, [], {}, 120)
         assert db.event_head() == head
         two.clock.run_for(31000)
-        two.wait_for_function("id=>state.workers.some(w=>w.id===id)", arg=f"reconcile-{width}")
+        two.wait_for_function("id=>state.workers.some(w=>w.id===id && w.max_concurrency===2)", arg=worker_id)
         # Hidden documents stop streaming; restoring visibility replays pending rows.
         two.evaluate("Object.defineProperty(document,'hidden',{configurable:true,value:true}); document.dispatchEvent(new Event('visibilitychange'))")
         assert not two.evaluate("live.source || live.retryTimer")
@@ -217,26 +221,29 @@ def checks(app, url, browser, output, width):
         two.clock.resume()
         # A tab hidden during its very first overview request must still finish
         # authenticating and subscribe when shown again.
-        initial = contexts[1].new_page()
+        # A fresh context avoids inheriting the fake clock used to test polling.
+        initial_context = browser.new_context(viewport={"width": width, "height": 960})
+        initial = initial_context.new_page()
+        assert initial.request.post(url + "/api/auth/login", data={"token": "pagination-fixture"}).ok
         initial_errors, pending = [], []
         initial.on("pageerror", lambda error: initial_errors.append(str(error)))
-        initial.route("**/api/ui/overview", lambda route: pending.append(route))
+        initial.route("**/api/ui/overview**", lambda route: pending.append(route))
         initial.goto(url)
         for _ in range(100):
             if pending:
                 break
             initial.wait_for_timeout(10)
-        assert len(pending) == 1
+        assert len(pending) == 1, [route.request.url for route in pending]
         initial.evaluate("Object.defineProperty(document,'hidden',{configurable:true,value:true}); document.dispatchEvent(new Event('visibilitychange'))")
         pending.pop().fulfill(json=one.request.get(url + "/api/ui/overview").json())
         initial.wait_for_function("state.authenticated")
         assert not initial.evaluate("live.source")
-        initial.unroute("**/api/ui/overview")
+        initial.unroute("**/api/ui/overview**")
         initial.evaluate("Object.defineProperty(document,'hidden',{configurable:true,value:false}); document.dispatchEvent(new Event('visibilitychange'))")
         initial.wait_for_function("live.connected")
         expect(initial.locator(".workspace")).to_be_visible()
         assert not initial_errors, initial_errors
-        initial.close()
+        initial_context.close()
         messages.append({"check": "initial overview finishing while hidden recovers on visibility", "passed": True})
         two.evaluate("stopLive(); live.retryDelay=1000")
         contexts[1].clear_cookies()

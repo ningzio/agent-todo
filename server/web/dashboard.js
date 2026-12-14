@@ -1891,7 +1891,7 @@ async function showOutbox(page = 1, status = "") {
     throw error;
   }
   if (request !== detailRequest || !state.authenticated) return;
-  const label = { pending: "待发送", sending: "发送中", sent: "已发送", accepted: "Dot 已接收", failed: "发送失败", superseded: "已作废", skipped: "已跳过", suppressed: "已抑制" };
+  const label = { pending: "待发送", sending: "发送中", sent: "已发送", accepted: "Dot 已接收", consumed: "Dot 已领取", failed: "发送失败", superseded: "已作废", skipped: "已跳过", suppressed: "已抑制" };
   $(".drawer-body").removeAttribute("aria-busy");
   const items = data.outbox || [];
   const counts = data.status_counts || {};
@@ -1902,6 +1902,8 @@ async function showOutbox(page = 1, status = "") {
       <option value="" ${status === "" ? "selected" : ""}>全部</option>
       <option value="failed" ${status === "failed" ? "selected" : ""}>失败</option>
       <option value="pending" ${status === "pending" ? "selected" : ""}>待处理</option>
+      <option value="sending" ${status === "sending" ? "selected" : ""}>发送中</option>
+      <option value="consumed" ${status === "consumed" ? "selected" : ""}>Dot 已领取</option>
       <option value="superseded" ${status === "superseded" ? "selected" : ""}>已作废</option>
       <option value="sent" ${status === "sent" ? "selected" : ""}>邮件已发送</option>
       <option value="accepted" ${status === "accepted" ? "selected" : ""}>Dot 已接收</option>
@@ -1910,7 +1912,7 @@ async function showOutbox(page = 1, status = "") {
     </select></label>
     <button type="button" id="outbox-refresh" class="btn">刷新</button>
   </div>` + (items.length ? items.map(o => `<article class="outbox-item"><header><h3><button type="button" class="outbox-task-link" data-open="${esc(o.task_id)}" aria-label="查看任务 ${esc(o.task_id)}：${esc(o.subject)}">${esc(o.subject)}</button></h3><span class="status ${o.status === "failed" ? "tone-failed" : "tone-queued"}">${esc(label[o.status] || "等待处理")}</span></header>
-    <time datetime="${esc(o.created_at)}">${esc(formatTime(o.created_at))}</time>${o.channel === "dot" ? "<p>渠道 Dot</p>" : `<p>邮件收件人 ${esc(o.recipient)}</p>`}${o.attempt_count != null ? `<p>已尝试 ${o.attempt_count} 次</p>` : ""}${o.superseded_reason ? `<p>作废原因 ${esc(o.superseded_reason)}</p>` : ""}${o.error ? `<p class="form-error">${esc(o.error)}</p>` : ""}</article>`).join("") : `<div class="empty-state">${icon("inbox")}暂无符合条件的通知</div>`)
+    <time datetime="${esc(o.created_at)}">${esc(formatTime(o.created_at))}</time>${o.channel === "dot" ? "" : `<p>邮件收件人 ${esc(o.recipient)}</p>`}${o.attempt_count != null ? `<p>已尝试 ${o.attempt_count} 次</p>` : ""}${o.superseded_reason ? `<p>作废原因 ${esc(o.superseded_reason)}</p>` : ""}${o.error ? `<p class="form-error">${esc(o.error)}</p>` : ""}</article>`).join("") : `<div class="empty-state">${icon("inbox")}暂无符合条件的通知</div>`)
     + `<nav class="outbox-pagination" aria-label="通知分页"><button type="button" id="outbox-previous" class="btn" ${page <= 1 ? "disabled" : ""}>上一页</button><span aria-live="polite">第 ${page} / ${pageCount} 页</span><button type="button" id="outbox-next" class="btn" ${page >= pageCount ? "disabled" : ""}>下一页</button></nav>`;
   $(".drawer-body").querySelectorAll("[data-open]").forEach(el => el.onclick = guard(() => showDetail(el.dataset.open)));
   $("#outbox-status").onchange = guard(event => showOutbox(1, event.target.value));

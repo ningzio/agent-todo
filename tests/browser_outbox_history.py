@@ -46,6 +46,12 @@ def seed(app) -> tuple[str, int]:
             ("browser-outbox-dot", "browser-outbox-dot", "browser-outbox-sub", task["id"],
              "task.assigned", "{}", "failed", 6, created, "callback_unavailable", 503, created),
         )
+        c.execute(
+            "INSERT INTO dot_event_outbox(event_id,dedup_key,subscription_id,task_id,event_name,"
+            "payload_json,status,attempt_count,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            ("browser-outbox-consumed", "browser-outbox-consumed", "browser-outbox-sub", task["id"],
+             "task.assigned", "{}", "consumed", 0, created),
+        )
     db.insert_outbox({
         "task_id": task["id"], "trigger_event": "blocked", "recipient": "fixture@example.test",
         "subject": "合成待处理通知", "body": "本地夹具", "status": "pending",
@@ -55,6 +61,11 @@ def seed(app) -> tuple[str, int]:
         "task_id": task["id"], "trigger_event": "in_review", "recipient": "fixture@example.test",
         "subject": "合成已作废通知", "body": "本地夹具", "status": "superseded",
         "scheduled_for": "2000-01-01T00:00:00+00:00",
+    })
+    db.insert_outbox({
+        "task_id": task["id"], "trigger_event": "blocked", "recipient": "fixture@example.test",
+        "subject": "合成发送中邮件", "body": "仅用于筛选验证", "status": "sending",
+        "scheduled_for": "2999-01-01T00:00:00+00:00",
     })
     return task["id"], failed_email_ids[0]
 
@@ -70,8 +81,11 @@ def inspect_view(page, url: str, width: int, output: Path) -> dict:
         page.locator("#nav-toggle").click()
     page.locator("#rail-ob").click()
     expect(page.locator(".outbox-item")).to_have_count(25)
-    expect(page.locator(".outbox-toolbar")).to_contain_text("共 105 条")
+    expect(page.locator(".outbox-toolbar")).to_contain_text("共 107 条")
     expect(page.locator(".outbox-toolbar")).to_contain_text("失败 103 条")
+    consumed = page.locator(".outbox-item").filter(has_text="已尝试 0 次")
+    expect(consumed).to_contain_text("Dot 已领取")
+    expect(consumed).not_to_contain_text("渠道 Dot")
 
     page.locator("#outbox-status").select_option("failed")
     expect(page.locator(".outbox-item")).to_have_count(25)
@@ -91,6 +105,12 @@ def inspect_view(page, url: str, width: int, output: Path) -> dict:
     page.locator("#outbox-status").select_option("superseded")
     expect(page.locator(".outbox-item")).to_have_count(1)
     expect(page.locator(".outbox-item")).to_contain_text("已作废")
+    page.locator("#outbox-status").select_option("consumed")
+    expect(page.locator(".outbox-item")).to_have_count(1)
+    expect(page.locator(".outbox-item")).to_contain_text("Dot 已领取")
+    page.locator("#outbox-status").select_option("sending")
+    expect(page.locator(".outbox-item")).to_have_count(1)
+    expect(page.locator(".outbox-item")).to_contain_text("发送中")
     page.locator("#outbox-status").select_option("pending")
     expect(page.locator(".outbox-item")).to_have_count(1)
     expect(page.locator(".outbox-item")).to_contain_text("待发送")

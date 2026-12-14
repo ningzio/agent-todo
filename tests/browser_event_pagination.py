@@ -67,9 +67,9 @@ def seed(app, width):
     engine, db = app.state.engine, app.state.db
     task = engine.create_task(TaskCreate(
         title=f"事件完整历史 · {width}px 合成验证", description="向下滚动自动读取更早的进展。",
-        acceptance_criteria="真实总数、连续分页、阅读位置稳定。",
+        acceptance_criteria="真实总数、连续分页、阅读位置稳定。", repo="agent-todo",
     ))
-    other = engine.create_task(TaskCreate(title=f"另一任务 · {width}px", draft=True))
+    other = engine.create_task(TaskCreate(title=f"另一任务 · {width}px", draft=True, repo="agent-todo"))
     assert engine.claim(f"browser-{width}", ["codex"])["id"] == task["id"]
     for i in range(26):
         engine.upload_attachment(task["id"], AttachmentUpload(
@@ -134,6 +134,7 @@ def check_events(page, app, url, output, width):
     expect(page.locator("#detail-attachments .tab-count")).to_have_text("26")
     expect(page.locator(".attachment-list > li")).to_have_count(6)
     expect(page.locator("#detail-attachments .tab-count")).to_have_text("26")
+    page.locator("#detail-tab-activity").click()
     show_timeline(page)
     assert event_ids(page) == expected[:100]
     expect(page.locator("#events-more")).to_have_count(0)
@@ -173,7 +174,9 @@ def check_events(page, app, url, output, width):
     assert_anchor(page, anchor)
 
     # Scrolling the main reading column keeps the sidebar pages and position.
+    page.locator("#detail-tab-stages").click()
     page.locator("#detail-result").scroll_into_view_if_needed()
+    page.locator("#detail-tab-activity").click()
     show_timeline(page)
     assert event_ids(page) == expected[:200]
     with page.expect_request(pattern):
@@ -187,7 +190,8 @@ def check_events(page, app, url, output, width):
         bottom(page)
         page.wait_for_timeout(30)
     assert not pending  # Exhaustion stops all further older-page requests.
-    old_queries = [q for request in requests if (q := parse_qs(urlparse(request).query))]
+    old_queries = [q for request in requests
+                   if (q := parse_qs(urlparse(request).query)).get("events_before_id")]
     assert [int(q["events_before_id"][0]) for q in old_queries] == [expected[99], expected[199]]
     page.unroute(pattern)
     show_timeline(page)
@@ -214,6 +218,7 @@ def check_events(page, app, url, output, width):
     # never loops requests or exposes a normal "load more" control.
     page.locator("#dialog-close").click()
     page.evaluate("id => showDetail(id)", task_id)
+    page.locator("#detail-tab-activity").click()
     show_timeline(page)
     attempts = []
 
@@ -243,6 +248,7 @@ def check_events(page, app, url, output, width):
     wait_for_route(page, pending)
     page.evaluate("id => showDetail(id)", other_id)
     release(pending.pop())
+    page.locator("#detail-tab-activity").click()
     show_timeline(page)
     assert event_ids(page) == stored_ids(app, other_id)
     page.unroute(pattern)
