@@ -89,21 +89,22 @@ class DotEventDispatcher:
         status_code = getattr(accepted, "status_code", 200)
         with self.store.db.transaction() as c:
             current = c.execute("SELECT status FROM dot_event_outbox WHERE id=?", (row["id"],)).fetchone()
-            if current and current["status"] in {"pending", "consumed"}:
-                c.execute("UPDATE dot_event_outbox SET status='accepted',accepted_at=?,next_attempt_at=NULL,"
-                          "last_error=NULL,last_status_code=?,finished_at=? WHERE id=?",
-                          (accepted_at, status_code, accepted_at, row["id"]))
-                if dispatch:
-                    c.execute("UPDATE dot_dispatches SET status='wake_accepted',updated_at=? "
-                              "WHERE dispatch_id=? AND status='assigned'",
-                              (accepted_at, dispatch["dispatch_id"]))
-        self.store.db.add_event(
-            row["task_id"], "system:dot", "dot_delivery_accepted", "Dot event accepted by callback",
-            {"event_id": row["event_id"], "event_name": row["event_name"],
-             "dispatch_id": row["dispatch_id"], "attempt_count": attempt_count,
-             "status_code": status_code},
-            created_at=accepted_at,
-        )
+            if current is None or current["status"] not in {"pending", "consumed"}:
+                return 0
+            c.execute("UPDATE dot_event_outbox SET status='accepted',accepted_at=?,next_attempt_at=NULL,"
+                      "last_error=NULL,last_status_code=?,finished_at=? WHERE id=?",
+                      (accepted_at, status_code, accepted_at, row["id"]))
+            if dispatch:
+                c.execute("UPDATE dot_dispatches SET status='wake_accepted',updated_at=? "
+                          "WHERE dispatch_id=? AND status='assigned'",
+                          (accepted_at, dispatch["dispatch_id"]))
+            self.store.db.add_event(
+                row["task_id"], "system:dot", "dot_delivery_accepted", "Dot event accepted by callback",
+                {"event_id": row["event_id"], "event_name": row["event_name"],
+                 "dispatch_id": row["dispatch_id"], "attempt_count": attempt_count,
+                 "status_code": status_code},
+                created_at=accepted_at,
+            )
         return 1
 
     def _record_failure(self, row: dict, event: dict, attempt_count: int, error: WebhookError) -> int:
@@ -111,11 +112,12 @@ class DotEventDispatcher:
         retry = error.retryable and attempt_count < MAX_ATTEMPTS
         delay = min(BASE_RETRY_SECONDS * (2 ** (attempt_count - 1)), MAX_RETRY_SECONDS) if retry else None
         next_attempt_at = iso(now + timedelta(seconds=delay)) if delay else None
-        finished_at = None if retry else iso(now)
+        recorded_at = iso(now)
+        finished_at = None if retry else recorded_at
         reason = error.reason
         with self.store.db.transaction() as c:
             current = c.execute("SELECT status FROM dot_event_outbox WHERE id=?", (row["id"],)).fetchone()
-            if current is None:
+            if current is None or current["status"] not in {"pending", "consumed"}:
                 return 0
             if current["status"] == "consumed":
                 status = "consumed"
@@ -127,19 +129,19 @@ class DotEventDispatcher:
             c.execute("UPDATE dot_event_outbox SET status=?,last_error=?,last_status_code=?,next_attempt_at=?,"
                       "finished_at=? WHERE id=?",
                       (status, reason, error.status_code, next_attempt_at, finished_at, row["id"]))
-        event_type = "dot_delivery_retry" if retry else "dot_delivery_failed"
-        if status == "consumed":
-            event_type = "dot_delivery_ack_lost"
-        content = (f"Dot event delivery failed ({reason}); retry scheduled"
-                   if retry else f"Dot event delivery failed ({reason})")
-        self.store.db.add_event(
-            row["task_id"], "system:dot", event_type, content,
-            {"event_id": row["event_id"], "event_name": row["event_name"],
-             "dispatch_id": row["dispatch_id"], "attempt_count": attempt_count,
-             "reason": reason, "status_code": error.status_code,
-             "next_attempt_at": next_attempt_at},
-            created_at=iso(now),
-        )
+            event_type = "dot_delivery_retry" if retry else "dot_delivery_failed"
+            if status == "consumed":
+                event_type = "dot_delivery_ack_lost"
+            content = (f"Dot event delivery failed ({reason}); retry scheduled"
+                       if retry else f"Dot event delivery failed ({reason})")
+            self.store.db.add_event(
+                row["task_id"], "system:dot", event_type, content,
+                {"event_id": row["event_id"], "event_name": row["event_name"],
+                 "dispatch_id": row["dispatch_id"], "attempt_count": attempt_count,
+                 "reason": reason, "status_code": error.status_code,
+                 "next_attempt_at": next_attempt_at},
+                created_at=recorded_at,
+            )
         return 0
 
     def _skip(self, row: dict, reason: str) -> None:
@@ -149,11 +151,11 @@ class DotEventDispatcher:
                 "UPDATE dot_event_outbox SET status='skipped',last_error=?,next_attempt_at=NULL,finished_at=? "
                 "WHERE id=? AND status='pending'", (reason, finished_at, row["id"]),
             )
-        if changed.rowcount:
-            self.store.db.add_event(
-                row["task_id"], "system:dot", "dot_delivery_skipped",
-                f"Dot event delivery skipped ({reason})",
-                {"event_id": row["event_id"], "event_name": row["event_name"],
-                 "dispatch_id": row["dispatch_id"], "reason": reason},
-                created_at=finished_at,
-            )
+            if changed.rowcount:
+                self.store.db.add_event(
+                    row["task_id"], "system:dot", "dot_delivery_skipped",
+                    f"Dot event delivery skipped ({reason})",
+                    {"event_id": row["event_id"], "event_name": row["event_name"],
+                     "dispatch_id": row["dispatch_id"], "reason": reason},
+                    created_at=finished_at,
+                )

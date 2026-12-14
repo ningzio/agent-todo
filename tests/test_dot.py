@@ -457,9 +457,11 @@ async def test_local_delivery_retry_preserves_event_and_does_not_touch_email(dot
         await dot_app.state.notifier.process_outbox_once()
         assert db.get_task(other["id"])["status"] == "in_review"
         assert db.count_outbox_for_task(t["id"]) == 0
+
         async def accepted(sub, event):
             seen.append(event)
             return True
+
         dispatcher.deliver = accepted
         with db.transaction() as sql:
             sql.execute("UPDATE dot_event_outbox SET next_attempt_at=? WHERE id=?",
@@ -467,6 +469,84 @@ async def test_local_delivery_retry_preserves_event_and_does_not_touch_email(dot
         assert await dispatcher.tick() == 1
         assert seen[-1] == seen[0]
         assert await dispatcher.tick() == 0
+
+
+@pytest.mark.parametrize("outcome,event_type", [
+    ("accepted", "dot_delivery_accepted"),
+    ("failed", "dot_delivery_failed"),
+    ("retry", "dot_delivery_retry"),
+    ("skipped", "dot_delivery_skipped"),
+    ("consumed", "dot_delivery_ack_lost"),
+])
+async def test_delivery_result_rolls_back_when_audit_event_cannot_be_written(
+    dot_app, monkeypatch, outcome, event_type,
+):
+    engine, db, dispatcher = dot_app.state.engine, dot_app.state.db, dot_app.state.dot_dispatcher
+    engine.grant_dot_project("public")
+    engine.dot.subscribe("dot", "dot", "public", "task.assigned",
+                         iso(now_dt() + timedelta(hours=1)))
+    created = task(dot_app)
+    engine.prepare_dot_dispatches()
+    dispatch = engine.dot.latest_dispatch(created["id"])
+    if outcome == "consumed":
+        engine.claim_for_push_node(created["id"], dispatch["dispatch_id"], "dot")
+
+    async def deliver(_subscription, _event):
+        if outcome == "accepted":
+            return True
+        raise WebhookError("callback_unavailable", status_code=503, retryable=outcome == "retry")
+
+    dispatcher.deliver = deliver
+    add_event = db.add_event
+
+    def fail_delivery_audit(task_id, actor, event_type, *args, **kwargs):
+        if event_type == expected_event_type:
+            raise sqlite3.OperationalError("fixture audit write failure")
+        return add_event(task_id, actor, event_type, *args, **kwargs)
+
+    expected_event_type = event_type
+    monkeypatch.setattr(db, "add_event", fail_delivery_audit)
+    with pytest.raises(sqlite3.OperationalError, match="fixture audit write failure"):
+        if outcome in {"skipped", "consumed"}:
+            row = engine.dot.rows("SELECT * FROM dot_event_outbox WHERE task_id=?", (created["id"],))[0]
+            if outcome == "skipped":
+                dispatcher._skip(row, "subscription_or_event_stale")
+            else:
+                dispatcher._record_failure(row, json.loads(row["payload_json"]), 1, WebhookError("delivery_error"))
+        else:
+            await dispatcher.tick()
+
+    row = engine.dot.rows("SELECT * FROM dot_event_outbox WHERE task_id=?", (created["id"],))[0]
+    assert row["status"] == ("consumed" if outcome == "consumed" else "pending")
+    assert row["last_error"] is None and row["accepted_at"] is None
+    assert row["next_attempt_at"] is None and row["finished_at"] is None
+    assert engine.dot.dispatch(dispatch["dispatch_id"])["status"] == (
+        "claimed" if outcome == "consumed" else "assigned"
+    )
+    assert not any(e["event_type"] == event_type for e in db.list_events(created["id"]))
+
+
+@pytest.mark.parametrize("late_success", [True, False])
+async def test_late_delivery_result_preserves_skipped_row_and_audit(dot_app, late_success):
+    engine, db, dispatcher = dot_app.state.engine, dot_app.state.db, dot_app.state.dot_dispatcher
+    engine.grant_dot_project("public")
+    engine.dot.subscribe("dot", "dot", "public", "task.assigned", iso(now_dt() + timedelta(hours=1)))
+    created = task(dot_app)
+
+    async def deliver(_subscription, _event):
+        row = engine.dot.rows("SELECT * FROM dot_event_outbox WHERE task_id=?", (created["id"],))[0]
+        dispatcher._skip(row, "subscription_or_event_stale")
+        if late_success:
+            return True
+        raise WebhookError("callback_unavailable", status_code=503, retryable=True)
+
+    dispatcher.deliver = deliver
+    assert await dispatcher.tick() == 0
+    row = engine.dot.rows("SELECT * FROM dot_event_outbox WHERE task_id=?", (created["id"],))[0]
+    assert row["status"] == "skipped" and row["last_error"] == "subscription_or_event_stale"
+    delivery_events = [e["event_type"] for e in db.list_events(created["id"])
+                       if e["event_type"].startswith("dot_delivery_")]
+    assert delivery_events == ["dot_delivery_skipped"]
 
 
 async def test_webhook_subscription_signing_retry_and_secret_rotation(dot_app):
