@@ -1787,6 +1787,17 @@ class TaskEngine(MergeQueueMixin):
                 subs = self.dot.rows("SELECT * FROM dot_subscriptions WHERE principal_id=? AND worker_id=? "
                                      "AND project_key=? AND event_name=? AND status='active' AND expires_at>?",
                                      (principal, worker, project, name, now_iso()))
+                # A resumed push assignment is still a fresh dispatch. Preserve
+                # that distinction for clients subscribed to task.resumed, but
+                # deliver it as task.assigned when the client only has the
+                # original assignment subscription. This keeps existing Dot
+                # installations wakeable without creating a second dispatch or
+                # subscribing them to extra event types.
+                if not subs and name == "task.resumed":
+                    name = "task.assigned"
+                    subs = self.dot.rows("SELECT * FROM dot_subscriptions WHERE principal_id=? AND worker_id=? "
+                                         "AND project_key=? AND event_name=? AND status='active' AND expires_at>?",
+                                         (principal, worker, project, name, now_iso()))
                 subs.sort(key=lambda sub: (sub.get("delivery_mode") != "webhook", sub["created_at"]))
                 if not subs:
                     continue

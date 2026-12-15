@@ -74,10 +74,15 @@ def eligibility_snapshot(
         for rejected, code, message in checks:
             if rejected:
                 info["reasons"].append({"code": code, "message": message})
+        project = task["repo"] or "_none"
         event = "task.resumed" if any(h["stage"] == task["current_stage"] for h in task["stage_history"]) else "task.assigned"
-        if not any(s["project_key"] == (task["repo"] or "_none") and s["event_name"] == event
-                   and s["status"] == "active" and s["expires_at"] > generated_at
-                   for s in routing.get("subscriptions", [])):
+        active_events = {
+            s["event_name"] for s in routing.get("subscriptions", [])
+            if s["project_key"] == project and s["status"] == "active" and s["expires_at"] > generated_at
+        }
+        if event == "task.resumed" and event not in active_events:
+            event = "task.assigned"
+        if event not in active_events:
             info["reasons"].append({"code": "active_subscription_missing", "message": f"Register or renew an active {event} subscription for this project."})
         if not info["reasons"]:
             info.update(state="push_dispatchable", reasons=[{

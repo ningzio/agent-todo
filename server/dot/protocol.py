@@ -50,6 +50,12 @@ class EventArgs(TaskArgs):
     length: int = Field(default=12000, ge=1, le=20000)
 
 
+class AttachmentArgs(TaskArgs):
+    attachment_id: str = Field(min_length=1)
+    offset: int = Field(default=0, ge=0)
+    length: int = Field(default=65536, ge=1, le=1024 * 1024)
+
+
 class SearchArgs(Arguments):
     keyword: str | None = None
     status: Literal["draft", "queued", "running", "blocked", "in_review", "done", "failed", "cancelled"] | None = None
@@ -161,11 +167,13 @@ class UnsubscribeArgs(Arguments):
 
 
 # R0 reads and the minimum W1 collaboration subset from T-243 §3.2.
-# No attachment content, task-graph, code, shell, or generic admin tools.
+# No task-graph, code, shell, or generic admin tools.
 TOOLS = {
     "create_task": (CreateTaskArgs, False, "Create a task in an authorized Dot project; duplicate normalized requests replay the existing task."),
     "get_task_detail": (DetailArgs, True, "Read an explicitly authorized project's task; never claims it."),
     "get_task_event": (EventArgs, True, "Read task history content without internal event payloads."),
+    "list_attachments": (TaskArgs, True, "List metadata for attachments on an explicitly authorized task."),
+    "get_attachment": (AttachmentArgs, True, "Read an authorized task attachment as bounded base64 chunks; no paths or download links."),
     "search_tasks": (SearchArgs, True, "Search only explicitly authorized projects."),
     "get_review_context": (ReviewArgs, True, "Read a current final-review visit; stale visits are rejected."),
     "list_assigned_tasks": (Arguments, False, "Renew authorized assignment subscriptions and recover active dispatch IDs without claiming."),
@@ -262,6 +270,17 @@ def create_dot_router(engine) -> APIRouter:
                 return q.get_task_detail(**values)
             if name == "get_task_event":
                 return q.get_task_event(**values)
+            if name == "list_attachments":
+                q._get(args.task_id)
+                return engine.list_attachments(args.task_id)
+            if name == "get_attachment":
+                # Apply the same live project grants as task detail before reading
+                # bytes. The engine then enforces task_id + attachment_id binding.
+                q._get(args.task_id)
+                try:
+                    return engine.get_attachment(args.task_id, args.attachment_id, args.offset, args.length)
+                except ValueError as exc:
+                    raise EngineError(str(exc)) from exc
             if name == "search_tasks":
                 return q.search_tasks(**values)
             if name == "get_review_context":

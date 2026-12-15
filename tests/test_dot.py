@@ -21,7 +21,7 @@ from server.engine import EngineError
 from server.main import create_app
 from server.dot.store import DotStore, init_schema as init_dot_schema
 from server.dot.webhook import DotWebhookClient, WebhookError, WebhookResponse
-from shared.models import TaskCreate, WorkerFinalizeRequest, WorkerHeartbeatRequest
+from shared.models import AttachmentUpload, TaskCreate, WorkerFinalizeRequest, WorkerHeartbeatRequest
 
 
 @pytest.fixture
@@ -59,6 +59,17 @@ async def error(client, name, args, message):
     r = await rpc(client, "tools/call", {"name": name, "arguments": args})
     assert message in r.json()["error"]["message"], r.text
     return r.json()["error"]
+
+
+def add_attachment(app, task_id: str, filename: str, data: bytes) -> dict:
+    upload = AttachmentUpload(
+        filename=filename,
+        media_type="application/json" if filename.endswith(".json") else "text/html",
+        content_base64=base64.b64encode(data).decode("ascii"),
+    )
+    with app.state.db.transaction():
+        with app.state.engine.attachments.add_many(task_id, [upload]) as records:
+            return records[0]
 
 
 async def subscribe(client, name="task.assigned", project="public"):
@@ -186,21 +197,105 @@ async def test_tools_have_honest_annotations_and_no_write_surface(dot_app):
     async with connected(dot_app) as c:
         tools = (await rpc(c, "tools/list")).json()["result"]["tools"]
         by_name = {t["name"]: t for t in tools}
-        assert set(by_name) == {"create_task", "get_task_detail", "get_task_event", "search_tasks", "get_review_context",
+        assert set(by_name) == {"create_task", "get_task_detail", "get_task_event", "list_attachments", "get_attachment", "search_tasks", "get_review_context",
                                 "list_assigned_tasks", "fetch_assigned_task", "report_progress",
                                 "request_clarification", "submit_stage_result"}
         for name, tool in by_name.items():
             assert tool["annotations"]["readOnlyHint"] == (name in {
-                "get_task_detail", "get_task_event", "search_tasks", "get_review_context"})
+                "get_task_detail", "get_task_event", "list_attachments", "get_attachment", "search_tasks", "get_review_context"})
         assert not by_name["create_task"]["annotations"]["readOnlyHint"]
         assert by_name["create_task"]["annotations"]["idempotentHint"]
         assert by_name["list_assigned_tasks"]["annotations"]["idempotentHint"]
         for name in ("workspace_apply_patch", "workspace_run_check", "create_subtask",
-                     "complete_task", "propose_followup_task", "upload_attachment", "get_attachment"):
+                     "complete_task", "propose_followup_task", "upload_attachment"):
             assert (await error(c, name, {}, "forbidden"))["code"] == -32003
         for field in ("branch_name", "commit_sha", "output_files", "artifacts", "attachments", "worker_id", "principal_id"):
             await error(c, "submit_stage_result", {"task_id": "T-1", "attempt_id": "a", "summary": "x", field: "bad"}, "Invalid params")
         await error(c, "submit_stage_result", {"task_id": "T-1", "summary": "x"}, "Invalid params")
+
+
+async def test_dot_reads_authorized_attachments_in_bounded_chunks(dot_app):
+    engine = dot_app.state.engine
+    engine.grant_dot_project("agent-todo")
+    html_task = task(dot_app, repo="agent-todo", title="Synthetic T-494 design fixture")
+    # Keep this fixture independent of production credentials and the live Hub;
+    # it exercises the same registered-metadata and on-disk upload contract.
+    html = (b"<!doctype html><meta charset=utf-8><title>Signal design fixture</title>\n" * 6000)[:400857]
+    html_record = add_attachment(dot_app, html_task["id"], "mandu-signal-design.html", html)
+    verification = json.dumps({"views": 58, "viewport_widths": [1440, 1024, 768, 390]}, separators=(",", ":")).encode()
+    json_record = add_attachment(dot_app, html_task["id"], "verification.json", verification)
+
+    async with connected(dot_app) as c:
+        detail = await call(c, "get_task_detail", {"task_id": html_task["id"]})
+        listed = await call(c, "list_attachments", {"task_id": html_task["id"]})
+        assert {item["id"] for item in listed} == {item["id"] for item in detail["attachments"]}
+        metadata = {item["id"]: item for item in detail["attachments"]}
+        assert metadata[html_record["id"]]["sha256"] == hashlib.sha256(html).hexdigest()
+        assert metadata[json_record["id"]]["name"] == "verification.json"
+        assert set(metadata[html_record["id"]]) == {
+            "id", "task_id", "name", "media_type", "size_bytes", "sha256", "created_at",
+        }
+        assert detail["attachment_content"]["max_chunk_bytes"] == 1024 * 1024
+
+        offset, chunks = 0, []
+        while True:
+            result = await call(c, "get_attachment", {
+                "task_id": html_task["id"], "attachment_id": html_record["id"],
+                "offset": offset, "length": 65536,
+            })
+            assert result["offset"] == offset
+            assert result["sha256"] == html_record["sha256"]
+            assert "path" not in result and "url" not in result
+            chunks.append(base64.b64decode(result["content_base64"], validate=True))
+            offset = result["next_offset"]
+            if offset is None:
+                break
+        restored = b"".join(chunks)
+        assert restored == html
+        assert hashlib.sha256(restored).hexdigest() == html_record["sha256"]
+
+        json_chunk = await call(c, "get_attachment", {
+            "task_id": html_task["id"], "attachment_id": json_record["id"],
+        })
+        assert base64.b64decode(json_chunk["content_base64"], validate=True) == verification
+        assert json_chunk["next_offset"] is None
+
+        # The 1 MiB maximum is accepted; an offset at/past EOF follows the
+        # existing engine contract and returns an empty terminal chunk.
+        max_chunk = await call(c, "get_attachment", {
+            "task_id": html_task["id"], "attachment_id": html_record["id"], "length": 1024 * 1024,
+        })
+        assert base64.b64decode(max_chunk["content_base64"], validate=True) == html
+        for eof_offset in (len(html), len(html) + 1):
+            end = await call(c, "get_attachment", {
+                "task_id": html_task["id"], "attachment_id": html_record["id"],
+                "offset": eof_offset, "length": 1,
+            })
+            assert end["content_base64"] == "" and end["next_offset"] is None
+        for args in (
+            {"task_id": html_task["id"], "attachment_id": html_record["id"], "offset": -1},
+            {"task_id": html_task["id"], "attachment_id": html_record["id"], "length": 0},
+            {"task_id": html_task["id"], "attachment_id": html_record["id"], "length": 1024 * 1024 + 1},
+        ):
+            await error(c, "get_attachment", args, "Invalid params")
+
+
+async def test_dot_attachment_reads_enforce_project_and_task_binding(dot_app):
+    engine = dot_app.state.engine
+    engine.grant_dot_project("agent-todo")
+    engine.grant_dot_project("rss-pipeline")
+    allowed = task(dot_app, repo="agent-todo", title="allowed")
+    other_allowed = task(dot_app, repo="rss-pipeline", title="other allowed")
+    private = task(dot_app, repo="private-project", title="private")
+    record = add_attachment(dot_app, allowed["id"], "private.html", b"same-task-only")
+    private_record = add_attachment(dot_app, private["id"], "private.html", b"not-for-dot")
+
+    async with connected(dot_app) as c:
+        await error(c, "get_attachment", {"task_id": private["id"], "attachment_id": private_record["id"]}, "not_found")
+        await error(c, "get_task_detail", {"task_id": private["id"]}, "not_found")
+        await error(c, "get_attachment", {"task_id": other_allowed["id"], "attachment_id": record["id"]}, "attachment not found")
+        engine.grant_dot_project("agent-todo", False)
+        await error(c, "get_attachment", {"task_id": allowed["id"], "attachment_id": record["id"]}, "not_found")
 
 
 async def test_dot_create_task_authorized_audited_deduplicated_and_bounded(dot_app):
@@ -343,6 +438,45 @@ async def test_clarification_resume_rehydrates_and_fences_old_attempt(dot_app):
                            ("submit_stage_result", {"attempt_id": did, "summary": "late"})):
             await error(c, name, {"task_id": t["id"], **args}, "stale_dispatch")
         assert db.get_task(t["id"])["result_summary"] is None
+
+
+async def test_resume_wakes_dot_through_assigned_subscription_when_resumed_is_absent(dot_app):
+    engine, dispatcher = dot_app.state.engine, dot_app.state.dot_dispatcher
+    events = []
+    engine.grant_dot_project("public")
+
+    async def deliver(subscription, event):
+        events.append(event)
+        return True
+
+    dispatcher.deliver = deliver
+    async with connected(dot_app) as c:
+        # This mirrors the currently deployed Dot subscription set.
+        await subscribe(c, "task.assigned")
+        created = task(dot_app)
+        assert await dispatcher.tick() == 1
+        first_dispatch = events[0]["data"]["dispatch_id"]
+        assert events[0]["name"] == "task.assigned"
+        await call(c, "fetch_assigned_task", {"task_id": created["id"], "dispatch_id": first_dispatch})
+        await call(c, "request_clarification", {
+            "task_id": created["id"], "attempt_id": first_dispatch, "question": "Which direction?",
+        })
+        engine.answer_clarification(created["id"], "Keep Signal.")
+        assert engine.task_eligibility(created["id"])["state"] == "push_dispatchable"
+
+        # task.resumed remains preferred when subscribed; otherwise the same
+        # fresh dispatch is delivered once through the existing assignment sub.
+        assert await dispatcher.tick() == 1
+        assert events[-1]["name"] == "task.assigned"
+        resumed_dispatch = events[-1]["data"]["dispatch_id"]
+        assert resumed_dispatch != first_dispatch
+        assert len((await call(c, "list_assigned_tasks"))["tasks"]) == 1
+        assert await dispatcher.tick() == 0
+        assert len(events) == 2
+        context = await call(c, "fetch_assigned_task", {
+            "task_id": created["id"], "dispatch_id": resumed_dispatch,
+        })
+        assert any(event["content"] == "Keep Signal." for event in context["history"])
 
 
 async def test_revoke_default_deny_and_inflight_subscription_expiry(dot_app):
