@@ -81,8 +81,10 @@ def public_event(row: dict[str, Any]) -> dict[str, Any] | None:
             "task_id": row["task_id"], "payload": payload}
 
 
-def event_page(db: Database, after_id: int, limit: int = 100) -> dict[str, Any]:
-    page = db.global_event_page(after_id, limit)
+def event_page(
+    db: Database, after_id: int, limit: int = 100, space_id: str | None = None
+) -> dict[str, Any]:
+    page = db.global_event_page(after_id, limit, space_id)
     page["events"] = [event for row in page["events"] if (event := public_event(row)) is not None]
     return page
 
@@ -144,14 +146,16 @@ class EventBus:
                     self._subscribers.discard(subscriber)
 
 
-async def event_stream(db: Database, subscriber: Subscription, after_id: int):
+async def event_stream(
+    db: Database, subscriber: Subscription, after_id: int, space_id: str | None = None
+):
     try:
         yield ": connected\n\n"
         while not subscriber.closed:
             # Clear before reading: a commit during/after the query leaves a wakeup.
             subscriber.clear()
             while True:
-                page = await asyncio.to_thread(event_page, db, after_id)
+                page = await asyncio.to_thread(event_page, db, after_id, 100, space_id)
                 for event in page["events"]:
                     yield f"id: {event['id']}\ndata: {json.dumps(event, ensure_ascii=False, separators=(',', ':'))}\n\n"
                 after_id = page["next_after_id"]
@@ -167,9 +171,9 @@ async def event_stream(db: Database, subscriber: Subscription, after_id: int):
 
 class EventStreamResponse(StreamingResponse):
     """Bound each ASGI send and release the slot even if cancelled during send."""
-    def __init__(self, db: Database, subscriber: Subscription, after_id: int):
+    def __init__(self, db: Database, subscriber: Subscription, after_id: int, space_id: str | None = None):
         self.subscriber = subscriber
-        super().__init__(event_stream(db, subscriber, after_id), media_type="text/event-stream", headers={
+        super().__init__(event_stream(db, subscriber, after_id, space_id), media_type="text/event-stream", headers={
             "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no",
         })
 

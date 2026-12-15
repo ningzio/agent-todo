@@ -1,0 +1,16 @@
+{
+  "regions": [
+    {
+      "id": "band-1",
+      "kind": "band",
+      "box": {
+        "x": 0,
+        "y": 0.0,
+        "w": 1,
+        "h": 1.0
+      }
+    }
+  ],
+  "draft": true,
+  "comp": "/Users/ningzi/.agent-todo/scratch/T-298/develop/design-v3.2/T-298-preview-overview-v3.2.png"
+}

@@ -61,3 +61,27 @@ def test_stats_empty_database_has_stable_zero_values(settings):
     assert all(item["average_completion_seconds"] == 0 for item in payload["timing"])
     assert all(item["count"] == 0 for item in payload["backlog"])
 
+
+def test_stats_respect_fixed_space_scope(settings):
+    app = create_app(settings)
+    with TestClient(app) as client:
+        headers = {"Authorization": "Bearer adm"}
+        engine = app.state.engine
+        agenthub = engine.create_task(TaskCreate(title="AgentHub task", repo="agent-todo"))
+        app.state.engine.create_task(TaskCreate(title="Mandou task", repo="rss-pipeline"))
+        app.state.db.update_task(
+            agenthub["id"], session_refs={"execute": {"worker_id": "agent-worker"}}
+        )
+        app.state.db.heartbeat("agent-worker", "AgentHub worker", ["codex"], 2, [], {}, 90)
+        app.state.db.heartbeat("mandou-worker", "Mandou worker", ["codex"], 2, [], {}, 90)
+
+        response = client.get("/api/ui/stats?range=all&space_id=agenthub", headers=headers)
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["throughput"]["totals"]["created"] == 1
+        assert payload["distribution"]["repo"] == [
+            {"key": "agent-todo", "label": "agent-todo", "count": 1}
+        ]
+        assert [worker["id"] for worker in payload["workers"]] == ["agent-worker"]
+        assert client.get("/api/ui/stats?space_id=unknown", headers=headers).status_code == 422
+

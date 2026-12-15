@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date, datetime, time, timedelta, timezone
 from statistics import median
 from typing import Any
+
+from shared.spaces import is_space_id, space_for_repo
 
 from .db import Database, now_dt
 
@@ -69,7 +72,9 @@ def _bucket_dates(start: datetime | None, today: date, observed: set[date]) -> l
     return [first + timedelta(days=offset) for offset in range((today - first).days + 1)]
 
 
-def build_stats(db: Database, range_name: str = "7d") -> dict[str, Any]:
+def build_stats(
+    db: Database, range_name: str = "7d", space_id: str | None = None
+) -> dict[str, Any]:
     """Build the complete analytics response without sending task rows to the browser.
 
     A range is based on UTC calendar days, including today. Throughput and timing
@@ -78,6 +83,8 @@ def build_stats(db: Database, range_name: str = "7d") -> dict[str, Any]:
     """
     if range_name not in RANGES:
         raise ValueError("range must be one of 7d, 30d, all")
+    if space_id is not None and not is_space_id(space_id):
+        raise ValueError(f"unknown space id: {space_id}")
     current = now_dt()
     today = current.date()
     days = RANGES[range_name]
@@ -91,8 +98,33 @@ def build_stats(db: Database, range_name: str = "7d") -> dict[str, Any]:
     with db._lock:  # noqa: SLF001 - Database owns the connection and lock.
         rows = [dict(row) for row in db._conn.execute(  # noqa: SLF001
             "SELECT id, repo, workflow_type, stage_executor, status, created_at, "
-            "started_at, finished_at FROM tasks"
+            "started_at, finished_at, locked_by_worker_id, session_refs_json FROM tasks"
         ).fetchall()]
+
+    if space_id is not None:
+        rows = [row for row in rows if space_for_repo(row.get("repo")) == space_id]
+        for row in rows:
+            row["session_refs"] = json.loads(row.pop("session_refs_json") or "{}")
+    space_worker_ids: set[str] | None = None
+    space_running_by_worker: dict[str, int] = {}
+    space_running_by_executor: dict[str, dict[str, int]] = {}
+    if space_id is not None:
+        space_worker_ids = set()
+        for row in rows:
+            worker_ids = {row.get("locked_by_worker_id")}
+            refs = row.get("session_refs", {})
+            if isinstance(refs, dict):
+                worker_ids.update(
+                    ref.get("worker_id") for ref in refs.values()
+                    if isinstance(ref, dict)
+                )
+            space_worker_ids.update(worker_id for worker_id in worker_ids if worker_id)
+            worker_id = row.get("locked_by_worker_id")
+            if row.get("status") == "running" and worker_id:
+                space_running_by_worker[worker_id] = space_running_by_worker.get(worker_id, 0) + 1
+                executor = row.get("stage_executor") or "auto"
+                counts = space_running_by_executor.setdefault(worker_id, {})
+                counts[executor] = counts.get(executor, 0) + 1
 
     def in_window(value: str | None) -> bool:
         parsed = _as_dt(value)
@@ -192,15 +224,22 @@ def build_stats(db: Database, range_name: str = "7d") -> dict[str, Any]:
 
     workers = []
     for worker in db.list_workers():
+        if space_worker_ids is not None and worker["id"] not in space_worker_ids:
+            continue
+        running = int(worker.get("running_count") or 0)
+        running_by_executor = worker.get("running_by_executor") or {}
+        if space_worker_ids is not None:
+            running = space_running_by_worker.get(worker["id"], 0)
+            running_by_executor = space_running_by_executor.get(worker["id"], {})
         workers.append({
             "id": worker["id"],
             "name": worker.get("name"),
-            "running": int(worker.get("running_count") or 0),
-            "running_count": int(worker.get("running_count") or 0),
+            "running": running,
+            "running_count": running,
             "max_concurrency": int(worker.get("max_concurrency") or 0),
             "last_heartbeat_at": worker.get("last_heartbeat_at"),
             "online": bool(worker.get("online")),
-            "running_by_executor": worker.get("running_by_executor") or {},
+            "running_by_executor": running_by_executor,
         })
 
     return {
