@@ -335,7 +335,7 @@ const BUCKETS = [
   { id: "queued", name: "排队中", statuses: ["queued"] },
   { id: "running", name: "运行中", statuses: ["running"] },
   { id: "blocked", name: "阻塞", statuses: ["blocked"] },
-  { id: "in_review", name: "待审批 / 验收", statuses: ["in_review"] },
+  { id: "in_review", name: "待验收", statuses: ["in_review"] },
   { id: "done", name: "已完成", statuses: ["done"] },
   { id: "failed", name: "失败", statuses: ["failed"] },
   { id: "cancelled", name: "已取消", statuses: ["cancelled"] },

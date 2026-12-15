@@ -265,7 +265,7 @@ body:has(.workspace) { background: #f7f6f3; }
 .detail-more { position: relative; margin-left: auto; flex-shrink: 0; }
 .detail-more > summary { list-style: none; }
 .detail-more > summary::-webkit-details-marker { display: none; }
-.detail-more-menu { position: absolute; right: 0; top: calc(100% + 8px); width: 150px; padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: 0 8px 24px #2020241a; background: var(--surface); z-index: 3; }
+.detail-more-menu { position: absolute; right: 0; top: calc(100% + 8px); width: 150px; padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: 0 8px 24px #2020241a; background: var(--surface); z-index: 4; }
 .detail-more-menu .btn { width: 100%; }
 .detail-description { padding: 26px 28px 24px; border-top: 1px solid var(--border); }
 .detail-description > h3, .detail-workflow h3 { font-size: var(--text-reading); font-weight: 650; }
