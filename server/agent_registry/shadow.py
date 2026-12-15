@@ -105,13 +105,17 @@ def _dot_legacy_signals(
     event_name = "task.resumed" if any(
         attempt.get("stage") == stage.name for attempt in task.get("stage_history", [])
     ) else "task.assigned"
-    subscriptions = [
+    active_subscriptions = [
         sub for sub in dot_routing.get("subscriptions", [])
         if sub.get("project_key") == project_id
-        and sub.get("event_name") == event_name
         and sub.get("status") == "active"
         and sub.get("expires_at", "") > generated_at
     ]
+    if event_name == "task.resumed" and not any(
+        sub.get("event_name") == event_name for sub in active_subscriptions
+    ):
+        event_name = "task.assigned"
+    subscriptions = [sub for sub in active_subscriptions if sub.get("event_name") == event_name]
     active_dispatches = [
         dispatch for dispatch in dot_routing.get("dispatches", [])
         if dispatch.get("task_id") == task["id"]
