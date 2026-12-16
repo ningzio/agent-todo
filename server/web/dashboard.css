@@ -116,6 +116,7 @@ body:has(.workspace) { background: #f7f6f3; }
 .sync-note { display: inline-flex; align-items: center; gap: var(--space-2); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .sync-note svg { width: 13px; height: 13px; }
 .dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: 0 0 auto; }
+.dot.mcp { color: var(--status-running); background: var(--status-running); }
 .worker-status { position: relative; flex: 1; min-width: 44px; max-width: 720px; margin-left: auto; }
 .worker-indicators { display: flex; gap: var(--space-2); }
 .worker-indicator { flex: 0 0 auto; max-width: 300px; padding-inline: var(--space-2); font-weight: 400; }
