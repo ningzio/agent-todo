@@ -244,6 +244,14 @@ class DotStore:
             c.execute("UPDATE workers SET liveness_until=? WHERE id=? AND node_kind='push_mcp'",
                       (row["until"], worker_id))
 
+    def record_activity(self, worker: str, principal: str, connection_method: str) -> None:
+        """Authenticated MCP activity, independent of subscriptions/heartbeats."""
+        with self.db.transaction() as c:
+            c.execute("UPDATE workers SET last_seen_at=?,connection_method=? "
+                      "WHERE id=? AND node_kind='push_mcp' "
+                      "AND json_extract(metadata_json,'$.principal_id')=?",
+                      (now_iso(), connection_method, worker, principal))
+
     def subscribe(self, principal: str, worker: str, project: str, name: str, expires: str,
                   *, delivery_mode: str = "local", callback_url: str | None = None,
                   signing_secret: str | None = None) -> dict:

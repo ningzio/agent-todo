@@ -2,8 +2,9 @@
 
 The legacy initialize/events framing is self-contained in the Hub. OAuth
 authentication lives in dot.oauth.
-Read tools have no side effects; task creation is limited to authorized projects,
-while execution collaboration tools are fenced to the authenticated node's attempt.
+Assignment polling renews authorized subscriptions; task creation is limited to
+explicitly authorized projects. Execution collaboration tools are fenced to the
+authenticated node's attempt.
 """
 from __future__ import annotations
 
@@ -321,6 +322,8 @@ def create_dot_router(engine) -> APIRouter:
             if settings.dot_oauth_enabled:
                 challenge += f' resource_metadata="{issuer(settings)}/.well-known/oauth-protected-resource"'
             return JSONResponse({"error": "unauthorized"}, status_code=401, headers={"WWW-Authenticate": challenge})
+        store.record_activity(settings.dot_worker_id, settings.dot_principal_id,
+                              "MCP/Bearer" if is_static_token else "MCP/OAuth")
         if request.method != "POST":
             return Response(status_code=405, headers={"Allow": "POST"})
         try:

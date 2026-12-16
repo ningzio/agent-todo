@@ -238,6 +238,9 @@ def build_stats(
             "running_count": running,
             "max_concurrency": int(worker.get("max_concurrency") or 0),
             "last_heartbeat_at": worker.get("last_heartbeat_at"),
+            "node_kind": worker["node_kind"],
+            "last_seen_at": worker["last_seen_at"],
+            "connection_method": worker["connection_method"],
             "online": bool(worker.get("online")),
             "running_by_executor": running_by_executor,
         })
