@@ -11,6 +11,8 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from .adapters.environment import validate_environment_variable_names
+
 _ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
@@ -77,6 +79,9 @@ class WorkerConfig(BaseModel):
     antigravity_mode: Literal["cli", "sdk"] = "cli"
     antigravity_bin: str = "agy"
     antigravity_default_model: str | None = None
+    adapter_env_passthrough: dict[str, list[str]] = Field(
+        default_factory=lambda: {"codex": [], "antigravity": []}
+    )
     antigravity_max_sessions: int = 4
     antigravity_session_ttl_sec: int = 1800
     # Cue trigger-and-monitor configuration (T-124)
@@ -150,6 +155,20 @@ class WorkerConfig(BaseModel):
     @classmethod
     def _expand_repos(cls, v: dict[str, str]) -> dict[str, str]:
         return {k: str(Path(p).expanduser()) for k, p in v.items()}
+
+    @field_validator("adapter_env_passthrough")
+    @classmethod
+    def _validate_adapter_env_passthrough(cls, value: dict[str, list[str]]) -> dict[str, list[str]]:
+        supported = {"codex", "antigravity"}
+        unknown = set(value) - supported
+        if unknown:
+            raise ValueError(
+                "adapter_env_passthrough supports only codex and antigravity"
+            )
+        return {
+            adapter: validate_environment_variable_names(names)
+            for adapter, names in value.items()
+        }
 
     @model_validator(mode="after")
     def _validate_executor_requirements(self) -> "WorkerConfig":

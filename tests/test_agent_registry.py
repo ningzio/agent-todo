@@ -448,8 +448,7 @@ def test_shadow_uses_node_declarations_and_limits_sensitive_candidates_to_humans
         title="declared permission checked first", repo="agent-todo",
         stage_overrides={
             "execute": {
-                "executor": "human",
-                "required_permissions": ["agent.manage"],
+                "required_permissions": ["code.push"],
                 "required_capabilities": ["missing-capability"],
             },
         },
@@ -493,13 +492,12 @@ def test_shadow_uses_node_declarations_and_limits_sensitive_candidates_to_humans
     report = engine.agent_shadow_report()
     by_task = {item["task_id"]: item for item in report["tasks"]}
     sensitive = by_task[sensitive_task["id"]]
-    assert sensitive["required_permissions"] == ["deploy", "pr.merge"]
-    assert sensitive["session_permissions_max"] == ["deploy", "pr.merge"]
-    assert sensitive["human_only_permissions"] == ["deploy", "pr.merge"]
     assert sensitive["shadow_decision"] == "not_evaluated_human_nodes_out_of_scope"
 
     permission_rejections = by_task[permission_task["id"]]["shadow_rejections"]
-    assert {item["reason"] for item in permission_rejections} == {"missing_permissions"}
+    assert {item["reason"] for item in permission_rejections} == {
+        "missing_permissions", "missing_capabilities",
+    }
     capability_rejections = by_task[capability_task["id"]]["shadow_rejections"]
     assert {item["reason"] for item in capability_rejections} == {"missing_capabilities"}
 

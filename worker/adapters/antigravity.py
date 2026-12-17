@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from collections import OrderedDict
 from contextlib import AsyncExitStack, contextmanager
@@ -14,6 +15,7 @@ from typing import Any, Callable, Iterator
 from ..progress import iter_stream_lines
 from ..worktree import WorktreeHandle, is_strictly_readonly
 from .base import MAX_SUMMARY_CHARS, ExecutionResult, ProgressCallback, finalize_summary
+from .environment import build_adapter_environment
 
 SDK_DEFAULT_MODEL = "gemini-4-hydrogen"
 
@@ -120,11 +122,13 @@ class AntigravityCliAdapter:
         hub_url: str,
         agent_mcp_token: str,
         default_model: str | None = None,
+        env_passthrough: list[str] | None = None,
     ) -> None:
         self.agy_bin = agy_bin
         self.hub_url = hub_url.rstrip("/")
         self.agent_mcp_token = agent_mcp_token
         self.default_model = default_model
+        self.env_passthrough = env_passthrough or []
 
     def build_command(
         self,
@@ -236,6 +240,11 @@ class AntigravityCliAdapter:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=str(handle.workdir),
+                env=build_adapter_environment(
+                    os.environ,
+                    injected={"AGENT_TODO_MCP_TOKEN": self.agent_mcp_token},
+                    passthrough=self.env_passthrough,
+                ),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )

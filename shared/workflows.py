@@ -178,9 +178,9 @@ def route_stage(stage: StageDef, values: dict[str, Any]) -> StageDef:
     if executor is not None:
         if not stage.reroutable and executor != stage.default_executor:
             raise ValueError(f"stage {stage.name} does not allow executor reassignment")
-        if executor == "human" and not (stage.allow_human or stage.human_gate):
-            raise ValueError(f"stage {stage.name} does not allow human execution")
         fields.update(default_executor=executor, human_gate=executor == "human")
+        if executor == "human":
+            fields.update(allow_human=True, default_permission="readonly")
     if values.get("required_capabilities") is None:
         values.pop("required_capabilities", None)
     for field in ("required_permissions", "session_permissions_max"):
@@ -249,9 +249,9 @@ def build_plan(data: TaskCreate, catalog: WorkflowCatalog | None = None) -> dict
             stage = route_stage(stage, override.model_dump(exclude_unset=True))
         from .permissions import HUMAN_ONLY_PERMISSION_ATOMS
         human_only = set(stage.required_permissions) & HUMAN_ONLY_PERMISSION_ATOMS
-        if human_only and not stage.human_gate:
+        if human_only and stage.pinned_agent_id and stage.default_executor != "human":
             raise ValueError(
-                "human-only permission(s) require an explicit human gate: "
+                "human-only permission(s) cannot pin a worker stage without an explicit human gate: "
                 + ", ".join(sorted(human_only))
             )
         if workflow == "bug_ui" and stage.name == "qc_verify" and stage.human_gate:

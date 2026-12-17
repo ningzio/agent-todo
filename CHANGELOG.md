@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Require human gates for newly declared `pr.merge`, `deploy`, and `agent.manage` stages; refuse legacy worker pull claims for human-only permissions, record authenticated dashboard human identity on gate decisions, and bind design approval to a manifest digest. Add a unified dashboard review inbox for human decisions and Agent review stages. Restricted action credentials remain deferred.
+- Enforce `pr.merge`, `deploy`, and `agent.manage` as human-only permissions across assignment and legacy worker pull claims, record authenticated dashboard human identity on gate decisions, and bind design approval to a manifest digest. Add a unified dashboard review inbox for human decisions and Agent review stages. Codex and Antigravity CLI children now receive a shared explicit environment allowlist with exact-name opt-ins defaulting empty. Restricted action credentials remain deferred.
 - Add an opt-in per-project automatic assignment policy with grant-first candidate filtering, capacity-backed claim leases, refusal/assignment audit events, rollback to legacy claims, and actual-versus-shadow reporting.
 - Allow task nodes to declare required permissions and session permission ceilings, validate pinned agents against project grants and capabilities, and enforce human-only shadow candidates for PR merge/deploy permissions without changing dispatch authority.
 - Automatically clean owner worker worktrees and scratch after terminal task states, preserve unmerged/cancelled code on origin with a task-recorded SHA before deletion, and expose cleanup retries without blocking completion. Add confirmed scratch backlog batches with age/status/size inventories and 85% disk warnings in worker logs and task artifacts.

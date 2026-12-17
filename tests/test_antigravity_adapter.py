@@ -213,7 +213,11 @@ def _write_agy_stub(tmp_path: Path, body: str) -> Path:
     return stub
 
 
-async def test_agy_cli_initial_resume_and_scoped_mcp_cleanup(tmp_path):
+async def test_agy_cli_initial_resume_and_scoped_mcp_cleanup(tmp_path, monkeypatch):
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret-sentinel")
+    monkeypatch.setenv("HTTPS_PROXY", "http://user:secret@proxy.invalid")
+    monkeypatch.setenv("XDG_CONFIG_HOME", "/tmp/agy-config")
+    monkeypatch.setenv("TASK_NON_SECRET", "allowlisted-sentinel")
     rec_file = tmp_path / "agy_calls.json"
     stub = _write_agy_stub(
         tmp_path,
@@ -223,7 +227,7 @@ from pathlib import Path
 argv = sys.argv[1:]
 mcp = json.loads(Path(".agents/mcp_config.json").read_text())
 calls = json.loads(Path({str(rec_file)!r}).read_text()) if Path({str(rec_file)!r}).exists() else []
-calls.append({{"argv": argv, "cwd": os.getcwd(), "mcp": mcp}})
+calls.append({{"argv": argv, "cwd": os.getcwd(), "mcp": mcp, "aws": os.environ.get("AWS_SECRET_ACCESS_KEY"), "proxy": os.environ.get("HTTPS_PROXY"), "xdg": os.environ.get("XDG_CONFIG_HOME"), "pass": os.environ.get("TASK_NON_SECRET"), "token": os.environ.get("AGENT_TODO_MCP_TOKEN")}})
 Path({str(rec_file)!r}).write_text(json.dumps(calls))
 print(json.dumps({{
     "conversation_id": "conv-123",
@@ -243,6 +247,7 @@ print(json.dumps({{
         agy_bin=str(stub),
         hub_url="https://todo.ningzio.com",
         agent_mcp_token="secret-tok",
+        env_passthrough=["TASK_NON_SECRET"],
     )
 
     # 1) Initial readonly run
@@ -281,6 +286,11 @@ print(json.dumps({{
     assert "--conversation" not in c1["argv"]
     assert c1["mcp"]["mcpServers"]["agent_todo"]["serverUrl"] == "https://todo.ningzio.com/mcp/agent"
     assert c1["mcp"]["mcpServers"]["agent_todo"]["headers"]["Authorization"] == "Bearer secret-tok"
+    assert c1["aws"] is None
+    assert c1["proxy"] is None
+    assert c1["xdg"] == "/tmp/agy-config"
+    assert c1["pass"] == "allowlisted-sentinel"
+    assert c1["token"] == "secret-tok"
 
     assert c2["argv"][c2["argv"].index("--mode") + 1] == "accept-edits"
     assert c2["argv"][c2["argv"].index("--conversation") + 1] == "conv-123"
@@ -329,6 +339,15 @@ def test_build_adapters_selects_cli_or_sdk():
     )
     cli_adapters = build_adapters(WorkerConfig(**base, antigravity_mode="cli"))
     assert isinstance(cli_adapters["antigravity"], AntigravityCliAdapter)
+
+    pass_through = WorkerConfig(
+        **base,
+        antigravity_mode="cli",
+        adapter_env_passthrough={"antigravity": ["EXACT_AUTH_VAR"]},
+    )
+    configured_adapter = build_adapters(pass_through)["antigravity"]
+    assert isinstance(configured_adapter, AntigravityCliAdapter)
+    assert configured_adapter.env_passthrough == ["EXACT_AUTH_VAR"]
 
     sdk_adapters = build_adapters(WorkerConfig(**base, antigravity_mode="sdk"))
     assert isinstance(sdk_adapters["antigravity"], AntigravityAdapter)
