@@ -13,6 +13,7 @@ from urllib.parse import quote
 import httpx
 
 from shared.models import PRState
+from shared.workflows import legacy_plan, task_stage
 
 from .config import Settings
 
@@ -40,6 +41,39 @@ class BranchComparison:
 def code_branch(task: dict[str, Any]) -> str | None:
     branch = task["artifacts"].get("branch_name")
     return branch if task.get("repo") and isinstance(branch, str) and branch.strip() else None
+
+
+def has_write_stage(task: dict[str, Any]) -> bool:
+    """Whether this task plan contains a stage that writes repository code."""
+    plan = task.get("plan") or legacy_plan(task)
+    return any(
+        task_stage(task, stage["name"]).default_permission == "workspace-write"
+        for stage in plan.get("stages", [])
+    )
+
+
+def requires_published_task_branch(task: dict[str, Any]) -> bool:
+    """Whether PR eligibility needs a verified task-owned branch artifact.
+
+    Research tasks and plans without any code-writing stage normally use a
+    detached checkout or scratch output. A report's arbitrary branch name is
+    not enough to turn those tasks into code submissions. A task-owned branch
+    must be both the expected ref and marked published by the worker.
+    """
+    return (task.get("workflow_type") == "research"
+            or not has_write_stage(task))
+
+
+def task_pr_branch(task: dict[str, Any]) -> str | None:
+    """Return a branch eligible for the task's PR gate, if one exists."""
+    branch = code_branch(task)
+    if branch is None:
+        return None
+    if requires_published_task_branch(task):
+        expected = f"agent/{task['id']}"
+        if branch != expected or task["artifacts"].get("pushed") is not True:
+            return None
+    return branch
 
 
 def target_base(task: dict[str, Any]) -> str:

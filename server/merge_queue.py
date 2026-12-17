@@ -13,7 +13,7 @@ from shared.models import WorkerMergeClaimRequest, WorkerMergeLease, WorkerMerge
 from shared.workflows import next_task_stage, pending_human_gate
 
 from .db import iso, now_dt, now_iso
-from .github import code_branch, target_base
+from .github import target_base, task_pr_branch
 
 ACTIVE = ("pending", "prechecking", "queued", "running")
 STATUSES = (*ACTIVE, "succeeded", "failed", "conflict", "superseded")
@@ -26,7 +26,7 @@ def public_job(job: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 def final_code_review(task: dict[str, Any]) -> bool:
-    return bool(task["status"] == "in_review" and code_branch(task)
+    return bool(task["status"] == "in_review" and task_pr_branch(task)
                 and not pending_human_gate(task) and next_task_stage(task) is None)
 
 
@@ -67,7 +67,7 @@ class MergeQueueMixin:
     def _current_merge(self, job: dict[str, Any]) -> bool:
         task = self._get(job["task_id"])
         return (final_code_review(task) and task["merge_job_id"] == job["id"]
-                and code_branch(task) == job["source_branch"]
+                and task_pr_branch(task) == job["source_branch"]
                 and target_base(task) == job["target_branch"]
                 and task.get("review_entry_id") == job["review_entry_id"]
                 and (bool(job.get("retry_of_id")) or not job.get("source_sha")
@@ -130,7 +130,7 @@ class MergeQueueMixin:
                 raise ValueError("merge enqueue requires final in_review with a published code branch")
             if task["pr_state"] == "not_required":
                 raise ValueError("merge enqueue is not applicable because the published branch has no code diff")
-            source, target = code_branch(task), target_base(task)
+            source, target = task_pr_branch(task), target_base(task)
             if not valid_branch(source) or not valid_branch(target) or source == target:
                 raise ValueError("merge requires distinct, valid source and target branch names")
             if source_sha is not None and (len(source_sha) not in {40, 64}
