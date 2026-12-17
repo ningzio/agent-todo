@@ -18,8 +18,8 @@ from shared.models import (
     NotifyPolicy,
     PRState,
     ReviewVerdict,
-    TaskCreate,
     StageRouteOverride,
+    TaskCreate,
     TaskStatus,
     WorkerFinalizeRequest,
     WorkerProgressRequest,
@@ -27,19 +27,34 @@ from shared.models import (
 )
 from shared.permissions import HUMAN_ONLY_PERMISSION_ATOMS
 from shared.workflows import (
-    StageDef, WorkflowCatalog, build_plan, task_stage, next_task_stage,
-    development_task_stage, pending_human_gate, route_stage, effective_capabilities,
+    StageDef,
+    WorkflowCatalog,
+    build_plan,
+    development_task_stage,
+    effective_capabilities,
+    next_task_stage,
+    pending_human_gate,
+    route_stage,
+    task_stage,
 )
 
-from .config import Settings
-from .attachments import AttachmentStore
 from .agent_registry.assignment import ASSIGNMENT_POLICY_VERSION
 from .agent_registry.shadow import build_shadow_report
-from .cleanup import ArtifactCleanup, SYSTEM_EVENTS
-from .db import Database, now_iso, now_dt, iso
+from .attachments import AttachmentStore
+from .cleanup import SYSTEM_EVENTS, ArtifactCleanup
+from .config import Settings
+from .db import Database, iso, now_dt, now_iso
 from .dot.store import DotStore
-from .github import GitHubClient, GitHubError, PullRequest, code_branch, target_base
-from .merge_queue import MergeQueueMixin, final_code_review, public_job
+from .github import (
+    GitHubClient,
+    GitHubError,
+    PullRequest,
+    code_branch,
+    requires_published_task_branch,
+    target_base,
+    task_pr_branch,
+)
+from .merge_queue import MergeQueueMixin, public_job
 from .notifier.dispatcher import NotificationDispatcher
 from .task_eligibility import eligibility_snapshot
 from .workflow_config import WorkflowConfig
@@ -273,8 +288,32 @@ class TaskEngine(MergeQueueMixin):
 
     def _ensure_review_pr(self, task_id: str) -> dict[str, Any]:
         task = self._get(task_id)
-        branch = code_branch(task)
-        if not final_code_review(task) or not branch:
+        if (task["status"] != TaskStatus.IN_REVIEW.value or pending_human_gate(task)
+                or next_task_stage(task) is not None):
+            return task
+        branch = task_pr_branch(task)
+        if (not branch and requires_published_task_branch(task)
+                and (task["pr_state"] != PRState.NONE.value or task["pr_number"] is not None
+                     or task["pr_url"] is not None or task["pr_base"] is not None)):
+            # Research/read-only results can contain executor-reported branch
+            # metadata. It is not a PR reference unless the task published its
+            # own expected agent/<task_id> branch. Normalize stale state from
+            # older Hub versions while preserving the raw artifact for audit.
+            previous_pr = {
+                "pr_number": task["pr_number"], "pr_url": task["pr_url"],
+                "pr_state": task["pr_state"], "pr_base": task["pr_base"],
+            }
+            task = self.db.update_task(
+                task_id, pr_number=None, pr_url=None,
+                pr_state=PRState.NONE.value, pr_base=None,
+            )
+            self.db.add_event(
+                task_id, "system", EventType.PR_UPDATED,
+                "Cleared stale PR state because no published task-owned branch exists",
+                {"reason": "no_published_task_branch",
+                 "reported_branch": code_branch(task), **previous_pr},
+            )
+        if not branch:
             return task
         base = target_base(task)
         # Remote Git evidence is authoritative, including for legacy tasks that
@@ -370,7 +409,7 @@ class TaskEngine(MergeQueueMixin):
             task = self._ensure_review_pr(task_id)
             if task["pr_state"] == PRState.NOT_REQUIRED.value:
                 return task
-            branch = code_branch(task)
+            branch = task_pr_branch(task)
             if not branch or not task["pr_number"] or not self.github.enabled:
                 return task
             try:
@@ -388,8 +427,8 @@ class TaskEngine(MergeQueueMixin):
             task = self._get(task_id)
             if TaskStatus(task["status"]) in TERMINAL_STATUSES:
                 raise EngineError("cannot replace the PR of a terminal task")
-            if not code_branch(task):
-                raise EngineError("PR reference requires a task with a repo and published branch_name")
+            if not task_pr_branch(task):
+                raise EngineError("PR reference requires a published task-owned agent/<task_id> branch")
             if type(pr_number) is not int or pr_number <= 0 or pr_state not in {"open", "merged", "closed"}:
                 raise EngineError("pr_number must be positive; pr_state must be open/merged/closed")
             try:
@@ -2121,6 +2160,11 @@ class TaskEngine(MergeQueueMixin):
                 raise EngineError(f"invalid verdict {verdict!r}")
             if stage_ref.get("push_check_required") and stage_ref.get("pending_submission"):
                 return task
+            submitted_artifacts = dict(artifacts or {})
+            if requires_published_task_branch(task):
+                # Executors may describe a branch, but only the worker's
+                # verified push checkpoint can mark it as published.
+                submitted_artifacts.pop("pushed", None)
             with self.attachments.add_many(task_id, attachments or []) as records:
                 self._attachment_events(task_id, records, actor)
                 if (task["workflow_type"] == WorkflowType.DESIGN_FIRST.value
@@ -2139,7 +2183,7 @@ class TaskEngine(MergeQueueMixin):
                         }),
                     )
                 else:
-                    merged = self._merge_artifacts(task["artifacts"], artifacts or {})
+                    merged = self._merge_artifacts(task["artifacts"], submitted_artifacts)
                     self.db.update_task(task_id, result_summary=summary, artifacts=merged)
                 event_payload: dict[str, Any] = {
                     "verdict": verdict,
@@ -2166,7 +2210,7 @@ class TaskEngine(MergeQueueMixin):
                     # published and verified this attempt's actual local HEAD.
                     return self._get(task_id)
                 self._finish_attempt(self._get(task_id), "rejected" if verdict == "changes_requested" else "completed", summary,
-                                     verdict=verdict, artifacts=artifacts,
+                                     verdict=verdict, artifacts=submitted_artifacts,
                                      attachment_ids=[r["id"] for r in records])
                 self._advance(self._get(task_id), verdict, allow_missing_verdict=False)
         return self._get(task_id)
@@ -2326,13 +2370,18 @@ class TaskEngine(MergeQueueMixin):
                 )
                 session_ref.setdefault("summary", design.get("summary") or req.summary or "")
                 session_ref["attachment_ids"] = self._design_attachment_ids(task)
+            reported_artifacts = dict(req.artifacts or {})
+            if requires_published_task_branch(task):
+                # Do not trust a self-reported `pushed` flag from a readonly or
+                # research result. The verified checkpoint below owns it.
+                reported_artifacts.pop("pushed", None)
             if session_ref:
                 updates["session_refs"] = self._merge_session_ref(
                     task, stage, {**session_ref, "worker_id": req.worker_id}
                 )
-            if req.artifacts and not (design_first and stage == "design"):
+            if reported_artifacts and not (design_first and stage == "design"):
                 updates["artifacts"] = self._merge_artifacts(
-                    task["artifacts"], req.artifacts
+                    task["artifacts"], reported_artifacts
                 )
             if updates:
                 task = self.db.update_task(task_id, **updates)
@@ -2342,7 +2391,7 @@ class TaskEngine(MergeQueueMixin):
             for i in range(len(history) - 1, -1, -1):
                 if history[i]["stage"] == stage and history[i]["attempt_id"] == expected:
                     history[i] = {**history[i], "session_ref": session_ref,
-                                  "artifacts": self._merge_artifacts(history[i].get("artifacts", {}), req.artifacts or {})}
+                              "artifacts": self._merge_artifacts(history[i].get("artifacts", {}), reported_artifacts)}
                     task = self.db.update_task(task_id, stage_history=history)
                     break
 
@@ -2611,7 +2660,9 @@ class TaskEngine(MergeQueueMixin):
         # Refresh in its own committed transaction, even when the gate below rejects.
         task = self._get(task_id)
         self._require_status(task, TaskStatus.IN_REVIEW)
-        if code_branch(task) and not pending_human_gate(task):
+        if (not pending_human_gate(task)
+                and (task_pr_branch(task) or task["pr_state"] != PRState.NONE.value
+                     or task["pr_number"] is not None)):
             self.sync_pr_state(task_id)
         with self.db.transaction():
             task = self._get(task_id)
@@ -2620,7 +2671,8 @@ class TaskEngine(MergeQueueMixin):
                 raise EngineError("design approval is required; use approve_design instead of complete_task")
             if pending_human_gate(task):
                 raise EngineError("human acceptance is required; use approve_gate before complete_task")
-            if code_branch(task) and task["pr_state"] not in {
+            branch = task_pr_branch(task)
+            if branch and task["pr_state"] not in {
                 PRState.MERGED.value, PRState.NOT_REQUIRED.value,
             }:
                 guidance = (
@@ -2635,7 +2687,7 @@ class TaskEngine(MergeQueueMixin):
                     f"Task remains in_review. {guidance}",
                     code="pr_not_merged", context={"pr_state": task["pr_state"]},
                 )
-            if code_branch(task):
+            if branch:
                 self._ensure_no_active_merge(task)
             self.db.update_task(
                 task_id, status=TaskStatus.DONE.value, finished_at=now_iso(),

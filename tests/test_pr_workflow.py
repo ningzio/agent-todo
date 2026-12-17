@@ -11,7 +11,7 @@ from pydantic import SecretStr
 from server.db import TASK_COLUMNS, Database
 from server.engine import EngineError
 from server.github import BranchComparison, GitHubClient, GitHubError
-from shared.models import TaskCreate, WorkerFinalizeRequest, PushCheckpoint
+from shared.models import PushCheckpoint, TaskCreate, WorkerFinalizeRequest
 
 ORIGINAL_COMPARE = GitHubClient.compare_branches
 
@@ -336,6 +336,64 @@ def test_non_code_tasks_do_not_need_pr(stack, repo):
     assert result["pr_state"] == "none"
     assert all(result[key] is None for key in ("pr_number", "pr_url", "pr_base"))
     assert stack.engine.complete_task(task["id"])["status"] == "done"
+
+
+def test_readonly_research_reported_main_branch_does_not_enter_pr_gate(stack):
+    task = stack.engine.create_task(TaskCreate(
+        title="Cue read-only acceptance", repo="agent-todo", workflow_type="research",
+    ))
+    stack.engine.claim("cue", ["antigravity"])
+
+    result = stack.engine.submit_stage_result(
+        task["id"], "Read-only acceptance report", {"branch_name": "main"},
+    )
+
+    assert result["permission_mode"] == "readonly"
+    assert result["status"] == "in_review" and result["pr_state"] == "none"
+    events = stack.db.list_events(task["id"])
+    assert not {"pr_pending", "pr_diff_check_failed"} & {event["event_type"] for event in events}
+    assert stack.engine.complete_task(task["id"])["status"] == "done"
+
+
+def test_readonly_research_cannot_self_report_a_published_branch(stack):
+    task = stack.engine.create_task(TaskCreate(
+        title="Cue read-only acceptance with branch claim",
+        repo="agent-todo", workflow_type="research",
+    ))
+    stack.engine.claim("cue", ["antigravity"])
+
+    result = stack.engine.submit_stage_result(
+        task["id"], "Read-only acceptance report",
+        {"branch_name": f"agent/{task['id']}", "pushed": True},
+    )
+
+    assert result["artifacts"]["branch_name"] == f"agent/{task['id']}"
+    assert result["artifacts"].get("pushed") is not True
+    assert result["status"] == "in_review" and result["pr_state"] == "none"
+    assert stack.engine.complete_task(task["id"])["status"] == "done"
+
+
+def test_readonly_research_clears_legacy_pending_pr_before_completion(stack):
+    task = stack.engine.create_task(TaskCreate(
+        title="Legacy Cue read-only acceptance", repo="agent-todo", workflow_type="research",
+    ))
+    stack.engine.claim("cue", ["antigravity"])
+    result = stack.engine.submit_stage_result(
+        task["id"], "Read-only acceptance report", {"branch_name": "main"},
+    )
+    assert result["status"] == "in_review" and result["pr_state"] == "none"
+
+    # Model a task created by the previous implementation, which persisted a
+    # pending PR state despite having no task-owned published branch.
+    stack.db.update_task(task["id"], pr_state="pending", pr_base="main")
+    completed = stack.engine.complete_task(task["id"])
+
+    assert completed["status"] == "done" and completed["pr_state"] == "none"
+    assert completed["pr_number"] is None and completed["pr_url"] is None
+    assert completed["pr_base"] is None
+    correction = next(event for event in stack.db.list_events(task["id"])
+                      if event["event_type"] == "pr_updated")
+    assert correction["payload"]["reason"] == "no_published_task_branch"
 
 
 @pytest.mark.parametrize("failure", [401, 403, 422, 500, "timeout", "invalid-json", "invalid-pr"])
