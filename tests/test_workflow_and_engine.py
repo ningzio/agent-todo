@@ -670,7 +670,7 @@ def test_plan_snapshot_and_bug_ui_trimmed_flow(stack):
     gate = stack.db.get_task(task["id"])
     assert gate["status"] == "in_review" and gate["current_stage"] == "qc_verify"
     assert gate["stage_executor"] == "human"
-    e.approve_gate(task["id"], "Wally browser self-check passed")
+    e.approve_gate(task["id"], "Wally browser self-check passed", actor="admin")
     assert stack.db.get_task(task["id"])["status"] == "in_review"
     e.complete_task(task["id"], "accepted")
     assert stack.db.get_task(task["id"])["status"] == "done"

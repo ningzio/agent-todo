@@ -278,9 +278,11 @@ def test_design_first_decisions_and_paths_through_real_mcp_and_rest(client, acto
         assert client.post(f"/api/ui/tasks/{tid}/complete", headers=admin, json={}).status_code == 400
         if revision == 1:
             if actor == "muse":
-                rework = call(client, "/mcp/muse", "muse-tok", "request_design_rework", {
-                    "task_id": tid, "feedback": "Increase contrast of the primary action",
-                })
+                denied = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {"name": "request_design_rework",
+                    "arguments": {"task_id": tid, "feedback": "Increase contrast of the primary action"}}).json()["result"]
+                assert denied.get("isError") is True
+                rework = client.post(f"/api/ui/tasks/{tid}/design-rework", headers=admin,
+                                     json={"feedback": "Increase contrast of the primary action"}).json()
             else:
                 bad = client.post(f"/api/ui/tasks/{tid}/design-rework", headers=admin, json={"feedback": " "})
                 assert bad.status_code == 400
@@ -289,9 +291,10 @@ def test_design_first_decisions_and_paths_through_real_mcp_and_rest(client, acto
             assert rework["status"] == "queued" and rework["stage"] == "design"
 
     if actor == "muse":
-        result = call(client, "/mcp/muse", "muse-tok", "approve_design", {"task_id": tid})
-    else:
-        result = client.post(f"/api/ui/tasks/{tid}/approve-design", headers=admin).json()
+        denied = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {"name": "approve_design",
+                      "arguments": {"task_id": tid}}).json()["result"]
+        assert denied.get("isError") is True
+    result = client.post(f"/api/ui/tasks/{tid}/approve-design", headers=admin).json()
     assert result["stage"] == "develop" and result["status"] == "queued"
     # The executor can retrieve the exact approved revision across worker hosts.
     ctx = call(client, "/mcp/agent", "agent-tok", "get_my_task", {"task_id": tid})
@@ -315,7 +318,7 @@ def test_design_first_decisions_and_paths_through_real_mcp_and_rest(client, acto
     assert after["status"] == "in_review" and after["stage"] != "design_review"
     detail = client.get(f"/api/ui/tasks/{tid}", headers=admin).json()
     decisions = [event for event in detail["events"] if event["event_type"] in {"design_approved", "design_rework_requested"}]
-    assert [event["actor"] for event in decisions] == [actor, actor]
+    assert [event["actor"] for event in decisions] == ["admin", "admin"]
     assert detail["task"]["artifacts"] == {"branch_name": f"agent/{tid}"}
 
 
@@ -686,9 +689,11 @@ def test_muse_bug_ui_gate_retry_and_frozen_context(client):
     engine.request_clarification(tid, "need human verification")
     gate = call(client, "/mcp/muse", "muse-tok", "retry_stage", {"task_id": tid, "executor": "human"})
     assert gate["human_gate"] is True
-    approved = call(client, "/mcp/muse", "muse-tok", "approve_gate", {
-        "task_id": tid, "note": "browser check passed",
-    })
+    denied = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {"name": "approve_gate",
+                  "arguments": {"task_id": tid, "note": "browser check passed"}}).json()["result"]
+    assert denied.get("isError") is True
+    approved = client.post(f"/api/ui/tasks/{tid}/approve-gate", headers={"Authorization": "Bearer adm"},
+                           json={"note": "browser check passed"}).json()
     assert approved["status"] == "in_review" and approved["human_gate"] is False
     call(client, "/mcp/muse", "muse-tok", "complete_task", {"task_id": tid})
     assert db.get_task(tid)["status"] == "done"

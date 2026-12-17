@@ -247,6 +247,13 @@ def build_plan(data: TaskCreate, catalog: WorkflowCatalog | None = None) -> dict
         stage = route_stage(stage, defaults)
         if override := data.stage_overrides.get(template.name):
             stage = route_stage(stage, override.model_dump(exclude_unset=True))
+        from .permissions import HUMAN_ONLY_PERMISSION_ATOMS
+        human_only = set(stage.required_permissions) & HUMAN_ONLY_PERMISSION_ATOMS
+        if human_only and not stage.human_gate:
+            raise ValueError(
+                "human-only permission(s) require an explicit human gate: "
+                + ", ".join(sorted(human_only))
+            )
         if workflow == "bug_ui" and stage.name == "qc_verify" and stage.human_gate:
             stage = stage.model_copy(update={"role": "human_gate"})
         preset_stages.append(stage.model_dump())

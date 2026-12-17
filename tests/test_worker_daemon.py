@@ -308,13 +308,13 @@ async def test_design_first_daemon_gate_rework_and_isolated_development(tmp_path
         assert app.state.db.get_task(tid)["current_stage"] == "design_review"
         assert app.state.db.get_task(tid)["artifacts"] == {}
         assert await daemon.poll_once() is False
-        app.state.engine.request_design_rework(tid, "Make the action clearer")
+        app.state.engine.request_design_rework(tid, "Make the action clearer", actor="admin")
         await run_one()
         assert await daemon.poll_once() is False
         gate = app.state.db.get_task(tid)
         assert gate["session_refs"]["design"]["thread_id"] == "design-2"
         assert len(app.state.engine.list_attachments(tid)) == 2
-        app.state.engine.approve_design(tid)
+        app.state.engine.approve_design(tid, actor="admin")
         await run_one()
         developed = app.state.db.get_task(tid)
         assert developed["artifacts"]["changed_files"] == ["feature.txt"]

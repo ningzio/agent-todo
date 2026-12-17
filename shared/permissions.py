@@ -24,7 +24,7 @@ PERMISSION_ATOMS = tuple(
 PERMISSION_SET = frozenset(PERMISSION_ATOMS)
 # Keep this explicit so adding another sensitive atom cannot silently change
 # the human-only candidate policy.
-HUMAN_ONLY_PERMISSION_ATOMS = frozenset({"pr.merge", "deploy"})
+HUMAN_ONLY_PERMISSION_ATOMS = frozenset({"pr.merge", "deploy", "agent.manage"})
 
 
 def validate_permissions(permissions: list[str] | tuple[str, ...]) -> None:

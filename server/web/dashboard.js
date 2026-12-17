@@ -900,6 +900,24 @@ function renderOverviewPage() {
 function renderAnalysisPlaceholder() {
   return `<section class="analysis-placeholder-page" aria-labelledby="analysis-title"><header class="page-heading"><h1 id="analysis-title" tabindex="-1">分析</h1></header><div class="analysis-placeholder"><span aria-hidden="true">${icon("chart")}</span><h2>分析暂不可用</h2><p>当前工作台尚未提供分析视图。可返回总览查看任务状态，或前往需求列表查看任务进度。</p><div class="analysis-actions"><button type="button" class="btn" data-view="overview">返回总览</button><button type="button" class="btn btn-quiet" data-view="tasks">查看需求</button></div></div></section>`;
 }
+function renderReviewInbox() {
+  const rows = state.tasks.filter(task => task.status === "in_review")
+    .sort((a, b) => (Date.parse(a.updated_at) || 0) - (Date.parse(b.updated_at) || 0));
+  const humanOnly = task => Boolean(task.human_gate || task.stage_executor === "human" ||
+    ["design_review", "human_gate"].includes(task.current_stage || task.stage));
+  const waitingReason = task => {
+    if (humanOnly(task)) return "等待已验证的 human principal 明确决定";
+    if (task.stage_executor && task.stage_executor !== "auto") return `等待 ${task.stage_executor} 提交独立审核结论`;
+    return "等待符合权限与能力要求的审核者";
+  };
+  return `<section class="overview-page" aria-labelledby="review-inbox-title">
+    <header class="page-heading"><div><h1 id="review-inbox-title" tabindex="-1">待审核</h1><p class="muted">人类决策与独立 Agent 审查集中在此处</p></div><span class="overview-updated">${rows.length} 项待处理</span></header>
+    <div class="overview-stats"><article class="overview-stat"><span>全部待处理</span><strong>${rows.length}</strong></article><article class="overview-stat"><span>Human 决策</span><strong>${rows.filter(humanOnly).length}</strong></article><article class="overview-stat"><span>Agent 审查</span><strong>${rows.filter(task => !humanOnly(task)).length}</strong></article></div>
+    <section class="overview-panel overview-recent"><header><div><h2>待处理队列</h2><p>按等待时间排列，打开事项查看结论和产物版本</p></div></header>
+    ${rows.length ? `<div class="overview-table-wrap"><table class="overview-table"><thead><tr><th>事项</th><th>类别</th><th>阶段</th><th>等待原因</th><th>更新</th></tr></thead><tbody>${rows.map(task => `<tr class="overview-task-row task-row" data-id="${esc(task.id)}" tabindex="0" role="button" aria-label="打开 ${esc(task.id)} ${esc(task.title)}"><td><span class="task-id">${esc(task.id)}</span><strong>${esc(task.title)}</strong></td><td>${humanOnly(task) ? "H2 · human-only" : "H0 · Agent 审查"}</td><td>${esc(STAGE[task.current_stage || task.stage] || task.current_stage || task.stage || "—")}</td><td>${esc(waitingReason(task))}</td><td>${esc(relativeTime(task.updated_at))}</td></tr>`).join("")}</tbody></table></div>` : `<div class="overview-empty"><p>当前没有待审核事项</p></div>`}</section>
+    <footer class="page-footer"><span>审批结论需绑定对应产物版本</span><span>敏感执行凭据代理属于后续单元 3</span></footer>
+  </section>`;
+}
 function revealMatchingColumn() {
   const tasks = filteredTasks();
   const selected = BUCKETS.find(group => group.id === state.column);
@@ -920,8 +938,8 @@ function renderBoard({ revealMatches = false } = {}) {
   const focusedId = focused?.id;
   const focusedTask = focused?.closest(".card, .task-row, .worker-row")?.dataset.id || focused?.closest(".worker-row")?.dataset.workerId;
   const selection = focusedId === "board-search" ? [focused.selectionStart, focused.selectionEnd] : null;
-  const navItems = [["overview", "总览", "home"], ["tasks", "需求", "queue"], ["analytics", "分析", "chart"]];
-  const page = state.view === "workers" ? renderWorkersPage() : state.view === "analytics" ? renderAnalysisPlaceholder() : state.view === "tasks" ? state.taskView === "board" ? renderKanbanPage() : renderListPage() : renderOverviewPage();
+  const navItems = [["overview", "总览", "home"], ["tasks", "需求", "queue"], ["reviews", "待审核", "inbox"], ["analytics", "分析", "chart"]];
+  const page = state.view === "workers" ? renderWorkersPage() : state.view === "analytics" ? renderAnalysisPlaceholder() : state.view === "reviews" ? renderReviewInbox() : state.view === "tasks" ? state.taskView === "board" ? renderKanbanPage() : renderListPage() : renderOverviewPage();
   const activeSpace = selectedSpace();
   document.documentElement.dataset.theme = state.theme;
   root.innerHTML = `<div class="agent-shell${state.mobileNavOpen ? " mobile-nav-open" : ""}" data-theme="${state.theme}" data-view="${state.view}" data-collapsed="${state.sidebarCollapsed}" style="--sidebar-width:${state.sidebarCollapsed ? 72 : state.sidebarWidth}px">

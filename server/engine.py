@@ -465,6 +465,7 @@ class TaskEngine(MergeQueueMixin):
         self.db.update_task(task["id"], stage_history=history)
 
     def _record_gate_decision(self, task: dict[str, Any], summary: str, approved: bool, actor: str) -> None:
+        self._require_authenticated_human_actor(actor)
         stage = task_stage(task)
         history = list(task["stage_history"])
         verdict = "approved" if approved else "changes_requested"
@@ -483,8 +484,23 @@ class TaskEngine(MergeQueueMixin):
                 session_permissions_max=stage.session_permissions_max,
                 required_capabilities=stage.required_capabilities,
             ))
+        decision.update({
+            "human_principal_agent_id": "human-ning",
+            "human_principal_source": "authenticated_dashboard_session",
+        })
         history.append(decision)
         self.db.update_task(task["id"], stage_history=history)
+
+    @staticmethod
+    def _require_authenticated_human_actor(actor: str) -> None:
+        # Only dashboard routes protected by the admin session currently have
+        # a verifiable human principal. Muse MCP's `actor=muse` is an agent
+        # identity and cannot stand in for human approval.
+        if actor != "admin":
+            raise EngineError(
+                "human decision requires an authenticated human dashboard session; "
+                "Muse MCP cannot prove human approval"
+            )
 
     def agent_shadow_report(self) -> dict[str, Any]:
         """Read current routing inputs and compare candidates without side effects."""
@@ -1294,18 +1310,23 @@ class TaskEngine(MergeQueueMixin):
             )
         return True
 
-    @staticmethod
-    def _claimable_stage(task: dict[str, Any]) -> bool:
+    def _claimable_stage(self, task: dict[str, Any]) -> bool:
         stage = task_stage(task)
         if stage.human_gate or task["stage_executor"] == "human":
+            return False
+        if set(stage.required_permissions) & HUMAN_ONLY_PERMISSION_ATOMS:
             return False
         if task["workflow_type"] != WorkflowType.DESIGN_FIRST.value:
             return True
         # Enforce approval independently of status, capabilities and affinity.
         # Even an accidentally queued develop/review stage cannot skip the gate.
-        return stage.name == "design" or bool(
-            task["session_refs"].get("design_review", {}).get("approved_at")
-        )
+        if stage.name == "design":
+            return True
+        approval = task["session_refs"].get("design_review", {})
+        return bool(approval.get("approved_at") and (
+            not approval.get("approved_manifest_sha256")
+            or self._design_manifest(task)["sha256"] == approval["approved_manifest_sha256"]
+        ))
 
     def task_eligibility(self, task_id: str) -> dict[str, Any]:
         """Explain current claim blockers without selecting or changing a task."""
@@ -1346,6 +1367,11 @@ class TaskEngine(MergeQueueMixin):
             if not executor or executor == "auto":
                 executor = next((name for name in ("codex", "antigravity")
                                  if name in executor_capabilities), None)
+            # Pull/fallback claims have no independently authenticated human
+            # principal. Never let them execute a human-only stage, even when
+            # project auto-assignment is disabled.
+            if set(task_stage(task).required_permissions) & HUMAN_ONLY_PERMISSION_ATOMS:
+                return False
             if available_executors is not None and executor not in available_executors:
                 return False
             assignment = None
@@ -1752,6 +1778,8 @@ class TaskEngine(MergeQueueMixin):
 
     @staticmethod
     def _dot_capable(task: dict) -> bool:
+        if set(task_stage(task).required_permissions) & HUMAN_ONLY_PERMISSION_ATOMS:
+            return False
         return effective_capabilities(
             task["required_capabilities"], task["stage_executor"],
             workflow_type=task["workflow_type"], current_stage=task["current_stage"],
@@ -2147,6 +2175,7 @@ class TaskEngine(MergeQueueMixin):
         self, task: dict[str, Any], verdict: str | None, allow_missing_verdict: bool
     ) -> None:
         wf, stage = task["workflow_type"], task["current_stage"]
+        self._assert_design_approval_current(task)
         policy = task_stage(task)
         if policy.requires_verdict:
             if verdict == ReviewVerdict.CHANGES_REQUESTED.value:
@@ -2450,9 +2479,10 @@ class TaskEngine(MergeQueueMixin):
             raise EngineError("design decision requires a design_first task at design_review")
         self._require_status(task, TaskStatus.IN_REVIEW)
 
-    def approve_gate(self, task_id: str, note: str = "", actor: str = "muse") -> dict[str, Any]:
+    def approve_gate(self, task_id: str, note: str = "", actor: str = "admin") -> dict[str, Any]:
         """Record human acceptance, then advance to the next stage/final review."""
         with self.db.transaction():
+            self._require_authenticated_human_actor(actor)
             task = self._get(task_id)
             if task["workflow_type"] == "design_first" and task["current_stage"] == "design_review":
                 return self.approve_design(task_id, actor)
@@ -2470,8 +2500,9 @@ class TaskEngine(MergeQueueMixin):
             self._advance(task, "approved", allow_missing_verdict=False)
         return self._get(task_id)
 
-    def reject_gate(self, task_id: str, feedback: str, actor: str = "muse") -> dict[str, Any]:
+    def reject_gate(self, task_id: str, feedback: str, actor: str = "admin") -> dict[str, Any]:
         with self.db.transaction():
+            self._require_authenticated_human_actor(actor)
             task = self._get(task_id)
             if task["workflow_type"] == "design_first" and task["current_stage"] == "design_review":
                 return self.request_design_rework(task_id, feedback, actor)
@@ -2487,16 +2518,22 @@ class TaskEngine(MergeQueueMixin):
             self._request_changes(self._get(task_id))
         return self._get(task_id)
 
-    def approve_design(self, task_id: str, actor: str = "muse") -> dict[str, Any]:
+    def approve_design(self, task_id: str, actor: str = "admin") -> dict[str, Any]:
         """Human approval is the only transition from design_review to develop."""
         with self.db.transaction():
+            self._require_authenticated_human_actor(actor)
             task = self._get(task_id)
             self._require_design_gate(task)
             self._record_gate_decision(task, "design approved", True, actor)
+            manifest = self._design_manifest(task)
             develop = task_stage(task, "develop")
             refs = self._merge_session_ref(task, "design_review", {
                 "approved_at": now_iso(), "approved_by": actor,
                 "design": task["session_refs"].get("design", {}),
+                "approved_manifest_sha256": manifest["sha256"],
+                "approved_manifest": manifest["manifest"],
+                "human_principal_agent_id": "human-ning",
+                "human_principal_source": "authenticated_dashboard_session",
             })
             self._release(
                 task, status=TaskStatus.QUEUED.value, current_stage=develop.name,
@@ -2510,7 +2547,43 @@ class TaskEngine(MergeQueueMixin):
                               {"stage": "develop", "approval": refs["design_review"]}, before=task)
         return self._get(task_id)
 
-    def request_design_rework(self, task_id: str, feedback: str, actor: str = "muse") -> dict[str, Any]:
+    def _design_manifest(self, task: dict[str, Any]) -> dict[str, Any]:
+        """Build a stable approval snapshot from persisted design outputs."""
+        import hashlib
+        import json
+
+        design = task.get("session_refs", {}).get("design", {}) or {}
+        attachments = []
+        for attachment_id in sorted(set(self._design_attachment_ids(task))):
+            row = self.db.get_attachment(task["id"], attachment_id)
+            if row:
+                attachments.append({
+                    "id": row["id"], "name": row["name"],
+                    "size_bytes": row["size_bytes"], "sha256": row.get("sha256"),
+                })
+        manifest = {
+            "stage_attempt_id": design.get("claim_id"),
+            "summary_sha256": hashlib.sha256(
+                (design.get("summary") or "").encode("utf-8")
+            ).hexdigest(),
+            "artifacts": design.get("artifacts") or {},
+            "attachments": attachments,
+        }
+        canonical = json.dumps(manifest, ensure_ascii=False, sort_keys=True,
+                               separators=(",", ":"), default=str).encode("utf-8")
+        return {"manifest": manifest, "sha256": hashlib.sha256(canonical).hexdigest()}
+
+    def _assert_design_approval_current(self, task: dict[str, Any]) -> None:
+        if task.get("workflow_type") != WorkflowType.DESIGN_FIRST.value:
+            return
+        approval = task.get("session_refs", {}).get("design_review", {}) or {}
+        approved_digest = approval.get("approved_manifest_sha256")
+        if approved_digest and self._design_manifest(task)["sha256"] != approved_digest:
+            raise EngineError(
+                "approved design manifest changed; return to design_review for a new human approval"
+            )
+
+    def request_design_rework(self, task_id: str, feedback: str, actor: str = "admin") -> dict[str, Any]:
         """Restart only design with feedback and a fresh executor session."""
         with self.db.transaction():
             task = self._get(task_id)

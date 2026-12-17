@@ -180,7 +180,7 @@ def test_node_permission_declarations_are_frozen_and_pins_are_validated(stack):
             }},
         ))
 
-    with pytest.raises(EngineError, match="requires a human agent"):
+    with pytest.raises(EngineError, match="explicit human gate"):
         engine.create_task(TaskCreate(
             title="sensitive permission pin rejection", repo="agent-todo",
             stage_overrides={"execute": {
@@ -192,6 +192,7 @@ def test_node_permission_declarations_are_frozen_and_pins_are_validated(stack):
     human_task = engine.create_task(TaskCreate(
         title="human-only sensitive pin", repo="agent-todo",
         stage_overrides={"execute": {
+            "executor": "human",
             "required_permissions": ["deploy"],
             "pinned_agent_id": "human-ning",
         }},
@@ -299,7 +300,7 @@ def test_bug_ui_skip_rules_and_default_human_acceptance(stack, triage, expected)
     assert engine.claim("cue", ["cue", "human"]) is None
     with pytest.raises(EngineError, match="approve_gate"):
         engine.complete_task(task["id"])
-    approved = engine.approve_gate(task["id"], "Wally browser self-check passed")
+    approved = engine.approve_gate(task["id"], "Wally browser self-check passed", actor="admin")
     assert approved["status"] == "in_review"
     assert approved["stage_history"][-1]["executor"] == "human"
     assert approved["stage_history"][-1]["summary"] == "Wally browser self-check passed"
@@ -375,7 +376,7 @@ def test_acceptance_rejection_returns_to_dev_and_is_bounded(stack, human):
         assert dev["current_stage"] == "dev"
         engine.submit_stage_result(task["id"], f"fix {iteration}")
         if human:
-            engine.reject_gate(task["id"], f"browser failed {iteration}")
+            engine.reject_gate(task["id"], f"browser failed {iteration}", actor="admin")
         else:
             engine.claim("cue", ["cue"])
             engine.submit_stage_result(task["id"], f"browser failed {iteration}", verdict="changes_requested")
@@ -438,7 +439,7 @@ def test_acceptance_reassignment_between_human_and_worker_is_optional(stack):
     gate = engine.retry_stage(task["id"], "human")
     assert gate["status"] == "in_review" and gate["stage_executor"] == "human"
     assert engine.claim("any", ["human", "cue"]) is None
-    engine.approve_gate(task["id"], "Wally verified")
+    engine.approve_gate(task["id"], "Wally verified", actor="admin")
     assert stack.db.get_task(task["id"])["status"] == "in_review"
     assert len(stack.db.get_task(task["id"])["stage_history"]) == 3
 
