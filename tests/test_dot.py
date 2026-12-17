@@ -1458,7 +1458,7 @@ def test_final_human_gate_receives_identity_only_after_acceptance(dot_app):
     engine.claim("local", ["codex"])
     engine.submit_stage_result(t["id"], "development complete")
     assert db.get_task(t["id"])["review_entry_id"] is None
-    engine.approve_gate(t["id"], "human verified")
+    engine.approve_gate(t["id"], "human verified", actor="admin")
     assert db.get_task(t["id"])["review_entry_id"]
 
 

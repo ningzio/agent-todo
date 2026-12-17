@@ -28,6 +28,10 @@ codex_write_sandbox = "danger-full-access" # danger-full-access | workspace-writ
 antigravity_mode = "cli"                 # cli (agy subscription) | sdk (GEMINI_API_KEY)
 antigravity_bin = "agy"
 # antigravity_default_model = "gemini-4-hydrogen"
+# CLI children inherit only standard runtime/XDG variables. Explicitly opt in
+# exact names here when the executor needs an auth/proxy variable. Keep empty
+# by default and never use globs. Values are inherited from the worker process.
+# adapter_env_passthrough = { codex = [], antigravity = [] }
 antigravity_max_sessions = 4
 antigravity_session_ttl_sec = 1800
 

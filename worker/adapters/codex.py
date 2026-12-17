@@ -13,6 +13,7 @@ from typing import Any
 from ..progress import iter_stream_lines, one_line
 from ..worktree import WorktreeHandle, is_strictly_readonly
 from .base import MAX_SUMMARY_CHARS, ExecutionResult, ProgressCallback, finalize_summary
+from .environment import build_adapter_environment
 
 
 def _extract_thread_id(event: dict[str, Any]) -> str | None:
@@ -164,6 +165,7 @@ class CodexAdapter:
         hub_url: str,
         agent_mcp_token: str,
         write_sandbox: str = "danger-full-access",
+        env_passthrough: list[str] | None = None,
     ) -> None:
         if write_sandbox not in VALID_WRITE_SANDBOXES:
             raise ValueError(
@@ -173,6 +175,7 @@ class CodexAdapter:
         self.hub_url = hub_url.rstrip("/")
         self.agent_mcp_token = agent_mcp_token
         self.write_sandbox = write_sandbox
+        self.env_passthrough = env_passthrough or []
 
     def build_command(
         self,
@@ -266,7 +269,11 @@ class CodexAdapter:
                 is_resume=is_resume,
                 thread_id=existing_tid,
             )
-            env = {**os.environ, "AGENT_TODO_MCP_TOKEN": self.agent_mcp_token}
+            env = build_adapter_environment(
+                os.environ,
+                injected={"AGENT_TODO_MCP_TOKEN": self.agent_mcp_token},
+                passthrough=self.env_passthrough,
+            )
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=str(handle.workdir),

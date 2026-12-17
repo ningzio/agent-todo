@@ -19,7 +19,11 @@ def _write_stub(tmp_path: Path, body: str) -> Path:
     return stub
 
 
-async def test_codex_initial_exec_flags_env_and_output(tmp_path):
+async def test_codex_initial_exec_flags_env_and_output(tmp_path, monkeypatch):
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret-sentinel")
+    monkeypatch.setenv("HTTP_PROXY", "http://user:secret@proxy.invalid")
+    monkeypatch.setenv("XDG_CACHE_HOME", "/tmp/codex-cache")
+    monkeypatch.setenv("TASK_NON_SECRET", "allowlisted-sentinel")
     record_file = tmp_path / "call.json"
     stub = _write_stub(
         tmp_path,
@@ -30,7 +34,7 @@ out_path = argv[argv.index("-o") + 1]
 with open(out_path, "w") as f:
     f.write("implemented login and ran pytest")
 with open({str(record_file)!r}, "w") as f:
-    json.dump({{"argv": argv, "cwd": os.getcwd(), "token": os.environ.get("AGENT_TODO_MCP_TOKEN")}}, f)
+    json.dump({{"argv": argv, "cwd": os.getcwd(), "token": os.environ.get("AGENT_TODO_MCP_TOKEN"), "aws": os.environ.get("AWS_SECRET_ACCESS_KEY"), "proxy": os.environ.get("HTTP_PROXY"), "xdg": os.environ.get("XDG_CACHE_HOME"), "pass": os.environ.get("TASK_NON_SECRET")}}, f)
 print(json.dumps({{"type": "thread.started", "thread_id": "th_abc123"}}))
 print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "done"}}}}))
 """,
@@ -42,6 +46,7 @@ print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", 
         codex_bin=str(stub),
         hub_url="https://todo.ningzio.com/",
         agent_mcp_token="secret-agent-tok",
+        env_passthrough=["TASK_NON_SECRET"],
     )
     res = await adapter.run(
         {"id": "T-1", "permission_mode": "workspace-write", "model": "o3"},
@@ -68,6 +73,10 @@ print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", 
     assert 'mcp_servers.agent_todo.bearer_token_env_var="AGENT_TODO_MCP_TOKEN"' in argv
     assert "secret-agent-tok" not in " ".join(argv)
     assert rec["token"] == "secret-agent-tok"
+    assert rec["aws"] is None
+    assert rec["proxy"] is None
+    assert rec["xdg"] == "/tmp/codex-cache"
+    assert rec["pass"] == "allowlisted-sentinel"
     assert rec["cwd"] == str(workdir.resolve())
 
 

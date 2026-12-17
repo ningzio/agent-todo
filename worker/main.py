@@ -61,6 +61,7 @@ def build_adapters(
             hub_url=config.hub_url,
             agent_mcp_token=config.agent_mcp_token,
             write_sandbox=config.codex_write_sandbox,
+            env_passthrough=config.adapter_env_passthrough.get("codex", []),
         )
     if "antigravity" in caps:
         assert config.agent_mcp_token is not None
@@ -70,6 +71,7 @@ def build_adapters(
                 hub_url=config.hub_url,
                 agent_mcp_token=config.agent_mcp_token,
                 default_model=config.antigravity_default_model,
+                env_passthrough=config.adapter_env_passthrough.get("antigravity", []),
             )
         else:
             adapters["antigravity"] = AntigravityAdapter(

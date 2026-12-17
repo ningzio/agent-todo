@@ -54,12 +54,16 @@ def test_design_first_full_path_and_final_human_acceptance(stack, include_review
     with pytest.raises(EngineError, match="expected running"):
         e.submit_stage_result(tid, "skip the gate")
 
-    approved = e.approve_design(tid)
+    approved = e.approve_design(tid, actor="admin")
     assert (approved["status"], approved["current_stage"]) == ("queued", "develop")
     assert approved["permission_mode"] == "workspace-write"
     assert approved["stage_executor"] == "codex"
     context = e.my_task_context(tid)
-    assert context["design"]["approved_by"] == "muse"
+    assert context["design"]["approved_by"] == "admin"
+    approval = approved["session_refs"]["design_review"]
+    assert len(approval["approved_manifest_sha256"]) == 64
+    assert approval["human_principal_agent_id"] == "human-ning"
+    assert approval["human_principal_source"] == "authenticated_dashboard_session"
     assert context["design"]["design"]["summary"] == "Design v1"
     assert len(context["design"]["design"]["attachment_ids"]) == 1
     # Machine pins affect only design, not develop or its review.
@@ -109,7 +113,7 @@ def test_design_rework_resets_only_design_and_approval_context(stack):
     assert len(e.list_attachments(tid)) == 2  # rejected design remains in history
     new_ids = gate2["session_refs"]["design"]["attachment_ids"]
     assert len(new_ids) == 1 and old_attachment not in new_ids
-    approved = e.approve_design(tid)
+    approved = e.approve_design(tid, actor="admin")
     assert approved["session_refs"]["design_review"]["design"]["summary"] == "Design v2"
     assert approved["artifacts"] == artifacts_before == {}
 
@@ -133,7 +137,7 @@ def test_design_decisions_reject_wrong_stage_without_mutation(stack, operation, 
         e.claim("designer", ["codex"])
     if state in {"develop", "final"}:
         finish_design(stack, tid)
-        e.approve_design(tid)
+        e.approve_design(tid, actor="admin")
         if state == "final":
             e.claim("developer", ["codex"])
             e.submit_stage_result(tid, "implemented")
@@ -154,7 +158,7 @@ def test_review_rework_and_retry_preserve_approved_design_and_develop(stack):
     task = design_task(stack, include_review=True, max_retries=0, max_review_rounds=1)
     tid = task["id"]
     finish_design(stack, tid)
-    approved = e.approve_design(tid)["session_refs"]["design_review"]
+    approved = e.approve_design(tid, actor="admin")["session_refs"]["design_review"]
     e.claim("developer", ["codex"])
     finalize(stack, tid,
         worker_id="developer", stage="develop", summary="Implemented", session_ref={"thread_id": "dev-session"},
@@ -198,7 +202,7 @@ def test_worker_fallback_stops_at_gate_and_late_design_exit_cannot_advance_devel
     )
     assert gate["current_stage"] == "design_review" and gate["status"] == "in_review"
     assert e.claim("developer", ["codex"]) is None
-    e.approve_design(tid)
+    e.approve_design(tid, actor="admin")
     e.claim("developer", ["codex"])
     still_running = finalize(stack, tid,
         worker_id="designer", stage="design", summary="Late design output",
