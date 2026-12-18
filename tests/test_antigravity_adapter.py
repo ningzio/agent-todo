@@ -409,3 +409,26 @@ print(json.dumps({{
     )
     assert cmd[cmd.index("--mode") + 1] == "accept-edits"
     assert "--add-dir" in cmd and cmd[cmd.index("--add-dir") + 1] == str(out_dir)
+
+    graph_readonly_task = {
+        "id": "T-582", "permission_mode": "readonly",
+        "_graph_execution": {"node_id": "node:T-582:review", "attempt_id": "attempt-1"},
+    }
+    graph_readonly_cmd = adapter.build_command(
+        graph_readonly_task,
+        "review graph node",
+        is_resume=False,
+        session_id=None,
+        handle=repo_handle,
+    )
+    assert graph_readonly_cmd[graph_readonly_cmd.index("--mode") + 1] == "plan"
+    assert "--add-dir" not in graph_readonly_cmd
+
+    loader, _, _ = make_fake_sdk()
+    sdk_adapter = AntigravityAdapter(
+        hub_url="http://127.0.0.1:8080", agent_mcp_token="tok", sdk_loader=loader,
+    )
+    sdk_config = sdk_adapter._build_config(
+        loader(), graph_readonly_task, repo_handle, "gemini-test",
+    )
+    assert sdk_config.workspaces == [str(repo_handle.workdir)]

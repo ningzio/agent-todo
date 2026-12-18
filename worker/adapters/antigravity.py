@@ -13,8 +13,14 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from ..progress import iter_stream_lines
-from ..worktree import WorktreeHandle, is_strictly_readonly
-from .base import MAX_SUMMARY_CHARS, ExecutionResult, ProgressCallback, finalize_summary
+from ..worktree import WorktreeHandle, is_readonly_graph_repo, is_strictly_readonly
+from .base import (
+    MAX_SUMMARY_CHARS,
+    ExecutionResult,
+    ProgressCallback,
+    extract_explicit_verdict,
+    finalize_summary,
+)
 from .environment import build_adapter_environment
 
 SDK_DEFAULT_MODEL = "gemini-4-hydrogen"
@@ -140,7 +146,7 @@ class AntigravityCliAdapter:
         handle: WorktreeHandle | None = None,
     ) -> list[str]:
         if handle is not None:
-            readonly = is_strictly_readonly(task, handle)
+            readonly = is_strictly_readonly(task, handle) or is_readonly_graph_repo(task, handle)
         else:
             readonly = (
                 task.get("permission_mode") == "readonly"
@@ -161,6 +167,7 @@ class AntigravityCliAdapter:
             handle is not None
             and handle.output_dir is not None
             and handle.output_dir != handle.workdir
+            and not readonly
         ):
             cmd.extend(["--add-dir", str(handle.output_dir)])
         model = task.get("model") or self.default_model
@@ -302,6 +309,7 @@ class AntigravityCliAdapter:
         if not summary:
             tail = (stderr_text or stdout_text).strip()
             summary = tail[-MAX_SUMMARY_CHARS:] if tail else ""
+        verdict = extract_explicit_verdict(summary)
         summary, summary_artifacts = finalize_summary(
             summary, output_dir=handle.output_dir
         )
@@ -315,6 +323,7 @@ class AntigravityCliAdapter:
             summary=summary,
             session_ref=ref,
             artifacts=summary_artifacts,
+            verdict=verdict,
         )
 
     async def close(self) -> None:
@@ -465,8 +474,13 @@ class AntigravityAdapter:
                 "headers": headers,
             }
 
+        readonly = is_strictly_readonly(task, handle) or is_readonly_graph_repo(task, handle)
         workspaces = [str(handle.workdir)]
-        if handle.output_dir is not None and handle.output_dir != handle.workdir:
+        if (
+            handle.output_dir is not None
+            and handle.output_dir != handle.workdir
+            and not readonly
+        ):
             workspaces.append(str(handle.output_dir))
         kwargs: dict[str, Any] = {
             "workspaces": workspaces,
@@ -480,7 +494,7 @@ class AntigravityAdapter:
         }
         caps_cls = sdk.get("CapabilitiesConfig")
         builtin_tools = sdk.get("BuiltinTools")
-        if is_strictly_readonly(task, handle):
+        if readonly:
             if caps_cls is not None and builtin_tools is not None:
                 kwargs["capabilities"] = caps_cls(
                     disabled_tools=[
@@ -538,9 +552,8 @@ class AntigravityAdapter:
         else:
             text = str(resp)
 
-        summary, summary_artifacts = finalize_summary(
-            text or "", output_dir=handle.output_dir
-        )
+        verdict = extract_explicit_verdict(text or "")
+        summary, summary_artifacts = finalize_summary(text or "", output_dir=handle.output_dir)
         return ExecutionResult(
             exit_code=0,
             summary=summary,
@@ -549,6 +562,7 @@ class AntigravityAdapter:
                 "session_id": session_id,
             },
             artifacts=summary_artifacts,
+            verdict=verdict,
         )
 
     async def close(self) -> None:

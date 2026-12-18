@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,6 +50,32 @@ def is_strictly_readonly(task: dict[str, Any], handle: WorktreeHandle) -> bool:
     ):
         return False
     return True
+
+
+def is_readonly_graph_repo(task: dict[str, Any], handle: WorktreeHandle) -> bool:
+    """Whether this graph attempt's repository checkout must stay read-only."""
+    return bool(
+        task.get("_graph_execution")
+        and task.get("permission_mode") == "readonly"
+        and handle.is_git
+        and handle.repo_path is not None
+    )
+
+
+def has_isolated_graph_output(task: dict[str, Any], handle: WorktreeHandle) -> bool:
+    """Whether a graph output directory is disjoint from its source checkout."""
+    if not is_readonly_graph_repo(task, handle) or handle.output_dir is None:
+        return False
+    output_dir = handle.output_dir.resolve()
+    protected_roots = [handle.workdir.resolve()]
+    if handle.repo_path is not None:
+        protected_roots.append(handle.repo_path.resolve())
+    return all(
+        output_dir != root
+        and not output_dir.is_relative_to(root)
+        and not root.is_relative_to(output_dir)
+        for root in protected_roots
+    )
 
 
 def collect_output_files(output_dir: Path) -> list[str]:
@@ -209,18 +237,35 @@ class WorktreeManager:
 
     async def prepare(self, task: dict[str, Any]) -> WorktreeHandle:
         tid = task["id"]
+        graph_execution = task.get("_graph_execution")
+        graph_node = str((graph_execution or {}).get("node_id") or "")
+        graph_attempt = str((graph_execution or {}).get("attempt_id") or "")
+        graph_scope = None
+        graph_worktree_name = None
+        graph_node_slug = None
+        if graph_execution:
+            if not graph_node or not graph_attempt:
+                raise WorktreeError("graph worktree requires both node_id and attempt_id")
+            node_slug = re.sub(r"[^A-Za-z0-9_-]+", "-", graph_node).strip("-")[:40] or "node"
+            node_slug += "-" + hashlib.sha256(graph_node.encode("utf-8")).hexdigest()[:8]
+            graph_node_slug = node_slug
+            graph_scope = Path("nodes") / node_slug / graph_attempt
+            graph_worktree_name = f"{tid}-node-{node_slug}-{graph_attempt}"
         try:
             policy = task_stage(task) if task.get("plan") else None
         except KeyError:
             # Cleanup and older worker callers may inspect a detached artifact
             # by a historical stage not present in the task's enabled snapshot.
             policy = None
-        stage_output = task.get("workflow_type") == "design_first" or bool(policy and policy.output_scope == "stage")
+        stage_output = bool(graph_execution) or task.get("workflow_type") == "design_first" or bool(policy and policy.output_scope == "stage")
         repo_name = task.get("repo")
         if not repo_name:
             workdir = self.scratch_root / tid
+            if graph_scope is not None:
+                workdir /= graph_scope
             if stage_output:
-                workdir /= task.get("current_stage") or "design"
+                if graph_scope is None:
+                    workdir /= task.get("current_stage") or "design"
             workdir.mkdir(parents=True, exist_ok=True)
             return WorktreeHandle(
                 workdir=workdir,
@@ -237,13 +282,16 @@ class WorktreeManager:
         if not repo_path.exists():
             raise WorktreeError(f"repo path does not exist: {repo_path}")
 
-        branch_name = f"agent/{tid}"
+        branch_name = (
+            f"agent/{tid}/nodes/{graph_node_slug}/{graph_attempt}" if graph_scope is not None
+            else f"agent/{tid}"
+        )
         stage = task.get("current_stage") or "execute"
         readonly = task.get("permission_mode") == "readonly"
         base_branch = task.get("base_branch")
 
         has_origin = await self._fetch_origin(repo_path)
-        task_branch = readonly and (
+        task_branch = graph_scope is None and readonly and (
             policy.workspace_ref == "task_branch" if policy else stage == "review"
         )
         if task_branch:
@@ -252,7 +300,9 @@ class WorktreeManager:
             target_ref = await self._resolve_base_ref(repo_path, base_branch)
 
         if readonly:
-            workdir = self.worktree_root / repo_name / f"{tid}-{stage}"
+            workdir = self.worktree_root / repo_name / (
+                graph_worktree_name if graph_worktree_name is not None else f"{tid}-{stage}"
+            )
             workdir.parent.mkdir(parents=True, exist_ok=True)
             if workdir.exists():
                 await self._git(
@@ -265,9 +315,11 @@ class WorktreeManager:
                 repo_path, "worktree", "add", "--detach", str(workdir), target_ref
             )
             output_dir: Path | None = None
-            if stage in {"research", "design"} or (policy and policy.output_scope == "stage"):
+            if graph_scope is not None or stage in {"research", "design"} or (policy and policy.output_scope == "stage"):
                 output_dir = self.scratch_root / tid
-                if stage_output:
+                if graph_scope is not None:
+                    output_dir /= graph_scope
+                elif stage_output:
                     output_dir /= stage
                 output_dir.mkdir(parents=True, exist_ok=True)
             return WorktreeHandle(
@@ -279,10 +331,14 @@ class WorktreeManager:
             )
 
         # Write stage: dedicated feature branch agent/<task_id>
-        workdir = self.worktree_root / repo_name / tid
+        workdir = self.worktree_root / repo_name / (
+            graph_worktree_name if graph_worktree_name is not None else tid
+        )
         workdir.parent.mkdir(parents=True, exist_ok=True)
         output_dir = self.scratch_root / tid
-        if stage_output:
+        if graph_scope is not None:
+            output_dir /= graph_scope
+        elif stage_output:
             output_dir /= stage
         output_dir.mkdir(parents=True, exist_ok=True)
 

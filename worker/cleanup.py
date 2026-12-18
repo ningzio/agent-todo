@@ -58,7 +58,14 @@ class WorkerArtifactCleaner:
                 elif key and records:
                     records[-1][key] = value
             record = next((r for r in records if r["worktree"] == str(path)), None)
-            if not record or "locked" in record or record.get("branch") not in (None, f"refs/heads/agent/{task_id}"):
+            branch = record.get("branch") if record else None
+            allowed_branch = branch in (None, f"refs/heads/agent/{task_id}") or bool(
+                branch and re.fullmatch(
+                    rf"refs/heads/agent/{re.escape(task_id)}/nodes/[A-Za-z0-9_-]+/[0-9a-f]{{32}}",
+                    branch,
+                )
+            )
+            if not record or "locked" in record or not allowed_branch:
                 raise ValueError(f"worktree is unregistered, locked, or on an unexpected branch: {path}")
             if path == repo or not ("branch" in record or "detached" in record):
                 raise ValueError(f"refusing to clean the primary checkout: {path}")
@@ -80,8 +87,13 @@ class WorkerArtifactCleaner:
                 if repo in self.manager.repos:
                     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", repo):
                         raise ValueError("unsafe repository name in worker allowlist")
-                    for suffix in ("", "-review", "-research", "-design"):
-                        path = self.manager.worktree_root / repo / f"{tid}{suffix}"
+                    parent = self.manager.worktree_root / repo
+                    paths = {
+                        parent / f"{tid}{suffix}"
+                        for suffix in ("", "-review", "-research", "-design")
+                    }
+                    paths.update(parent.glob(f"{tid}-node-*"))
+                    for path in sorted(paths):
                         if path.exists() or path.is_symlink():
                             products.append({"kind": "worktree", "path": str(path), "repo": repo})
                 described = []

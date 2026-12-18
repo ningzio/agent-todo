@@ -11,8 +11,19 @@ from pathlib import Path
 from typing import Any
 
 from ..progress import iter_stream_lines, one_line
-from ..worktree import WorktreeHandle, is_strictly_readonly
-from .base import MAX_SUMMARY_CHARS, ExecutionResult, ProgressCallback, finalize_summary
+from ..worktree import (
+    WorktreeHandle,
+    has_isolated_graph_output,
+    is_readonly_graph_repo,
+    is_strictly_readonly,
+)
+from .base import (
+    MAX_SUMMARY_CHARS,
+    ExecutionResult,
+    ProgressCallback,
+    extract_explicit_verdict,
+    finalize_summary,
+)
 from .environment import build_adapter_environment
 
 
@@ -188,7 +199,17 @@ class CodexAdapter:
         thread_id: str | None,
     ) -> list[str]:
         mcp_url = f"{self.hub_url}/mcp/agent"
-        readonly = is_strictly_readonly(task, handle)
+        isolated_graph_output = has_isolated_graph_output(task, handle)
+        graph_repo_readonly = is_readonly_graph_repo(task, handle)
+        readonly = is_strictly_readonly(task, handle) or (
+            graph_repo_readonly and not isolated_graph_output
+        )
+        execution_root = handle.output_dir if isolated_graph_output else handle.workdir
+        graph_write = bool(task.get("_graph_execution")) and task.get("permission_mode") == "workspace-write"
+        sandbox_mode = (
+            "workspace-write" if isolated_graph_output or graph_write
+            else self.write_sandbox
+        )
         shared_flags = [
             "--json",
             "-o",
@@ -213,10 +234,10 @@ class CodexAdapter:
             resume_flags: list[str] = []
             if readonly:
                 resume_flags.extend(["-c", 'sandbox_mode="read-only"'])
-            elif self.write_sandbox == "bypass":
+            elif sandbox_mode == "bypass":
                 resume_flags.append("--dangerously-bypass-approvals-and-sandbox")
             else:
-                resume_flags.extend(["-c", f'sandbox_mode="{self.write_sandbox}"'])
+                resume_flags.extend(["-c", f'sandbox_mode="{sandbox_mode}"'])
             return [
                 self.codex_bin,
                 "exec",
@@ -227,15 +248,15 @@ class CodexAdapter:
                 prompt,
             ]
 
-        exec_flags = ["-C", str(handle.workdir)]
+        exec_flags = ["-C", str(execution_root)]
         if readonly:
             exec_flags.extend(["-s", "read-only"])
-        elif self.write_sandbox == "bypass":
+        elif sandbox_mode == "bypass":
             exec_flags.append("--dangerously-bypass-approvals-and-sandbox")
         else:
-            exec_flags.extend(["-s", self.write_sandbox])
-            if self.write_sandbox == "workspace-write":
-                if handle.repo_path:
+            exec_flags.extend(["-s", sandbox_mode])
+            if sandbox_mode == "workspace-write" and not isolated_graph_output:
+                if handle.repo_path and not graph_repo_readonly:
                     exec_flags.extend(["--add-dir", str(handle.repo_path / ".git")])
                 if handle.output_dir and handle.output_dir != handle.workdir:
                     exec_flags.extend(["--add-dir", str(handle.output_dir)])
@@ -276,7 +297,11 @@ class CodexAdapter:
             )
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
-                cwd=str(handle.workdir),
+                cwd=str(
+                    handle.output_dir
+                    if has_isolated_graph_output(task, handle)
+                    else handle.workdir
+                ),
                 env=env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -369,6 +394,7 @@ class CodexAdapter:
             if not summary:
                 tail = (stderr_text or stdout_text).strip()
                 summary = tail[-MAX_SUMMARY_CHARS:] if tail else ""
+            verdict = extract_explicit_verdict(summary)
             summary, summary_artifacts = finalize_summary(
                 summary, output_dir=handle.output_dir
             )
@@ -382,6 +408,7 @@ class CodexAdapter:
                 summary=summary,
                 session_ref=ref,
                 artifacts=summary_artifacts,
+                verdict=verdict,
             )
 
     async def close(self) -> None:

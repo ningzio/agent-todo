@@ -6,7 +6,12 @@ from typing import Any
 
 from shared.workflows import task_stage
 
-from .worktree import WorktreeHandle, is_strictly_readonly
+from .worktree import (
+    WorktreeHandle,
+    has_isolated_graph_output,
+    is_readonly_graph_repo,
+    is_strictly_readonly,
+)
 
 REFERENCE_GUIDANCE = (
     "When the brief references other task IDs, first read their details and results with "
@@ -151,4 +156,71 @@ def build_prompt(
     if role_guidance:
         lines += ["", role_guidance]
 
+    return "\n".join(lines)
+
+
+def build_graph_prompt(
+    task: dict[str, Any],
+    node: dict[str, Any],
+    handle: WorktreeHandle,
+    *,
+    attempt_id: str,
+    fence: int,
+) -> str:
+    """Build an execution prompt scoped to one fenced Requirement graph Node."""
+    permission = task.get("permission_mode", "readonly")
+    if has_isolated_graph_output(task, handle):
+        permission_label = "repo-readonly with a writable node output directory"
+    elif is_readonly_graph_repo(task, handle):
+        permission_label = "repo-readonly"
+    else:
+        permission_label = permission
+    stage = task.get("current_stage") or node.get("node_key") or "execute"
+    lines = [
+        f"Execute Requirement graph Node {node['node_id']} for AgentTodo task {task['id']}.",
+        f"Title {task.get('title') or task['id']}",
+        f"Stage {stage} | Permission {permission_label}",
+        f"Attempt {attempt_id} | Fence {fence}",
+    ]
+    if handle.is_git and handle.branch_name:
+        lines.append(
+            f"Repo {task.get('repo')} | Attempt branch {handle.branch_name}"
+        )
+    if has_isolated_graph_output(task, handle):
+        lines.append(f"Read-only repository working tree {handle.workdir}")
+        lines.append(f"Current writable execution directory {handle.output_dir}")
+        lines.append(f"Writable output directory {handle.output_dir}")
+    elif is_readonly_graph_repo(task, handle):
+        lines.append(f"Read-only repository working tree {handle.workdir}")
+        if handle.output_dir is not None:
+            lines.append("No writable output directory is available to this executor.")
+    else:
+        lines.append(f"Working directory {handle.workdir}")
+        if handle.output_dir is not None and handle.output_dir != handle.workdir:
+            lines.append(f"Writable output directory {handle.output_dir}")
+    if task.get("description"):
+        lines.extend(["", "Task context", task["description"]])
+    lines.extend([
+        "",
+        f"Node key {node.get('node_key') or node['node_id']}",
+        "Node instruction",
+        node.get("instruction") or "Complete the assigned work for this Node.",
+    ])
+    if node.get("acceptance"):
+        lines.extend(["", "Node acceptance criteria", node["acceptance"]])
+    if node.get("depends_on"):
+        lines.extend(["", "Completed prerequisite Nodes", ", ".join(node["depends_on"])])
+    lines.extend([
+        "",
+        "Work only within this Node's contract and workspace. Do not call the legacy task-level "
+        "submit_stage_result or transition the root task. The worker records your returned summary "
+        "against this attempt and its fencing token.",
+        "Keep task reports and verification evidence in the writable output directory when one is provided.",
+    ])
+    if node.get("require_verdict"):
+        lines.append(
+            "This Node requires an explicit approved or changes_requested verdict. End your response "
+            "with exactly one machine-readable line, `AgentTodo verdict: approved` or "
+            "`AgentTodo verdict: changes_requested`. The worker forwards only that explicit marker to the Hub."
+        )
     return "\n".join(lines)

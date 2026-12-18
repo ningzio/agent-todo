@@ -53,6 +53,7 @@ def _insert_node(
     dependencies: tuple[str, ...] = (), can_expand: bool = False,
     require_verdict: bool = False, on_reject: str | None = None,
     max_reject_rounds: int = 2, permission_mode: str = "readonly",
+    require_code_delivery: bool = False,
     permissions: list[str] | None = None,
     capabilities: list[str] | None = None,
 ):
@@ -64,10 +65,11 @@ def _insert_node(
             "can_expand,permission_mode,required_permissions_json,required_capabilities_json,"
             "session_permissions_max_json,require_code_delivery,require_verdict,required_gate,on_reject,"
             "max_reject_rounds,legacy_stage_config_json) "
-            "VALUES (?,?,?,?, 'agent','auto','pending',?,?,?,?,?,0,?,?,?,?,'{}')",
+            "VALUES (?,?,?,?, 'agent','auto','pending',?,?,?,?,?,?,?,?,?,?,'{}')",
             (node_id, task_id, requirement_id, key, int(can_expand), permission_mode,
              canonical_json(permissions), canonical_json(capabilities), canonical_json(permissions),
-             int(require_verdict), int(require_verdict), on_reject, max_reject_rounds),
+             int(require_code_delivery), int(require_verdict), int(require_verdict),
+             on_reject, max_reject_rounds),
         )
         for dependency in dependencies:
             conn.execute(
@@ -96,6 +98,7 @@ def _root_graph(stack, *, max_retries: int = 2, nodes: list[dict] | None = None)
             dependencies=tuple(spec.get("dependencies", ())),
             can_expand=spec.get("can_expand", False),
             require_verdict=spec.get("require_verdict", False),
+            require_code_delivery=spec.get("require_code_delivery", False),
             on_reject=spec.get("on_reject") or (node_id if spec.get("on_reject") == "" else None),
             max_reject_rounds=spec.get("max_reject_rounds", 2),
             permission_mode=spec.get("permission_mode", "readonly"),
@@ -181,6 +184,70 @@ def test_ready_claim_and_real_concurrent_double_claim_is_serialized(stack):
         }
     finally:
         other_db.close()
+
+
+def test_graph_allows_readonly_parallelism_and_serializes_repo_target_writers(stack):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "writer-one", "permission_mode": "workspace-write"},
+        {"key": "readonly", "permission_mode": "readonly"},
+        {"key": "writer-two", "permission_mode": "workspace-write"},
+    ])
+    writer = stack.engine.claim_requirement_graph_node(
+        task["id"], f"node:{task['id']}:writer-one", "osaka-a1-01",
+    )
+    readonly = stack.engine.claim_requirement_graph_node(
+        task["id"], f"node:{task['id']}:readonly", "osaka-a1-01",
+    )
+    assert writer["attempt_id"] != readonly["attempt_id"]
+    with pytest.raises(EngineError, match="repo_write_locked"):
+        stack.engine.claim_requirement_graph_node(
+            task["id"], f"node:{task['id']}:writer-two", "osaka-a1-01",
+        )
+
+    same_target, _ = _root_graph(stack, nodes=[
+        {"key": "writer", "permission_mode": "workspace-write"},
+    ])
+    with pytest.raises(EngineError, match="repo_write_locked"):
+        stack.engine.claim_requirement_graph_node(
+            same_target["id"], f"node:{same_target['id']}:writer", "osaka-a1-01",
+        )
+
+    other_target = stack.engine.create_task(TaskCreate(
+        title="other graph target", repo="agent-todo", base_branch="release",
+    ))
+    other_root = f"req:{other_target['id']}"
+    _insert_requirement(stack.db, other_target["id"], other_root)
+    _insert_node(
+        stack.db, other_target["id"], other_root, f"node:{other_target['id']}:writer",
+        key="writer", permission_mode="workspace-write",
+    )
+    _activate(stack.engine, other_target, other_root)
+    different_target = stack.engine.claim_requirement_graph_node(
+        other_target["id"], f"node:{other_target['id']}:writer", "osaka-a1-01",
+    )
+    assert different_target["attempt_id"]
+
+
+def test_require_code_delivery_success_waits_for_delivery_proof(stack):
+    task, _ = _root_graph(stack, nodes=[{
+        "key": "deliver", "permission_mode": "workspace-write",
+        "require_code_delivery": True,
+    }])
+    node_id = f"node:{task['id']}:deliver"
+    claim = stack.engine.claim_requirement_graph_node(task["id"], node_id, "osaka-a1-01")
+
+    result = stack.engine.report_requirement_graph_node_result(
+        task["id"], node_id, claim["attempt_id"], claim["fence"], "osaka-a1-01",
+        exit_code=0, summary="worker completed without delivery proof",
+    )
+
+    assert result["node_status"] == "in_review"
+    assert stack.engine.list_ready_requirement_nodes(task["id"]) == []
+    assert stack.db.get_task(task["id"])["status"] == "in_review"
+    attempt = stack.db.query_one(
+        "SELECT outcome FROM attempt_history WHERE attempt_id=?", (claim["attempt_id"],),
+    )
+    assert attempt["outcome"] == "completed"
 
 
 def test_failure_retry_expiry_and_attempt_fence_preserve_history(stack):

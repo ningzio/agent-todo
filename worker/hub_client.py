@@ -102,6 +102,74 @@ class HubClient:
         resp.raise_for_status()
         return resp.json().get("task")
 
+    async def claim_requirement_graph_node(
+        self, worker_id: str, *, available_executors: list[str],
+    ) -> dict[str, Any] | None:
+        resp = await self._client.post(
+            "/api/workers/requirement-graph/claim",
+            headers=self.headers,
+            json={"worker_id": worker_id, "available_executors": available_executors},
+        )
+        resp.raise_for_status()
+        return resp.json().get("claim")
+
+    async def heartbeat_requirement_graph_node(
+        self, task_id: str, node_id: str, *, worker_id: str,
+        attempt_id: str, fence: int,
+    ) -> dict[str, Any]:
+        resp = await self._client.post(
+            f"/api/workers/tasks/{task_id}/nodes/{node_id}/heartbeat",
+            headers=self.headers,
+            json={"worker_id": worker_id, "attempt_id": attempt_id, "fence": fence},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def report_requirement_graph_node_result(
+        self, task_id: str, node_id: str, *, worker_id: str,
+        attempt_id: str, fence: int, exit_code: int, summary: str,
+        verdict: str | None = None, session_ref: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        resp = await self._client.post(
+            f"/api/workers/tasks/{task_id}/nodes/{node_id}/result",
+            headers=self.headers,
+            json={
+                "worker_id": worker_id,
+                "attempt_id": attempt_id,
+                "fence": fence,
+                "exit_code": exit_code,
+                "summary": summary,
+                "verdict": verdict,
+                "session_ref": session_ref or {},
+            },
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def finalize_requirement_graph_node(
+        self, task_id: str, node_id: str, *, worker_id: str,
+        attempt_id: str, fence: int,
+    ) -> dict[str, Any]:
+        resp = await self._client.post(
+            f"/api/workers/tasks/{task_id}/nodes/{node_id}/finalize",
+            headers=self.headers,
+            json={"worker_id": worker_id, "attempt_id": attempt_id, "fence": fence},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def get_requirement_graph_attempt_state(
+        self, task_id: str, node_id: str, *, worker_id: str,
+        attempt_id: str, fence: int,
+    ) -> dict[str, Any]:
+        resp = await self._client.get(
+            f"/api/workers/tasks/{task_id}/nodes/{node_id}/attempts/{attempt_id}",
+            headers=self.headers,
+            params={"worker_id": worker_id, "fence": fence},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
     async def report_progress(
         self,
         task_id: str,
