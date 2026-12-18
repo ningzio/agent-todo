@@ -2428,11 +2428,34 @@ class TaskEngine(MergeQueueMixin):
                 if node_id not in ready_ids:
                     denied = "Node is not ready because its Requirement or dependencies are unsettled"
                 else:
-                    candidate = self._graph_candidate_for_worker_locked(
-                        conn, task, node, worker_id, executor, now=now,
-                    )
-                    if candidate is None:
-                        denied = "worker is not an authorized, available candidate for this Node"
+                    if node["permission_mode"] == "workspace-write" and task.get("repo"):
+                        # The v2 contract serializes writers for a repository and
+                        # target branch, including writers claimed by other tasks.
+                        writer = conn.execute(
+                            "SELECT active.task_id,active.node_id FROM attempt_history AS active "
+                            "JOIN nodes AS active_node ON active_node.node_id=active.node_id "
+                            "JOIN tasks AS active_task ON active_task.id=active.task_id "
+                            "WHERE active_task.repo=? "
+                            "AND COALESCE(NULLIF(active_task.integration_branch,''), "
+                            "NULLIF(active_task.pr_base,''), NULLIF(active_task.base_branch,''),'main')=? "
+                            "AND active.outcome='running' "
+                            "AND active.lease_expires_at>? "
+                            "AND active_node.permission_mode='workspace-write' "
+                            "LIMIT 1",
+                            (task["repo"], task.get("integration_branch") or task.get("pr_base")
+                             or task.get("base_branch") or "main", now),
+                        ).fetchone()
+                        if writer is not None:
+                            denied = (
+                                f"repo_write_locked by task {writer['task_id']} "
+                                f"Node {writer['node_id']}"
+                            )
+                    if denied is None:
+                        candidate = self._graph_candidate_for_worker_locked(
+                            conn, task, node, worker_id, executor, now=now,
+                        )
+                        if candidate is None:
+                            denied = "worker is not an authorized, available candidate for this Node"
             if denied is None:
                 prior = conn.execute(
                     "SELECT attempt_id,ordinal FROM attempt_history WHERE node_id=? "
@@ -2505,9 +2528,112 @@ class TaskEngine(MergeQueueMixin):
                     "capabilities": candidate["capabilities_snapshot"],
                 }
         if denied:
-            raise EngineError(denied, code="not_ready" if "not ready" in denied or "deadlocked" in denied else "forbidden")
+            code = (
+                "not_ready" if "not ready" in denied or "deadlocked" in denied
+                else "repo_write_locked" if "repo_write_locked" in denied
+                else "forbidden"
+            )
+            raise EngineError(denied, code=code)
         assert claim is not None
         return claim
+
+    def claim_next_requirement_graph_node(
+        self, worker_id: str, *, available_executors: list[str],
+    ) -> dict[str, Any] | None:
+        """Claim the first ready graph Node available to this worker.
+
+        Readiness and authorization are only hints during selection. The actual
+        claim is rechecked transactionally by ``claim_requirement_graph_node``.
+        """
+        candidates: list[tuple[str, str, str]] = []
+        if not available_executors:
+            return None
+        with self.db.read_snapshot():
+            task_rows = self.db._conn.execute(
+                "SELECT task.id FROM tasks AS task "
+                "JOIN requirement_graph_runtime AS runtime ON runtime.task_id=task.id "
+                "WHERE task.status IN (?,?) ORDER BY task.created_at,task.id",
+                (TaskStatus.QUEUED.value, TaskStatus.RUNNING.value),
+            ).fetchall()
+            for task_row in task_rows:
+                task_id = task_row["id"]
+                task, runtime = self._require_graph_runtime(self.db._conn, task_id)
+                for node in self._graph_ready_nodes_locked(
+                    self.db._conn, task_id, runtime["root_requirement_id"],
+                ):
+                    for executor in available_executors:
+                        candidate = self._graph_candidate_for_worker_locked(
+                            self.db._conn, task, node, worker_id, executor, now=now_iso(),
+                        )
+                        if candidate is not None:
+                            candidates.append((task_id, node["node_id"], executor))
+                            break
+
+        for task_id, node_id, executor in candidates:
+            try:
+                claim = self.claim_requirement_graph_node(
+                    task_id, node_id, worker_id, executor=executor,
+                )
+            except EngineError as exc:
+                if exc.code in {"not_ready", "forbidden", "repo_write_locked"}:
+                    continue
+                raise
+            with self.db.read_snapshot():
+                task = self._get(task_id)
+                row = self.db.query_one(
+                    "SELECT * FROM nodes WHERE task_id=? AND node_id=?", (task_id, node_id),
+                )
+                dependencies = self.db._conn.execute(
+                    "SELECT depends_on_node_id FROM node_dependencies "
+                    "WHERE requirement_id=? AND node_id=? ORDER BY depends_on_node_id",
+                    (row["requirement_id"], node_id),
+                ).fetchall()
+                node = self._decode_graph_node(row, [edge[0] for edge in dependencies])
+            return {**claim, "task": task, "node": node}
+        return None
+
+    def worker_requirement_graph_attempt_state(
+        self, task_id: str, node_id: str, attempt_id: str, fence: int, worker_id: str,
+    ) -> dict[str, Any]:
+        """Read the state of a worker-owned attempt for restart/finalize recovery."""
+        with self.db.read_snapshot():
+            row = self.db._conn.execute(
+                "SELECT attempt.*,node.status AS node_status FROM attempt_history AS attempt "
+                "JOIN nodes AS node ON node.node_id=attempt.node_id "
+                "WHERE attempt.task_id=? AND attempt.node_id=? AND attempt.attempt_id=?",
+                (task_id, node_id, attempt_id),
+            ).fetchone()
+            if row is None:
+                raise EngineError("unknown graph Node attempt", code="not_found")
+            session_ref = json.loads(row["session_ref_json"] or "{}")
+            if row["ordinal"] != fence or session_ref.get("worker_id") != worker_id:
+                raise EngineError("graph attempt belongs to a different worker or fence", code="forbidden")
+            task = self._get(task_id)
+            return {
+                "task_id": task_id,
+                "node_id": node_id,
+                "attempt_id": attempt_id,
+                "fence": row["ordinal"],
+                "worker_id": worker_id,
+                "outcome": row["outcome"],
+                "lease_expires_at": row["lease_expires_at"],
+                "node_status": row["node_status"],
+                "task_status": task["status"],
+                "session_ref": session_ref,
+            }
+
+    def finalize_requirement_graph_attempt(
+        self, task_id: str, node_id: str, attempt_id: str, fence: int, worker_id: str,
+    ) -> dict[str, Any]:
+        """Acknowledge a durable result without changing graph or task state."""
+        state = self.worker_requirement_graph_attempt_state(
+            task_id, node_id, attempt_id, fence, worker_id,
+        )
+        if state["outcome"] == "running":
+            raise EngineError("graph result has not been finalized", code="state_conflict")
+        if state["outcome"] not in {"completed", "failed", "rejected"}:
+            return {"ok": False, "reason": "stale_attempt", **state}
+        return {"ok": True, **state}
 
     def renew_requirement_graph_lease(
         self, task_id: str, node_id: str, attempt_id: str, fence: int, worker_id: str,
@@ -2560,6 +2686,7 @@ class TaskEngine(MergeQueueMixin):
         *,
         outcome: str = "completed",
         verdict: str | None = None,
+        session_ref: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Finish or retry a Node attempt without allowing stale owners to write."""
         if outcome not in {"completed", "failed"}:
@@ -2580,6 +2707,15 @@ class TaskEngine(MergeQueueMixin):
                 )
                 result = {"ok": False, "reason": "authorization_revoked", "attempt_id": attempt_id}
             else:
+                if session_ref:
+                    # Keep the worker/Agent/fence identity immutable. Adapter
+                    # references are nested so they cannot overwrite the claim.
+                    attempt["session_ref"]["execution_session_ref"] = session_ref
+                    conn.execute(
+                        "UPDATE attempt_history SET session_ref_json=? WHERE attempt_id=? "
+                        "AND outcome='running'",
+                        (canonical_json(attempt["session_ref"]), attempt_id),
+                    )
                 if outcome == "completed" and node["require_verdict"]:
                     if verdict not in {ReviewVerdict.APPROVED.value, ReviewVerdict.CHANGES_REQUESTED.value}:
                         raise EngineError(
@@ -2637,6 +2773,11 @@ class TaskEngine(MergeQueueMixin):
                          "max_reject_rounds": node["max_reject_rounds"],
                          "on_reject": target_id},
                     )
+                elif node["require_code_delivery"]:
+                    # The delivery contract is implemented by the separate
+                    # Results + Delivery unit. Keep this Node held for proof so
+                    # a successful process exit cannot satisfy that gate.
+                    conn.execute("UPDATE nodes SET status='in_review' WHERE node_id=?", (node_id,))
                 else:
                     conn.execute("UPDATE nodes SET status='succeeded' WHERE node_id=?", (node_id,))
 
@@ -2659,6 +2800,29 @@ class TaskEngine(MergeQueueMixin):
                           ).fetchone()["status"], **refreshed, **rolled}
         assert result is not None
         return result
+
+    def report_requirement_graph_node_result(
+        self,
+        task_id: str,
+        node_id: str,
+        attempt_id: str,
+        fence: int,
+        worker_id: str,
+        *,
+        exit_code: int,
+        summary: str,
+        verdict: str | None = None,
+        session_ref: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Persist a worker result and finalize its Node in one fenced transaction."""
+        if exit_code != 0 and verdict is not None:
+            raise EngineError("failed Node results cannot include a verdict", code="invalid_arguments")
+        return self.finish_requirement_graph_node(
+            task_id, node_id, attempt_id, fence, worker_id, summary,
+            outcome="completed" if exit_code == 0 else "failed",
+            verdict=verdict,
+            session_ref=session_ref,
+        )
 
     def yield_requirement_graph_node_for_children(
         self,

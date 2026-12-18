@@ -22,6 +22,9 @@ from shared.models import (
     TaskPRUpdate,
     TaskStatus,
     WorkerClaimRequest,
+    WorkerGraphClaimRequest,
+    WorkerGraphAttemptRequest,
+    WorkerGraphResultRequest,
     WorkerFinalizeRequest,
     WorkerHeartbeatRequest,
     WorkerProgressRequest,
@@ -293,6 +296,66 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 finalize_push_check=req.finalize_push_check,
             )
         }
+
+    @app.post(
+        "/api/workers/requirement-graph/claim",
+        dependencies=[Depends(require_worker_token)],
+    )
+    def worker_graph_claim(req: WorkerGraphClaimRequest) -> dict[str, Any]:
+        return {
+            "claim": engine.claim_next_requirement_graph_node(
+                req.worker_id, available_executors=req.available_executors,
+            )
+        }
+
+    @app.post(
+        "/api/workers/tasks/{task_id}/nodes/{node_id}/heartbeat",
+        dependencies=[Depends(require_worker_token)],
+    )
+    def worker_graph_heartbeat(
+        task_id: str, node_id: str, req: WorkerGraphAttemptRequest,
+    ) -> dict[str, Any]:
+        return engine.renew_requirement_graph_lease(
+            task_id, node_id, req.attempt_id, req.fence, req.worker_id,
+        )
+
+    @app.post(
+        "/api/workers/tasks/{task_id}/nodes/{node_id}/result",
+        dependencies=[Depends(require_worker_token)],
+    )
+    def worker_graph_result(
+        task_id: str, node_id: str, req: WorkerGraphResultRequest,
+    ) -> dict[str, Any]:
+        return engine.report_requirement_graph_node_result(
+            task_id, node_id, req.attempt_id, req.fence, req.worker_id,
+            exit_code=req.exit_code,
+            summary=req.summary,
+            verdict=req.verdict,
+            session_ref=req.session_ref,
+        )
+
+    @app.post(
+        "/api/workers/tasks/{task_id}/nodes/{node_id}/finalize",
+        dependencies=[Depends(require_worker_token)],
+    )
+    def worker_graph_finalize(
+        task_id: str, node_id: str, req: WorkerGraphAttemptRequest,
+    ) -> dict[str, Any]:
+        return engine.finalize_requirement_graph_attempt(
+            task_id, node_id, req.attempt_id, req.fence, req.worker_id,
+        )
+
+    @app.get(
+        "/api/workers/tasks/{task_id}/nodes/{node_id}/attempts/{attempt_id}",
+        dependencies=[Depends(require_worker_token)],
+    )
+    def worker_graph_attempt_state(
+        task_id: str, node_id: str, attempt_id: str,
+        worker_id: str = Query(min_length=1), fence: int = Query(gt=0),
+    ) -> dict[str, Any]:
+        return engine.worker_requirement_graph_attempt_state(
+            task_id, node_id, attempt_id, fence, worker_id,
+        )
 
     @app.post(
         "/api/workers/tasks/{task_id}/progress",

@@ -280,6 +280,32 @@ class WorkerClaimRequest(BaseModel):
     finalize_push_check: bool = False  # New workers defer code-stage submission until finalize.
 
 
+class WorkerGraphClaimRequest(BaseModel):
+    """Worker capacity offered for an atomic Requirement-graph Node claim."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    worker_id: str = Field(min_length=1)
+    available_executors: list[str] = Field(default_factory=list)
+
+
+class WorkerGraphAttemptRequest(BaseModel):
+    """Identity and fencing token required for worker-owned graph operations."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    worker_id: str = Field(min_length=1)
+    attempt_id: str = Field(min_length=1)
+    fence: Annotated[int, Field(strict=True, gt=0)]
+
+
+class WorkerGraphResultRequest(WorkerGraphAttemptRequest):
+    exit_code: int = 0
+    summary: str = Field(default="", max_length=50_000)
+    verdict: Literal["approved", "changes_requested"] | None = None
+    session_ref: dict[str, Any] = Field(default_factory=dict)
+
+
 class WorkerMergeClaimRequest(BaseModel):
     worker_id: str = Field(min_length=1)
     repos: list[str] = Field(default_factory=list)

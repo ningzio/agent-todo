@@ -310,6 +310,47 @@ def test_codex_research_and_scratch_tasks_get_writable_sandbox(tmp_path):
     add_dirs = [ws_cmd[i + 1] for i, flag in enumerate(ws_cmd) if flag == "--add-dir"]
     assert str(out_dir) in add_dirs
 
+    # Graph readonly Nodes use the scratch output as the only writable root.
+    # The repository checkout stays outside the workspace-write roots.
+    graph_readonly_task = {
+        "id": "T-582", "permission_mode": "readonly",
+        "_graph_execution": {"node_id": "node:T-582:review", "attempt_id": "attempt-1"},
+    }
+    graph_ro_cmd = adapter.build_command(
+        graph_readonly_task,
+        repo_handle,
+        "review graph node",
+        out_file=out,
+        is_resume=False,
+        thread_id=None,
+    )
+    graph_ro_add_dirs = [
+        graph_ro_cmd[i + 1] for i, flag in enumerate(graph_ro_cmd) if flag == "--add-dir"
+    ]
+    assert graph_ro_cmd[graph_ro_cmd.index("-C") + 1] == str(out_dir)
+    assert graph_ro_cmd[graph_ro_cmd.index("-s") + 1] == "workspace-write"
+    assert graph_ro_add_dirs == []
+    assert "--dangerously-bypass-approvals-and-sandbox" not in graph_ro_cmd
+
+    # Graph workspace-write is constrained to the task worktree even when the
+    # adapter's legacy configuration would bypass the Codex sandbox.
+    graph_write_task = {
+        **graph_readonly_task,
+        "permission_mode": "workspace-write",
+    }
+    graph_write_cmd = CodexAdapter(
+        hub_url="http://127.0.0.1:8080", agent_mcp_token="tok", write_sandbox="bypass",
+    ).build_command(
+        graph_write_task,
+        repo_handle,
+        "edit graph node",
+        out_file=out,
+        is_resume=False,
+        thread_id=None,
+    )
+    assert graph_write_cmd[graph_write_cmd.index("-s") + 1] == "workspace-write"
+    assert "--dangerously-bypass-approvals-and-sandbox" not in graph_write_cmd
+
 
 async def test_codex_preserves_long_summary_and_spills_oversized_to_disk(tmp_path):
     long_report = "A" * 25_000

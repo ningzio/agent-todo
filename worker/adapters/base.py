@@ -5,12 +5,22 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+import re
 from typing import Any, Protocol
 
 from ..worktree import WorktreeHandle
 
 MAX_SUMMARY_CHARS = 50_000
+_VERDICT_MARKER = re.compile(
+    r"(?im)^\s*AgentTodo verdict\s*:\s*(approved|changes_requested)\s*$"
+)
 ProgressCallback = Callable[[str, str | None], None]
+
+
+def extract_explicit_verdict(text: str) -> str | None:
+    """Read only the explicit final verdict marker emitted for graph Nodes."""
+    matches = list(_VERDICT_MARKER.finditer(text or ""))
+    return matches[-1].group(1) if matches else None
 
 
 def finalize_summary(
@@ -53,6 +63,7 @@ class ExecutionResult:
     allow_fallback_advance: bool = True
     settled_remotely: bool = False
     skip_finalize: bool = False
+    verdict: str | None = None
 
 
 class ExecutorAdapter(Protocol):

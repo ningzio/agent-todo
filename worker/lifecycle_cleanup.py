@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import logging
 import os
+import re
 import shutil
 from contextlib import contextmanager
 from pathlib import Path
@@ -140,7 +141,10 @@ class TerminalArtifactCleaner(WorkerArtifactCleaner):
         _, branch = await self._git(path, "symbolic-ref", "--quiet", "--short", "HEAD", check=False)
         _, status = await self._git(path, "status", "--porcelain=v1", "--untracked-files=all")
         if branch:
-            if branch != f"agent/{tid}":
+            graph_branch = re.fullmatch(
+                rf"agent/{re.escape(tid)}/nodes/[A-Za-z0-9_-]+/[0-9a-f]{{32}}", branch,
+            )
+            if branch != f"agent/{tid}" and graph_branch is None:
                 raise ValueError("unexpected cleanup branch")
             if status:
                 # Same write-stage auto-commit contract as publish(), with hooks
@@ -163,6 +167,25 @@ class TerminalArtifactCleaner(WorkerArtifactCleaner):
         if merged == 0 and task["status"] == "done":
             return {"repo": product["repo"], "head_sha": sha, "merged_into_sha": base_sha, "disposition": "merged"}
         if not branch:
+            graph_marker = f"{tid}-node-"
+            if path.name.startswith(graph_marker):
+                scope = path.name[len(graph_marker):]
+                node_slug, separator, attempt_id = scope.rpartition("-")
+                if not separator or not node_slug or not attempt_id:
+                    raise ValueError("cannot identify detached graph attempt worktree")
+                branch = f"agent/{tid}/nodes/{node_slug}/{attempt_id}"
+                _, advertised = await self._git(
+                    repo, "ls-remote", "--heads", "origin", f"refs/heads/{branch}"
+                )
+                if not advertised:
+                    await self._git(repo, "push", "origin", f"{sha}:refs/heads/{branch}")
+                remote = await self.remote_head(repo, branch)
+                await self._git(repo, "fetch", "--no-tags", "origin", remote)
+                contains, _ = await self._git(repo, "merge-base", "--is-ancestor", sha, remote, check=False)
+                if contains != 0:
+                    raise ValueError("detached graph attempt HEAD is not preserved on its attempt branch")
+                return {"repo": product["repo"], "head_sha": sha,
+                        "preserved_ref": f"refs/heads/{branch}", "disposition": "preserved"}
             # A detached review of an unmerged task must already be durable in
             # the task ref; never move that branch backwards from a stale review.
             branch = f"agent/{tid}"
