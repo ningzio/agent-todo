@@ -57,7 +57,12 @@ def _insert_node(
     permissions: list[str] | None = None,
     capabilities: list[str] | None = None,
 ):
-    permissions = list(_PERMISSIONS if permissions is None else permissions)
+    if permissions is None:
+        permissions = [*_PERMISSIONS]
+        if permission_mode == "workspace-write":
+            permissions.append("code.write")
+    else:
+        permissions = list(permissions)
     capabilities = list(_CAPABILITIES if capabilities is None else capabilities)
     with db.transaction() as conn:
         conn.execute(

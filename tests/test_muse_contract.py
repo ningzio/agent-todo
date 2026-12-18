@@ -125,7 +125,7 @@ def test_every_muse_tool_rejects_unknown_arguments_and_advertises_it(client):
     assert client.app.state.db.list_tasks() == []
 
 
-@pytest.mark.parametrize("tool", ["approve_proposal", "cancel_task"])
+@pytest.mark.parametrize("tool", ["cancel_task"])
 def test_unknown_write_argument_cannot_change_an_existing_draft(client, tool):
     created = muse(client, "create_task", {"title": "preserve draft", "draft": True})
     before = stable_detail(client, created["id"])
@@ -142,11 +142,21 @@ def test_blank_title_rejected_before_write(client, title):
 def test_invalid_approval_priority_preserves_draft_and_history(client):
     created = muse(client, "create_task", {"title": "keep draft", "draft": True})
     before = stable_detail(client, created["id"])
-    message = error(client, "approve_proposal", {"task_id": created["id"], "priority": "P9"})
-    assert "priority" in message and "P0" in message and "P2" in message
+    headers = {"Authorization": "Bearer adm"}
+    denied = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "approve_proposal", "arguments": {"task_id": created["id"], "priority": "P0"},
+    }).json()["result"]
+    assert denied["isError"] is True
+    assert denied["structuredContent"]["error"]["code"] == "unknown_tool"
+    invalid = client.post(f"/api/ui/tasks/{created['id']}/approve", headers=headers,
+                          json={"priority": "P9"})
+    assert invalid.status_code == 422 and "priority" in invalid.text
     assert stable_detail(client, created["id"]) == before
-    approved = muse(client, "approve_proposal", {"task_id": created["id"], "priority": "P0"})
-    assert (approved["status"], approved["priority"], approved["executor"]) == ("queued", "P0", "codex")
+    approved = client.post(f"/api/ui/tasks/{created['id']}/approve", headers=headers,
+                           json={"priority": "P0"})
+    assert approved.status_code == 200
+    body = approved.json()
+    assert (body["status"], body["priority"], body["executor"]) == ("queued", "P0", "codex")
 
 
 @pytest.mark.parametrize("arguments, field", [
@@ -199,9 +209,11 @@ def test_result_preview_marks_truncation_and_detail_keeps_unicode(client, summar
     assert child["result_summary"] == preview["result_summary"]
     assert child["result_summary_total_chars"] == len(summary)
     assert child["result_summary_truncated"] == preview["result_summary_truncated"]
-    completed = muse(client, "complete_task", {"task_id": task["id"]})
-    assert completed["result_summary_total_chars"] == len(summary)
-    assert completed["result_summary_truncated"] == preview["result_summary_truncated"]
+    completed = client.post(f"/api/ui/tasks/{task['id']}/complete", json={},
+                            headers={"Authorization": "Bearer adm"})
+    assert completed.status_code == 200
+    assert completed.json()["result_summary_total_chars"] == len(summary)
+    assert completed.json()["result_summary_truncated"] == preview["result_summary_truncated"]
 
 
 def test_schema_explains_limits_and_enum_choices(client):
@@ -212,6 +224,7 @@ def test_schema_explains_limits_and_enum_choices(client):
     assert listing["inputSchema"]["properties"]["limit"]["maximum"] == 100
     assert "paginated=true" in listing["description"] and "next_offset" in listing["description"]
     assert "300-character preview" in listing["description"]
-    schema = tools["approve_proposal"]["inputSchema"]
+    assert "approve_proposal" not in tools and "complete_task" not in tools
+    schema = tools["create_task"]["inputSchema"]
     assert schema["$defs"]["Priority"]["enum"] == ["P0", "P1", "P2"]
     assert "result_offset/result_length require view=summary" in tools["get_task_detail"]["description"]

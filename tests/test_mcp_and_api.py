@@ -16,18 +16,20 @@ MCP_HEADERS = {
 }
 MUSE_TOOLS = {
     "create_task", "list_tasks", "get_task_detail", "answer_clarification", "retry_review",
-    "approve_proposal", "complete_task", "request_rework", "cancel_task",
+    "cancel_task",
     "list_workers", "list_attachments", "get_attachment",
-    "approve_design", "request_design_rework",
-    "retry_stage", "approve_gate", "reject_gate", "list_workflow_presets",
+    "retry_stage", "list_workflow_presets",
     "set_task_pr",
     "list_merge_jobs", "enqueue_merge", "retry_merge",
+    "get_requirement_graph_state", "create_requirement_graph_draft",
+    "edit_requirement_graph_draft", "seal_requirement_graph",
 }
 AGENT_TOOLS = {
     "get_my_task", "report_progress", "request_clarification",
     "submit_stage_result", "propose_followup_task", "create_subtask", "upload_attachment",
     "get_attachment",
     "get_task_detail", "get_task_event", "search_tasks",
+    "get_my_requirement_graph_node", "expand_requirement_graph",
 }
 
 
@@ -82,10 +84,291 @@ def test_mcp_requires_matching_bearer_token(client):
 
 
 def test_tools_lists_are_role_separated(client):
+    from server.mcp_muse import INSTRUCTIONS as MUSE_INSTRUCTIONS
+
     muse = rpc(client, "/mcp/muse", "muse-tok", "tools/list").json()["result"]["tools"]
     agent = rpc(client, "/mcp/agent", "agent-tok", "tools/list").json()["result"]["tools"]
-    assert {t["name"] for t in muse} == MUSE_TOOLS
-    assert {t["name"] for t in agent} == AGENT_TOOLS
+    muse_names = {t["name"] for t in muse}
+    agent_names = {t["name"] for t in agent}
+    assert muse_names == MUSE_TOOLS
+    assert agent_names == AGENT_TOOLS
+    assert all(action not in MUSE_INSTRUCTIONS for action in (
+        "approve_gate", "reject_gate", "skip_node", "request_rework", "complete_task",
+    ))
+    forbidden_human_actions = {"approve_proposal", "approve_design", "approve_gate",
+                               "reject_gate", "skip_node", "request_rework", "complete_task"}
+    assert not forbidden_human_actions & muse_names
+    assert not {"create_requirement_graph_draft", "edit_requirement_graph_draft",
+                "seal_requirement_graph"} & agent_names
+    assert "expand_requirement_graph" in agent_names and "expand_requirement_graph" not in muse_names
+
+    denied_calls = [
+        ("/mcp/muse", "muse-tok", name) for name in (
+            "approve_proposal", "approve_design", "approve_gate", "reject_gate",
+            "skip_node", "request_rework", "complete_task", "expand_requirement_graph",
+            "get_my_requirement_graph_node",
+        )
+    ] + [
+        ("/mcp/agent", "agent-tok", name) for name in (
+            "approve_gate", "reject_gate", "skip_node", "complete_task",
+            "create_requirement_graph_draft", "edit_requirement_graph_draft",
+            "seal_requirement_graph", "get_requirement_graph_state",
+        )
+    ]
+    for path, token, name in denied_calls:
+        denied = rpc(client, path, token, "tools/call", {
+            "name": name, "arguments": {"task_id": "T-1"},
+        }).json()["result"]
+        assert denied["isError"] is True, (path, name, denied)
+        assert denied["structuredContent"]["error"]["code"] == "unknown_tool"
+
+
+def test_orchestrator_mcp_graph_plan_revision_and_human_gate_isolation(client):
+    admin = {"Authorization": "Bearer adm"}
+    task = call(client, "/mcp/muse", "muse-tok", "create_task", {"title": "graph gate"})
+    task_id = task["id"]
+    draft = call(client, "/mcp/muse", "muse-tok", "create_requirement_graph_draft",
+                 {"task_id": task_id})
+    assert draft["active"] is False
+    assert draft["root_status"] == "draft" and draft["revision"] == 0
+
+    stale_seal = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "seal_requirement_graph",
+        "arguments": {"task_id": task_id, "expected_revision": 7},
+    }).json()["result"]
+    assert stale_seal["isError"] is True
+    assert stale_seal["structuredContent"]["error"]["code"] == "revision_conflict"
+    assert stale_seal["structuredContent"]["error"]["current_revision"] == 0
+
+    nodes = [{
+        "node_key": "human-approval",
+        "kind": "approval",
+        "execution_mode": "interactive",
+        "permission_mode": "readonly",
+        "required_gate": True,
+        "require_verdict": True,
+    }]
+    stale = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "edit_requirement_graph_draft",
+        "arguments": {"task_id": task_id, "expected_revision": 7, "nodes": nodes},
+    }).json()["result"]
+    assert stale["isError"] is True
+    assert stale["structuredContent"]["error"]["code"] == "revision_conflict"
+    assert stale["structuredContent"]["error"]["current_revision"] == 0
+
+    edited = call(client, "/mcp/muse", "muse-tok", "edit_requirement_graph_draft", {
+        "task_id": task_id, "expected_revision": 0, "nodes": nodes,
+    })
+    assert edited["revision"] == 1
+    assert edited["graph"]["nodes"][0]["kind"] == "approval"
+
+    removal = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "edit_requirement_graph_draft",
+        "arguments": {"task_id": task_id, "expected_revision": 1, "nodes": [{"node_key": "work"}]},
+    }).json()["result"]
+    assert removal["isError"] is True
+    assert removal["structuredContent"]["error"]["code"] == "invalid_graph"
+
+    sealed = call(client, "/mcp/muse", "muse-tok", "seal_requirement_graph", {
+        "task_id": task_id, "expected_revision": 1,
+    })
+    assert sealed["active"] is True
+    assert sealed["root_status"] == "needs_review"
+    assert sealed["task_status"] == "in_review"
+    assert sealed["graph"]["nodes"][0]["status"] == "in_review"
+
+    node_id = sealed["graph"]["nodes"][0]["node_id"]
+    untrusted_headers = ({}, WORKER, {"Authorization": "Bearer muse-tok"},
+                         {"Authorization": "Bearer agent-tok"})
+    for headers in untrusted_headers:
+        assert client.post(
+            f"/api/ui/tasks/{task_id}/nodes/{node_id}/approve", headers=headers,
+        ).status_code == 401
+        denied_reject = client.post(
+            f"/api/ui/tasks/{task_id}/nodes/{node_id}/reject",
+            headers=headers,
+            json={"feedback": "not authorized"},
+        )
+        assert denied_reject.status_code == 401
+    denied = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "approve_gate", "arguments": {"task_id": task_id},
+    }).json()["result"]
+    assert denied["isError"] is True
+    assert denied["structuredContent"]["error"]["code"] == "unknown_tool"
+
+    decided = client.post(
+        f"/api/ui/tasks/{task_id}/nodes/{node_id}/approve", headers=admin, json={"note": "approved"},
+    )
+    assert decided.status_code == 200, decided.text
+    awaiting = call(client, "/mcp/muse", "muse-tok", "get_requirement_graph_state",
+                    {"task_id": task_id})
+    assert awaiting["root_status"] == "awaiting_acceptance"
+    assert awaiting["task_status"] == "in_review"
+    assert awaiting["root_acceptance"]["awaiting_human_acceptance"] is True
+    assert awaiting["root_acceptance"]["accepted"] is False
+
+    for headers in untrusted_headers:
+        assert client.post(f"/api/ui/tasks/{task_id}/complete", headers=headers,
+                           json={}).status_code == 401
+    assert client.post(f"/api/ui/tasks/{task_id}/complete", headers=admin, json={}).status_code == 200
+    accepted = call(client, "/mcp/muse", "muse-tok", "get_requirement_graph_state",
+                    {"task_id": task_id})
+    assert accepted["root_status"] == "succeeded"
+    assert accepted["task_status"] == "done"
+    assert accepted["root_acceptance"]["accepted"] is True
+
+
+def test_agent_mcp_expansion_checks_revision_and_permission_ceiling(client):
+    task = call(client, "/mcp/muse", "muse-tok", "create_task", {
+        "title": "expand fenced child graph", "repo": "agent-todo",
+    })
+    task_id = task["id"]
+    call(client, "/mcp/muse", "muse-tok", "create_requirement_graph_draft",
+         {"task_id": task_id})
+    parent_permissions = ["code.read", "task.claim", "task.submit"]
+    edited = call(client, "/mcp/muse", "muse-tok", "edit_requirement_graph_draft", {
+        "task_id": task_id,
+        "expected_revision": 0,
+        "nodes": [{
+            "node_key": "expandable-parent",
+            "instruction": "Decompose this requirement.",
+            "acceptance": "Child work is complete.",
+            "can_expand": True,
+            "permission_mode": "readonly",
+            "required_permissions": parent_permissions,
+            "session_permissions_max": parent_permissions,
+            "required_capabilities": ["server-ops"],
+        }],
+    })
+    sealed = call(client, "/mcp/muse", "muse-tok", "seal_requirement_graph", {
+        "task_id": task_id, "expected_revision": edited["revision"],
+    })
+    parent = sealed["graph"]["nodes"][0]
+
+    heartbeat = client.post("/api/workers/heartbeat", headers=WORKER, json={
+        "worker_id": "osaka-a1-01",
+        "name": "Osaka Codex",
+        "capabilities": ["codex", "linux", "server-ops"],
+        "max_concurrency": 5,
+    })
+    assert heartbeat.status_code == 200, heartbeat.text
+    claim_response = client.post("/api/workers/requirement-graph/claim", headers=WORKER, json={
+        "worker_id": "osaka-a1-01", "available_executors": ["codex"],
+    })
+    assert claim_response.status_code == 200, claim_response.text
+    claim = claim_response.json()["claim"]
+    assert claim["task_id"] == task_id
+    assert claim["node_id"] == parent["node_id"]
+    attempt_view = call(client, "/mcp/agent", "agent-tok", "get_my_requirement_graph_node", {
+        "task_id": task_id,
+        "node_id": parent["node_id"],
+        "attempt_id": claim["attempt_id"],
+        "fence": claim["fence"],
+        "worker_id": claim["worker_id"],
+    })
+    assert attempt_view["node"]["node_id"] == parent["node_id"]
+    assert attempt_view["node"]["node_key"] == "expandable-parent"
+    assert attempt_view["attempt"]["outcome"] == "running"
+    assert "graph" not in attempt_view and "nodes" not in attempt_view
+    stale_read = rpc(client, "/mcp/agent", "agent-tok", "tools/call", {
+        "name": "get_my_requirement_graph_node",
+        "arguments": {
+            "task_id": task_id,
+            "node_id": parent["node_id"],
+            "attempt_id": claim["attempt_id"],
+            "fence": claim["fence"] + 1,
+            "worker_id": claim["worker_id"],
+        },
+    }).json()["result"]
+    assert stale_read["isError"] is True
+    assert stale_read["structuredContent"]["error"]["code"] == "stale_attempt"
+    unauthorized_view = rpc(client, "/mcp/agent", "agent-tok", "tools/call", {
+        "name": "get_my_requirement_graph_node",
+        "arguments": {
+            "task_id": task_id,
+            "node_id": "node:another-task:private",
+            "attempt_id": claim["attempt_id"],
+            "fence": claim["fence"],
+            "worker_id": claim["worker_id"],
+        },
+    }).json()["result"]
+    assert unauthorized_view["isError"] is True
+    assert unauthorized_view["structuredContent"]["error"]["code"] == "not_found"
+
+    child_nodes = [{
+        "node_key": "child-work",
+        "instruction": "Implement the change.",
+        "acceptance": "The change is implemented.",
+        "permission_mode": "readonly",
+        "required_permissions": ["code.read"],
+        "session_permissions_max": ["code.read"],
+    }]
+    expansion_args = {
+        "task_id": task_id,
+        "node_id": parent["node_id"],
+        "attempt_id": claim["attempt_id"],
+        "fence": claim["fence"],
+        "worker_id": claim["worker_id"],
+        "expected_revision": sealed["revision"],
+        "manifest": {"intent": "split bounded child work"},
+        "nodes": child_nodes,
+        "summary": "Expanded the parent requirement into one child Node.",
+    }
+
+    stale = rpc(client, "/mcp/agent", "agent-tok", "tools/call", {
+        "name": "expand_requirement_graph",
+        "arguments": {**expansion_args, "expected_revision": sealed["revision"] - 1},
+    }).json()["result"]
+    assert stale["isError"] is True
+    assert stale["structuredContent"]["error"]["code"] == "revision_conflict"
+    assert stale["structuredContent"]["error"]["current_revision"] == sealed["revision"]
+
+    readonly_write = rpc(client, "/mcp/agent", "agent-tok", "tools/call", {
+        "name": "expand_requirement_graph",
+        "arguments": {**expansion_args, "nodes": [{
+            **child_nodes[0],
+            "required_permissions": ["code.read", "code.write"],
+            "session_permissions_max": ["code.read", "code.write"],
+        }]},
+    }).json()["result"]
+    assert readonly_write["isError"] is True
+    assert readonly_write["structuredContent"]["error"]["code"] == "invalid_arguments"
+
+    over_ceiling_node = {
+        **child_nodes[0],
+        "permission_mode": "workspace-write",
+        "required_permissions": ["code.read", "code.write"],
+        "session_permissions_max": ["code.read", "code.write"],
+    }
+    over_ceiling = rpc(client, "/mcp/agent", "agent-tok", "tools/call", {
+        "name": "expand_requirement_graph",
+        "arguments": {**expansion_args, "nodes": [over_ceiling_node]},
+    }).json()["result"]
+    assert over_ceiling["isError"] is True
+    assert over_ceiling["structuredContent"]["error"]["code"] == "invalid_graph"
+    assert "permission" in over_ceiling["structuredContent"]["error"]["message"]
+    unchanged = call(client, "/mcp/muse", "muse-tok", "get_requirement_graph_state",
+                     {"task_id": task_id})
+    assert unchanged["revision"] == sealed["revision"]
+    assert len(unchanged["graph"]["requirements"]) == 1
+    assert unchanged["graph"]["nodes"][0]["status"] == "running"
+
+    expanded = call(client, "/mcp/agent", "agent-tok", "expand_requirement_graph", expansion_args)
+    assert expanded["ok"] is True
+    assert expanded["root_revision"] == sealed["revision"] + 1
+    assert expanded["node_status"] == "waiting_children"
+    state = call(client, "/mcp/muse", "muse-tok", "get_requirement_graph_state",
+                 {"task_id": task_id})
+    child_requirement = next(
+        item for item in state["graph"]["requirements"] if item["depth"] == 1
+    )
+    assert child_requirement["status"] == "sealed"
+    child = next(
+        item for item in state["graph"]["nodes"] if item["requirement_id"] == child_requirement["requirement_id"]
+    )
+    assert child["node_key"] == "child-work"
+    assert child["status"] == "ready"
+    assert child["session_permissions_max"] == ["code.read"]
 
 
 def test_muse_retry_review_rejects_non_dev_review_and_incomplete_dev(client):
@@ -238,8 +521,10 @@ def test_end_to_end_dev_review_through_mcp_and_worker_api(client):
     assert detail["task"]["artifacts"]["branch_name"] == f"agent/{tid}"
     client.app.state.settings.github_repos["app"] = "example/app"
     call(client, "/mcp/muse", "muse-tok", "set_task_pr", {"task_id": tid, "pr_number": 1, "pr_state": "merged"})
-    accepted = call(client, "/mcp/muse", "muse-tok", "complete_task", {"task_id": tid})
-    assert accepted["status"] == "done"
+    accepted = client.post(
+        f"/api/ui/tasks/{tid}/complete", headers={"Authorization": "Bearer adm"}, json={},
+    )
+    assert accepted.status_code == 200 and accepted.json()["status"] == "done"
 
     # The in_review email was queued exactly once for Muse.
     outbox = client.app.state.db.list_outbox()
@@ -327,10 +612,10 @@ def test_design_first_dashboard_creation_and_draft_review_option(client):
     created = client.post("/api/ui/tasks", headers=admin, json={
         "title": "Draft design task", "workflow_type": "design_first", "draft": True,
     }).json()
-    approved = call(client, "/mcp/muse", "muse-tok", "approve_proposal", {
-        "task_id": created["id"], "include_review": True,
-    })
-    assert approved["stage"] == "design" and approved["include_review"] is True
+    approved = client.post(f"/api/ui/tasks/{created['id']}/approve", headers=admin,
+                           json={"include_review": True})
+    assert approved.status_code == 200
+    assert approved.json()["stage"] == "design" and approved.json()["include_review"] is True
 
 
 def test_executor_proposal_then_muse_approves(client):
@@ -340,8 +625,9 @@ def test_executor_proposal_then_muse_approves(client):
     assert prop["status"] == "draft"
     drafts = call(client, "/mcp/muse", "muse-tok", "list_tasks", {"status": "draft"})
     assert [d["id"] for d in drafts] == [prop["id"]]
-    ok = call(client, "/mcp/muse", "muse-tok", "approve_proposal", {"task_id": prop["id"]})
-    assert ok["status"] == "queued"
+    ok = client.post(f"/api/ui/tasks/{prop['id']}/approve",
+                     headers={"Authorization": "Bearer adm"}, json={})
+    assert ok.status_code == 200 and ok.json()["status"] == "queued"
 
 
 def test_subtask_guardrail_surfaces_as_tool_error(client):
@@ -695,7 +981,9 @@ def test_muse_bug_ui_gate_retry_and_frozen_context(client):
     approved = client.post(f"/api/ui/tasks/{tid}/approve-gate", headers={"Authorization": "Bearer adm"},
                            json={"note": "browser check passed"}).json()
     assert approved["status"] == "in_review" and approved["human_gate"] is False
-    call(client, "/mcp/muse", "muse-tok", "complete_task", {"task_id": tid})
+    completed = client.post(f"/api/ui/tasks/{tid}/complete",
+                            headers={"Authorization": "Bearer adm"}, json={})
+    assert completed.status_code == 200
     assert db.get_task(tid)["status"] == "done"
 
 

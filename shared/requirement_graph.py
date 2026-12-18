@@ -25,6 +25,14 @@ def manifest_digest(manifest: dict[str, Any]) -> str:
     return hashlib.sha256(canonical_json(manifest).encode("utf-8")).hexdigest()
 
 
+def _validate_permission_mode(permission_mode: str, required_permissions: list[str]) -> None:
+    permissions = set(required_permissions)
+    if permission_mode == "readonly" and permissions & {"code.write", "code.push"}:
+        raise ValueError("readonly Nodes cannot require code.write or code.push")
+    if permission_mode == "workspace-write" and "code.write" not in permissions:
+        raise ValueError("workspace-write Nodes must require code.write")
+
+
 RequirementState = Literal[
     "draft", "sealed", "running", "waiting_children", "awaiting_acceptance",
     "needs_review", "succeeded", "failed", "cancelled",
@@ -99,9 +107,73 @@ class Node(BaseModel):
         validate_permissions(self.session_permissions_max)
         if not set(self.required_permissions) <= set(self.session_permissions_max):
             raise ValueError("required_permissions must be included in session_permissions_max")
+        _validate_permission_mode(self.permission_mode, self.required_permissions)
         if len(self.depends_on) != len(set(self.depends_on)):
             raise ValueError("depends_on cannot contain duplicate Node IDs")
         if self.node_id in self.depends_on:
+            raise ValueError("a Node cannot depend on itself")
+        if self.kind == "approval":
+            if self.execution_mode != "interactive":
+                raise ValueError("approval Nodes must use interactive execution")
+            if self.can_expand:
+                raise ValueError("approval Nodes cannot expand a child Requirement")
+            if not self.required_gate:
+                raise ValueError("approval Nodes must be marked required_gate")
+        if not self.require_verdict and self.on_reject is not None:
+            raise ValueError("on_reject requires require_verdict")
+        if self.on_reject is not None and not self.on_reject.strip():
+            raise ValueError("on_reject cannot be blank")
+        if not self.require_verdict and self.max_reject_rounds != 2:
+            raise ValueError("max_reject_rounds is only configurable for verdict Nodes")
+        return self
+
+
+class RequirementNodeSpec(BaseModel):
+    """Editable Node contract accepted by the Requirement MCP tools.
+
+    Dependencies and rejection targets use sibling ``node_key`` values at the
+    tool boundary. The engine resolves them to stable Node IDs in one write
+    transaction.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    node_key: str = Field(min_length=1)
+    instruction: str = ""
+    acceptance: str = ""
+    kind: Literal["agent", "approval"] = "agent"
+    execution_mode: Literal["auto", "interactive"] = "auto"
+    depends_on: list[str] = Field(default_factory=list)
+    can_expand: bool = False
+    permission_mode: Literal["readonly", "workspace-write"] = "readonly"
+    required_permissions: list[str] = Field(default_factory=list)
+    required_capabilities: list[str] = Field(default_factory=list)
+    session_permissions_max: list[str] | None = None
+    require_code_delivery: bool = False
+    require_verdict: bool = False
+    required_gate: bool = False
+    on_reject: str | None = None
+    max_reject_rounds: int = Field(default=2, ge=0, le=2)
+    legacy_stage_config: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def default_session_ceiling(cls, value: Any) -> Any:
+        if isinstance(value, dict) and value.get("session_permissions_max") is None:
+            value = dict(value)
+            value["session_permissions_max"] = value.get("required_permissions") or []
+        return value
+
+    @model_validator(mode="after")
+    def validate_node_spec(self) -> "RequirementNodeSpec":
+        validate_permissions(self.required_permissions)
+        validate_permissions(self.session_permissions_max or [])
+        if not set(self.required_permissions) <= set(self.session_permissions_max or []):
+            raise ValueError("required_permissions must be included in session_permissions_max")
+        _validate_permission_mode(self.permission_mode, self.required_permissions)
+        if len(self.depends_on) != len(set(self.depends_on)):
+            raise ValueError("depends_on cannot contain duplicate Node keys")
+        if self.node_key in self.depends_on:
             raise ValueError("a Node cannot depend on itself")
         if self.kind == "approval":
             if self.execution_mode != "interactive":
@@ -295,6 +367,12 @@ class RequirementGraph(BaseModel):
                 parent_ceiling = set(parent.session_permissions_max)
                 if not set(requirement.permission_ceiling_snapshot) <= parent_ceiling:
                     raise ValueError("child Requirement cannot exceed its parent Node permission ceiling")
+                child_ceiling = set(requirement.permission_ceiling_snapshot)
+                for child_node in scoped_nodes:
+                    if not set(child_node.session_permissions_max) <= child_ceiling:
+                        raise ValueError(
+                            "child Node session permissions cannot exceed its Requirement ceiling"
+                        )
         if len(self.requirements) > 1 and len(self.nodes) > 100:
             raise ValueError("a task may contain at most 100 Nodes across child Requirements")
 

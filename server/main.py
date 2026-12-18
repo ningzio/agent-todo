@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from shared.models import (
+    Priority,
     StageRouteOverride,
     CleanupRequest,
     TaskCreate,
@@ -116,7 +117,7 @@ class MergeRetryBody(BaseModel):
 class ApproveBody(BaseModel):
     workflow_type: str | None = None
     required_capabilities: list[str] | None = None
-    priority: str | None = None
+    priority: Priority | None = None
     include_review: bool | None = None
 
 
@@ -731,6 +732,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/ui/tasks/{task_id}/complete", dependencies=task_admin)
     def ui_complete(task_id: str, body: NoteBody) -> dict[str, Any]:
         return summarize(engine.complete_task(task_id, body.note, actor="admin"))
+
+    @app.post("/api/ui/tasks/{task_id}/nodes/{node_id}/approve", dependencies=task_admin)
+    def ui_approve_requirement_node(
+        task_id: str, node_id: str, body: NoteBody = NoteBody(),
+    ) -> dict[str, Any]:
+        return engine.decide_requirement_graph_approval(
+            task_id, node_id, approved=True, note=body.note, actor="admin",
+        )
+
+    @app.post("/api/ui/tasks/{task_id}/nodes/{node_id}/reject", dependencies=task_admin)
+    def ui_reject_requirement_node(
+        task_id: str, node_id: str, body: FeedbackBody,
+    ) -> dict[str, Any]:
+        return engine.decide_requirement_graph_approval(
+            task_id, node_id, approved=False, note=body.feedback, actor="admin",
+        )
 
     @app.post("/api/ui/tasks/{task_id}/pr", dependencies=task_admin)
     def ui_set_task_pr(task_id: str, body: TaskPRUpdate) -> dict[str, Any]:

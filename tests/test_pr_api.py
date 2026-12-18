@@ -82,35 +82,25 @@ def test_mcp_structured_pr_fields_visible_to_muse_and_other_agents(client):
             call(client, "/mcp/agent", "agent-tok", "get_my_task", {"task_id": tid}),
         ]
         assert all({key: view[key] for key in expected} == expected for view in views)
-    assert call(client, "/mcp/muse", "muse-tok", "complete_task", {"task_id": tid})["status"] == "done"
+    completed = client.post(f"/api/ui/tasks/{tid}/complete", json={},
+                            headers={"Authorization": "Bearer adm"})
+    assert completed.status_code == 200 and completed.json()["status"] == "done"
 
 
-@pytest.mark.parametrize("endpoint", ["/mcp/muse", "/api/ui"])
-def test_complete_surfaces_gate_and_closed_state_with_actionable_error(client, endpoint):
+def test_complete_surfaces_gate_and_closed_state_with_actionable_error(client):
     tid = ready(client)["id"]
+    admin = {"Authorization": "Bearer adm"}
     for state in ("pending", "open", "closed", "merged"):
         if state != "pending":
             client.app.state.engine.set_task_pr(tid, 12, state)
-        if endpoint == "/mcp/muse":
-            result = rpc(client, endpoint, "muse-tok", "tools/call", {
-                "name": "complete_task", "arguments": {"task_id": tid},
-            }).json()["result"]
-            if state != "merged":
-                assert result["isError"] is True
-                error = result["structuredContent"]["error"]
-                assert error["code"] == "pr_not_merged" and error["pr_state"] == state
-                assert "pr_state=merged" in str(result) and "in_review" in str(result)
-                if state == "closed":
-                    assert "Reopen" in str(result) and "request_rework" in str(result)
-            else:
-                assert not result.get("isError")
-        else:
-            result = client.post(f"/api/ui/tasks/{tid}/complete", json={}, headers={"Authorization": "Bearer adm"})
-            assert result.status_code == (200 if state == "merged" else 400)
-            if state != "merged":
-                assert "pr_state=merged" in result.text
-                error = result.json()["error"]
-                assert error["code"] == "pr_not_merged" and error["pr_state"] == state
+        result = client.post(f"/api/ui/tasks/{tid}/complete", json={}, headers=admin)
+        assert result.status_code == (200 if state == "merged" else 400)
+        if state != "merged":
+            assert "pr_state=merged" in result.text
+            error = result.json()["error"]
+            assert error["code"] == "pr_not_merged" and error["pr_state"] == state
+            if state == "closed":
+                assert "Reopen" in result.text and "request_rework" in result.text
         assert client.app.state.db.get_task(tid)["status"] == ("done" if state == "merged" else "in_review")
 
 
@@ -170,7 +160,7 @@ def test_mcp_create_reserves_integration_branch_and_pr_base(client):
     assert stored["integration_branch"] == "agent/T-100" and stored["pr_base"] == "release/v2"
 
 
-def test_complete_mcp_refreshes_github_before_gate_and_persists_events(client, monkeypatch):
+def test_complete_api_refreshes_github_before_gate_and_persists_events(client, monkeypatch):
     original = httpx.Client
     state = pull()
 
@@ -181,16 +171,18 @@ def test_complete_mcp_refreshes_github_before_gate_and_persists_events(client, m
     client.app.state.settings.github_token = SecretStr("test-pat")
     tid = ready(client)["id"]
     state = pull(state="closed")
-    error = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
-        "name": "complete_task", "arguments": {"task_id": tid},
-    }).json()["result"]
-    assert error["isError"] is True
+    error = client.post(f"/api/ui/tasks/{tid}/complete", json={},
+                        headers={"Authorization": "Bearer adm"})
+    assert error.status_code == 400
+    assert error.json()["error"]["code"] == "pr_not_merged"
     detail = call(client, "/mcp/agent", "agent-tok", "get_task_detail", {"task_id": tid})
     assert detail["task"]["pr_state"] == "closed"
     assert "pr_closed" in [event["event_type"] for event in detail["events"]]
     state = pull(state="closed", merged=True)
-    result = call(client, "/mcp/muse", "muse-tok", "complete_task", {"task_id": tid})
-    assert result["status"] == "done" and result["pr_state"] == "merged"
+    result = client.post(f"/api/ui/tasks/{tid}/complete", json={},
+                         headers={"Authorization": "Bearer adm"})
+    assert result.status_code == 200
+    assert result.json()["status"] == "done" and result.json()["pr_state"] == "merged"
 
 
 def test_review_notification_exposes_structured_pr_and_merge_next_step(client):

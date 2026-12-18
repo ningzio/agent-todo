@@ -342,7 +342,7 @@ def test_summary_projects_repeated_reports_and_pages_unicode(client):
 
 
 @pytest.mark.parametrize("text", ["", " \n\t", "\u3000"])
-@pytest.mark.parametrize("action", ["answer_clarification", "request_rework"])
+@pytest.mark.parametrize("action", ["answer_clarification"])
 def test_blank_feedback_preserves_task_history_and_outbox(client, action, text):
     engine, db = client.app.state.engine, client.app.state.db
     task = engine.create_task(TaskCreate(title="preserve state"))
@@ -370,6 +370,37 @@ def test_blank_feedback_preserves_task_history_and_outbox(client, action, text):
     assert result["status"] == "queued"
 
 
+def test_request_rework_is_dashboard_only_and_blank_feedback_preserves_state(client):
+    engine, db = client.app.state.engine, client.app.state.db
+    task = engine.create_task(TaskCreate(title="dashboard-only rework"))
+    engine.claim("synthetic", ["codex"])
+    engine.submit_stage_result(task["id"], "result")
+    before = engine.task_detail(task["id"])
+    with db._lock:
+        outbox = [dict(row) for row in db._conn.execute("SELECT * FROM notifications_outbox")]
+
+    denied = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "request_rework",
+        "arguments": {"task_id": task["id"], "feedback": "send it back"},
+    }).json()["result"]
+    assert denied["isError"] is True
+    assert denied["structuredContent"]["error"]["code"] == "unknown_tool"
+
+    invalid = client.post(f"/api/ui/tasks/{task['id']}/rework",
+                          headers={"Authorization": "Bearer adm"},
+                          json={"feedback": " \n\t"})
+    assert invalid.status_code == 400
+    assert engine.task_detail(task["id"]) == before
+    with db._lock:
+        assert [dict(row) for row in db._conn.execute("SELECT * FROM notifications_outbox")] == outbox
+
+    accepted = client.post(f"/api/ui/tasks/{task['id']}/rework",
+                           headers={"Authorization": "Bearer adm"},
+                           json={"feedback": "please address the missing evidence"})
+    assert accepted.status_code == 200
+    assert accepted.json()["status"] == "queued"
+
+
 @pytest.mark.parametrize("tool, arguments, code, field", [
     ("list_tasks", {"status": "typo"}, "invalid_arguments", "status"),
     ("list_tasks", {"offset": -1}, "invalid_arguments", "offset"),
@@ -391,9 +422,14 @@ def test_error_envelope_is_consistent_and_short(client, tool, arguments, code, f
 
 def test_state_conflict_error_includes_current_and_allowed_statuses(client):
     created = muse(client, "create_task", title="draft", draft=True)
-    err = failure(client, "complete_task", task_id=created["id"])
-    assert err["code"] == "state_conflict"
-    assert err["current_status"] == "draft" and err["allowed_statuses"] == ["in_review"]
+    response = client.post(
+        f"/api/ui/tasks/{created['id']}/complete",
+        headers={"Authorization": "Bearer adm"}, json={},
+    )
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "state_conflict"
+    assert error["current_status"] == "draft" and error["allowed_statuses"] == ["in_review"]
 
 
 def test_existing_tool_entries_retained(client):

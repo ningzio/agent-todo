@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import json
+import logging
 from typing import Annotated, Any
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
-from pydantic import Field
+from mcp.types import CallToolResult, ContentBlock, TextContent, Tool, ToolAnnotations
+from pydantic import Field, ValidationError
 
 from shared.models import AttachmentUpload, Priority, TaskCreate, TaskStatus
+from shared.requirement_graph import RequirementNodeSpec
 
 from .auth import current_agent_actor
 from .db import Database
-from .engine import TaskEngine, summarize
+from .engine import EngineError, TaskEngine, summarize
 from .task_queries import DEFAULT_TEXT_LENGTH, MAX_EVENTS, MAX_SEARCH_RESULTS, MAX_TEXT_LENGTH, TaskQueries
 
 INSTRUCTIONS = (
@@ -22,17 +26,70 @@ INSTRUCTIONS = (
     "by missing information call request_clarification and stop. When finished call "
     "submit_stage_result. Use get_task_detail to read referenced tasks and search_tasks "
     "to find related tasks; these tools are read-only. Continue result.next_offset "
-    "until null to read a complete result. You may only *propose* follow-up work (it becomes a draft)."
+    "until null to read a complete result. Use get_my_requirement_graph_node with your "
+    "current attempt fence to read your live Requirement Node. You may only *propose* "
+    "follow-up work (it becomes a draft)."
 )
 
 READ_ONLY = ToolAnnotations(
     readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
 )
+log = logging.getLogger(__name__)
+
+
+def _error_result(code: str, message: str, *, fields: list[dict[str, Any]] | None = None,
+                  context: dict[str, Any] | None = None) -> CallToolResult:
+    body = {"error": {"code": code, "message": message, "retryable": False,
+                      "fields": fields or [], **(context or {})}}
+    return CallToolResult(isError=True, structuredContent=body,
+                          content=[TextContent(type="text", text=json.dumps(body, ensure_ascii=False))])
+
+
+class AgentMCP(FastMCP):
+    """Preserve domain error codes and reject unknown write arguments."""
+
+    async def list_tools(self) -> list[Tool]:
+        tools = await super().list_tools()
+        for tool in tools:
+            tool.inputSchema = {**tool.inputSchema, "additionalProperties": False}
+        return tools
+
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any]
+    ) -> list[ContentBlock] | dict[str, Any] | CallToolResult:
+        tool = next((item for item in await self.list_tools() if item.name == name), None)
+        if tool is None:
+            return _error_result("unknown_tool", f"Unknown tool: {name}")
+        unknown = sorted(arguments.keys() - tool.inputSchema.get("properties", {}).keys())
+        if unknown:
+            return _error_result(
+                "invalid_arguments", f"Unknown arguments for {name}: {', '.join(unknown)}.",
+                fields=[{"field": key, "message": "Unknown argument"} for key in unknown],
+            )
+        try:
+            return await super().call_tool(name, arguments)
+        except ToolError as exc:
+            cause: BaseException = exc
+            while cause.__cause__ is not None and not isinstance(cause, (EngineError, ValidationError)):
+                cause = cause.__cause__
+            if isinstance(cause, EngineError):
+                fields = [{"field": cause.field, "message": str(cause)}] if cause.field else []
+                return _error_result(cause.code, str(cause), fields=fields, context=cause.context)
+            if isinstance(cause, ValidationError):
+                fields = [{"field": ".".join(str(part) for part in error["loc"]),
+                           "message": error["msg"]}
+                          for error in cause.errors(include_url=False, include_input=False)[:10]]
+                return _error_result("invalid_arguments", "; ".join(
+                    f"{item['field']}: {item['message']}" for item in fields), fields=fields)
+            if isinstance(cause, ValueError):
+                return _error_result("invalid_arguments", str(cause))
+            log.exception("Executor tool %s failed", name)
+            return _error_result("internal_error", "Internal tool error; consult the Hub logs before retrying.")
 
 
 def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
     queries = TaskQueries(db)
-    mcp = FastMCP(
+    mcp = AgentMCP(
         "AgentTodo-Agent",
         instructions=INSTRUCTIONS,
         stateless_http=True,
@@ -123,6 +180,44 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         Continue with next_offset until null and verify sha256.
         """
         return engine.get_attachment(task_id, attachment_id, offset, length)
+
+    @mcp.tool(annotations=READ_ONLY)
+    def get_my_requirement_graph_node(
+        task_id: str,
+        node_id: str,
+        attempt_id: str,
+        fence: Annotated[int, Field(gt=0)],
+        worker_id: str,
+    ) -> dict[str, Any]:
+        """Read only your current live Node and attempt using its worker/fence identity."""
+        return engine.get_my_requirement_graph_node(
+            task_id, node_id, attempt_id, fence, worker_id,
+            actor=current_agent_actor.get(),
+        )
+
+    @mcp.tool()
+    def expand_requirement_graph(
+        task_id: str,
+        node_id: str,
+        attempt_id: str,
+        fence: Annotated[int, Field(gt=0)],
+        worker_id: str,
+        expected_revision: Annotated[int, Field(ge=0)],
+        manifest: dict[str, Any],
+        nodes: list[RequirementNodeSpec],
+        summary: str = "",
+    ) -> dict[str, Any]:
+        """Yield a live expandable Node and create its single sealed child Requirement.
+
+        The attempt fence and root expected_revision are both checked in one transaction.
+        Child permission ceilings inherit the parent Node ceiling. Child dependencies and
+        rejection targets use sibling node_key values. This tool cannot approve or reject
+        a gate or accept the root task.
+        """
+        return engine.expand_requirement_graph(
+            task_id, node_id, attempt_id, fence, worker_id, expected_revision,
+            manifest, nodes, summary, actor=current_agent_actor.get(),
+        )
 
     @mcp.tool()
     def report_progress(
