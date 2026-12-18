@@ -192,7 +192,79 @@ def test_permission_aware_eligibility_honors_assignment_capacity(client):
     assert overview.status_code == 200
     row = next(item for item in overview.json()["tasks"] if item["id"] == second["id"])
     assert row["claim_reason"]["code"] == "no_capacity"
+    detail = client.get(f"/api/ui/tasks/{second['id']}", headers=headers)
+    assert detail.status_code == 200
+    assert detail.json()["claim_reason"]["code"] == "no_capacity"
     assert engine.db.auto_assignment.get_assignment(first["id"], "execute")["status"] == "assigned"
+
+
+def test_permission_aware_eligibility_reports_missing_live_capability(client):
+    engine = client.app.state.engine
+    engine.db.auto_assignment.set_project_enabled("agent-todo", True)
+    heartbeat(client, "osaka-a1-01", ["codex", "server-ops"], max_concurrency=2)
+    created = engine.create_task(TaskCreate(
+        title="Registered agent capability is missing from worker heartbeat",
+        repo="agent-todo",
+        stage_overrides={"execute": {"required_capabilities": ["linux"]}},
+    ))
+
+    info = engine.task_eligibility(created["id"])
+    assert info["state"] == "no_matching_worker"
+    assert info["claim_reason"]["code"] == "missing_capabilities"
+    assert info["claim_reason"]["missing_capabilities"] == ["linux"]
+    worker = next(item for item in info["workers"] if item["worker_id"] == "osaka-a1-01")
+    assert worker["missing_capabilities"] == ["linux"]
+    assert worker["registry_candidates"][0]["reason"] == "missing_live_capabilities"
+    headers = {"Authorization": "Bearer adm"}
+    overview = client.get("/api/ui/overview?space_id=agenthub", headers=headers)
+    row = next(item for item in overview.json()["tasks"] if item["id"] == created["id"])
+    assert row["claim_reason"]["code"] == "missing_capabilities"
+    detail = client.get(f"/api/ui/tasks/{created['id']}", headers=headers)
+    assert detail.json()["claim_reason"]["missing_capabilities"] == ["linux"]
+
+
+def test_permission_aware_eligibility_does_not_call_unregistered_worker_permission_denied(client):
+    engine = client.app.state.engine
+    engine.db.auto_assignment.set_project_enabled("agent-todo", True)
+    heartbeat(client, "unregistered-cue", ["cue", "macos"], max_concurrency=2)
+    created = engine.create_task(TaskCreate(
+        title="Cue worker without registered agent instance",
+        repo="agent-todo",
+        stage_executor="cue",
+        required_capabilities=["cue"],
+    ))
+
+    info = engine.task_eligibility(created["id"])
+    assert info["claim_reason"]["code"] == "agent_unregistered"
+    worker = next(item for item in info["workers"] if item["worker_id"] == "unregistered-cue")
+    assert "agent_unregistered" in worker["reasons"]
+    assert "missing_permissions" not in worker["reasons"]
+    assert "missing_permissions" not in info
+
+
+def test_permission_aware_eligibility_reports_offline_matching_worker(client, monkeypatch):
+    engine = client.app.state.engine
+    engine.db.auto_assignment.set_project_enabled("agent-todo", True)
+    with monkeypatch.context() as patch:
+        patch.setattr("server.db.now_dt", lambda: now_dt() - timedelta(hours=1))
+        heartbeat(client, "osaka-a1-01", ["codex", "linux", "server-ops"], max_concurrency=2)
+    created = engine.create_task(TaskCreate(
+        title="Codex worker heartbeat expired",
+        repo="agent-todo",
+    ))
+
+    info = engine.task_eligibility(created["id"])
+    assert info["state"] == "waiting_for_worker"
+    assert info["claim_reason"]["code"] == "offline"
+    worker = next(item for item in info["workers"] if item["worker_id"] == "osaka-a1-01")
+    assert "offline" in worker["reasons"]
+    assert worker["registry_candidates"][0]["reason"] == "offline"
+    headers = {"Authorization": "Bearer adm"}
+    overview = client.get("/api/ui/overview?space_id=agenthub", headers=headers)
+    row = next(item for item in overview.json()["tasks"] if item["id"] == created["id"])
+    assert row["claim_reason"]["code"] == "offline"
+    detail = client.get(f"/api/ui/tasks/{created['id']}", headers=headers)
+    assert detail.json()["claim_reason"]["code"] == "offline"
 
 
 @pytest.mark.parametrize("worker_fields, reason", [

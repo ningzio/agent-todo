@@ -265,28 +265,25 @@ def eligibility_snapshot(
                     if registry_reason:
                         worker_info.setdefault("registry_reasons", []).append(registry_reason)
                     if candidate.get("missing_permissions"):
-                        worker_info.setdefault("missing_permissions", set()).update(
-                            candidate["missing_permissions"]
+                        worker_info["missing_permissions"] = sorted(
+                            set(worker_info.get("missing_permissions", []))
+                            | set(candidate["missing_permissions"])
                         )
                     if candidate.get("missing_capabilities"):
-                        worker_info.setdefault("missing_capabilities", set()).update(
-                            candidate["missing_capabilities"]
+                        worker_info["missing_capabilities"] = sorted(
+                            set(worker_info.get("missing_capabilities", []))
+                            | set(candidate["missing_capabilities"])
                         )
                 # The registry is the source of truth for auto-assignment. A
                 # worker matching the legacy capability check but lacking a
                 # registered candidate must not be advertised as claimable.
             elif not registry_candidates and not missing:
-                reasons.append("missing_permissions")
+                reasons.append("agent_unregistered")
                 worker_info["registry_reasons"] = ["agent_unregistered"]
-                worker_info["missing_permissions"] = sorted(task_stage(task).required_permissions)
             elif not allowed:
                 # Keep the worker unavailable even when a newly added registry
                 # rejection has no compact public mapping yet.
                 reasons.append("registry_candidate_unavailable")
-            if isinstance(worker_info.get("missing_permissions"), set):
-                worker_info["missing_permissions"] = sorted(worker_info["missing_permissions"])
-            if isinstance(worker_info.get("missing_capabilities"), set):
-                worker_info["missing_capabilities"] = sorted(worker_info["missing_capabilities"])
         info["workers"].append(worker_info)
         if not reasons and not task_blocked:
             info["available_worker_ids"].append(worker["id"])
