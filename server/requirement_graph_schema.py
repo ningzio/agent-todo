@@ -377,6 +377,7 @@ _STATEMENTS = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_artifacts_task ON artifacts(task_id, requirement_id)",
     "CREATE INDEX IF NOT EXISTS idx_artifacts_node_attempt ON artifacts(node_id, attempt_id)",
+    "DROP TRIGGER IF EXISTS attempt_history_no_update",
     """
     CREATE TRIGGER IF NOT EXISTS attempt_history_no_update
     BEFORE UPDATE ON attempt_history
@@ -394,7 +395,15 @@ _STATEMENTS = (
       OR NEW.capabilities_snapshot_json != OLD.capabilities_snapshot_json
       OR NEW.input_digest IS NOT OLD.input_digest
       OR NEW.previous_attempt_id IS NOT OLD.previous_attempt_id
-      OR NEW.session_ref_json != OLD.session_ref_json
+      OR (
+          NEW.session_ref_json != OLD.session_ref_json
+          AND (
+              NEW.outcome = 'running'
+              OR json_type(NEW.session_ref_json, '$.execution_session_ref') IS NULL
+              OR json_remove(NEW.session_ref_json, '$.execution_session_ref')
+                 != json_remove(OLD.session_ref_json, '$.execution_session_ref')
+          )
+      )
       OR NEW.created_at != OLD.created_at
       OR (
           NEW.outcome = 'running'

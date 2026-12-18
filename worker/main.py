@@ -37,6 +37,7 @@ from .worktree import (
 )
 
 log = logging.getLogger("agent_todo.worker")
+GRAPH_RESULT_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
 
 
 def _merge_artifacts(
@@ -141,6 +142,68 @@ class WorkerDaemon:
             self.config.cue_webhook_token,
         )
 
+    async def _report_graph_result_with_retry(
+        self,
+        task_id: str,
+        node_id: str,
+        *,
+        attempt_id: str,
+        fence: int,
+        exit_code: int,
+        summary: str,
+        verdict: str | None,
+        session_ref: dict[str, Any],
+    ) -> bool:
+        """Retry transient result failures while the graph claim remains renewable."""
+        max_attempts = len(GRAPH_RESULT_RETRY_DELAYS) + 1
+        for index in range(max_attempts):
+            try:
+                response = await self.hub.report_requirement_graph_node_result(
+                    task_id, node_id,
+                    worker_id=self.config.worker_id,
+                    attempt_id=attempt_id,
+                    fence=fence,
+                    exit_code=exit_code,
+                    summary=summary,
+                    verdict=verdict,
+                    session_ref=session_ref,
+                )
+            except Exception as exc:  # noqa: BLE001
+                status_code = getattr(
+                    getattr(exc, "response", None), "status_code", None,
+                )
+                retryable = status_code is None or status_code >= 500 or status_code in {408, 429}
+                safe_error = sanitize_text(str(exc), self._secrets())
+                if not retryable:
+                    log.error(
+                        "graph result rejected task=%s node=%s attempt=%s status=%s error=%s",
+                        task_id, node_id, attempt_id, status_code, safe_error,
+                    )
+                    return False
+                if index >= len(GRAPH_RESULT_RETRY_DELAYS):
+                    log.error(
+                        "graph result submission exhausted task=%s node=%s attempt=%s after %s attempts; journal retained: %s",
+                        task_id, node_id, attempt_id, max_attempts, safe_error,
+                    )
+                    return False
+                delay = GRAPH_RESULT_RETRY_DELAYS[index]
+                log.warning(
+                    "graph result submission retry task=%s node=%s attempt=%s retry=%s/%s delay=%.1fs error=%s",
+                    task_id, node_id, attempt_id, index + 1, len(GRAPH_RESULT_RETRY_DELAYS),
+                    delay, safe_error,
+                )
+                await asyncio.sleep(delay)
+                continue
+
+            if response.get("ok") is True:
+                return True
+            log.error(
+                "Hub declined graph result task=%s node=%s attempt=%s reason=%s",
+                task_id, node_id, attempt_id, response.get("reason") or "unspecified",
+            )
+            return False
+        return False
+
     def _executor_name(self, executor_name: str) -> str:
         if executor_name == "auto" or not executor_name:
             for candidate in ("codex", "antigravity"):
@@ -159,8 +222,10 @@ class WorkerDaemon:
 
     def running_by_executor(self) -> dict[str, int]:
         counts = dict.fromkeys(self.adapters, 0)
-        for tid in self._running:
-            executor = self._running_executors[tid]
+        for tid in set(self._running) | set(self._graph_claims):
+            executor = self._running_executors.get(tid)
+            if executor is None:
+                continue
             counts[executor] = counts.get(executor, 0) + 1
         return counts
 
@@ -202,7 +267,7 @@ class WorkerDaemon:
         return elapsed >= self.config.drain_timeout_sec
 
     def available_executors(self) -> list[str]:
-        if len(self._running) >= self.config.concurrency_limit:
+        if len(set(self._running) | set(self._graph_claims)) >= self.config.concurrency_limit:
             return []
         counts = self.running_by_executor()
         limits = self.config.executor_concurrency
@@ -243,7 +308,7 @@ class WorkerDaemon:
                 self._remotely_aborted.add(tid)
                 t.cancel()
         for execution_id, claim in list(self._graph_claims.items()):
-            if execution_id in self._finalizing:
+            if claim.get("result_committed"):
                 continue
             try:
                 lease = await self.hub.heartbeat_requirement_graph_node(
@@ -262,6 +327,16 @@ class WorkerDaemon:
             if not lease.get("ok"):
                 task = self._running.get(execution_id)
                 if task is not None and not task.done():
+                    # A result commit can finish while a lease renewal request is
+                    # in flight. The Hub then correctly rejects that renewal,
+                    # but cancelling here would interrupt the worker's result
+                    # acknowledgement/finalize path after the attempt settled.
+                    if execution_id in self._finalizing:
+                        log.info(
+                            "graph attempt lease ended while finalizing task=%s node=%s attempt=%s",
+                            claim["task_id"], claim["node_id"], claim["attempt_id"],
+                        )
+                        continue
                     self._remotely_aborted.add(execution_id)
                     task.cancel()
 
@@ -274,7 +349,9 @@ class WorkerDaemon:
             return []
         recovered: list[str] = []
         active_attempt_ids = {
-            str(claim.get("attempt_id")) for claim in self._graph_claims.values()
+            str(claim.get("attempt_id"))
+            for execution_id, claim in self._graph_claims.items()
+            if (running := self._running.get(execution_id)) is not None and not running.done()
         }
         for attempt_id, entry in entries.items():
             if attempt_id in active_attempt_ids:
@@ -297,27 +374,75 @@ class WorkerDaemon:
                 status_code = getattr(getattr(exc, "response", None), "status_code", None)
                 if status_code == 404:
                     self.graph_journal.remove(attempt_id)
+                    execution_id = f"graph:{attempt_id}"
+                    self._graph_claims.pop(execution_id, None)
+                    self._running_executors.pop(execution_id, None)
                     recovered.append(attempt_id)
                 else:
-                    log.warning("could not reconcile graph attempt %s: %s", attempt_id, exc)
+                    log.warning(
+                        "could not reconcile graph attempt task=%s node=%s attempt=%s: %s",
+                        task_id, node_id, attempt_id,
+                        sanitize_text(str(exc), self._secrets()),
+                    )
                 continue
 
             if state.get("outcome") == "running":
-                # An adapter process cannot be resumed generically after a host
-                # restart. Settle this fenced attempt so the engine can retry it.
+                # Preserve a journaled result and keep renewing while submission
+                # retries run. A journal without a completed result represents an
+                # interrupted adapter session, which is safely failed for retry.
+                execution_id = f"graph:{attempt_id}"
+                self._graph_claims.setdefault(execution_id, {
+                    "task_id": task_id,
+                    "node_id": node_id,
+                    "attempt_id": attempt_id,
+                    "fence": args["fence"],
+                })
+                self._running_executors.setdefault(
+                    execution_id, self._executor_name(str(entry.get("executor") or "auto")),
+                )
                 try:
-                    await self.hub.report_requirement_graph_node_result(
-                        task_id, node_id, **args, exit_code=1,
-                        summary="A previous graph attempt could not be reconciled. It was safely abandoned for retry.",
-                        session_ref=entry.get("session_ref") or {},
-                    )
+                    await self.heartbeat_once()
                 except Exception as exc:  # noqa: BLE001
-                    log.warning("could not settle recovered graph attempt %s: %s", attempt_id, exc)
+                    log.warning(
+                        "could not renew recovered graph attempt task=%s node=%s attempt=%s: %s",
+                        task_id, node_id, attempt_id,
+                        sanitize_text(str(exc), self._secrets()),
+                    )
+
+                has_saved_result = "exit_code" in entry
+                result_exit_code = int(entry.get("exit_code", 1))
+                result_summary = str(entry.get("summary") or "")
+                if not has_saved_result:
+                    result_summary = (
+                        "A previous graph attempt could not be reconciled. "
+                        "It was safely abandoned for retry."
+                    )
+                reported = await self._report_graph_result_with_retry(
+                    task_id, node_id,
+                    attempt_id=attempt_id,
+                    fence=args["fence"],
+                    exit_code=result_exit_code,
+                    summary=result_summary,
+                    verdict=(entry.get("verdict") if result_exit_code == 0 else None),
+                    session_ref=entry.get("session_ref") or {},
+                )
+                if reported:
+                    self._graph_claims[execution_id]["result_committed"] = True
+                if not reported:
+                    log.error(
+                        "recovered graph result remains pending task=%s node=%s attempt=%s; journal retained",
+                        task_id, node_id, attempt_id,
+                    )
                     try:
                         state = await self.hub.get_requirement_graph_attempt_state(
                             task_id, node_id, **args,
                         )
-                    except Exception:  # noqa: BLE001
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning(
+                            "could not inspect pending graph result task=%s node=%s attempt=%s: %s",
+                            task_id, node_id, attempt_id,
+                            sanitize_text(str(exc), self._secrets()),
+                        )
                         continue
                     if state.get("outcome") == "running":
                         continue
@@ -327,7 +452,11 @@ class WorkerDaemon:
                     task_id, node_id, **args,
                 )
             except Exception as exc:  # noqa: BLE001
-                log.warning("could not confirm recovered graph attempt %s: %s", attempt_id, exc)
+                log.warning(
+                    "could not confirm recovered graph attempt task=%s node=%s attempt=%s: %s",
+                    task_id, node_id, attempt_id,
+                    sanitize_text(str(exc), self._secrets()),
+                )
                 try:
                     state = await self.hub.get_requirement_graph_attempt_state(
                         task_id, node_id, **args,
@@ -340,6 +469,9 @@ class WorkerDaemon:
                 if not finalized.get("ok") and finalized.get("reason") != "stale_attempt":
                     continue
             self.graph_journal.remove(attempt_id)
+            execution_id = f"graph:{attempt_id}"
+            self._graph_claims.pop(execution_id, None)
+            self._running_executors.pop(execution_id, None)
             recovered.append(attempt_id)
         return recovered
 
@@ -506,13 +638,18 @@ class WorkerDaemon:
         """Exit cleanly once all sessions and their Hub finalizers have settled."""
         async with self._claim_lock:
             marker_started_at = self._read_drain_marker()
-            if marker_started_at is None or self._running or self._finalizing:
+            if marker_started_at is None or self._running or self._graph_claims or self._finalizing:
                 return False
 
             # Publish draining even when the marker was created while idle and
             # the daemon is about to exit before its regular heartbeat tick.
             await self.heartbeat_once()
-            if self._read_drain_marker() is None or self._running or self._finalizing:
+            if (
+                self._read_drain_marker() is None
+                or self._running
+                or self._graph_claims
+                or self._finalizing
+            ):
                 return False
 
             marker_path = Path(self.config.drain_marker_path)  # type: ignore[arg-type]
@@ -545,6 +682,7 @@ class WorkerDaemon:
         handle: WorktreeHandle | None = None
         adapter: ExecutorAdapter | None = None
         skip_result = False
+        result_pending = False
 
         try:
             adapter = self._pick_adapter(claim["executor"])
@@ -650,53 +788,78 @@ class WorkerDaemon:
                         "session_ref": session_ref,
                         "exit_code": exit_code,
                         "summary": summary,
+                        "verdict": verdict if exit_code == 0 else None,
                     }
                     self.graph_journal.put(attempt_id, journal_entry)
                 except OSError:
                     log.exception("could not update graph attempt journal for %s", attempt_id)
                 self._finalizing.add(execution_id)
                 try:
-                    await self.hub.report_requirement_graph_node_result(
-                        task_id, node_id, worker_id=self.config.worker_id,
-                        attempt_id=attempt_id, fence=fence, exit_code=exit_code,
-                        summary=summary, verdict=verdict if exit_code == 0 else None,
+                    reported = await self._report_graph_result_with_retry(
+                        task_id, node_id,
+                        attempt_id=attempt_id,
+                        fence=fence,
+                        exit_code=exit_code,
+                        summary=summary,
+                        verdict=verdict if exit_code == 0 else None,
                         session_ref=session_ref,
                     )
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("graph result report failed for %s: %s", attempt_id, exc)
-                try:
-                    finalized = await self.hub.finalize_requirement_graph_node(
-                        task_id, node_id, worker_id=self.config.worker_id,
-                        attempt_id=attempt_id, fence=fence,
-                    )
-                    if finalized.get("ok") or finalized.get("reason") == "stale_attempt":
+                    if reported:
+                        self._graph_claims[execution_id]["result_committed"] = True
                         try:
-                            self.graph_journal.remove(attempt_id)
-                        except OSError:
-                            log.exception("could not remove graph journal entry %s", attempt_id)
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("graph finalize confirmation failed for %s: %s", attempt_id, exc)
-                    try:
-                        state = await self.hub.get_requirement_graph_attempt_state(
-                            task_id, node_id, worker_id=self.config.worker_id,
-                            attempt_id=attempt_id, fence=fence,
-                        )
-                    except Exception as state_exc:  # noqa: BLE001
-                        status_code = getattr(getattr(state_exc, "response", None), "status_code", None)
-                        if status_code == 404:
+                            finalized = await self.hub.finalize_requirement_graph_node(
+                                task_id, node_id, worker_id=self.config.worker_id,
+                                attempt_id=attempt_id, fence=fence,
+                            )
+                            if finalized.get("ok") or finalized.get("reason") == "stale_attempt":
+                                try:
+                                    self.graph_journal.remove(attempt_id)
+                                except OSError:
+                                    log.exception("could not remove graph journal entry %s", attempt_id)
+                        except Exception as exc:  # noqa: BLE001
+                            log.warning(
+                                "graph finalize confirmation failed for task=%s node=%s attempt=%s: %s",
+                                task_id, node_id, attempt_id,
+                                sanitize_text(str(exc), self._secrets()),
+                            )
                             try:
-                                self.graph_journal.remove(attempt_id)
-                            except OSError:
-                                log.exception("could not remove missing graph journal entry %s", attempt_id)
-                        else:
-                            log.warning("could not inspect graph attempt %s after finalize error: %s", attempt_id, state_exc)
+                                state = await self.hub.get_requirement_graph_attempt_state(
+                                    task_id, node_id, worker_id=self.config.worker_id,
+                                    attempt_id=attempt_id, fence=fence,
+                                )
+                            except Exception as state_exc:  # noqa: BLE001
+                                status_code = getattr(
+                                    getattr(state_exc, "response", None), "status_code", None,
+                                )
+                                if status_code == 404:
+                                    try:
+                                        self.graph_journal.remove(attempt_id)
+                                    except OSError:
+                                        log.exception(
+                                            "could not remove missing graph journal entry %s", attempt_id,
+                                        )
+                                else:
+                                    log.warning(
+                                        "could not inspect graph attempt task=%s node=%s attempt=%s after finalize error: %s",
+                                        task_id, node_id, attempt_id,
+                                        sanitize_text(str(state_exc), self._secrets()),
+                                    )
+                            else:
+                                if state.get("outcome") != "running":
+                                    try:
+                                        self.graph_journal.remove(attempt_id)
+                                    except OSError:
+                                        log.exception(
+                                            "could not remove settled graph journal entry %s", attempt_id,
+                                        )
                     else:
-                        if state.get("outcome") != "running":
-                            try:
-                                self.graph_journal.remove(attempt_id)
-                            except OSError:
-                                log.exception("could not remove settled graph journal entry %s", attempt_id)
-                self._finalizing.discard(execution_id)
+                        result_pending = True
+                        log.error(
+                            "graph result remains uncommitted task=%s node=%s attempt=%s; attempt journal retained",
+                            task_id, node_id, attempt_id,
+                        )
+                finally:
+                    self._finalizing.discard(execution_id)
             else:
                 try:
                     self.graph_journal.remove(attempt_id)
@@ -704,7 +867,8 @@ class WorkerDaemon:
                     log.exception("could not remove stale graph journal entry %s", attempt_id)
             self._running.pop(execution_id, None)
             self._running_executors.pop(execution_id, None)
-            self._graph_claims.pop(execution_id, None)
+            if not result_pending:
+                self._graph_claims.pop(execution_id, None)
 
     async def _execute_recovered_task(
         self, adapter: Any, entry: dict[str, Any]

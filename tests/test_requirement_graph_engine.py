@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
@@ -253,6 +254,42 @@ def test_require_code_delivery_success_waits_for_delivery_proof(stack):
         "SELECT outcome FROM attempt_history WHERE attempt_id=?", (claim["attempt_id"],),
     )
     assert attempt["outcome"] == "completed"
+
+
+def test_result_stores_adapter_session_ref_only_with_fenced_completion(stack):
+    task, _ = _root_graph(stack)
+    node_id = f"node:{task['id']}:only"
+    claim = stack.engine.claim_requirement_graph_node(task["id"], node_id, "osaka-a1-01")
+    attempt = stack.db.query_one(
+        "SELECT session_ref_json FROM attempt_history WHERE attempt_id=?",
+        (claim["attempt_id"],),
+    )
+    forged_ref = json.loads(attempt["session_ref_json"])
+    forged_ref["worker_id"] = "different-worker"
+    forged_ref["execution_session_ref"] = {"executor": "codex", "thread_id": "forged"}
+
+    with pytest.raises(sqlite3.IntegrityError, match="only permits lease renewal"):
+        with stack.db.transaction() as conn:
+            conn.execute(
+                "UPDATE attempt_history SET outcome='failed',finished_at=?,session_ref_json=? "
+                "WHERE attempt_id=?",
+                (now_iso(), canonical_json(forged_ref), claim["attempt_id"]),
+            )
+
+    result = stack.engine.report_requirement_graph_node_result(
+        task["id"], node_id, claim["attempt_id"], claim["fence"], "osaka-a1-01",
+        exit_code=0, summary="completed with a Codex session reference",
+        session_ref={"executor": "codex", "thread_id": "codex-thread"},
+    )
+    assert result["ok"] is True
+    stored = json.loads(stack.db.query_one(
+        "SELECT session_ref_json FROM attempt_history WHERE attempt_id=?",
+        (claim["attempt_id"],),
+    )["session_ref_json"])
+    assert stored["worker_id"] == "osaka-a1-01"
+    assert stored["execution_session_ref"] == {
+        "executor": "codex", "thread_id": "codex-thread",
+    }
 
 
 def test_failure_retry_expiry_and_attempt_fence_preserve_history(stack):

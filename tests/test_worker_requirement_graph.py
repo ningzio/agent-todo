@@ -155,6 +155,281 @@ async def test_worker_runs_ready_graph_siblings_concurrently_with_isolated_workt
 
 
 @pytest.mark.asyncio
+async def test_worker_retries_graph_result_while_renewing_lease(
+    tmp_path, settings, monkeypatch,
+):
+    app = create_app(settings)
+    repo = _make_repo(tmp_path)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://hub.test") as client:
+            hub = HubClient("http://hub.test", settings.worker_token, client=client)
+            task, node_ids = _create_graph(app.state.engine, app.state.db, node_permissions=("readonly",))
+            await hub.heartbeat(
+                worker_id="osaka-a1-01", name="Graph worker",
+                capabilities=["codex", "linux", "server-ops"],
+                max_concurrency=1, running_task_ids=[],
+            )
+
+            class ImmediateAdapter:
+                name = "codex"
+                external_execution = False
+
+                async def run(self, current_task, handle, prompt, *, is_resume, session_ref, on_progress=None):
+                    return ExecutionResult(
+                        exit_code=0,
+                        summary="research node completed",
+                        session_ref={"executor": "codex", "thread_id": "codex-thread-602"},
+                    )
+
+                async def close(self):
+                    return None
+
+            config = WorkerConfig(
+                worker_id="osaka-a1-01", hub_url="http://hub.test",
+                worker_token=settings.worker_token, agent_mcp_token=settings.agent_mcp_token,
+                capabilities=["codex", "linux", "server-ops"],
+                scratch_root=str(tmp_path / "retry-scratch"),
+                worktree_root=str(tmp_path / "retry-worktrees"),
+                repos={"agent-todo": str(repo)},
+            )
+            daemon = WorkerDaemon(
+                config, hub,
+                WorktreeManager(config.repos, config.worktree_root, config.scratch_root),
+                {"codex": ImmediateAdapter()},
+            )
+            monkeypatch.setattr(
+                "worker.main.GRAPH_RESULT_RETRY_DELAYS", (0.0,), raising=False,
+            )
+
+            result_started = asyncio.Event()
+            release_first_result = asyncio.Event()
+            result_calls = 0
+            graph_renewals = 0
+            renewals_at_result_start = 0
+            original_report = hub.report_requirement_graph_node_result
+            original_renew = hub.heartbeat_requirement_graph_node
+
+            async def fail_first_result(*args, **kwargs):
+                nonlocal result_calls, renewals_at_result_start
+                result_calls += 1
+                if result_calls == 1:
+                    renewals_at_result_start = graph_renewals
+                    result_started.set()
+                    await release_first_result.wait()
+                    request = httpx.Request("POST", "http://hub.test/graph-result")
+                    response = httpx.Response(500, request=request)
+                    raise httpx.HTTPStatusError(
+                        "synthetic Hub 500", request=request, response=response,
+                    )
+                return await original_report(*args, **kwargs)
+
+            async def count_renewal(*args, **kwargs):
+                nonlocal graph_renewals
+                graph_renewals += 1
+                return await original_renew(*args, **kwargs)
+
+            monkeypatch.setattr(hub, "report_requirement_graph_node_result", fail_first_result)
+            monkeypatch.setattr(hub, "heartbeat_requirement_graph_node", count_renewal)
+
+            assert await daemon.poll_once()
+            await asyncio.wait_for(result_started.wait(), timeout=3)
+            try:
+                await daemon.heartbeat_once()
+                renewals_during_result_retry = graph_renewals - renewals_at_result_start
+            finally:
+                release_first_result.set()
+            await asyncio.gather(*list(daemon._running.values()))
+
+            assert renewals_during_result_retry == 1
+            assert result_calls == 2
+            assert not daemon.graph_journal.load()
+            attempt = app.state.db.query_one(
+                "SELECT outcome FROM attempt_history WHERE node_id=?", (node_ids[0],),
+            )
+            assert attempt["outcome"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_worker_does_not_cancel_graph_result_ack_when_lease_ends_after_commit(
+    tmp_path, settings, monkeypatch,
+):
+    app = create_app(settings)
+    repo = _make_repo(tmp_path)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://hub.test") as client:
+            hub = HubClient("http://hub.test", settings.worker_token, client=client)
+            task, node_ids = _create_graph(app.state.engine, app.state.db, node_permissions=("readonly",))
+            await hub.heartbeat(
+                worker_id="osaka-a1-01", name="Graph worker",
+                capabilities=["codex", "linux", "server-ops"],
+                max_concurrency=1, running_task_ids=[],
+            )
+
+            class ImmediateAdapter:
+                name = "codex"
+                external_execution = False
+
+                async def run(self, current_task, handle, prompt, *, is_resume, session_ref, on_progress=None):
+                    return ExecutionResult(
+                        exit_code=0, summary="research node completed",
+                        session_ref={"executor": "codex", "thread_id": "codex-thread-602-race"},
+                    )
+
+                async def close(self):
+                    return None
+
+            config = WorkerConfig(
+                worker_id="osaka-a1-01", hub_url="http://hub.test",
+                worker_token=settings.worker_token, agent_mcp_token=settings.agent_mcp_token,
+                capabilities=["codex", "linux", "server-ops"],
+                scratch_root=str(tmp_path / "race-scratch"),
+                worktree_root=str(tmp_path / "race-worktrees"),
+                repos={"agent-todo": str(repo)},
+            )
+            daemon = WorkerDaemon(
+                config, hub,
+                WorktreeManager(config.repos, config.worktree_root, config.scratch_root),
+                {"codex": ImmediateAdapter()},
+            )
+            monkeypatch.setattr("worker.main.GRAPH_RESULT_RETRY_DELAYS", (0.0,), raising=False)
+
+            first_result_started = asyncio.Event()
+            release_first_result = asyncio.Event()
+            result_committed = asyncio.Event()
+            release_success_response = asyncio.Event()
+            result_calls = 0
+            original_report = hub.report_requirement_graph_node_result
+
+            async def delay_result_ack(*args, **kwargs):
+                nonlocal result_calls
+                result_calls += 1
+                if result_calls == 1:
+                    first_result_started.set()
+                    await release_first_result.wait()
+                    request = httpx.Request("POST", "http://hub.test/graph-result")
+                    response = httpx.Response(500, request=request)
+                    raise httpx.HTTPStatusError(
+                        "synthetic Hub 500", request=request, response=response,
+                    )
+                saved = await original_report(*args, **kwargs)
+                result_committed.set()
+                await release_success_response.wait()
+                return saved
+
+            monkeypatch.setattr(hub, "report_requirement_graph_node_result", delay_result_ack)
+
+            assert await daemon.poll_once()
+            await asyncio.wait_for(first_result_started.wait(), timeout=3)
+            await daemon.heartbeat_once()  # Renewal succeeds during the retry window.
+            release_first_result.set()
+            await asyncio.wait_for(result_committed.wait(), timeout=3)
+
+            # The Hub has committed the result, so this in-flight renewal now
+            # receives a stale-attempt response while the worker awaits its ack.
+            await daemon.heartbeat_once()
+            release_success_response.set()
+            await asyncio.gather(*list(daemon._running.values()))
+
+            assert result_calls == 2
+            assert app.state.db.query_one(
+                "SELECT outcome FROM attempt_history WHERE node_id=?", (node_ids[0],),
+            )["outcome"] == "completed"
+            assert not daemon.graph_journal.load()
+            assert not daemon._graph_claims
+
+
+@pytest.mark.asyncio
+async def test_worker_retains_and_renews_graph_attempt_after_result_retries_exhaust(
+    tmp_path, settings, monkeypatch, caplog,
+):
+    app = create_app(settings)
+    repo = _make_repo(tmp_path)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://hub.test") as client:
+            hub = HubClient("http://hub.test", settings.worker_token, client=client)
+            task, node_ids = _create_graph(app.state.engine, app.state.db, node_permissions=("readonly",))
+            await hub.heartbeat(
+                worker_id="osaka-a1-01", name="Graph worker",
+                capabilities=["codex", "linux", "server-ops"],
+                max_concurrency=1, running_task_ids=[],
+            )
+
+            class ImmediateAdapter:
+                name = "codex"
+                external_execution = False
+
+                async def run(self, current_task, handle, prompt, *, is_resume, session_ref, on_progress=None):
+                    return ExecutionResult(
+                        exit_code=0, summary="research node completed",
+                        session_ref={"executor": "codex", "thread_id": "codex-thread-602-pending"},
+                    )
+
+                async def close(self):
+                    return None
+
+            config = WorkerConfig(
+                worker_id="osaka-a1-01", hub_url="http://hub.test",
+                worker_token=settings.worker_token, agent_mcp_token=settings.agent_mcp_token,
+                capabilities=["codex", "linux", "server-ops"],
+                scratch_root=str(tmp_path / "pending-scratch"),
+                worktree_root=str(tmp_path / "pending-worktrees"),
+                repos={"agent-todo": str(repo)},
+            )
+            daemon = WorkerDaemon(
+                config, hub,
+                WorktreeManager(config.repos, config.worktree_root, config.scratch_root),
+                {"codex": ImmediateAdapter()},
+            )
+            monkeypatch.setattr("worker.main.GRAPH_RESULT_RETRY_DELAYS", (0.0,), raising=False)
+            caplog.set_level("ERROR", logger="agent_todo.worker")
+            result_calls = 0
+            original_report = hub.report_requirement_graph_node_result
+
+            async def fail_result(*args, **kwargs):
+                nonlocal result_calls
+                result_calls += 1
+                request = httpx.Request("POST", "http://hub.test/graph-result")
+                response = httpx.Response(500, request=request)
+                raise httpx.HTTPStatusError("synthetic Hub 500", request=request, response=response)
+
+            monkeypatch.setattr(hub, "report_requirement_graph_node_result", fail_result)
+            assert await daemon.poll_once()
+            await asyncio.gather(*list(daemon._running.values()))
+
+            assert result_calls == 2
+            assert len(daemon.graph_journal.load()) == 1
+            execution_id = f"graph:{next(iter(daemon.graph_journal.load()))}"
+            assert execution_id in daemon._graph_claims
+            assert execution_id not in daemon._running
+            assert "graph result submission exhausted" in caplog.text
+            assert "graph result remains uncommitted" in caplog.text
+
+            renewals = 0
+            original_renew = hub.heartbeat_requirement_graph_node
+
+            async def count_renewal(*args, **kwargs):
+                nonlocal renewals
+                renewals += 1
+                return await original_renew(*args, **kwargs)
+
+            monkeypatch.setattr(hub, "heartbeat_requirement_graph_node", count_renewal)
+            await daemon.heartbeat_once()
+            assert renewals == 1
+            assert execution_id in daemon._graph_claims
+
+            monkeypatch.setattr(hub, "report_requirement_graph_node_result", original_report)
+            assert not await daemon.poll_once()  # Recovery commits the saved result first.
+            assert not daemon.graph_journal.load()
+            assert not daemon._graph_claims
+            assert app.state.db.query_one(
+                "SELECT outcome FROM attempt_history WHERE node_id=?", (node_ids[0],),
+            )["outcome"] == "completed"
+
+
+@pytest.mark.asyncio
 async def test_restart_recovery_settles_attempt_and_late_result_cannot_replace_new_attempt(
     tmp_path, settings,
 ):

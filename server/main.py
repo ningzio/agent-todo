@@ -327,13 +327,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def worker_graph_result(
         task_id: str, node_id: str, req: WorkerGraphResultRequest,
     ) -> dict[str, Any]:
-        return engine.report_requirement_graph_node_result(
-            task_id, node_id, req.attempt_id, req.fence, req.worker_id,
-            exit_code=req.exit_code,
-            summary=req.summary,
-            verdict=req.verdict,
-            session_ref=req.session_ref,
-        )
+        try:
+            return engine.report_requirement_graph_node_result(
+                task_id, node_id, req.attempt_id, req.fence, req.worker_id,
+                exit_code=req.exit_code,
+                summary=req.summary,
+                verdict=req.verdict,
+                session_ref=req.session_ref,
+            )
+        except (EngineError, ValueError):
+            raise
+        except Exception:  # noqa: BLE001
+            log.exception(
+                "worker graph result failed task_id=%s node_id=%s attempt_id=%s worker_id=%s fence=%s",
+                task_id, node_id, req.attempt_id, req.worker_id, req.fence,
+            )
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "detail": "graph result could not be persisted",
+                    "error": {
+                        "code": "graph_result_failed",
+                        "message": "graph result could not be persisted",
+                        "fields": [],
+                    },
+                },
+            )
 
     @app.post(
         "/api/workers/tasks/{task_id}/nodes/{node_id}/finalize",

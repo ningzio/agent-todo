@@ -2920,12 +2920,23 @@ class TaskEngine(MergeQueueMixin):
         summary: str,
         verdict: str | None,
         finished_at: str,
+        session_ref_json: str | None = None,
     ) -> None:
-        cursor = conn.execute(
-            "UPDATE attempt_history SET outcome=?,finished_at=?,verdict=? "
-            "WHERE attempt_id=? AND outcome='running'",
-            (outcome, finished_at, verdict, attempt["attempt_id"]),
-        )
+        if session_ref_json is None:
+            cursor = conn.execute(
+                "UPDATE attempt_history SET outcome=?,finished_at=?,verdict=? "
+                "WHERE attempt_id=? AND outcome='running'",
+                (outcome, finished_at, verdict, attempt["attempt_id"]),
+            )
+        else:
+            # Persist adapter references in the same running-to-finished write.
+            # The append-only trigger intentionally rejects separate updates to
+            # an active AttemptHistory row.
+            cursor = conn.execute(
+                "UPDATE attempt_history SET outcome=?,finished_at=?,verdict=?,session_ref_json=? "
+                "WHERE attempt_id=? AND outcome='running'",
+                (outcome, finished_at, verdict, session_ref_json, attempt["attempt_id"]),
+            )
         if cursor.rowcount != 1:
             raise EngineError("Requirement graph attempt was already settled", code="stale_attempt")
         requirement = conn.execute(
@@ -3382,6 +3393,60 @@ class TaskEngine(MergeQueueMixin):
         result: dict[str, Any] | None = None
         with self.db.transaction() as conn:
             task, runtime = self._require_graph_runtime(conn, task_id)
+            settled = conn.execute(
+                "SELECT * FROM attempt_history WHERE task_id=? AND node_id=? AND attempt_id=?",
+                (task_id, node_id, attempt_id),
+            ).fetchone()
+            if settled is not None and settled["outcome"] != "running":
+                if settled["outcome"] not in {"completed", "failed", "rejected"}:
+                    raise EngineError("stale Requirement graph attempt fence", code="stale_attempt")
+                latest = conn.execute(
+                    "SELECT MAX(ordinal) FROM attempt_history WHERE node_id=?", (node_id,),
+                ).fetchone()[0]
+                if latest is not None and latest > fence:
+                    raise EngineError("stale Requirement graph attempt fence", code="stale_attempt")
+                expected_outcome = (
+                    "rejected" if outcome == "completed"
+                    and verdict == ReviewVerdict.CHANGES_REQUESTED.value else outcome
+                )
+                stored_ref = json.loads(settled["session_ref_json"] or "{}")
+                stored_result = conn.execute(
+                    "SELECT outcome,verdict,summary FROM result_summaries "
+                    "WHERE source_attempt_id=? ORDER BY created_at DESC LIMIT 1",
+                    (attempt_id,),
+                ).fetchone()
+                same_result = (
+                    settled["ordinal"] == fence
+                    and stored_ref.get("worker_id") == worker_id
+                    and settled["outcome"] == expected_outcome
+                    and stored_result is not None
+                    and stored_result["outcome"] == expected_outcome
+                    and stored_result["verdict"] == verdict
+                    and stored_result["summary"] == summary
+                    and (stored_ref.get("execution_session_ref") or {}) == (session_ref or {})
+                )
+                if not same_result:
+                    raise EngineError(
+                        "graph attempt was already settled with a different result",
+                        code="result_conflict",
+                    )
+                node_status = conn.execute(
+                    "SELECT status FROM nodes WHERE task_id=? AND node_id=?",
+                    (task_id, node_id),
+                ).fetchone()
+                root = conn.execute(
+                    "SELECT status FROM requirements WHERE requirement_id=?",
+                    (runtime["root_requirement_id"],),
+                ).fetchone()
+                return {
+                    "ok": True,
+                    "attempt_id": attempt_id,
+                    "node_status": node_status["status"],
+                    "root_status": root["status"],
+                    "task_status": task["status"],
+                    "changed": False,
+                    "idempotent_replay": True,
+                }
             node, attempt, _ = self._graph_fenced_attempt(
                 conn, task_id, node_id, attempt_id, fence, worker_id, now=now,
             )
@@ -3394,15 +3459,12 @@ class TaskEngine(MergeQueueMixin):
                 )
                 result = {"ok": False, "reason": "authorization_revoked", "attempt_id": attempt_id}
             else:
+                finished_session_ref_json = None
                 if session_ref:
                     # Keep the worker/Agent/fence identity immutable. Adapter
                     # references are nested so they cannot overwrite the claim.
                     attempt["session_ref"]["execution_session_ref"] = session_ref
-                    conn.execute(
-                        "UPDATE attempt_history SET session_ref_json=? WHERE attempt_id=? "
-                        "AND outcome='running'",
-                        (canonical_json(attempt["session_ref"]), attempt_id),
-                    )
+                    finished_session_ref_json = canonical_json(attempt["session_ref"])
                 if outcome == "completed" and node["require_verdict"]:
                     if verdict not in {ReviewVerdict.APPROVED.value, ReviewVerdict.CHANGES_REQUESTED.value}:
                         raise EngineError(
@@ -3420,6 +3482,7 @@ class TaskEngine(MergeQueueMixin):
                 self._finish_graph_attempt_locked(
                     conn, task_id, node, attempt, outcome=settled_outcome,
                     summary=summary, verdict=verdict, finished_at=now,
+                    session_ref_json=finished_session_ref_json,
                 )
                 if outcome == "failed":
                     failures = conn.execute(
