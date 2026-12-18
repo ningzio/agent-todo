@@ -308,6 +308,29 @@ const pendingHumanGate = t => t.status === "in_review" && (t.human_gate ?? (t.st
   && !t.session_refs?.[t.current_stage || t.stage]?.approved_at;
 const isDesignGate = t => t.workflow_type === "design_first" && (t.current_stage || t.stage) === "design_review" && t.status === "in_review";
 const taskStatusLabel = t => isDesignGate(t) ? "待设计审批" : pendingHumanGate(t) ? "待人工验收" : STATUS[t.status];
+const CLAIM_REASON_LABELS = {
+  missing_permissions: "缺权限", missing_capabilities: "缺能力", offline: "节点离线",
+  no_capacity: "并发已满", executor_capacity: "执行端并发已满", draining: "节点排空中",
+  preferred_worker_online: "等待首选节点", agent_paused: "执行 Agent 已暂停",
+  agent_unregistered: "节点未注册", pinned_agent_unavailable: "指定 Agent 不可用",
+  registry_candidate_unavailable: "没有可用 Agent",
+};
+function taskClaimReason(task) {
+  return task.claim_reason || task.eligibility?.claim_reason || null;
+}
+function claimReasonText(task) {
+  const reason = taskClaimReason(task);
+  if (!reason || !CLAIM_REASON_LABELS[reason.code]) return "";
+  const detail = [...(reason.missing_permissions || []), ...(reason.missing_capabilities || [])];
+  return `${CLAIM_REASON_LABELS[reason.code]}${detail.length ? ` · ${detail.join("、")}` : ""}`;
+}
+function claimReasonDetail(eligibility) {
+  const reason = eligibility?.claim_reason;
+  if (!reason || !CLAIM_REASON_LABELS[reason.code]) return "";
+  const detail = [...(reason.missing_permissions || []), ...(reason.missing_capabilities || [])];
+  const workers = reason.worker_ids?.length ? `（${reason.worker_ids.join("、")}）` : "";
+  return `${CLAIM_REASON_LABELS[reason.code]}${detail.length ? ` · ${detail.join("、")}` : ""}${workers}`;
+}
 const PRIORITY = { P0: "紧急", P1: "常规", P2: "低优先级" };
 const PR_STATE = { none: "未创建", pending: "等待创建", open: "待合并", merged: "已合并", closed: "已关闭", not_required: "无需 PR（无代码差异）" };
 const MERGE_STATE = { pending: "等待预检", prechecking: "预检中", queued: "排队中", running: "合并中", succeeded: "合并成功", conflict: "合并冲突", failed: "合并失败", superseded: "PR 已在队列外合并" };
@@ -622,6 +645,7 @@ function executorLabel(t) {
 function progressSentence(t) {
   const fallback = { draft: "等待批准后进入队列", queued: "等待可用执行节点", running: "等待进度更新…",
     blocked: "等待答复后继续工作", in_review: "结果已就绪，等待验收", done: "验收完成", failed: "执行失败，可查看详情重试", cancelled: "任务已取消" };
+  if (t.status === "queued" && claimReasonText(t)) return `接单原因：${claimReasonText(t)}`;
   const text = t.last_progress_message || t.result_summary;
   if (!text) return fallback[t.status] || "查看任务详情";
   // Use the existing safe Markdown renderer, then reduce the preview to one line of text.
@@ -634,6 +658,7 @@ function card(t) {
   return `<article data-id="${esc(t.id)}" data-status="${esc(t.status)}" class="card ${t.status === "in_review" ? "review-card" : ""}" tabindex="0" role="group" draggable="${movable}" aria-label="任务 ${esc(t.id)} ${esc(t.title)}" title="${esc(progressSentence(t))}">
     <div class="card-top"><span class="task-id">${esc(t.id)}</span><span class="priority ${t.priority === "P0" ? "urgent" : ""}">${esc(t.priority)}</span>${movable ? `<button type="button" class="card-move" aria-label="移动 ${esc(t.id)}" title="移动任务">${icon("more")}</button>` : ""}</div>
     <h3><button type="button" class="card-open" title="${esc(t.title)}"><span class="card-title">${esc(t.title)}</span></button></h3><code class="card-flow" title="工作流：${esc(t.workflow_type)}">${esc(WORKFLOW[t.workflow_type] || t.workflow_type)}</code>
+    ${t.status === "queued" && claimReasonText(t) ? `<p class="card-claim-reason" role="status">接单：${esc(claimReasonText(t))}</p>` : ""}
     ${["failed", "conflict"].includes(t.merge_status) ? `<p class="card-merge-error">${esc(MERGE_STATE[t.merge_status])} · 查看详情</p>` : ""}
     <div class="card-bottom">${executorLabel(t)}<span class="card-worker" title="执行节点：${esc(taskWorkerState(t))}">${esc(taskWorker(t))}</span></div></article>`;
 }
@@ -1564,6 +1589,7 @@ async function showDetail(id, { background = false } = {}) {
   if (request !== detailRequest || !state.authenticated) return;
   if (background && liveRefreshBlocked()) { live.pendingDetail = id; return; }
   const t = d.task, artifacts = t.artifacts || {}, view = detailView(id);
+  t.eligibility = d.eligibility || t.eligibility || null;
   const attachments = d.attachments || [];
   let events = orderedEvents(d.events || []);
   const eventsTotal = Number(d.events_total ?? d.events_window?.total ?? events.length);
@@ -1683,7 +1709,9 @@ async function showDetail(id, { background = false } = {}) {
   view.renderTimeline = renderTimeline;
   const tab = (id, label, count = null) => `<button class="detail-tab" id="detail-tab-${id}" type="button" role="tab" data-detail-tab="${id}" aria-selected="${view.activeTab === id}" aria-controls="detail-panel-${id}" tabindex="${view.activeTab === id ? 0 : -1}">${label}${count === null ? "" : `<span>${count}</span>`}</button>`;
   const detailTabs = `<nav class="detail-tabs" role="tablist" aria-label="任务详情内容">${tab("overview", "概览")}${tab("stages", "阶段与结果")}${tab("attachments", "附件", attachments.length)}${tab("related", "关联与子任务", (d.children || []).length + (d.proposals || []).length)}${tab("activity", "活动记录", view.eventsTotal)}</nav>`;
-  const workflow = `<section class="detail-workflow"><div class="detail-workflow-heading"><h3>阶段进度</h3><span class="muted">${esc(WORKFLOW[t.workflow_type] || t.workflow_type)}</span></div>${stageChain(t)}<p class="workflow-note">${designGate ? "请先查看设计结果与附件；批准后才会进入开发。" : humanGate ? "当前阶段等待人工验收，请查看阶段结果与附件后作出决定。" : question ? "当前阶段等待答复，请在澄清区补充说明。" : t.status === "failed" ? "当前阶段执行失败，可查看结果与事件了解详情。" : ""}${t.workflow_type === "design_first" ? (t.include_review ? "已开启开发后独立审查。" : "未开启开发后独立审查。") : ""}</p></section>`;
+  const claimReason = t.status === "queued" ? claimReasonDetail(t.eligibility) : "";
+  const claimReasonPanel = claimReason ? `<aside class="detail-claim-reason" aria-label="接单原因"><strong>接单原因</strong><span>${esc(claimReason)}</span><small>原因来自当前执行节点、权限和并发快照。</small></aside>` : "";
+  const workflow = `<section class="detail-workflow"><div class="detail-workflow-heading"><h3>阶段进度</h3><span class="muted">${esc(WORKFLOW[t.workflow_type] || t.workflow_type)}</span></div>${stageChain(t)}${claimReasonPanel}<p class="workflow-note">${designGate ? "请先查看设计结果与附件；批准后才会进入开发。" : humanGate ? "当前阶段等待人工验收，请查看阶段结果与附件后作出决定。" : question ? "当前阶段等待答复，请在澄清区补充说明。" : t.status === "failed" ? "当前阶段执行失败，可查看结果与事件了解详情。" : ""}${t.workflow_type === "design_first" ? (t.include_review ? "已开启开发后独立审查。" : "未开启开发后独立审查。") : ""}</p></section>`;
   const content = `<div class="detail-page-grid"><div class="detail-primary">${detailTabs}
       <section id="detail-panel-overview" class="detail-tab-panel" role="tabpanel" aria-labelledby="detail-tab-overview" tabindex="0"${view.activeTab === "overview" ? "" : " hidden"}><section id="detail-description" class="detail-description"><h3>任务说明</h3><div class="markdown">${md(t.description)}</div><div id="detail-criteria"><h4>验收标准</h4><div class="markdown">${md(t.acceptance_criteria)}</div></div></section></section>
       <section id="detail-panel-stages" class="detail-tab-panel" role="tabpanel" aria-labelledby="detail-tab-stages" tabindex="0"${view.activeTab === "stages" ? "" : " hidden"}>${workflow}<section id="detail-result" class="detail-section"><header class="detail-section-heading"><div><h3>阶段结果</h3><p class="muted">完整报告与交付引用</p></div><span class="tab-count">${t.result_summary ? "已提交" : "等待提交"}</span></header><div class="markdown detail-result">${t.result_summary ? md(t.result_summary) : '<p class="muted">执行器提交结果后会显示在这里。</p>'}</div>${refs}</section></section>

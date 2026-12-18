@@ -1071,6 +1071,7 @@ html[data-theme="dark"] .task-detail { --stage-green: #7dcc9e; --stage-green-bg:
 .card-move:hover { color: var(--hub-ink); background: var(--hub-selected); }
 .card-move svg { width: 14px; height: 14px; }
 .card-merge-error { margin-top: 6px; color: var(--red); font-size: var(--text-xs); }
+.card-claim-reason { display: block; margin-top: 5px; color: var(--hub-red); font-size: 10px; line-height: 1.45; overflow-wrap: anywhere; }
 .detail-merge .btn { margin-top: 6px; }
 .stage-name { overflow-wrap: anywhere; }
 .card-open { display: block; width: 100%; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; }
@@ -1274,6 +1275,10 @@ html[data-theme="dark"] .task-detail { --stage-green: #7dcc9e; --stage-green-bg:
 .detail-tab-panel[hidden] { display: none; }
 .detail-tab-panel > .detail-section { margin: 0; padding: 0; border: 0; }
 .detail-tab-panel .detail-workflow { padding: 0 0 16px; border-bottom: 1px solid var(--hub-line); }
+.detail-claim-reason { display: grid; gap: 2px; margin-top: 12px; padding: 9px 10px; border: 1px solid color-mix(in srgb, var(--hub-red) 35%, var(--hub-line)); border-radius: 5px; background: color-mix(in srgb, var(--hub-red) 7%, var(--hub-surface)); color: var(--hub-red); font-size: 11px; }
+.detail-claim-reason strong { font-weight: 650; }
+.detail-claim-reason span { color: var(--hub-ink); font-weight: 550; overflow-wrap: anywhere; }
+.detail-claim-reason small { color: var(--hub-muted); font-size: 10px; }
 .detail-tab-panel .detail-description { padding: 0; border: 0; }
 .detail-tab-panel .detail-description .markdown { max-height: none; }
 .detail-tab-panel #detail-criteria { display: block; margin-top: 14px; }

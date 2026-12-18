@@ -129,6 +129,72 @@ def test_eligibility_distinguishes_missing_capability_from_offline(client, monke
     assert claimed["id"] == created["id"]
 
 
+def test_permission_aware_eligibility_and_dashboard_reason(client):
+    engine = client.app.state.engine
+    engine.db.auto_assignment.set_project_enabled("agent-todo", True)
+    heartbeat(client, "mac-local", ["cue", "macos"], max_concurrency=2)
+    created = muse(
+        client,
+        "create_task",
+        title="Cue write permission diagnostic",
+        repo="agent-todo",
+        executor="cue",
+        required_capabilities=["cue"],
+    )
+
+    info = created["eligibility"]
+    assert info["permission_aware"] is True
+    assert info["state"] == "waiting_for_worker"
+    assert info["claim_reason"]["code"] == "missing_permissions"
+    assert info["claim_reason"]["missing_permissions"] == ["code.write"]
+    worker = next(item for item in info["workers"] if item["worker_id"] == "mac-local")
+    assert "missing_permissions" in worker["reasons"]
+    assert worker["missing_permissions"] == ["code.write"]
+
+    decision = engine.auto_assign_queued()
+    assert decision["refused"] == 1
+    assignment = engine.db.auto_assignment.get_assignment(created["id"], "execute")
+    assert assignment["decision_reason"] == "missing_permissions"
+
+    headers = {"Authorization": "Bearer adm"}
+    overview = client.get("/api/ui/overview?space_id=agenthub", headers=headers)
+    assert overview.status_code == 200
+    row = next(item for item in overview.json()["tasks"] if item["id"] == created["id"])
+    assert row["claim_reason"]["code"] == "missing_permissions"
+    assert row["eligibility"]["claim_reason"]["missing_permissions"] == ["code.write"]
+
+    detail = client.get(f"/api/ui/tasks/{created['id']}", headers=headers)
+    assert detail.status_code == 200
+    assert detail.json()["eligibility"]["claim_reason"]["code"] == "missing_permissions"
+
+
+def test_permission_aware_eligibility_honors_assignment_capacity(client):
+    engine = client.app.state.engine
+    engine.db.auto_assignment.set_project_enabled("agent-todo", True)
+    heartbeat(client, "osaka-a1-01", ["codex", "linux", "server-ops"], max_concurrency=1)
+    first = muse(client, "create_task", title="First reserved task", repo="agent-todo")
+    second = muse(client, "create_task", title="Second reserved task", repo="agent-todo")
+
+    decision = engine.auto_assign_queued()
+    assert decision["assigned"] == 1
+    assert decision["refused"] == 1
+
+    info = engine.task_eligibility(second["id"])
+    assert info["state"] == "waiting_for_worker"
+    assert info["claim_reason"]["code"] == "no_capacity"
+    worker = next(item for item in info["workers"] if item["worker_id"] == "osaka-a1-01")
+    assert "no_capacity" in worker["reasons"]
+    candidate = worker["registry_candidates"][0]
+    assert candidate["reason"] == "no_capacity"
+
+    headers = {"Authorization": "Bearer adm"}
+    overview = client.get("/api/ui/overview?space_id=agenthub", headers=headers)
+    assert overview.status_code == 200
+    row = next(item for item in overview.json()["tasks"] if item["id"] == second["id"])
+    assert row["claim_reason"]["code"] == "no_capacity"
+    assert engine.db.auto_assignment.get_assignment(first["id"], "execute")["status"] == "assigned"
+
+
 @pytest.mark.parametrize("worker_fields, reason", [
     ({"draining": True}, "draining"),
     ({"max_concurrency": 1, "running_task_ids": ["synthetic"]}, "no_capacity"),
