@@ -468,6 +468,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                  "running_by_executor": dict(running_by_executor.get(worker["id"], {}))}
                 for worker in workers if worker["id"] in worker_ids
             ]
+        queued_ids = [task["id"] for task in tasks if task["status"] == TaskStatus.QUEUED.value]
+        eligibility = engine.task_eligibility_for_tasks(queued_ids)
+        task_rows = []
+        for task in tasks:
+            row = {**summarize(task), "repo": task["repo"], "finished_at": task["finished_at"],
+                   "worker_id": task["locked_by_worker_id"]
+                   or task["session_refs"].get(task["current_stage"], {}).get("worker_id")}
+            if task["id"] in eligibility:
+                row["eligibility"] = eligibility[task["id"]]
+                row["claim_reason"] = eligibility[task["id"]].get("claim_reason")
+            task_rows.append(row)
         return {
             "event_cursor": event_cursor,
             "total": len(tasks),
@@ -482,12 +493,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )}
                 for w in workers
             ],
-            "tasks": [
-                {**summarize(t), "repo": t["repo"], "finished_at": t["finished_at"],
-                 "worker_id": t["locked_by_worker_id"]
-                 or t["session_refs"].get(t["current_stage"], {}).get("worker_id")}
-                for t in tasks
-            ],
+            "tasks": task_rows,
         }
 
     @app.get("/api/ui/stats", dependencies=admin)
@@ -591,6 +597,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     if (related := db.get_task(item["id"])) is not None
                     and space_for_repo(related.get("repo")) == space_id
                 ]
+        detail["eligibility"] = engine.task_eligibility(task_id)
+        detail["claim_reason"] = detail["eligibility"].get("claim_reason")
         return detail
 
     @app.get("/api/ui/tasks/{task_id}/attachments/{attachment_id}", dependencies=admin)

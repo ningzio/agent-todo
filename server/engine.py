@@ -672,6 +672,33 @@ class TaskEngine(MergeQueueMixin):
             result.append(current)
         return result
 
+    @staticmethod
+    def _workers_with_assignment_reservations(
+        workers: list[dict[str, Any]],
+        assignments: list[dict[str, Any]],
+        *,
+        exclude_task_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Add active auto-assignment leases to a worker capacity snapshot."""
+        result = []
+        for worker in workers:
+            current = dict(worker)
+            running_by_executor = dict(current.get("running_by_executor", {}))
+            running_count = int(current.get("running_count", 0))
+            for assignment in assignments:
+                if (assignment.get("task_id") == exclude_task_id
+                        or assignment.get("worker_id") != worker["id"]):
+                    continue
+                executor = assignment.get("executor")
+                if not executor or executor == "human":
+                    continue
+                running_count += 1
+                running_by_executor[executor] = running_by_executor.get(executor, 0) + 1
+            current["running_count"] = running_count
+            current["running_by_executor"] = running_by_executor
+            result.append(current)
+        return result
+
     def auto_assign_queued(self) -> dict[str, Any]:
         """Reserve eligible queued nodes for enabled projects with an expiring lease."""
         if not self.settings.agent_registry_enabled:
@@ -1369,22 +1396,78 @@ class TaskEngine(MergeQueueMixin):
 
     def task_eligibility(self, task_id: str) -> dict[str, Any]:
         """Explain current claim blockers without selecting or changing a task."""
+        return self.task_eligibility_for_tasks([task_id])[task_id]
+
+    def task_eligibility_for_tasks(self, task_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Evaluate several tasks from one read snapshot for dashboard projections."""
+        if not task_ids:
+            return {}
         with self.db.read_snapshot():
             generated_at = now_iso()
-            task = self._get(task_id)
+            tasks = [self._get(task_id) for task_id in task_ids]
             workers = self.db.list_workers(self.settings.lease_seconds, as_of=generated_at)
-            dependencies = {dep: (self.db.get_task(dep) or {}).get("status")
-                            for dep in task["depends_on"]}
-            dot_routing = self.dot.shadow_routing_snapshot(
-                self.settings.dot_principal_id, self.settings.dot_worker_id,
-            ) if task["stage_executor"] == "dot" else None
-            return eligibility_snapshot(
-                task, workers, dependencies, generated_at=generated_at,
-                lease_seconds=self.settings.lease_seconds,
-                claimable_stage=self._claimable_stage(task),
-                dot_routing=dot_routing, dot_enabled=self.settings.dot_enabled,
-                dot_worker_id=self.settings.dot_worker_id,
-            )
+            permission_aware_projects = {
+                task.get("repo") or "_none" for task in tasks
+                if self.settings.agent_registry_enabled
+                and self.db.auto_assignment.is_enabled(task.get("repo") or "_none")
+            }
+            authoritative_workers = workers
+            if permission_aware_projects:
+                # Automatic assignment uses Hub-owned running locks.  Keep the
+                # eligibility snapshot aligned with the dispatcher so a stale
+                # heartbeat cannot make a full worker look claimable.
+                authoritative_workers = self._workers_with_authoritative_load(workers)
+                enabled_projects = {
+                    setting["project_id"] for setting in self.db.auto_assignment.list_projects()
+                    if setting["enabled"]
+                }
+                # The dashboard may request one project space while active
+                # assignment leases can belong to another space on the same
+                # worker.  Capacity reservations are worker-global, so use a
+                # Hub-wide task lookup when filtering stale leases.
+                task_by_id = {
+                    task["id"]: task for task in self.db.list_tasks(limit=-1)
+                }
+                assignment_reservations = [
+                    assignment for assignment in self.db.auto_assignment.active_assignments(
+                        as_of=generated_at
+                    )
+                    if assignment["project_id"] in enabled_projects
+                    and assignment["executor"] != "human"
+                    and (assigned_task := task_by_id.get(assignment["task_id"])) is not None
+                    and assigned_task["status"] == TaskStatus.QUEUED.value
+                    and assigned_task["current_stage"] == assignment["stage"]
+                ]
+                registry = self.db.agent_registry.snapshot()
+            else:
+                assignment_reservations = []
+                registry = None
+
+            results: dict[str, dict[str, Any]] = {}
+            for task in tasks:
+                dependencies = {dep: (self.db.get_task(dep) or {}).get("status")
+                                for dep in task["depends_on"]}
+                dot_routing = self.dot.shadow_routing_snapshot(
+                    self.settings.dot_principal_id, self.settings.dot_worker_id,
+                ) if task["stage_executor"] == "dot" else None
+                task_workers = (
+                    self._workers_with_assignment_reservations(
+                        authoritative_workers,
+                        assignment_reservations,
+                        exclude_task_id=task["id"],
+                    )
+                    if (task.get("repo") or "_none") in permission_aware_projects
+                    else workers
+                )
+                results[task["id"]] = eligibility_snapshot(
+                    task, task_workers, dependencies, generated_at=generated_at,
+                    lease_seconds=self.settings.lease_seconds,
+                    claimable_stage=self._claimable_stage(task),
+                    dot_routing=dot_routing, dot_enabled=self.settings.dot_enabled,
+                    dot_worker_id=self.settings.dot_worker_id,
+                    registry=registry if (task.get("repo") or "_none") in permission_aware_projects else None,
+                )
+            return results
 
     def claim(
         self, worker_id: str, capabilities: list[str],
