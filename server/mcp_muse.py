@@ -33,8 +33,10 @@ INSTRUCTIONS = (
     "AgentTodo orchestrator. Register tasks for local agents (Codex / Antigravity), "
     "inspect task and Requirement graph state, edit and seal queued Requirement plans, "
     "answer clarification questions, and retry/reassign failed legacy stages with retry_stage. "
-    "Authenticated human gate decisions, rework decisions, and final acceptance use the Dashboard/API. "
-    "This MCP provides no approval, rejection, skip, rework, or final-acceptance actions. "
+    "Wally may use complete_task to accept an in_review task after checking its result and "
+    "acceptance criteria. Human gate decisions, Requirement graph acceptance, and rework "
+    "decisions use the authenticated Dashboard/API. This MCP provides no approval, rejection, "
+    "skip, or rework actions. "
     "You are woken by email when a task is blocked, failed or ready for review. "
     "Write clear acceptance_criteria: executors use it to know when they are done. "
     "Use description for the task brief; unknown tool arguments are rejected. "
@@ -434,6 +436,17 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         With GITHUB_TOKEN, authenticated Dashboard/API acceptance refreshes and validates it.
         """
         return summarize(engine.set_task_pr(task_id, pr_number, pr_state, pr_url, pr_base, actor="muse"))
+
+    @mcp.tool()
+    def complete_task(task_id: str, note: str = "") -> dict[str, Any]:
+        """Wally/Muse final acceptance for an in_review task.
+
+        Review the task report against its acceptance criteria first. The engine still
+        requires a merged PR for code changes and honors its verified no-diff exemption.
+        Human gates and Requirement graph acceptance remain Dashboard-only.
+        This tool is available only on the Wally/Muse MCP endpoint.
+        """
+        return summarize(engine.complete_task(task_id, note, actor="muse"))
 
     @mcp.tool()
     def retry_review(task_id: str) -> dict[str, Any]:

@@ -224,7 +224,7 @@ def test_schema_explains_limits_and_enum_choices(client):
     assert listing["inputSchema"]["properties"]["limit"]["maximum"] == 100
     assert "paginated=true" in listing["description"] and "next_offset" in listing["description"]
     assert "300-character preview" in listing["description"]
-    assert "approve_proposal" not in tools and "complete_task" not in tools
+    assert "complete_task" in tools and "approve_proposal" not in tools
     schema = tools["create_task"]["inputSchema"]
     assert schema["$defs"]["Priority"]["enum"] == ["P0", "P1", "P2"]
     assert "result_offset/result_length require view=summary" in tools["get_task_detail"]["description"]
