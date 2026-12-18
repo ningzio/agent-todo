@@ -304,6 +304,9 @@ class Database:
             for col_name, col_type in TASK_COLUMNS.items():
                 if col_name not in existing_cols:
                     c.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_type}")
+            from .requirement_graph_schema import initialize_requirement_graph_schema
+
+            initialize_requirement_graph_schema(c)
             from .agent_registry.assignment import initialize_schema as initialize_auto_assignment_schema
 
             initialize_auto_assignment_schema(c)
