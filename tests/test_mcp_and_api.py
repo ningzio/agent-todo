@@ -20,6 +20,7 @@ MUSE_TOOLS = {
     "list_workers", "list_attachments", "get_attachment",
     "retry_stage", "list_workflow_presets",
     "set_task_pr",
+    "complete_task",
     "list_merge_jobs", "enqueue_merge", "retry_merge",
     "get_requirement_graph_state", "create_requirement_graph_draft",
     "edit_requirement_graph_draft", "seal_requirement_graph",
@@ -92,12 +93,14 @@ def test_tools_lists_are_role_separated(client):
     agent_names = {t["name"] for t in agent}
     assert muse_names == MUSE_TOOLS
     assert agent_names == AGENT_TOOLS
+    assert "complete_task" in MUSE_INSTRUCTIONS
     assert all(action not in MUSE_INSTRUCTIONS for action in (
-        "approve_gate", "reject_gate", "skip_node", "request_rework", "complete_task",
+        "approve_gate", "reject_gate", "skip_node", "request_rework",
     ))
     forbidden_human_actions = {"approve_proposal", "approve_design", "approve_gate",
-                               "reject_gate", "skip_node", "request_rework", "complete_task"}
+                               "reject_gate", "skip_node", "request_rework"}
     assert not forbidden_human_actions & muse_names
+    assert "complete_task" in muse_names and "complete_task" not in agent_names
     assert not {"create_requirement_graph_draft", "edit_requirement_graph_draft",
                 "seal_requirement_graph"} & agent_names
     assert "expand_requirement_graph" in agent_names and "expand_requirement_graph" not in muse_names
@@ -105,7 +108,7 @@ def test_tools_lists_are_role_separated(client):
     denied_calls = [
         ("/mcp/muse", "muse-tok", name) for name in (
             "approve_proposal", "approve_design", "approve_gate", "reject_gate",
-            "skip_node", "request_rework", "complete_task", "expand_requirement_graph",
+            "skip_node", "request_rework", "expand_requirement_graph",
             "get_my_requirement_graph_node",
         )
     ] + [
@@ -121,6 +124,53 @@ def test_tools_lists_are_role_separated(client):
         }).json()["result"]
         assert denied["isError"] is True, (path, name, denied)
         assert denied["structuredContent"]["error"]["code"] == "unknown_tool"
+
+
+def test_wally_complete_task_uses_verified_no_diff_waiver_and_is_not_on_agent_mcp(client, monkeypatch):
+    from server.github import BranchComparison
+    from shared.models import PushCheckpoint
+
+    engine = client.app.state.engine
+    task = call(client, "/mcp/muse", "muse-tok", "create_task", {
+        "title": "Verified no-diff acceptance", "repo": "agent-todo",
+    })
+    task_id = task["id"]
+    premature = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "complete_task", "arguments": {"task_id": task_id},
+    }).json()["result"]
+    assert premature["isError"] is True
+    assert engine._get(task_id)["status"] == "queued"
+
+    claim = engine.claim("dev", ["codex"], finalize_push_check=True)
+    attempt_id = claim["session_refs"]["execute"]["claim_id"]
+    engine.submit_stage_result(task_id, "No code changes were needed.", {
+        "branch_name": f"agent/{task_id}", "commit_sha": "a" * 40,
+    }, attempt_id=attempt_id)
+    monkeypatch.setattr(
+        engine.github, "compare_branches",
+        lambda repo, base, branch: BranchComparison(False, "a" * 40, "a" * 40),
+    )
+    result = engine.finalize_from_worker(task_id, WorkerFinalizeRequest(
+        worker_id="dev", stage="execute", stage_attempt_id=attempt_id,
+        artifacts={"branch_name": f"agent/{task_id}", "commit_sha": "a" * 40},
+        push_checkpoint=PushCheckpoint(
+            branch_name=f"agent/{task_id}", local_sha="a" * 40, remote_sha="a" * 40,
+        ),
+    ))
+    assert result["status"] == "in_review" and result["pr_state"] == "not_required"
+
+    denied = rpc(client, "/mcp/agent", "agent-tok", "tools/call", {
+        "name": "complete_task", "arguments": {"task_id": task_id},
+    }).json()["result"]
+    assert denied["isError"] is True
+    assert denied["structuredContent"]["error"]["code"] == "unknown_tool"
+    assert engine._get(task_id)["status"] == "in_review"
+
+    completed = call(client, "/mcp/muse", "muse-tok", "complete_task", {
+        "task_id": task_id, "note": "Acceptance criteria verified.",
+    })
+    assert completed["status"] == "done"
+    assert completed["pr_state"] == "not_required"
 
 
 def test_orchestrator_mcp_graph_plan_revision_and_human_gate_isolation(client):
@@ -206,6 +256,16 @@ def test_orchestrator_mcp_graph_plan_revision_and_human_gate_isolation(client):
     assert awaiting["task_status"] == "in_review"
     assert awaiting["root_acceptance"]["awaiting_human_acceptance"] is True
     assert awaiting["root_acceptance"]["accepted"] is False
+
+    denied_muse_acceptance = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "complete_task", "arguments": {"task_id": task_id},
+    }).json()["result"]
+    assert denied_muse_acceptance["isError"] is True
+    assert "Muse MCP cannot prove human approval" in denied_muse_acceptance["content"][0]["text"]
+    still_awaiting = call(client, "/mcp/muse", "muse-tok", "get_requirement_graph_state",
+                          {"task_id": task_id})
+    assert still_awaiting["root_status"] == "awaiting_acceptance"
+    assert still_awaiting["task_status"] == "in_review"
 
     for headers in untrusted_headers:
         assert client.post(f"/api/ui/tasks/{task_id}/complete", headers=headers,
