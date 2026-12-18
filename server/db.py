@@ -1075,12 +1075,18 @@ class Database:
         return out
 
     def running_counts_by_executor(self, worker_id: str, capabilities: list[str]) -> dict[str, int]:
-        """Count Hub-owned running locks, independent of reported heartbeat load."""
+        """Count live Hub-owned legacy and Requirement graph work for a worker."""
         with self._lock:
             rows = self._conn.execute(
                 "SELECT stage_executor, COUNT(*) AS n FROM tasks "
                 "WHERE status='running' AND locked_by_worker_id=? GROUP BY stage_executor",
                 (worker_id,),
+            ).fetchall()
+            graph_rows = self._conn.execute(
+                "SELECT executor, COUNT(*) AS n FROM attempt_history "
+                "WHERE outcome='running' AND lease_expires_at>? "
+                "AND json_extract(session_ref_json,'$.worker_id')=? GROUP BY executor",
+                (now_iso(), worker_id),
             ).fetchall()
         counts: dict[str, int] = {}
         for row in rows:
@@ -1088,6 +1094,11 @@ class Database:
             if not executor or executor == "auto":
                 executor = next((name for name in ("codex", "antigravity")
                                  if name in capabilities), "auto")
+            counts[executor] = counts.get(executor, 0) + row["n"]
+        for row in graph_rows:
+            executor = row["executor"] or next(
+                (name for name in ("codex", "antigravity") if name in capabilities), "auto"
+            )
             counts[executor] = counts.get(executor, 0) + row["n"]
         return counts
 
