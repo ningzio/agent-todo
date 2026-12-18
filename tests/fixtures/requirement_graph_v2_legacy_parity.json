@@ -1,0 +1,2983 @@
+{
+  "cases": [
+    {
+      "acceptance_criteria": "Status and artifact ownership remain observable",
+      "artifacts": {},
+      "case_id": "simple-draft",
+      "created_at": "2026-12-17T09:00:00+00:00",
+      "current_stage": "execute",
+      "description": "Frozen task input for simple-draft",
+      "expected": {
+        "artifacts": [],
+        "attempts": [],
+        "manifest_sha256": "f47e3ca3f868c83fae04bcef2d1913196b3de293e12dbf902b40cf83c6b9d60f",
+        "mapping_warnings": [],
+        "nodes": [
+          {
+            "depends_on": [],
+            "execution_mode": "auto",
+            "kind": "agent",
+            "legacy_on_reject": null,
+            "node_key": "execute",
+            "on_reject": null,
+            "permission_mode": "workspace-write",
+            "required_capabilities": [],
+            "required_gate": false,
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "status": "pending"
+          }
+        ],
+        "permission_ceiling_snapshot": [],
+        "projected_status": "draft",
+        "requirement_status": "draft",
+        "summaries": []
+      },
+      "plan_ref": "simple",
+      "repo": "agent-todo",
+      "result_summary": null,
+      "session_refs": {},
+      "stage_history": [],
+      "stage_routes": {},
+      "status": "draft",
+      "task_id": "T-fixture-simple-draft",
+      "title": "Fixture simple-draft",
+      "updated_at": "2026-12-17T10:02:00+00:00",
+      "workflow": "simple",
+      "workflow_type": "simple"
+    },
+    {
+      "acceptance_criteria": "Status and artifact ownership remain observable",
+      "artifacts": {
+        "branch_name": "agent/T-fixture-root"
+      },
+      "case_id": "simple-queued-root-artifact",
+      "created_at": "2026-12-17T09:00:00+00:00",
+      "current_stage": "execute",
+      "description": "Frozen task input for simple-queued-root-artifact",
+      "expected": {
+        "artifacts": [
+          {
+            "artifact_id": "legacy-artifact:T-fixture-simple-queued-root-artifact:root:branch_name",
+            "attempt_id": null,
+            "legacy_payload": "agent/T-fixture-root",
+            "name": "branch_name",
+            "owner": "root"
+          }
+        ],
+        "attempts": [],
+        "manifest_sha256": "dcd6851de34e6ae017d6aae9c1026a69484b8324fa9894c280ac4cb2007c6f4d",
+        "mapping_warnings": [],
+        "nodes": [
+          {
+            "depends_on": [],
+            "execution_mode": "auto",
+            "kind": "agent",
+            "legacy_on_reject": null,
+            "node_key": "execute",
+            "on_reject": null,
+            "permission_mode": "workspace-write",
+            "required_capabilities": [],
+            "required_gate": false,
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "status": "ready"
+          }
+        ],
+        "permission_ceiling_snapshot": [],
+        "projected_status": "queued",
+        "requirement_status": "sealed",
+        "summaries": []
+      },
+      "plan_ref": "simple",
+      "repo": "agent-todo",
+      "result_summary": null,
+      "session_refs": {},
+      "stage_history": [],
+      "stage_routes": {},
+      "status": "queued",
+      "task_id": "T-fixture-simple-queued-root-artifact",
+      "title": "Fixture simple-queued-root-artifact",
+      "updated_at": "2026-12-17T10:02:00+00:00",
+      "workflow": "simple",
+      "workflow_type": "simple"
+    },
+    {
+      "acceptance_criteria": "Status and artifact ownership remain observable",
+      "artifacts": {},
+      "case_id": "simple-running",
+      "created_at": "2026-12-17T09:00:00+00:00",
+      "current_stage": "execute",
+      "description": "Frozen task input for simple-running",
+      "expected": {
+        "artifacts": [],
+        "attempts": [
+          {
+            "attempt_id": "simple-running-a1",
+            "input_digest": "3c1f921408901586fb76ad3fd4b49686c9f68ad1f3b0a3cfa6ca21b94d5d6fdc",
+            "node_key": "execute",
+            "ordinal": 1,
+            "outcome": "running",
+            "previous_attempt_id": null,
+            "verdict": null
+          }
+        ],
+        "manifest_sha256": "5c04d0352a9f805ea12d543fe67b9b3f68132dadbbe68cc214f303e7d37f26c1",
+        "mapping_warnings": [],
+        "nodes": [
+          {
+            "depends_on": [],
+            "execution_mode": "auto",
+            "kind": "agent",
+            "legacy_on_reject": null,
+            "node_key": "execute",
+            "on_reject": null,
+            "permission_mode": "workspace-write",
+            "required_capabilities": [],
+            "required_gate": false,
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "status": "running"
+          }
+        ],
+        "permission_ceiling_snapshot": [],
+        "projected_status": "running",
+        "requirement_status": "running",
+        "summaries": []
+      },
+      "plan_ref": "simple",
+      "repo": "agent-todo",
+      "result_summary": null,
+      "session_refs": {},
+      "stage_history": [
+        {
+          "artifacts": {},
+          "attempt_id": "simple-running-a1",
+          "executor": "codex",
+          "finished_at": null,
+          "outcome": "running",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view"
+          ],
+          "role": "dev",
+          "session_ref": {
+            "thread_id": "thread-simple-running-a1"
+          },
+          "stage": "execute",
+          "stage_config": {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "codex",
+            "default_permission": "workspace-write",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "execute",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "dev",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "workspace_ref": "base"
+          },
+          "started_at": "2026-12-17T10:00:00+00:00",
+          "summary": "",
+          "verdict": null,
+          "worker_id": "fixture-worker"
+        }
+      ],
+      "stage_routes": {},
+      "status": "running",
+      "task_id": "T-fixture-simple-running",
+      "title": "Fixture simple-running",
+      "updated_at": "2026-12-17T10:02:00+00:00",
+      "workflow": "simple",
+      "workflow_type": "simple"
+    },
+    {
+      "acceptance_criteria": "Status and artifact ownership remain observable",
+      "artifacts": {},
+      "case_id": "simple-blocked",
+      "created_at": "2026-12-17T09:00:00+00:00",
+      "current_stage": "execute",
+      "description": "Frozen task input for simple-blocked",
+      "expected": {
+        "artifacts": [],
+        "attempts": [
+          {
+            "attempt_id": "simple-blocked-a1",
+            "input_digest": "4f3b51e714558633e310604d28f4f1e26a8a1ab67188fb6ba320af5db12fe79a",
+            "node_key": "execute",
+            "ordinal": 1,
+            "outcome": "failed",
+            "previous_attempt_id": null,
+            "verdict": null
+          }
+        ],
+        "manifest_sha256": "1f099e6f26feb08a3d0e4aa3b9de91c02f7767f345934a93de479d8b21c26b35",
+        "mapping_warnings": [],
+        "nodes": [
+          {
+            "depends_on": [],
+            "execution_mode": "auto",
+            "kind": "agent",
+            "legacy_on_reject": null,
+            "node_key": "execute",
+            "on_reject": null,
+            "permission_mode": "workspace-write",
+            "required_capabilities": [],
+            "required_gate": false,
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "status": "blocked"
+          }
+        ],
+        "permission_ceiling_snapshot": [],
+        "projected_status": "blocked",
+        "requirement_status": "running",
+        "summaries": [
+          {
+            "attempt_id": "simple-blocked-a1",
+            "outcome": "failed",
+            "summary": "Needs human clarification",
+            "summary_id": "summary:T-fixture-simple-blocked:simple-blocked-a1",
+            "verdict": null
+          }
+        ]
+      },
+      "plan_ref": "simple",
+      "repo": "agent-todo",
+      "result_summary": null,
+      "session_refs": {},
+      "stage_history": [
+        {
+          "artifacts": {},
+          "attempt_id": "simple-blocked-a1",
+          "executor": "codex",
+          "finished_at": "2026-12-17T10:01:00+00:00",
+          "outcome": "failed",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view"
+          ],
+          "role": "dev",
+          "session_ref": {
+            "thread_id": "thread-simple-blocked-a1"
+          },
+          "stage": "execute",
+          "stage_config": {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "codex",
+            "default_permission": "workspace-write",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "execute",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "dev",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "workspace_ref": "base"
+          },
+          "started_at": "2026-12-17T10:00:00+00:00",
+          "summary": "Needs human clarification",
+          "verdict": null,
+          "worker_id": "fixture-worker"
+        }
+      ],
+      "stage_routes": {},
+      "status": "blocked",
+      "task_id": "T-fixture-simple-blocked",
+      "title": "Fixture simple-blocked",
+      "updated_at": "2026-12-17T10:02:00+00:00",
+      "workflow": "simple",
+      "workflow_type": "simple"
+    },
+    {
+      "acceptance_criteria": "Status and artifact ownership remain observable",
+      "artifacts": {},
+      "case_id": "simple-failed",
+      "created_at": "2026-12-17T09:00:00+00:00",
+      "current_stage": "execute",
+      "description": "Frozen task input for simple-failed",
+      "expected": {
+        "artifacts": [],
+        "attempts": [
+          {
+            "attempt_id": "simple-failed-a1",
+            "input_digest": "c56768c77b3fca26246362c203d9e1e5196b60bc6d12a6733fae79fbc9b14658",
+            "node_key": "execute",
+            "ordinal": 1,
+            "outcome": "failed",
+            "previous_attempt_id": null,
+            "verdict": null
+          }
+        ],
+        "manifest_sha256": "708fb13efb4caf81e59cc91196c0750a0d3e53cb4202c3ff0866a0ec296234da",
+        "mapping_warnings": [],
+        "nodes": [
+          {
+            "depends_on": [],
+            "execution_mode": "auto",
+            "kind": "agent",
+            "legacy_on_reject": null,
+            "node_key": "execute",
+            "on_reject": null,
+            "permission_mode": "workspace-write",
+            "required_capabilities": [],
+            "required_gate": false,
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "status": "failed"
+          }
+        ],
+        "permission_ceiling_snapshot": [],
+        "projected_status": "failed",
+        "requirement_status": "failed",
+        "summaries": [
+          {
+            "attempt_id": "simple-failed-a1",
+            "outcome": "failed",
+            "summary": "Executor failed",
+            "summary_id": "summary:T-fixture-simple-failed:simple-failed-a1",
+            "verdict": null
+          }
+        ]
+      },
+      "plan_ref": "simple",
+      "repo": "agent-todo",
+      "result_summary": null,
+      "session_refs": {},
+      "stage_history": [
+        {
+          "artifacts": {},
+          "attempt_id": "simple-failed-a1",
+          "executor": "codex",
+          "finished_at": "2026-12-17T10:01:00+00:00",
+          "outcome": "failed",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view"
+          ],
+          "role": "dev",
+          "session_ref": {
+            "thread_id": "thread-simple-failed-a1"
+          },
+          "stage": "execute",
+          "stage_config": {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "codex",
+            "default_permission": "workspace-write",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "execute",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "dev",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "workspace_ref": "base"
+          },
+          "started_at": "2026-12-17T10:00:00+00:00",
+          "summary": "Executor failed",
+          "verdict": null,
+          "worker_id": "fixture-worker"
+        }
+      ],
+      "stage_routes": {},
+      "status": "failed",
+      "task_id": "T-fixture-simple-failed",
+      "title": "Fixture simple-failed",
+      "updated_at": "2026-12-17T10:02:00+00:00",
+      "workflow": "simple",
+      "workflow_type": "simple"
+    },
+    {
+      "acceptance_criteria": "Status and artifact ownership remain observable",
+      "artifacts": {},
+      "case_id": "simple-cancelled",
+      "created_at": "2026-12-17T09:00:00+00:00",
+      "current_stage": "execute",
+      "description": "Frozen task input for simple-cancelled",
+      "expected": {
+        "artifacts": [],
+        "attempts": [
+          {
+            "attempt_id": "simple-cancelled-a1",
+            "input_digest": "174646e5ca6411989ba471bb6c3ae0d74a189b6fd07bfc94d9af8b768c978b6b",
+            "node_key": "execute",
+            "ordinal": 1,
+            "outcome": "cancelled",
+            "previous_attempt_id": null,
+            "verdict": null
+          }
+        ],
+        "manifest_sha256": "46083b045153d99b3bf524ff448843646deb5d8f7f66ccf2e3e2177874dfe107",
+        "mapping_warnings": [],
+        "nodes": [
+          {
+            "depends_on": [],
+            "execution_mode": "auto",
+            "kind": "agent",
+            "legacy_on_reject": null,
+            "node_key": "execute",
+            "on_reject": null,
+            "permission_mode": "workspace-write",
+            "required_capabilities": [],
+            "required_gate": false,
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "status": "cancelled"
+          }
+        ],
+        "permission_ceiling_snapshot": [],
+        "projected_status": "cancelled",
+        "requirement_status": "cancelled",
+        "summaries": []
+      },
+      "plan_ref": "simple",
+      "repo": "agent-todo",
+      "result_summary": null,
+      "session_refs": {},
+      "stage_history": [
+        {
+          "artifacts": {},
+          "attempt_id": "simple-cancelled-a1",
+          "executor": "codex",
+          "finished_at": "2026-12-17T10:01:00+00:00",
+          "outcome": "cancelled",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view"
+          ],
+          "role": "dev",
+          "session_ref": {
+            "thread_id": "thread-simple-cancelled-a1"
+          },
+          "stage": "execute",
+          "stage_config": {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "codex",
+            "default_permission": "workspace-write",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "execute",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "dev",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "workspace_ref": "base"
+          },
+          "started_at": "2026-12-17T10:00:00+00:00",
+          "summary": "",
+          "verdict": null,
+          "worker_id": "fixture-worker"
+        }
+      ],
+      "stage_routes": {},
+      "status": "cancelled",
+      "task_id": "T-fixture-simple-cancelled",
+      "title": "Fixture simple-cancelled",
+      "updated_at": "2026-12-17T10:02:00+00:00",
+      "workflow": "simple",
+      "workflow_type": "simple"
+    },
+    {
+      "acceptance_criteria": "Status and artifact ownership remain observable",
+      "artifacts": {
+        "branch_name": "agent/T-fixture-simple-done-attempt-artifacts",
+        "commit_sha": "abc123"
+      },
+      "case_id": "simple-done-attempt-artifacts",
+      "created_at": "2026-12-17T09:00:00+00:00",
+      "current_stage": "execute",
+      "description": "Frozen task input for simple-done-attempt-artifacts",
+      "expected": {
+        "artifacts": [
+          {
+            "artifact_id": "legacy-artifact:T-fixture-simple-done-attempt-artifacts:simple-done-a1:branch_name",
+            "attempt_id": "simple-done-a1",
+            "legacy_payload": "agent/T-fixture-simple-done-attempt-artifacts",
+            "name": "branch_name",
+            "owner": "execute"
+          },
+          {
+            "artifact_id": "legacy-artifact:T-fixture-simple-done-attempt-artifacts:simple-done-a1:commit_sha",
+            "attempt_id": "simple-done-a1",
+            "legacy_payload": "abc123",
+            "name": "commit_sha",
+            "owner": "execute"
+          }
+        ],
+        "attempts": [
+          {
+            "attempt_id": "simple-done-a1",
+            "input_digest": "559d990d2387dd9b4536c84b6abca5b32d462dbe8546153a77feffa2b08d2491",
+            "node_key": "execute",
+            "ordinal": 1,
+            "outcome": "completed",
+            "previous_attempt_id": null,
+            "verdict": "approved"
+          }
+        ],
+        "manifest_sha256": "5b2211061bdee429ce669e39d1e53ad0042467d81d85d8c580a33e284881b398",
+        "mapping_warnings": [],
+        "nodes": [
+          {
+            "depends_on": [],
+            "execution_mode": "auto",
+            "kind": "agent",
+            "legacy_on_reject": null,
+            "node_key": "execute",
+            "on_reject": null,
+            "permission_mode": "workspace-write",
+            "required_capabilities": [],
+            "required_gate": false,
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "status": "succeeded"
+          }
+        ],
+        "permission_ceiling_snapshot": [],
+        "projected_status": "done",
+        "requirement_status": "succeeded",
+        "summaries": [
+          {
+            "attempt_id": "simple-done-a1",
+            "outcome": "completed",
+            "summary": "Finished simple task",
+            "summary_id": "summary:T-fixture-simple-done-attempt-artifacts:simple-done-a1",
+            "verdict": "approved"
+          }
+        ]
+      },
+      "plan_ref": "simple",
+      "repo": "agent-todo",
+      "result_summary": "Finished simple task",
+      "session_refs": {},
+      "stage_history": [
+        {
+          "artifacts": {
+            "branch_name": "agent/T-fixture-simple-done-attempt-artifacts",
+            "commit_sha": "abc123"
+          },
+          "attempt_id": "simple-done-a1",
+          "executor": "codex",
+          "finished_at": "2026-12-17T10:01:00+00:00",
+          "outcome": "completed",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view"
+          ],
+          "role": "dev",
+          "session_ref": {
+            "thread_id": "thread-simple-done-a1"
+          },
+          "stage": "execute",
+          "stage_config": {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "codex",
+            "default_permission": "workspace-write",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "execute",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "dev",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "workspace_ref": "base"
+          },
+          "started_at": "2026-12-17T10:00:00+00:00",
+          "summary": "Finished simple task",
+          "verdict": "approved",
+          "worker_id": "fixture-worker"
+        }
+      ],
+      "stage_routes": {},
+      "status": "done",
+      "task_id": "T-fixture-simple-done-attempt-artifacts",
+      "title": "Fixture simple-done-attempt-artifacts",
+      "updated_at": "2026-12-17T10:02:00+00:00",
+      "workflow": "simple",
+      "workflow_type": "simple"
+    },
+    {
+      "acceptance_criteria": "Status and artifact ownership remain observable",
+      "artifacts": {
+        "branch_name": "agent/T-fixture-ambiguous"
+      },
+      "case_id": "simple-ambiguous-artifact-owner",
+      "created_at": "2026-12-17T09:00:00+00:00",
+      "current_stage": "execute",
+      "description": "Frozen task input for simple-ambiguous-artifact-owner",
+      "expected": {
+        "artifacts": [
+          {
+            "artifact_id": "legacy-artifact:T-fixture-simple-ambiguous-artifact-owner:simple-ambiguous-a1:branch_name",
+            "attempt_id": "simple-ambiguous-a1",
+            "legacy_payload": "agent/T-fixture-ambiguous",
+            "name": "branch_name",
+            "owner": "execute"
+          },
+          {
+            "artifact_id": "legacy-artifact:T-fixture-simple-ambiguous-artifact-owner:simple-ambiguous-a2:branch_name",
+            "attempt_id": "simple-ambiguous-a2",
+            "legacy_payload": "agent/T-fixture-ambiguous",
+            "name": "branch_name",
+            "owner": "execute"
+          },
+          {
+            "artifact_id": "legacy-artifact:T-fixture-simple-ambiguous-artifact-owner:root:branch_name",
+            "attempt_id": null,
+            "legacy_payload": "agent/T-fixture-ambiguous",
+            "name": "branch_name",
+            "owner": "root"
+          }
+        ],
+        "attempts": [
+          {
+            "attempt_id": "simple-ambiguous-a1",
+            "input_digest": "e63c95b4914df6c6612a2476a2a238a7c772f0a9f17cd7c31df0b3b5f0ad6377",
+            "node_key": "execute",
+            "ordinal": 1,
+            "outcome": "completed",
+            "previous_attempt_id": null,
+            "verdict": null
+          },
+          {
+            "attempt_id": "simple-ambiguous-a2",
+            "input_digest": "e63c95b4914df6c6612a2476a2a238a7c772f0a9f17cd7c31df0b3b5f0ad6377",
+            "node_key": "execute",
+            "ordinal": 2,
+            "outcome": "completed",
+            "previous_attempt_id": "simple-ambiguous-a1",
+            "verdict": null
+          }
+        ],
+        "manifest_sha256": "769abd5ee64fc33ed00974c06cfa41702843b62720ac43c8a55e35ca36504c3d",
+        "mapping_warnings": [],
+        "nodes": [
+          {
+            "depends_on": [],
+            "execution_mode": "auto",
+            "kind": "agent",
+            "legacy_on_reject": null,
+            "node_key": "execute",
+            "on_reject": null,
+            "permission_mode": "workspace-write",
+            "required_capabilities": [],
+            "required_gate": false,
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "status": "succeeded"
+          }
+        ],
+        "permission_ceiling_snapshot": [],
+        "projected_status": "done",
+        "requirement_status": "succeeded",
+        "summaries": [
+          {
+            "attempt_id": "simple-ambiguous-a1",
+            "outcome": "completed",
+            "summary": "Earlier",
+            "summary_id": "summary:T-fixture-simple-ambiguous-artifact-owner:simple-ambiguous-a1",
+            "verdict": null
+          },
+          {
+            "attempt_id": "simple-ambiguous-a2",
+            "outcome": "completed",
+            "summary": "Latest",
+            "summary_id": "summary:T-fixture-simple-ambiguous-artifact-owner:simple-ambiguous-a2",
+            "verdict": null
+          }
+        ]
+      },
+      "plan_ref": "simple",
+      "repo": "agent-todo",
+      "result_summary": null,
+      "session_refs": {},
+      "stage_history": [
+        {
+          "artifacts": {
+            "branch_name": "agent/T-fixture-ambiguous"
+          },
+          "attempt_id": "simple-ambiguous-a1",
+          "executor": "codex",
+          "finished_at": "2026-12-17T10:01:00+00:00",
+          "outcome": "completed",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view"
+          ],
+          "role": "dev",
+          "session_ref": {
+            "thread_id": "thread-simple-ambiguous-a1"
+          },
+          "stage": "execute",
+          "stage_config": {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "codex",
+            "default_permission": "workspace-write",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "execute",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "dev",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "workspace_ref": "base"
+          },
+          "started_at": "2026-12-17T10:00:00+00:00",
+          "summary": "Earlier",
+          "verdict": null,
+          "worker_id": "fixture-worker"
+        },
+        {
+          "artifacts": {
+            "branch_name": "agent/T-fixture-ambiguous"
+          },
+          "attempt_id": "simple-ambiguous-a2",
+          "executor": "codex",
+          "finished_at": "2026-12-17T10:01:00+00:00",
+          "outcome": "completed",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view"
+          ],
+          "role": "dev",
+          "session_ref": {
+            "thread_id": "thread-simple-ambiguous-a2"
+          },
+          "stage": "execute",
+          "stage_config": {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "codex",
+            "default_permission": "workspace-write",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "execute",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "dev",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "workspace_ref": "base"
+          },
+          "started_at": "2026-12-17T10:00:00+00:00",
+          "summary": "Latest",
+          "verdict": null,
+          "worker_id": "fixture-worker"
+        }
+      ],
+      "stage_routes": {},
+      "status": "done",
+      "task_id": "T-fixture-simple-ambiguous-artifact-owner",
+      "title": "Fixture simple-ambiguous-artifact-owner",
+      "updated_at": "2026-12-17T10:02:00+00:00",
+      "workflow": "simple",
+      "workflow_type": "simple"
+    },
+    {
+      "acceptance_criteria": "Status and artifact ownership remain observable",
+      "artifacts": {},
+      "case_id": "dev-review-queued-review",
+      "created_at": "2026-12-17T09:00:00+00:00",
+      "current_stage": "review",
+      "description": "Frozen task input for dev-review-queued-review",
+      "expected": {
+        "artifacts": [
+          {
+            "artifact_id": "legacy-artifact:T-fixture-dev-review-queued-review:dev-review-dev-a1:commit_sha",
+            "attempt_id": "dev-review-dev-a1",
+            "legacy_payload": "devsha",
+            "name": "commit_sha",
+            "owner": "dev"
+          }
+        ],
+        "attempts": [
+          {
+            "attempt_id": "dev-review-dev-a1",
+            "input_digest": "0586ffa696df7a86a0fd278293a1fdf1a2205f44aa5e74a27fd11058fb3376a8",
+            "node_key": "dev",
+            "ordinal": 1,
+            "outcome": "completed",
+            "previous_attempt_id": null,
+            "verdict": null
+          }
+        ],
+        "manifest_sha256": "019664747fb1f354a820bfefd4d33cc83cfb8dd362ab132cf95564d7c5d007d1",
+        "mapping_warnings": [],
+        "nodes": [
+          {
+            "depends_on": [],
+            "execution_mode": "auto",
+            "kind": "agent",
+            "legacy_on_reject": null,
+            "node_key": "dev",
+            "on_reject": null,
+            "permission_mode": "workspace-write",
+            "required_capabilities": [],
+            "required_gate": false,
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "status": "succeeded"
+          },
+          {
+            "depends_on": [
+              "dev"
+            ],
+            "execution_mode": "auto",
+            "kind": "agent",
+            "legacy_on_reject": "dev",
+            "node_key": "review",
+            "on_reject": "dev",
+            "permission_mode": "readonly",
+            "required_capabilities": [],
+            "required_gate": true,
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "task.review",
+              "code.read",
+              "project.view"
+            ],
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "task.review",
+              "code.read",
+              "project.view"
+            ],
+            "status": "ready"
+          }
+        ],
+        "permission_ceiling_snapshot": [],
+        "projected_status": "queued",
+        "requirement_status": "sealed",
+        "summaries": [
+          {
+            "attempt_id": "dev-review-dev-a1",
+            "outcome": "completed",
+            "summary": "Development complete",
+            "summary_id": "summary:T-fixture-dev-review-queued-review:dev-review-dev-a1",
+            "verdict": null
+          }
+        ]
+      },
+      "plan_ref": "dev_review",
+      "repo": "agent-todo",
+      "result_summary": null,
+      "session_refs": {},
+      "stage_history": [
+        {
+          "artifacts": {
+            "commit_sha": "devsha"
+          },
+          "attempt_id": "dev-review-dev-a1",
+          "executor": "codex",
+          "finished_at": "2026-12-17T10:01:00+00:00",
+          "outcome": "completed",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view"
+          ],
+          "role": "dev",
+          "session_ref": {
+            "thread_id": "thread-dev-review-dev-a1"
+          },
+          "stage": "dev",
+          "stage_config": {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "codex",
+            "default_permission": "workspace-write",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "dev",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "dev",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "workspace_ref": "base"
+          },
+          "started_at": "2026-12-17T10:00:00+00:00",
+          "summary": "Development complete",
+          "verdict": null,
+          "worker_id": "fixture-worker"
+        }
+      ],
+      "stage_routes": {},
+      "status": "queued",
+      "task_id": "T-fixture-dev-review-queued-review",
+      "title": "Fixture dev-review-queued-review",
+      "updated_at": "2026-12-17T10:02:00+00:00",
+      "workflow": "dev_review",
+      "workflow_type": "dev_review"
+    },
+    {
+      "acceptance_criteria": "Status and artifact ownership remain observable",
+      "artifacts": {},
+      "case_id": "dev-review-awaiting-root-acceptance",
+      "created_at": "2026-12-17T09:00:00+00:00",
+      "current_stage": "review",
+      "description": "Frozen task input for dev-review-awaiting-root-acceptance",
+      "expected": {
+        "artifacts": [],
+        "attempts": [
+          {
+            "attempt_id": "dev-review-d-a1",
+            "input_digest": "501fd79f8cd75b633a5b7c6a226421eeaef1e4793bc4e2e4609396450d0b6de3",
+            "node_key": "dev",
+            "ordinal": 1,
+            "outcome": "completed",
+            "previous_attempt_id": null,
+            "verdict": null
+          },
+          {
+            "attempt_id": "dev-review-r-a1",
+            "input_digest": "409f896bb298d9c8e254ee14c004193cc00a39a97d37df942853a7f0e466bcae",
+            "node_key": "review",
+            "ordinal": 1,
+            "outcome": "completed",
+            "previous_attempt_id": null,
+            "verdict": "approved"
+          }
+        ],
+        "manifest_sha256": "d5575e7170297f5b7eac7b3377c30a5b83984548e791ab9079e8d069bfdc82d7",
+        "mapping_warnings": [],
+        "nodes": [
+          {
+            "depends_on": [],
+            "execution_mode": "auto",
+            "kind": "agent",
+            "legacy_on_reject": null,
+            "node_key": "dev",
+            "on_reject": null,
+            "permission_mode": "workspace-write",
+            "required_capabilities": [],
+            "required_gate": false,
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "status": "succeeded"
+          },
+          {
+            "depends_on": [
+              "dev"
+            ],
+            "execution_mode": "auto",
+            "kind": "agent",
+            "legacy_on_reject": "dev",
+            "node_key": "review",
+            "on_reject": "dev",
+            "permission_mode": "readonly",
+            "required_capabilities": [],
+            "required_gate": true,
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "task.review",
+              "code.read",
+              "project.view"
+            ],
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "task.review",
+              "code.read",
+              "project.view"
+            ],
+            "status": "succeeded"
+          }
+        ],
+        "permission_ceiling_snapshot": [],
+        "projected_status": "in_review",
+        "requirement_status": "awaiting_acceptance",
+        "summaries": [
+          {
+            "attempt_id": "dev-review-d-a1",
+            "outcome": "completed",
+            "summary": "Development complete",
+            "summary_id": "summary:T-fixture-dev-review-awaiting-root-acceptance:dev-review-d-a1",
+            "verdict": null
+          },
+          {
+            "attempt_id": "dev-review-r-a1",
+            "outcome": "completed",
+            "summary": "Review approved",
+            "summary_id": "summary:T-fixture-dev-review-awaiting-root-acceptance:dev-review-r-a1",
+            "verdict": "approved"
+          }
+        ]
+      },
+      "plan_ref": "dev_review",
+      "repo": "agent-todo",
+      "result_summary": "Review approved",
+      "session_refs": {},
+      "stage_history": [
+        {
+          "artifacts": {},
+          "attempt_id": "dev-review-d-a1",
+          "executor": "codex",
+          "finished_at": "2026-12-17T10:01:00+00:00",
+          "outcome": "completed",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view"
+          ],
+          "role": "dev",
+          "session_ref": {
+            "thread_id": "thread-dev-review-d-a1"
+          },
+          "stage": "dev",
+          "stage_config": {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "codex",
+            "default_permission": "workspace-write",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "dev",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "dev",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "workspace_ref": "base"
+          },
+          "started_at": "2026-12-17T10:00:00+00:00",
+          "summary": "Development complete",
+          "verdict": null,
+          "worker_id": "fixture-worker"
+        },
+        {
+          "artifacts": {},
+          "attempt_id": "dev-review-r-a1",
+          "executor": "antigravity",
+          "finished_at": "2026-12-17T10:01:00+00:00",
+          "outcome": "completed",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "task.review",
+            "code.read",
+            "project.view"
+          ],
+          "role": "reviewer",
+          "session_ref": {
+            "thread_id": "thread-dev-review-r-a1"
+          },
+          "stage": "review",
+          "stage_config": {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "antigravity",
+            "default_permission": "readonly",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "review",
+            "on_reject": "dev",
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "task.review",
+              "code.read",
+              "project.view"
+            ],
+            "requires_verdict": true,
+            "reroutable": true,
+            "role": "reviewer",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "task.review",
+              "code.read",
+              "project.view"
+            ],
+            "workspace_ref": "task_branch"
+          },
+          "started_at": "2026-12-17T10:00:00+00:00",
+          "summary": "Review approved",
+          "verdict": "approved",
+          "worker_id": "fixture-worker"
+        }
+      ],
+      "stage_routes": {},
+      "status": "in_review",
+      "task_id": "T-fixture-dev-review-awaiting-root-acceptance",
+      "title": "Fixture dev-review-awaiting-root-acceptance",
+      "updated_at": "2026-12-17T10:02:00+00:00",
+      "workflow": "dev_review",
+      "workflow_type": "dev_review"
+    },
+    {
+      "acceptance_criteria": "Status and artifact ownership remain observable",
+      "artifacts": {},
+      "case_id": "design-first-interactive-approval",
+      "created_at": "2026-12-17T09:00:00+00:00",
+      "current_stage": "design_review",
+      "description": "Frozen task input for design-first-interactive-approval",
+      "expected": {
+        "artifacts": [],
+        "attempts": [
+          {
+            "attempt_id": "design-first-design-a1",
+            "input_digest": "e1c7ef257cd5e7de9c0a7527dc5b1355403b4e423d61e403594735ee521f2016",
+            "node_key": "design",
+            "ordinal": 1,
+            "outcome": "completed",
+            "previous_attempt_id": null,
+            "verdict": null
+          }
+        ],
+        "manifest_sha256": "3d239fc493de5229631aacd30a06123ebe6821a29cb39e10a3eb914f1319b353",
+        "mapping_warnings": [],
+        "nodes": [
+          {
+            "depends_on": [],
+            "execution_mode": "auto",
+            "kind": "agent",
+            "legacy_on_reject": null,
+            "node_key": "design",
+            "on_reject": null,
+            "permission_mode": "readonly",
+            "required_capabilities": [],
+            "required_gate": false,
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "status": "succeeded"
+          },
+          {
+            "depends_on": [
+              "design"
+            ],
+            "execution_mode": "interactive",
+            "kind": "approval",
+            "legacy_on_reject": "design",
+            "node_key": "design_review",
+            "on_reject": "design",
+            "permission_mode": "readonly",
+            "required_capabilities": [],
+            "required_gate": true,
+            "required_permissions": [
+              "task.review",
+              "project.view"
+            ],
+            "session_permissions_max": [
+              "task.review",
+              "project.view"
+            ],
+            "status": "in_review"
+          },
+          {
+            "depends_on": [
+              "design_review"
+            ],
+            "execution_mode": "auto",
+            "kind": "agent",
+            "legacy_on_reject": null,
+            "node_key": "develop",
+            "on_reject": null,
+            "permission_mode": "workspace-write",
+            "required_capabilities": [],
+            "required_gate": false,
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "status": "pending"
+          }
+        ],
+        "permission_ceiling_snapshot": [],
+        "projected_status": "in_review",
+        "requirement_status": "needs_review",
+        "summaries": [
+          {
+            "attempt_id": "design-first-design-a1",
+            "outcome": "completed",
+            "summary": "Design is ready",
+            "summary_id": "summary:T-fixture-design-first-interactive-approval:design-first-design-a1",
+            "verdict": null
+          }
+        ]
+      },
+      "plan_ref": "design_first",
+      "repo": "agent-todo",
+      "result_summary": null,
+      "session_refs": {},
+      "stage_history": [
+        {
+          "artifacts": {},
+          "attempt_id": "design-first-design-a1",
+          "executor": "codex",
+          "finished_at": "2026-12-17T10:01:00+00:00",
+          "outcome": "completed",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "project.view"
+          ],
+          "role": "ui",
+          "session_ref": {
+            "thread_id": "thread-design-first-design-a1"
+          },
+          "stage": "design",
+          "stage_config": {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "codex",
+            "default_permission": "readonly",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "design",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "stage",
+            "pinned_agent_id": null,
+            "prompt_contract": "Produce design artifacts in output_dir without modifying repository files.",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "ui",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "workspace_ref": "base"
+          },
+          "started_at": "2026-12-17T10:00:00+00:00",
+          "summary": "Design is ready",
+          "verdict": null,
+          "worker_id": "fixture-worker"
+        }
+      ],
+      "stage_routes": {},
+      "status": "in_review",
+      "task_id": "T-fixture-design-first-interactive-approval",
+      "title": "Fixture design-first-interactive-approval",
+      "updated_at": "2026-12-17T10:02:00+00:00",
+      "workflow": "design_first",
+      "workflow_type": "design_first"
+    },
+    {
+      "acceptance_criteria": "Status and artifact ownership remain observable",
+      "artifacts": {},
+      "case_id": "bug-ui-human-block",
+      "created_at": "2026-12-17T09:00:00+00:00",
+      "current_stage": "qc_repro",
+      "description": "Frozen task input for bug-ui-human-block",
+      "expected": {
+        "artifacts": [],
+        "attempts": [
+          {
+            "attempt_id": "bug-ui-qc-a1",
+            "input_digest": "87876c740eb934481e5a0ae93e93cf6044503f5ed9a33e6270d1787885186403",
+            "node_key": "qc_repro",
+            "ordinal": 1,
+            "outcome": "rejected",
+            "previous_attempt_id": null,
+            "verdict": "changes_requested"
+          }
+        ],
+        "manifest_sha256": "06f67191e637ce75609de89823bb14d106a2f436e80074dcd99ffe5b74f82db7",
+        "mapping_warnings": [],
+        "nodes": [
+          {
+            "depends_on": [],
+            "execution_mode": "auto",
+            "kind": "agent",
+            "legacy_on_reject": "block_human",
+            "node_key": "qc_repro",
+            "on_reject": "needs_human",
+            "permission_mode": "readonly",
+            "required_capabilities": [],
+            "required_gate": true,
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "status": "blocked"
+          },
+          {
+            "depends_on": [
+              "qc_repro"
+            ],
+            "execution_mode": "auto",
+            "kind": "agent",
+            "legacy_on_reject": null,
+            "node_key": "dev",
+            "on_reject": null,
+            "permission_mode": "workspace-write",
+            "required_capabilities": [],
+            "required_gate": false,
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "status": "pending"
+          },
+          {
+            "depends_on": [
+              "dev"
+            ],
+            "execution_mode": "interactive",
+            "kind": "approval",
+            "legacy_on_reject": "dev",
+            "node_key": "qc_verify",
+            "on_reject": "dev",
+            "permission_mode": "readonly",
+            "required_capabilities": [],
+            "required_gate": true,
+            "required_permissions": [
+              "task.review",
+              "project.view"
+            ],
+            "session_permissions_max": [
+              "task.review",
+              "project.view"
+            ],
+            "status": "pending"
+          }
+        ],
+        "permission_ceiling_snapshot": [],
+        "projected_status": "blocked",
+        "requirement_status": "running",
+        "summaries": [
+          {
+            "attempt_id": "bug-ui-qc-a1",
+            "outcome": "rejected",
+            "summary": "Cannot reproduce automatically",
+            "summary_id": "summary:T-fixture-bug-ui-human-block:bug-ui-qc-a1",
+            "verdict": "changes_requested"
+          }
+        ]
+      },
+      "plan_ref": "bug_ui",
+      "repo": "agent-todo",
+      "result_summary": null,
+      "session_refs": {},
+      "stage_history": [
+        {
+          "artifacts": {},
+          "attempt_id": "bug-ui-qc-a1",
+          "executor": "cue",
+          "finished_at": "2026-12-17T10:01:00+00:00",
+          "outcome": "rejected",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "project.view"
+          ],
+          "role": "qc",
+          "session_ref": {
+            "thread_id": "thread-bug-ui-qc-a1"
+          },
+          "stage": "qc_repro",
+          "stage_config": {
+            "allow_fallback_advance": false,
+            "allow_human": true,
+            "default_enabled": true,
+            "default_executor": "cue",
+            "default_permission": "readonly",
+            "effort": null,
+            "human_gate": false,
+            "label": "前置确认",
+            "model": null,
+            "name": "qc_repro",
+            "on_reject": "block_human",
+            "optional": true,
+            "output_scope": "stage",
+            "pinned_agent_id": null,
+            "prompt_contract": "Perform read-only verification. Do not modify code. Upload browser evidence and submit an explicit verdict.",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "requires_verdict": true,
+            "reroutable": true,
+            "role": "qc",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "workspace_ref": "base"
+          },
+          "started_at": "2026-12-17T10:00:00+00:00",
+          "summary": "Cannot reproduce automatically",
+          "verdict": "changes_requested",
+          "worker_id": "fixture-worker"
+        }
+      ],
+      "stage_routes": {},
+      "status": "blocked",
+      "task_id": "T-fixture-bug-ui-human-block",
+      "title": "Fixture bug-ui-human-block",
+      "updated_at": "2026-12-17T10:02:00+00:00",
+      "workflow": "bug_ui",
+      "workflow_type": "bug_ui"
+    },
+    {
+      "acceptance_criteria": "Status and artifact ownership remain observable",
+      "artifacts": {},
+      "case_id": "adviser-missing-verdict",
+      "created_at": "2026-12-17T09:00:00+00:00",
+      "current_stage": "advice",
+      "description": "Frozen task input for adviser-missing-verdict",
+      "expected": {
+        "artifacts": [],
+        "attempts": [
+          {
+            "attempt_id": "adviser-a1",
+            "input_digest": "5824a342c19f9532e347eab2c9572084ea00f315e718b86aeb2e1a59a2c1b552",
+            "node_key": "advice",
+            "ordinal": 1,
+            "outcome": "completed",
+            "previous_attempt_id": null,
+            "verdict": null
+          }
+        ],
+        "manifest_sha256": "8346356a920b455a2b3b4aa9f2daadfe10714804f189e6c72d36b314b60f7faf",
+        "mapping_warnings": [],
+        "nodes": [
+          {
+            "depends_on": [],
+            "execution_mode": "auto",
+            "kind": "agent",
+            "legacy_on_reject": null,
+            "node_key": "advice",
+            "on_reject": null,
+            "permission_mode": "readonly",
+            "required_capabilities": [],
+            "required_gate": true,
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "status": "in_review"
+          }
+        ],
+        "permission_ceiling_snapshot": [],
+        "projected_status": "in_review",
+        "requirement_status": "needs_review",
+        "summaries": [
+          {
+            "attempt_id": "adviser-a1",
+            "outcome": "completed",
+            "summary": "Advice ready",
+            "summary_id": "summary:T-fixture-adviser-missing-verdict:adviser-a1",
+            "verdict": null
+          }
+        ]
+      },
+      "plan_ref": "adviser",
+      "repo": null,
+      "result_summary": null,
+      "session_refs": {},
+      "stage_history": [
+        {
+          "artifacts": {},
+          "attempt_id": "adviser-a1",
+          "executor": "dot",
+          "finished_at": "2026-12-17T10:01:00+00:00",
+          "outcome": "completed",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "project.view"
+          ],
+          "role": "adviser",
+          "session_ref": {
+            "thread_id": "thread-adviser-a1"
+          },
+          "stage": "advice",
+          "stage_config": {
+            "allow_fallback_advance": false,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "dot",
+            "default_permission": "readonly",
+            "effort": null,
+            "human_gate": false,
+            "label": "只读咨询",
+            "model": null,
+            "name": "advice",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "Act as a readonly adviser. Submit your report and an explicit approved or changes_requested verdict; do not modify repository files.",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "requires_verdict": true,
+            "reroutable": true,
+            "role": "adviser",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "workspace_ref": "base"
+          },
+          "started_at": "2026-12-17T10:00:00+00:00",
+          "summary": "Advice ready",
+          "verdict": null,
+          "worker_id": "fixture-worker"
+        }
+      ],
+      "stage_routes": {},
+      "status": "in_review",
+      "task_id": "T-fixture-adviser-missing-verdict",
+      "title": "Fixture adviser-missing-verdict",
+      "updated_at": "2026-12-17T10:02:00+00:00",
+      "workflow": "adviser",
+      "workflow_type": "adviser"
+    },
+    {
+      "acceptance_criteria": "Status and artifact ownership remain observable",
+      "artifacts": {},
+      "case_id": "research-running",
+      "created_at": "2026-12-17T09:00:00+00:00",
+      "current_stage": "research",
+      "description": "Frozen task input for research-running",
+      "expected": {
+        "artifacts": [],
+        "attempts": [
+          {
+            "attempt_id": "research-a1",
+            "input_digest": "790cc4bf13dabf28a5e3755c230ea5e50424e64ffb0fd90757d308ee739ca8f7",
+            "node_key": "research",
+            "ordinal": 1,
+            "outcome": "running",
+            "previous_attempt_id": null,
+            "verdict": null
+          }
+        ],
+        "manifest_sha256": "5cb55bfb1661031c1e124c5917adbee79ca5b1cf3e86bf20e7a43075046a8bb3",
+        "mapping_warnings": [],
+        "nodes": [
+          {
+            "depends_on": [],
+            "execution_mode": "auto",
+            "kind": "agent",
+            "legacy_on_reject": null,
+            "node_key": "research",
+            "on_reject": null,
+            "permission_mode": "readonly",
+            "required_capabilities": [],
+            "required_gate": false,
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "status": "running"
+          }
+        ],
+        "permission_ceiling_snapshot": [],
+        "projected_status": "running",
+        "requirement_status": "running",
+        "summaries": []
+      },
+      "plan_ref": "research",
+      "repo": null,
+      "result_summary": null,
+      "session_refs": {},
+      "stage_history": [
+        {
+          "artifacts": {},
+          "attempt_id": "research-a1",
+          "executor": "antigravity",
+          "finished_at": null,
+          "outcome": "running",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "project.view"
+          ],
+          "role": "researcher",
+          "session_ref": {
+            "thread_id": "thread-research-a1"
+          },
+          "stage": "research",
+          "stage_config": {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "antigravity",
+            "default_permission": "readonly",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "research",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "researcher",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "workspace_ref": "base"
+          },
+          "started_at": "2026-12-17T10:00:00+00:00",
+          "summary": "",
+          "verdict": null,
+          "worker_id": "fixture-worker"
+        }
+      ],
+      "stage_routes": {},
+      "status": "running",
+      "task_id": "T-fixture-research-running",
+      "title": "Fixture research-running",
+      "updated_at": "2026-12-17T10:02:00+00:00",
+      "workflow": "research",
+      "workflow_type": "research"
+    }
+  ],
+  "fixture_version": 1,
+  "source_baseline": "cdddac47414beb14a88a4d728904806e0cd00daa",
+  "workflows": {
+    "adviser": {
+      "preset_stages": [
+        {
+          "allow_fallback_advance": false,
+          "allow_human": false,
+          "default_enabled": true,
+          "default_executor": "dot",
+          "default_permission": "readonly",
+          "effort": null,
+          "human_gate": false,
+          "label": "只读咨询",
+          "model": null,
+          "name": "advice",
+          "on_reject": null,
+          "optional": false,
+          "output_scope": "task",
+          "pinned_agent_id": null,
+          "prompt_contract": "Act as a readonly adviser. Submit your report and an explicit approved or changes_requested verdict; do not modify repository files.",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "project.view"
+          ],
+          "requires_verdict": true,
+          "reroutable": true,
+          "role": "adviser",
+          "session_permissions_max": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "project.view"
+          ],
+          "workspace_ref": "base"
+        }
+      ],
+      "skipped_stages": [],
+      "stages": [
+        {
+          "allow_fallback_advance": false,
+          "allow_human": false,
+          "default_enabled": true,
+          "default_executor": "dot",
+          "default_permission": "readonly",
+          "effort": null,
+          "human_gate": false,
+          "label": "只读咨询",
+          "model": null,
+          "name": "advice",
+          "on_reject": null,
+          "optional": false,
+          "output_scope": "task",
+          "pinned_agent_id": null,
+          "prompt_contract": "Act as a readonly adviser. Submit your report and an explicit approved or changes_requested verdict; do not modify repository files.",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "project.view"
+          ],
+          "requires_verdict": true,
+          "reroutable": true,
+          "role": "adviser",
+          "session_permissions_max": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "project.view"
+          ],
+          "workspace_ref": "base"
+        }
+      ],
+      "triage": null,
+      "version": 1,
+      "workflow_type": "adviser"
+    },
+    "bug_ui": {
+      "preset_stages": [
+        {
+          "allow_fallback_advance": false,
+          "allow_human": true,
+          "default_enabled": true,
+          "default_executor": "cue",
+          "default_permission": "readonly",
+          "effort": null,
+          "human_gate": false,
+          "label": "前置确认",
+          "model": null,
+          "name": "qc_repro",
+          "on_reject": "block_human",
+          "optional": true,
+          "output_scope": "stage",
+          "pinned_agent_id": null,
+          "prompt_contract": "Perform read-only verification. Do not modify code. Upload browser evidence and submit an explicit verdict.",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "project.view"
+          ],
+          "requires_verdict": true,
+          "reroutable": true,
+          "role": "qc",
+          "session_permissions_max": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "project.view"
+          ],
+          "workspace_ref": "base"
+        },
+        {
+          "allow_fallback_advance": true,
+          "allow_human": false,
+          "default_enabled": true,
+          "default_executor": "codex",
+          "default_permission": "workspace-write",
+          "effort": null,
+          "human_gate": false,
+          "label": "开发",
+          "model": null,
+          "name": "dev",
+          "on_reject": null,
+          "optional": false,
+          "output_scope": "task",
+          "pinned_agent_id": null,
+          "prompt_contract": "",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view"
+          ],
+          "requires_verdict": false,
+          "reroutable": true,
+          "role": "dev",
+          "session_permissions_max": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view",
+            "code.push"
+          ],
+          "workspace_ref": "base"
+        },
+        {
+          "allow_fallback_advance": false,
+          "allow_human": true,
+          "default_enabled": true,
+          "default_executor": "human",
+          "default_permission": "readonly",
+          "effort": null,
+          "human_gate": true,
+          "label": "验收",
+          "model": null,
+          "name": "qc_verify",
+          "on_reject": "dev",
+          "optional": false,
+          "output_scope": "stage",
+          "pinned_agent_id": null,
+          "prompt_contract": "Verify the change in a real browser and record the evidence and acceptance decision.",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.review",
+            "project.view"
+          ],
+          "requires_verdict": true,
+          "reroutable": true,
+          "role": "human_gate",
+          "session_permissions_max": [
+            "task.review",
+            "project.view"
+          ],
+          "workspace_ref": "task_branch"
+        }
+      ],
+      "skipped_stages": [],
+      "stages": [
+        {
+          "allow_fallback_advance": false,
+          "allow_human": true,
+          "default_enabled": true,
+          "default_executor": "cue",
+          "default_permission": "readonly",
+          "effort": null,
+          "human_gate": false,
+          "label": "前置确认",
+          "model": null,
+          "name": "qc_repro",
+          "on_reject": "block_human",
+          "optional": true,
+          "output_scope": "stage",
+          "pinned_agent_id": null,
+          "prompt_contract": "Perform read-only verification. Do not modify code. Upload browser evidence and submit an explicit verdict.",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "project.view"
+          ],
+          "requires_verdict": true,
+          "reroutable": true,
+          "role": "qc",
+          "session_permissions_max": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "project.view"
+          ],
+          "workspace_ref": "base"
+        },
+        {
+          "allow_fallback_advance": true,
+          "allow_human": false,
+          "default_enabled": true,
+          "default_executor": "codex",
+          "default_permission": "workspace-write",
+          "effort": null,
+          "human_gate": false,
+          "label": "开发",
+          "model": null,
+          "name": "dev",
+          "on_reject": null,
+          "optional": false,
+          "output_scope": "task",
+          "pinned_agent_id": null,
+          "prompt_contract": "",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view"
+          ],
+          "requires_verdict": false,
+          "reroutable": true,
+          "role": "dev",
+          "session_permissions_max": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view",
+            "code.push"
+          ],
+          "workspace_ref": "base"
+        },
+        {
+          "allow_fallback_advance": false,
+          "allow_human": true,
+          "default_enabled": true,
+          "default_executor": "human",
+          "default_permission": "readonly",
+          "effort": null,
+          "human_gate": true,
+          "label": "验收",
+          "model": null,
+          "name": "qc_verify",
+          "on_reject": "dev",
+          "optional": false,
+          "output_scope": "stage",
+          "pinned_agent_id": null,
+          "prompt_contract": "Verify the change in a real browser and record the evidence and acceptance decision.",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.review",
+            "project.view"
+          ],
+          "requires_verdict": true,
+          "reroutable": true,
+          "role": "human_gate",
+          "session_permissions_max": [
+            "task.review",
+            "project.view"
+          ],
+          "workspace_ref": "task_branch"
+        }
+      ],
+      "triage": null,
+      "version": 1,
+      "workflow_type": "bug_ui"
+    },
+    "design_first": {
+      "preset_stages": [
+        {
+          "allow_fallback_advance": true,
+          "allow_human": false,
+          "default_enabled": true,
+          "default_executor": "codex",
+          "default_permission": "readonly",
+          "effort": null,
+          "human_gate": false,
+          "label": "",
+          "model": null,
+          "name": "design",
+          "on_reject": null,
+          "optional": false,
+          "output_scope": "stage",
+          "pinned_agent_id": null,
+          "prompt_contract": "Produce design artifacts in output_dir without modifying repository files.",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "project.view"
+          ],
+          "requires_verdict": false,
+          "reroutable": true,
+          "role": "ui",
+          "session_permissions_max": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "project.view"
+          ],
+          "workspace_ref": "base"
+        },
+        {
+          "allow_fallback_advance": true,
+          "allow_human": true,
+          "default_enabled": true,
+          "default_executor": "human",
+          "default_permission": "readonly",
+          "effort": null,
+          "human_gate": true,
+          "label": "",
+          "model": null,
+          "name": "design_review",
+          "on_reject": "design",
+          "optional": false,
+          "output_scope": "task",
+          "pinned_agent_id": null,
+          "prompt_contract": "",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.review",
+            "project.view"
+          ],
+          "requires_verdict": false,
+          "reroutable": false,
+          "role": "human_gate",
+          "session_permissions_max": [
+            "task.review",
+            "project.view"
+          ],
+          "workspace_ref": "base"
+        },
+        {
+          "allow_fallback_advance": true,
+          "allow_human": false,
+          "default_enabled": true,
+          "default_executor": "codex",
+          "default_permission": "workspace-write",
+          "effort": null,
+          "human_gate": false,
+          "label": "",
+          "model": null,
+          "name": "develop",
+          "on_reject": null,
+          "optional": false,
+          "output_scope": "task",
+          "pinned_agent_id": null,
+          "prompt_contract": "",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view"
+          ],
+          "requires_verdict": false,
+          "reroutable": true,
+          "role": "dev",
+          "session_permissions_max": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view",
+            "code.push"
+          ],
+          "workspace_ref": "base"
+        },
+        {
+          "allow_fallback_advance": true,
+          "allow_human": false,
+          "default_enabled": false,
+          "default_executor": "antigravity",
+          "default_permission": "readonly",
+          "effort": null,
+          "human_gate": false,
+          "label": "",
+          "model": null,
+          "name": "review",
+          "on_reject": "develop",
+          "optional": true,
+          "output_scope": "task",
+          "pinned_agent_id": null,
+          "prompt_contract": "",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "task.review",
+            "code.read",
+            "project.view"
+          ],
+          "requires_verdict": true,
+          "reroutable": true,
+          "role": "reviewer",
+          "session_permissions_max": [
+            "task.claim",
+            "task.submit",
+            "task.review",
+            "code.read",
+            "project.view"
+          ],
+          "workspace_ref": "task_branch"
+        }
+      ],
+      "skipped_stages": [
+        {
+          "name": "review",
+          "reason": "optional_disabled"
+        }
+      ],
+      "stages": [
+        {
+          "allow_fallback_advance": true,
+          "allow_human": false,
+          "default_enabled": true,
+          "default_executor": "codex",
+          "default_permission": "readonly",
+          "effort": null,
+          "human_gate": false,
+          "label": "",
+          "model": null,
+          "name": "design",
+          "on_reject": null,
+          "optional": false,
+          "output_scope": "stage",
+          "pinned_agent_id": null,
+          "prompt_contract": "Produce design artifacts in output_dir without modifying repository files.",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "project.view"
+          ],
+          "requires_verdict": false,
+          "reroutable": true,
+          "role": "ui",
+          "session_permissions_max": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "project.view"
+          ],
+          "workspace_ref": "base"
+        },
+        {
+          "allow_fallback_advance": true,
+          "allow_human": true,
+          "default_enabled": true,
+          "default_executor": "human",
+          "default_permission": "readonly",
+          "effort": null,
+          "human_gate": true,
+          "label": "",
+          "model": null,
+          "name": "design_review",
+          "on_reject": "design",
+          "optional": false,
+          "output_scope": "task",
+          "pinned_agent_id": null,
+          "prompt_contract": "",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.review",
+            "project.view"
+          ],
+          "requires_verdict": false,
+          "reroutable": false,
+          "role": "human_gate",
+          "session_permissions_max": [
+            "task.review",
+            "project.view"
+          ],
+          "workspace_ref": "base"
+        },
+        {
+          "allow_fallback_advance": true,
+          "allow_human": false,
+          "default_enabled": true,
+          "default_executor": "codex",
+          "default_permission": "workspace-write",
+          "effort": null,
+          "human_gate": false,
+          "label": "",
+          "model": null,
+          "name": "develop",
+          "on_reject": null,
+          "optional": false,
+          "output_scope": "task",
+          "pinned_agent_id": null,
+          "prompt_contract": "",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view"
+          ],
+          "requires_verdict": false,
+          "reroutable": true,
+          "role": "dev",
+          "session_permissions_max": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view",
+            "code.push"
+          ],
+          "workspace_ref": "base"
+        }
+      ],
+      "triage": null,
+      "version": 1,
+      "workflow_type": "design_first"
+    },
+    "dev_review": {
+      "preset_stages": [
+        {
+          "allow_fallback_advance": true,
+          "allow_human": false,
+          "default_enabled": true,
+          "default_executor": "codex",
+          "default_permission": "workspace-write",
+          "effort": null,
+          "human_gate": false,
+          "label": "",
+          "model": null,
+          "name": "dev",
+          "on_reject": null,
+          "optional": false,
+          "output_scope": "task",
+          "pinned_agent_id": null,
+          "prompt_contract": "",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view"
+          ],
+          "requires_verdict": false,
+          "reroutable": true,
+          "role": "dev",
+          "session_permissions_max": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view",
+            "code.push"
+          ],
+          "workspace_ref": "base"
+        },
+        {
+          "allow_fallback_advance": true,
+          "allow_human": false,
+          "default_enabled": true,
+          "default_executor": "antigravity",
+          "default_permission": "readonly",
+          "effort": null,
+          "human_gate": false,
+          "label": "",
+          "model": null,
+          "name": "review",
+          "on_reject": "dev",
+          "optional": false,
+          "output_scope": "task",
+          "pinned_agent_id": null,
+          "prompt_contract": "",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "task.review",
+            "code.read",
+            "project.view"
+          ],
+          "requires_verdict": true,
+          "reroutable": true,
+          "role": "reviewer",
+          "session_permissions_max": [
+            "task.claim",
+            "task.submit",
+            "task.review",
+            "code.read",
+            "project.view"
+          ],
+          "workspace_ref": "task_branch"
+        }
+      ],
+      "skipped_stages": [],
+      "stages": [
+        {
+          "allow_fallback_advance": true,
+          "allow_human": false,
+          "default_enabled": true,
+          "default_executor": "codex",
+          "default_permission": "workspace-write",
+          "effort": null,
+          "human_gate": false,
+          "label": "",
+          "model": null,
+          "name": "dev",
+          "on_reject": null,
+          "optional": false,
+          "output_scope": "task",
+          "pinned_agent_id": null,
+          "prompt_contract": "",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view"
+          ],
+          "requires_verdict": false,
+          "reroutable": true,
+          "role": "dev",
+          "session_permissions_max": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view",
+            "code.push"
+          ],
+          "workspace_ref": "base"
+        },
+        {
+          "allow_fallback_advance": true,
+          "allow_human": false,
+          "default_enabled": true,
+          "default_executor": "antigravity",
+          "default_permission": "readonly",
+          "effort": null,
+          "human_gate": false,
+          "label": "",
+          "model": null,
+          "name": "review",
+          "on_reject": "dev",
+          "optional": false,
+          "output_scope": "task",
+          "pinned_agent_id": null,
+          "prompt_contract": "",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "task.review",
+            "code.read",
+            "project.view"
+          ],
+          "requires_verdict": true,
+          "reroutable": true,
+          "role": "reviewer",
+          "session_permissions_max": [
+            "task.claim",
+            "task.submit",
+            "task.review",
+            "code.read",
+            "project.view"
+          ],
+          "workspace_ref": "task_branch"
+        }
+      ],
+      "triage": null,
+      "version": 1,
+      "workflow_type": "dev_review"
+    },
+    "research": {
+      "preset_stages": [
+        {
+          "allow_fallback_advance": true,
+          "allow_human": false,
+          "default_enabled": true,
+          "default_executor": "antigravity",
+          "default_permission": "readonly",
+          "effort": null,
+          "human_gate": false,
+          "label": "",
+          "model": null,
+          "name": "research",
+          "on_reject": null,
+          "optional": false,
+          "output_scope": "task",
+          "pinned_agent_id": null,
+          "prompt_contract": "",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "project.view"
+          ],
+          "requires_verdict": false,
+          "reroutable": true,
+          "role": "researcher",
+          "session_permissions_max": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "project.view"
+          ],
+          "workspace_ref": "base"
+        }
+      ],
+      "skipped_stages": [],
+      "stages": [
+        {
+          "allow_fallback_advance": true,
+          "allow_human": false,
+          "default_enabled": true,
+          "default_executor": "antigravity",
+          "default_permission": "readonly",
+          "effort": null,
+          "human_gate": false,
+          "label": "",
+          "model": null,
+          "name": "research",
+          "on_reject": null,
+          "optional": false,
+          "output_scope": "task",
+          "pinned_agent_id": null,
+          "prompt_contract": "",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "project.view"
+          ],
+          "requires_verdict": false,
+          "reroutable": true,
+          "role": "researcher",
+          "session_permissions_max": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "project.view"
+          ],
+          "workspace_ref": "base"
+        }
+      ],
+      "triage": null,
+      "version": 1,
+      "workflow_type": "research"
+    },
+    "simple": {
+      "preset_stages": [
+        {
+          "allow_fallback_advance": true,
+          "allow_human": false,
+          "default_enabled": true,
+          "default_executor": "codex",
+          "default_permission": "workspace-write",
+          "effort": null,
+          "human_gate": false,
+          "label": "",
+          "model": null,
+          "name": "execute",
+          "on_reject": null,
+          "optional": false,
+          "output_scope": "task",
+          "pinned_agent_id": null,
+          "prompt_contract": "",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view"
+          ],
+          "requires_verdict": false,
+          "reroutable": true,
+          "role": "dev",
+          "session_permissions_max": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view",
+            "code.push"
+          ],
+          "workspace_ref": "base"
+        }
+      ],
+      "skipped_stages": [],
+      "stages": [
+        {
+          "allow_fallback_advance": true,
+          "allow_human": false,
+          "default_enabled": true,
+          "default_executor": "codex",
+          "default_permission": "workspace-write",
+          "effort": null,
+          "human_gate": false,
+          "label": "",
+          "model": null,
+          "name": "execute",
+          "on_reject": null,
+          "optional": false,
+          "output_scope": "task",
+          "pinned_agent_id": null,
+          "prompt_contract": "",
+          "required_capabilities": [],
+          "required_permissions": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view"
+          ],
+          "requires_verdict": false,
+          "reroutable": true,
+          "role": "dev",
+          "session_permissions_max": [
+            "task.claim",
+            "task.submit",
+            "code.read",
+            "code.write",
+            "project.view",
+            "code.push"
+          ],
+          "workspace_ref": "base"
+        }
+      ],
+      "triage": null,
+      "version": 1,
+      "workflow_type": "simple"
+    }
+  }
+}
