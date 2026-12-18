@@ -24,6 +24,10 @@ from shared.requirement_graph import (
     canonical_json,
     manifest_digest,
 )
+from shared.requirement_templates import (
+    LEGACY_WORKFLOW_TEMPLATE_MAP,
+    REQUIREMENT_TEMPLATES,
+)
 
 
 FIXTURE = Path(__file__).parent / "fixtures" / "requirement_graph_v2_legacy_parity.json"
@@ -140,6 +144,39 @@ def test_frozen_fixtures_cover_every_legacy_workflow_and_task_status() -> None:
         "draft", "queued", "running", "blocked", "in_review", "done", "failed", "cancelled",
     }
     assert len(data["cases"]) == 14
+
+
+def test_legacy_workflows_map_to_versioned_v2_templates_without_rewriting_plans() -> None:
+    expected = {
+        "simple": "quick_fix",
+        "bug_ui": "quick_fix",
+        "dev_review": "feature",
+        "design_first": "feature",
+        "research": "research",
+        "adviser": "research",
+    }
+    assert dict(LEGACY_WORKFLOW_TEMPLATE_MAP) == expected
+    assert set(REQUIREMENT_TEMPLATES) == {"quick_fix", "feature", "release", "research"}
+    assert REQUIREMENT_TEMPLATES["release"].legacy_workflows == ()
+
+    data = _fixture()
+    for workflow, template_key in expected.items():
+        case = next(case for case in data["cases"] if case["workflow"] == workflow)
+        task = _task_from_case(data, case)
+        original_plan = copy.deepcopy(task["plan"])
+        graph = map_legacy_task_to_requirement_graph(task)
+        assert graph.requirements[0].template_key == template_key
+        assert graph.requirements[0].template_revision == 1
+        assert graph.requirements[0].manifest["plan"] == original_plan
+        assert task["plan"] == original_plan
+
+
+def test_unknown_legacy_workflow_fails_closed_instead_of_guessing_a_template() -> None:
+    data = _fixture()
+    task = _task_from_case(data, data["cases"][0])
+    task["workflow_type"] = "unreviewed_workflow"
+    with pytest.raises(ValueError, match="has no v2 template mapping"):
+        map_legacy_task_to_requirement_graph(task)
 
 
 def test_mapper_supports_frozen_legacy_plan_fallback_without_persisting() -> None:

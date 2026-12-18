@@ -15,6 +15,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from shared.permissions import validate_permissions
+from shared.requirement_templates import RequirementTemplateKey
 
 
 def canonical_json(value: Any) -> str:
@@ -51,7 +52,7 @@ class Requirement(BaseModel):
     parent_requirement_id: str | None = None
     parent_node_id: str | None = None
     depth: int = Field(ge=0, le=1)
-    template_key: str | None = None
+    template_key: RequirementTemplateKey | None = None
     template_revision: int | None = Field(default=None, ge=1)
     schema_version: int = Field(default=2, ge=2)
     manifest: dict[str, Any]

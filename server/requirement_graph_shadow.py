@@ -18,6 +18,7 @@ from shared.requirement_graph import (
     canonical_json,
     manifest_digest,
 )
+from shared.requirement_templates import template_for_legacy_workflow
 from shared.workflows import legacy_plan, task_stage
 
 
@@ -238,6 +239,7 @@ def map_legacy_task_to_requirement_graph(task: dict[str, Any]) -> RequirementGra
     """
     if not task.get("id"):
         raise ValueError("legacy task requires an id")
+    template = template_for_legacy_workflow(str(task.get("workflow_type") or ""))
     created_at = task.get("created_at") or task.get("updated_at") or _EPOCH
     raw_plan = task.get("plan") or legacy_plan(task)
     raw_stages = raw_plan.get("stages")
@@ -357,7 +359,8 @@ def map_legacy_task_to_requirement_graph(task: dict[str, Any]) -> RequirementGra
         requirement_id=requirement_id,
         task_id=str(task["id"]),
         depth=0,
-        template_key=None,
+        template_key=template.key,
+        template_revision=template.revision,
         manifest=manifest,
         manifest_sha256=manifest_sha256,
         status=requirement_status,

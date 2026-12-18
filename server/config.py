@@ -40,6 +40,13 @@ class Settings(BaseSettings):
     agent_registry_enabled: bool = True
     agent_shadow_enabled: bool = True
 
+    # Requirement graph migration starts in read-only shadow mode. Canary
+    # execution is limited to one explicitly configured task and recipient.
+    requirement_graph_shadow_enabled: bool = True
+    requirement_graph_canary_enabled: bool = False
+    requirement_graph_canary_task_id: str = ""
+    requirement_graph_canary_recipient: str = ""
+
     @model_validator(mode="after")
     def independent_dot_credential(self):
         if self.dot_enabled:
@@ -75,6 +82,22 @@ class Settings(BaseSettings):
                 for uri in uris:
                     self._validate_dot_oauth_url(uri, "DOT_OAUTH_REDIRECT_URIS")
                 self._validate_dot_oauth_url(self.hub_public_url, "HUB_PUBLIC_URL", issuer=True)
+        return self
+
+    @model_validator(mode="after")
+    def validate_requirement_graph_canary(self):
+        if self.requirement_graph_canary_enabled:
+            task_id = self.requirement_graph_canary_task_id
+            recipient = self.requirement_graph_canary_recipient
+            if not task_id or task_id != task_id.strip() or "," in task_id:
+                raise ValueError(
+                    "REQUIREMENT_GRAPH_CANARY_TASK_ID must name exactly one task"
+                )
+            if (not recipient or recipient != recipient.strip()
+                    or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", recipient)):
+                raise ValueError(
+                    "REQUIREMENT_GRAPH_CANARY_RECIPIENT must be one email address"
+                )
         return self
 
     @property
