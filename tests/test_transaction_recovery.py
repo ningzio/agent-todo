@@ -177,31 +177,23 @@ def test_concurrent_merged_completions_and_failed_merge_rework_are_isolated(stac
     assert db._depth == 0 and not db._conn.in_transaction
 
 
-@pytest.mark.parametrize("operation", ["complete_task", "request_rework"])
-def test_muse_mcp_can_retry_after_sqlite_automatic_rollback(settings, operation):
+def test_dashboard_rework_api_can_retry_after_sqlite_automatic_rollback(settings):
     app = create_app(settings)
     with TestClient(app) as client:
-        task = reviewed_code(app.state.engine, merged=operation == "complete_task")
-        note_key = "note" if operation == "complete_task" else "feedback"
-        payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-            "name": operation,
-            "arguments": {"task_id": task["id"], note_key: "capacity probe " * 65536},
-        }}
-        headers = {"Authorization": "Bearer muse-tok", "Accept": "application/json, text/event-stream"}
+        task = reviewed_code(app.state.engine, merged=False)
+        headers = {"Authorization": "Bearer adm"}
         with no_database_growth(app.state.db):
-            response = client.post("/mcp/muse", json=payload, headers=headers)
+            with pytest.raises(sqlite3.OperationalError, match="database or disk is full"):
+                client.post(
+                    f"/api/ui/tasks/{task['id']}/rework",
+                    headers=headers,
+                    json={"feedback": "capacity probe " * 65536},
+                )
+        assert app.state.db.get_task(task["id"]) == task
+        response = client.post(
+            f"/api/ui/tasks/{task['id']}/rework",
+            headers=headers,
+            json={"feedback": "retry after rollback"},
+        )
         assert response.status_code == 200
-        failure = response.json()["result"]
-        assert failure["isError"] is True
-        assert "database or disk is full" in str(failure["content"])
-        assert "savepoint" not in str(failure["content"])
-        assert failure["structuredContent"]["error"]["code"] == "storage_error"
-        assert failure["structuredContent"]["error"]["storage_code"] == "SQLITE_FULL"
-        after = app.state.db.get_task(task["id"])
-        expected = {**task, "updated_at": after["updated_at"]} if operation == "complete_task" else task
-        assert after == expected
-        response = client.post("/mcp/muse", json=payload, headers=headers)
-        assert response.status_code == 200
-        result = response.json()["result"]
-        assert not result.get("isError")
-        assert result["structuredContent"]["status"] == ("done" if operation == "complete_task" else "queued")
+        assert response.json()["status"] == "queued"

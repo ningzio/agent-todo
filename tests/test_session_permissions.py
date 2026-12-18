@@ -61,7 +61,11 @@ def test_default_write_session_can_push_across_creation_and_claim_paths(
                       title="executor follow-up", repo="rss-pipeline")
         assert task["status"] == "draft"
         assert task["source_task_id"] == source["id"]
-        _muse(client, "approve_proposal", task_id=task["id"])
+        approved = client.post(
+            f"/api/ui/tasks/{task['id']}/approve",
+            headers={"Authorization": "Bearer adm"}, json={},
+        )
+        assert approved.status_code == 200
     else:
         task = _muse(client, "create_task", title="orchestrator task", repo="rss-pipeline",
                      stage_overrides={"execute": {"required_capabilities": ["server-ops"]}})

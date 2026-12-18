@@ -1,4 +1,4 @@
-"""Orchestrator MCP (for Muse): create / inspect / accept / rework tasks."""
+"""Orchestrator MCP (for Muse): create tasks and inspect Requirement plans."""
 
 from __future__ import annotations
 
@@ -10,12 +10,13 @@ from typing import Annotated, Any, Literal, Sequence
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import CallToolResult, ContentBlock, TextContent, Tool
+from mcp.types import CallToolResult, ContentBlock, TextContent, Tool, ToolAnnotations
 from pydantic import Field, ValidationError
 
 from shared.models import (
     BugUITriage, NotifyPolicy, Priority, StageCreateOverride, StageRouteOverride, TaskCreate, TaskStatus,
 )
+from shared.requirement_graph import RequirementNodeSpec
 from shared.workflows import task_stage
 
 from .db import Database
@@ -24,12 +25,16 @@ from .task_queries import TaskQueries
 
 log = logging.getLogger(__name__)
 
+READ_ONLY = ToolAnnotations(
+    readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+)
+
 INSTRUCTIONS = (
     "AgentTodo orchestrator. Register tasks for local agents (Codex / Antigravity), "
-    "answer their clarification questions, accept or rework finished tasks, and "
-    "approve_design or request_design_rework at the design_first human gate; "
-    "retry/reassign failed stages in the same task with retry_stage; "
-    "approve_gate/reject_gate decide human acceptance stages. "
+    "inspect task and Requirement graph state, edit and seal queued Requirement plans, "
+    "answer clarification questions, and retry/reassign failed legacy stages with retry_stage. "
+    "Authenticated human gate decisions, rework decisions, and final acceptance use the Dashboard/API. "
+    "This MCP provides no approval, rejection, skip, rework, or final-acceptance actions. "
     "You are woken by email when a task is blocked, failed or ready for review. "
     "Write clear acceptance_criteria: executors use it to know when they are done. "
     "Use description for the task brief; unknown tool arguments are rejected. "
@@ -38,8 +43,8 @@ INSTRUCTIONS = (
     "the default full view preserves audit history. Creation receipts preview the saved brief "
     "and report advisory eligibility; diagnostics do not guarantee a claim. "
     "Tool errors have isError=true and error {code,message,retryable,fields}. "
-    "Prefer approve_gate/reject_gate for human gates; retry_stage retries the current "
-    "stage, request_rework reruns development, and complete_task performs final acceptance."
+    "Do not use this MCP to decide human gates or accept a root Requirement. "
+    "Use the authenticated Dashboard/API for human decisions."
 )
 
 
@@ -381,69 +386,43 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         No server filesystem paths or unauthenticated download links are exposed."""
         return engine.get_attachment(task_id, attachment_id, offset, length)
 
+    @mcp.tool(annotations=READ_ONLY)
+    def get_requirement_graph_state(task_id: str) -> dict[str, Any]:
+        """Read the Requirement graph, attempts, results, and root/task acceptance projection."""
+        return engine.get_requirement_graph_state(task_id)
+
+    @mcp.tool()
+    def create_requirement_graph_draft(task_id: str) -> dict[str, Any]:
+        """Start a graph draft from a fresh queued task's frozen stage plan."""
+        return engine.create_requirement_graph_draft(task_id, actor="muse")
+
+    @mcp.tool()
+    def edit_requirement_graph_draft(
+        task_id: str,
+        expected_revision: Annotated[int, Field(ge=0)],
+        nodes: list[RequirementNodeSpec],
+    ) -> dict[str, Any]:
+        """Replace draft Node contracts. Dependencies and on_reject use sibling node_key values.
+
+        Every edit requires the current Requirement revision. Stale revisions fail with
+        revision_conflict and report the current_revision so the caller can reread state.
+        required_gate Nodes cannot be removed or cleared.
+        """
+        return engine.edit_requirement_graph_draft(
+            task_id, expected_revision, nodes, actor="muse",
+        )
+
+    @mcp.tool()
+    def seal_requirement_graph(
+        task_id: str, expected_revision: Annotated[int, Field(ge=0)],
+    ) -> dict[str, Any]:
+        """Seal and activate a valid draft using expected_revision compare-and-swap."""
+        return engine.seal_requirement_graph(task_id, expected_revision, actor="muse")
+
     @mcp.tool()
     def answer_clarification(task_id: str, answer: str) -> dict[str, Any]:
         """Answer a blocked task's question; it returns to the queue and resumes."""
         return summarize(engine.answer_clarification(task_id, answer, actor="muse"))
-
-    @mcp.tool()
-    def approve_proposal(
-        task_id: str,
-        workflow_type: str | None = None,
-        required_capabilities: list[str] | None = None,
-        priority: Priority | None = None,
-        include_review: bool | None = None,
-    ) -> dict[str, Any]:
-        """Approve a draft (e.g. an executor's follow-up proposal) so it gets queued."""
-        overrides = {
-            "workflow_type": workflow_type,
-            "required_capabilities": required_capabilities,
-            "priority": priority,
-            "include_review": include_review,
-        }
-        return summarize(engine.approve_proposal(task_id, overrides, actor="muse"))
-
-    @mcp.tool()
-    def approve_design(task_id: str) -> dict[str, Any]:
-        """Approve a design_first task at design_review; queue develop.
-
-        Inspect the design attachments and obtain the user's approval first.
-        Executors cannot make this decision. This does not accept or deploy code.
-        """
-        return summarize(engine.approve_design(task_id, actor="muse"))
-
-    @mcp.tool()
-    def request_design_rework(task_id: str, feedback: str) -> dict[str, Any]:
-        """Return design_review to design with required feedback and a fresh session.
-
-        Keeps development artifacts intact; a new design must pass approval again.
-        """
-        return summarize(engine.request_design_rework(task_id, feedback, actor="muse"))
-
-    @mcp.tool()
-    def approve_gate(task_id: str, note: str = "") -> dict[str, Any]:
-        """Record human acceptance (e.g. Wally's browser self-check); advance the plan.
-
-        The final gate advances to in_review for complete_task. It never deploys.
-        Also supports the existing design_review gate via approve_design.
-        """
-        return summarize(engine.approve_gate(task_id, note, actor="muse"))
-
-    @mcp.tool()
-    def reject_gate(task_id: str, feedback: str) -> dict[str, Any]:
-        """Reject human acceptance with feedback; follow the frozen rework policy."""
-        return summarize(engine.reject_gate(task_id, feedback, actor="muse"))
-
-    @mcp.tool()
-    def complete_task(task_id: str, note: str = "") -> dict[str, Any]:
-        """Accept final in_review; code tasks require a merged PR or verified no diff.
-
-        Refreshes GitHub before checking. A closed/unmerged PR keeps in_review;
-        a server-side branch comparison can waive the PR only when the published
-        task branch has no commits to contribute. Otherwise merge, replace via
-        set_task_pr, request_rework, or cancel_task.
-        """
-        return summarize(engine.complete_task(task_id, note, actor="muse"))
 
     @mcp.tool()
     def set_task_pr(task_id: str, pr_number: int, pr_state: str = "open",
@@ -452,14 +431,9 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
         Trusted orchestrator fallback, audited in task events. Code tasks require
         repo + published branch_name. pr_url must match the configured GitHub repo.
-        With GITHUB_TOKEN, complete_task refreshes and validates it before acceptance.
+        With GITHUB_TOKEN, authenticated Dashboard/API acceptance refreshes and validates it.
         """
         return summarize(engine.set_task_pr(task_id, pr_number, pr_state, pr_url, pr_base, actor="muse"))
-
-    @mcp.tool()
-    def request_rework(task_id: str, feedback: str) -> dict[str, Any]:
-        """Send an in_review (or failed) task back for another round with feedback."""
-        return summarize(engine.request_rework(task_id, feedback, actor="muse"))
 
     @mcp.tool()
     def retry_review(task_id: str) -> dict[str, Any]:
@@ -467,7 +441,8 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
         Requires current_stage=review and dev branch_name or commit_sha metadata.
         Keeps dev results and review_round unchanged, resets review retries, and
-        starts a fresh review session. Use request_rework to rerun dev instead.
+        starts a fresh review session. Use the authenticated Dashboard/API rework action
+        when a human decision is to send development back for changes.
         """
         return summarize(engine.retry_review(task_id, actor="muse"))
 

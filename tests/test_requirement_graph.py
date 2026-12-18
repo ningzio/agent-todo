@@ -20,6 +20,7 @@ from shared.requirement_graph import (
     Node,
     Requirement,
     RequirementGraph,
+    RequirementNodeSpec,
     canonical_json,
     manifest_digest,
 )
@@ -227,6 +228,33 @@ def _graph_with_counts(root_count: int, child_count: int) -> RequirementGraph:
         for dependency in node.depends_on
     ]
     return RequirementGraph(requirements=requirements, nodes=nodes, dependencies=dependencies)
+
+
+def test_permission_mode_requires_matching_node_permissions() -> None:
+    with pytest.raises(ValidationError, match="readonly Nodes cannot require code.write or code.push"):
+        RequirementNodeSpec(
+            node_key="readonly-write",
+            permission_mode="readonly",
+            required_permissions=["code.write"],
+            session_permissions_max=["code.write"],
+        )
+    with pytest.raises(ValidationError, match="workspace-write Nodes must require code.write"):
+        RequirementNodeSpec(
+            node_key="write-without-grant",
+            permission_mode="workspace-write",
+            required_permissions=["code.read"],
+            session_permissions_max=["code.read"],
+        )
+    with pytest.raises(ValidationError, match="workspace-write Nodes must require code.write"):
+        Node(
+            node_id="node:T-1:write-without-grant",
+            task_id="T-1",
+            requirement_id="req:T-1",
+            node_key="write-without-grant",
+            permission_mode="workspace-write",
+            required_permissions=["code.read"],
+            session_permissions_max=["code.read"],
+        )
 
 
 def test_depth_zero_one_child_limit_and_total_node_limit() -> None:
