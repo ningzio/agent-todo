@@ -6,8 +6,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from server.auth import COOKIE_NAME
+from server.db import now_iso
 from server.main import create_app
 from shared.models import TaskCreate, WorkerFinalizeRequest, WorkflowType
+from shared.requirement_graph import Requirement, manifest_digest
 from shared.version import VersionInfo
 
 MCP_HEADERS = {
@@ -57,6 +59,38 @@ def call(client, path, token, tool, args):
     assert not result.get("isError"), result
     sc = result.get("structuredContent")
     return sc.get("result", sc) if isinstance(sc, dict) and set(sc) == {"result"} else sc
+
+
+def insert_direct_graph_draft(client, task_id, initial_nodes):
+    """Prepare a direct-v2 graph for MCP contract tests without legacy migration."""
+    engine = client.app.state.engine
+    task = engine._get(task_id)
+    requirement_id = f"requirement:{task_id}"
+    manifest = {
+        "source": "direct_v2_test",
+        "plan": task["plan"],
+        "stage_routes": task["stage_routes"],
+        "editable_nodes": initial_nodes,
+    }
+    root = Requirement(
+        requirement_id=requirement_id,
+        task_id=task_id,
+        depth=0,
+        template_key="feature",
+        template_revision=1,
+        manifest=manifest,
+        manifest_sha256=manifest_digest(manifest),
+        status="draft",
+        created_at=now_iso(),
+    )
+    nodes, dependencies = engine._compile_requirement_node_specs(
+        task_id, requirement_id, initial_nodes,
+    )
+    with engine.db.transaction() as conn:
+        engine._insert_graph_requirement_locked(conn, root)
+        for node in nodes:
+            engine._insert_graph_node_locked(conn, node)
+        engine._insert_graph_dependencies_locked(conn, dependencies)
 
 
 WORKER = {"Authorization": "Bearer work-tok"}
@@ -177,7 +211,8 @@ def test_orchestrator_mcp_graph_plan_revision_and_human_gate_isolation(client):
     admin = {"Authorization": "Bearer adm"}
     task = call(client, "/mcp/muse", "muse-tok", "create_task", {"title": "graph gate"})
     task_id = task["id"]
-    draft = call(client, "/mcp/muse", "muse-tok", "create_requirement_graph_draft",
+    insert_direct_graph_draft(client, task_id, [{"node_key": "initial"}])
+    draft = call(client, "/mcp/muse", "muse-tok", "get_requirement_graph_state",
                  {"task_id": task_id})
     assert draft["active"] is False
     assert draft["root_status"] == "draft" and draft["revision"] == 0
@@ -283,9 +318,17 @@ def test_agent_mcp_expansion_checks_revision_and_permission_ceiling(client):
         "title": "expand fenced child graph", "repo": "agent-todo",
     })
     task_id = task["id"]
-    call(client, "/mcp/muse", "muse-tok", "create_requirement_graph_draft",
-         {"task_id": task_id})
     parent_permissions = ["code.read", "task.claim", "task.submit"]
+    insert_direct_graph_draft(client, task_id, [{
+        "node_key": "expandable-parent",
+        "instruction": "Decompose this requirement.",
+        "acceptance": "Child work is complete.",
+        "can_expand": True,
+        "permission_mode": "readonly",
+        "required_permissions": parent_permissions,
+        "session_permissions_max": parent_permissions,
+        "required_capabilities": ["server-ops"],
+    }])
     edited = call(client, "/mcp/muse", "muse-tok", "edit_requirement_graph_draft", {
         "task_id": task_id,
         "expected_revision": 0,

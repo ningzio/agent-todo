@@ -95,6 +95,12 @@ class NotificationDispatcher:
         dedup_suffix: str | None = None,
     ) -> int | None:
         tid = task["id"]
+        recipient = self._recipient_for_task(task)
+        if not recipient:
+            # A canary must never fall back to the general Muse mailbox when
+            # its isolated recipient is missing, including during rollback.
+            log.error("requirement_graph_canary_notification_suppressed: missing recipient for %s", tid)
+            return None
         status = task["status"]
         domain = self.settings.email_domain
         root = task.get("email_thread_id") or f"<task-{tid}@{domain}>"
@@ -115,7 +121,7 @@ class NotificationDispatcher:
                     {
                         "task_id": tid,
                         "trigger_event": trigger,
-                        "recipient": self.settings.muse_email,
+                        "recipient": recipient,
                         "subject": subject,
                         "body": body,
                         "status": "suppressed",
@@ -140,7 +146,7 @@ class NotificationDispatcher:
             {
                 "task_id": tid,
                 "trigger_event": trigger,
-                "recipient": self.settings.muse_email,
+                "recipient": recipient,
                 "subject": subject,
                 "body": body,
                 "message_id": message_id,
@@ -165,6 +171,12 @@ class NotificationDispatcher:
         if oid is not None and not task.get("email_thread_id"):
             self.db.update_task(tid, email_thread_id=root)
         return oid
+
+    def _recipient_for_task(self, task: dict[str, Any]) -> str:
+        canary_task_id = self.settings.requirement_graph_canary_task_id
+        if canary_task_id and task["id"] == canary_task_id:
+            return self.settings.requirement_graph_canary_recipient.strip()
+        return self.settings.muse_email
 
     # ------------------------------------------------------------- render
 

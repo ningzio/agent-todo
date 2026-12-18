@@ -39,7 +39,10 @@ from shared.requirement_graph import (
     canonical_json,
     manifest_digest,
 )
-from .requirement_graph_shadow import map_legacy_task_to_requirement_graph
+from .requirement_graph_shadow import (
+    map_legacy_task_to_requirement_graph,
+    project_task_status,
+)
 from shared.workflows import (
     StageDef,
     WorkflowCatalog,
@@ -1426,10 +1429,33 @@ class TaskEngine(MergeQueueMixin):
     ) -> dict[str, Any]:
         with self.db.transaction():
             task = self._get(task_id)
+            overrides = overrides or {}
+            if self._has_requirement_graph(task_id):
+                graph = self._load_requirement_graph(self.db._conn, task_id)
+                root = graph.requirements[0]
+                if (root.manifest.get("source") != "legacy_task_plan"
+                        or self._is_requirement_graph_active(task_id)):
+                    raise EngineError(
+                        "only an unsealed legacy canary graph draft can be approved",
+                        code="state_conflict",
+                    )
+                self._require_safe_requirement_graph_canary(task, graph)
+                if (task["status"] != TaskStatus.DRAFT.value
+                        or any(value is not None for value in overrides.values())):
+                    raise EngineError(
+                        "approve the canary proposal without changing its frozen plan",
+                        code="state_conflict",
+                    )
+                before = task
+                self.db.update_task(task_id, status=TaskStatus.QUEUED.value)
+                self._transition_event(
+                    task_id, actor, EventType.APPROVED, "approved canary proposal without plan changes",
+                    before=before,
+                )
+                return self._get(task_id)
             self._require_status(task, TaskStatus.DRAFT)
             before = task
             fields: dict[str, Any] = {"status": TaskStatus.QUEUED.value}
-            overrides = overrides or {}
             allowed = {
                 "required_capabilities",
                 "priority",
@@ -1633,6 +1659,134 @@ class TaskEngine(MergeQueueMixin):
                      "current_revision": current_revision},
         )
 
+    def _require_requirement_graph_canary(self, task: dict[str, Any]) -> None:
+        """Require the one explicitly configured, harmless legacy canary task."""
+        if not self.settings.requirement_graph_canary_enabled:
+            raise EngineError(
+                "Requirement graph rollout is in shadow mode",
+                code="graph_rollout_disabled",
+            )
+        if task["id"] != self.settings.requirement_graph_canary_task_id:
+            raise EngineError(
+                "legacy workflow migration is restricted to the configured canary task",
+                code="graph_canary_not_allowed",
+            )
+        if not self.settings.requirement_graph_canary_recipient:
+            raise EngineError(
+                "Requirement graph canary notification recipient is not configured",
+                code="graph_canary_not_configured",
+            )
+        if not str(task.get("title") or "").startswith("[CANARY]"):
+            raise EngineError(
+                "canary task title must start with [CANARY]",
+                code="graph_canary_not_safe",
+            )
+        if (task.get("repo") and task.get("repo") not in self.settings.github_repos
+                or task.get("workflow_type") != "research"):
+            raise EngineError(
+                "canary must be a research task on an allowed repository or no repository",
+                code="graph_canary_not_safe",
+            )
+        if (task.get("parent_id") or task.get("depends_on")
+                or task.get("allow_subtasks") or task.get("artifacts")
+                or task.get("stage_history")):
+            raise EngineError(
+                "canary must be a new standalone task with no prior work or artifacts",
+                code="graph_canary_not_safe",
+            )
+        description = str(task.get("description") or "").casefold()
+        if "no-op" not in description or "read-only" not in description:
+            raise EngineError(
+                "canary description must explicitly specify no-op and read-only behavior",
+                code="graph_canary_not_safe",
+            )
+        plan = task.get("plan") or {}
+        stages = plan.get("stages") if isinstance(plan, dict) else None
+        if not isinstance(stages, list) or len(stages) != 1:
+            raise EngineError(
+                "canary frozen plan must contain exactly one stage",
+                code="graph_canary_not_safe",
+            )
+        try:
+            stage = task_stage(task, str(stages[0].get("name") or ""))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise EngineError(
+                "canary frozen stage cannot be resolved",
+                code="graph_canary_not_safe",
+            ) from exc
+        if (stage.default_permission != "readonly" or stage.human_gate
+                or stage.requires_verdict
+                or set(stage.required_permissions) & {"code.write", "code.push"}
+                or stage.default_executor not in {"codex", "antigravity"}):
+            raise EngineError(
+                "canary stage must be one auto, read-only Codex or Antigravity stage",
+                code="graph_canary_not_safe",
+            )
+
+    def _require_safe_requirement_graph_canary(
+        self, task: dict[str, Any], graph: RequirementGraph,
+    ) -> None:
+        self._require_requirement_graph_canary(task)
+        if (len(graph.requirements) != 1 or len(graph.nodes) != 1
+                or graph.dependencies or graph.attempt_history or graph.artifacts):
+            raise EngineError(
+                "canary graph must be one root and one untouched Node without dependencies",
+                code="graph_canary_not_safe",
+            )
+        root = graph.requirements[0]
+        node = graph.nodes[0]
+        if (root.depth != 0 or root.template_key != "research"
+                or node.kind != "agent" or node.execution_mode != "auto"
+                or node.permission_mode != "readonly" or node.can_expand
+                or node.require_code_delivery or node.require_verdict or node.required_gate
+                or node.depends_on
+                or node.node_key != "research"
+                or node.instruction != str(task.get("description") or "")
+                or node.acceptance != str(task.get("acceptance_criteria") or "")
+                or set(node.required_permissions) & {"code.write", "code.push"}):
+            raise EngineError(
+                "canary graph must remain a single read-only research Node",
+                code="graph_canary_not_safe",
+            )
+
+    def preview_requirement_graph_shadow(self, task_id: str) -> dict[str, Any]:
+        """Return a read-only legacy-to-v2 comparison without persisting graph rows."""
+        if not self.settings.requirement_graph_shadow_enabled:
+            raise EngineError("Requirement graph shadow comparison is disabled",
+                              code="graph_shadow_disabled")
+        with self.db.read_snapshot():
+            task = self._get(task_id)
+            graph = map_legacy_task_to_requirement_graph(task)
+            projected_status = project_task_status(graph).value
+            plan = graph.requirements[0].manifest.get("plan") or {}
+            legacy_stages = plan.get("stages") or []
+            legacy_attempt_count = len(task.get("stage_history") or [])
+            parity = {
+                "status_matches": projected_status == task["status"],
+                "stage_count_matches": len(graph.nodes) == len(legacy_stages),
+                "attempt_count_matches": len(graph.attempt_history) == legacy_attempt_count,
+            }
+            return {
+                "task_id": task_id,
+                "workflow_type": task["workflow_type"],
+                "template_key": graph.requirements[0].template_key,
+                "template_revision": graph.requirements[0].template_revision,
+                "legacy_status": task["status"],
+                "projected_status": projected_status,
+                "parity": parity,
+                "parity_ok": all(parity.values()),
+                "legacy_stage_count": len(legacy_stages),
+                "mapped_node_count": len(graph.nodes),
+                "legacy_attempt_count": legacy_attempt_count,
+                "mapped_attempt_count": len(graph.attempt_history),
+                "mapped_artifact_count": len(graph.artifacts),
+                "mapping_warnings": list(graph.mapping_warnings),
+                "manifest_sha256": graph.requirements[0].manifest_sha256,
+                "read_only": True,
+                "persisted": False,
+                "evaluated_at": now_iso(),
+            }
+
     @staticmethod
     def _insert_graph_requirement_locked(conn, requirement: GraphRequirement) -> None:
         conn.execute(
@@ -1752,11 +1906,12 @@ class TaskEngine(MergeQueueMixin):
         return nodes, dependencies
 
     def create_requirement_graph_draft(self, task_id: str, *, actor: str = "muse") -> dict[str, Any]:
-        """Create an editable graph draft from a fresh queued task's frozen plan."""
+        """Create a canary-only graph draft from a fresh frozen legacy plan."""
         with self.db.transaction() as conn:
             task = self._get(task_id)
-            if task["status"] != TaskStatus.QUEUED.value:
-                raise EngineError("only a queued task can start a Requirement graph draft",
+            self._require_requirement_graph_canary(task)
+            if task["status"] != TaskStatus.DRAFT.value:
+                raise EngineError("only a new draft canary task can start a Requirement graph draft",
                                   code="state_conflict")
             if task.get("locked_by_worker_id") or task.get("lease_expires_at"):
                 raise EngineError("task has a legacy worker lease", code="state_conflict")
@@ -1789,7 +1944,10 @@ class TaskEngine(MergeQueueMixin):
                     "result_summaries": shadow.result_summaries,
                     "deliverables": [], "artifacts": shadow.artifacts,
                 })
+                self._require_safe_requirement_graph_canary(task, graph)
             except (TypeError, ValueError) as exc:
+                if isinstance(exc, EngineError):
+                    raise
                 raise EngineError(f"cannot create Requirement graph draft: {exc}",
                                   code="invalid_graph") from exc
             self._insert_graph_requirement_locked(conn, graph.requirements[0])
@@ -1932,7 +2090,11 @@ class TaskEngine(MergeQueueMixin):
                     "artifacts": [item for item in graph.artifacts
                                   if item.node_id is None],
                 })
+                if root.manifest.get("source") == "legacy_task_plan":
+                    self._require_safe_requirement_graph_canary(task, replacement)
             except (TypeError, ValueError) as exc:
+                if isinstance(exc, EngineError):
+                    raise
                 raise EngineError(f"invalid Requirement graph: {exc}", code="invalid_graph") from exc
             conn.execute("DELETE FROM node_dependencies WHERE requirement_id=?", (root.requirement_id,))
             conn.execute("DELETE FROM nodes WHERE requirement_id=?", (root.requirement_id,))
@@ -1987,6 +2149,8 @@ class TaskEngine(MergeQueueMixin):
                 graph = self._load_requirement_graph(conn, task_id)
             except ValueError as exc:
                 raise EngineError(f"invalid Requirement graph: {exc}", code="invalid_graph") from exc
+            if requirement.manifest.get("source") == "legacy_task_plan":
+                self._require_safe_requirement_graph_canary(task, graph)
             if any(
                 node.permission_mode == "workspace-write"
                 and "code.write" not in node.required_permissions
@@ -2077,6 +2241,8 @@ class TaskEngine(MergeQueueMixin):
                          if item.requirement_id == root_requirement_id), None)
             if root is None or root.depth != 0 or root.status != "sealed":
                 raise EngineError("activation requires the sealed root Requirement", code="invalid_graph")
+            if root.manifest.get("source") == "legacy_task_plan":
+                self._require_safe_requirement_graph_canary(task, graph)
             activated_at = now_iso()
             conn.execute(
                 "INSERT INTO requirement_graph_runtime(task_id,root_requirement_id,plan_sha256,"
@@ -2835,6 +3001,14 @@ class TaskEngine(MergeQueueMixin):
         now = iso(at)
         with self.db.transaction() as conn:
             task, runtime = self._require_graph_runtime(conn, task_id)
+            root_manifest_row = conn.execute(
+                "SELECT manifest_json FROM requirements WHERE requirement_id=?",
+                (runtime["root_requirement_id"],),
+            ).fetchone()
+            if root_manifest_row and json.loads(root_manifest_row["manifest_json"]).get(
+                "source"
+            ) == "legacy_task_plan":
+                self._require_requirement_graph_canary(task)
             if task["status"] not in {TaskStatus.QUEUED.value, TaskStatus.RUNNING.value}:
                 denied = f"task is {task['status']}, not queueable"
             else:
@@ -2993,6 +3167,17 @@ class TaskEngine(MergeQueueMixin):
             for task_row in task_rows:
                 task_id = task_row["id"]
                 task, runtime = self._require_graph_runtime(self.db._conn, task_id)
+                root_manifest_row = self.db._conn.execute(
+                    "SELECT manifest_json FROM requirements WHERE requirement_id=?",
+                    (runtime["root_requirement_id"],),
+                ).fetchone()
+                if root_manifest_row and json.loads(root_manifest_row["manifest_json"]).get(
+                    "source"
+                ) == "legacy_task_plan":
+                    try:
+                        self._require_requirement_graph_canary(task)
+                    except EngineError:
+                        continue
                 for node in self._graph_ready_nodes_locked(
                     self.db._conn, task_id, runtime["root_requirement_id"],
                 ):

@@ -1,0 +1,366 @@
+from __future__ import annotations
+
+from contextlib import contextmanager
+
+from fastapi.testclient import TestClient
+
+from server.config import Settings
+from server.main import create_app
+from shared.models import TaskCreate, WorkerHeartbeatRequest
+
+
+ADMIN = {"Authorization": "Bearer adm"}
+WORKER = {"Authorization": "Bearer work-tok"}
+MCP_HEADERS = {
+    "Content-Type": "application/json",
+    "Accept": "application/json, text/event-stream",
+}
+
+
+@contextmanager
+def _client(settings):
+    app = create_app(settings)
+    with TestClient(app) as client:
+        yield app, client
+
+
+def _muse_call(client, tool: str, arguments: dict):
+    response = client.post(
+        "/mcp/muse",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        },
+        headers={**MCP_HEADERS, "Authorization": "Bearer muse-tok"},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["result"]
+
+
+def _create_canary_task(client) -> str:
+    response = client.post("/api/ui/tasks", headers=ADMIN, json={
+        "title": "[CANARY] T-588 read-only Requirement graph check",
+        "description": (
+            "Run a no-op read-only canary. Echo this task ID and its mapped template key. "
+            "Do not modify any repository, task data, or external system."
+        ),
+        "acceptance_criteria": "Return the task ID and mapped template key only.",
+        "workflow_type": "research",
+        "stage_executor": "codex",
+        "repo": "agent-todo",
+        "draft": True,
+        "notify_policy": "immediate",
+        "required_capabilities": [],
+    })
+    assert response.status_code == 200, response.text
+    task = response.json()
+    assert task["status"] == "draft"
+    return task["id"]
+
+
+def _enable_canary(settings: Settings, task_id: str) -> None:
+    # Runtime settings are immutable in production and loaded from the service
+    # environment. Assignment here models the Wally-controlled test deployment.
+    settings.requirement_graph_canary_enabled = True
+    settings.requirement_graph_canary_task_id = task_id
+    settings.requirement_graph_canary_recipient = "wally@example.test"
+
+
+def test_requirement_graph_shadow_preview_is_pure_and_reports_template_parity(settings):
+    with _client(settings) as (app, client):
+        task = app.state.engine.create_task(TaskCreate(
+            title="legacy design review task",
+            workflow_type="dev_review",
+            draft=False,
+        ))
+        before = app.state.db.get_task(task["id"])
+        event_count = app.state.db.count_events(task["id"])
+        graph_row_count = app.state.db.query_one(
+            "SELECT COUNT(*) AS n FROM requirements WHERE task_id=?", (task["id"],),
+        )["n"]
+
+        preview_response = client.get(
+            f"/api/admin/tasks/{task['id']}/requirement-graph/shadow",
+            headers=ADMIN,
+        )
+
+        assert preview_response.status_code == 200, preview_response.text
+        preview = preview_response.json()
+        assert preview["workflow_type"] == "dev_review"
+        assert preview["template_key"] == "feature"
+        assert preview["template_revision"] == 1
+        assert preview["parity_ok"] is True
+        assert preview["read_only"] is True
+        assert preview["persisted"] is False
+        assert app.state.db.get_task(task["id"]) == before
+        assert app.state.db.count_events(task["id"]) == event_count
+        assert app.state.db.query_one(
+            "SELECT COUNT(*) AS n FROM requirements WHERE task_id=?", (task["id"],),
+        )["n"] == graph_row_count == 0
+
+        app.state.settings.requirement_graph_shadow_enabled = False
+        disabled = client.get(
+            f"/api/admin/tasks/{task['id']}/requirement-graph/shadow",
+            headers=ADMIN,
+        )
+        assert disabled.status_code == 400
+
+
+def test_default_shadow_mode_blocks_graph_writes_and_keeps_legacy_claim_path(settings):
+    assert settings.requirement_graph_shadow_enabled is True
+    assert settings.requirement_graph_canary_enabled is False
+    with _client(settings) as (app, client):
+        task = app.state.engine.create_task(TaskCreate(
+            title="[CANARY] T-588 disabled-by-default check",
+            description="A no-op read-only canary. Do not modify repository or task data.",
+            acceptance_criteria="Return the task ID only.",
+            workflow_type="research",
+            stage_executor="codex",
+            repo="agent-todo",
+            draft=True,
+        ))
+        blocked = _muse_call(client, "create_requirement_graph_draft", {
+            "task_id": task["id"],
+        })
+        assert blocked["isError"] is True
+        assert blocked["structuredContent"]["error"]["code"] == "graph_rollout_disabled"
+        assert app.state.db.query_one(
+            "SELECT COUNT(*) AS n FROM requirements WHERE task_id=?", (task["id"],),
+        )["n"] == 0
+
+        approved = app.state.engine.approve_proposal(task["id"], {}, actor="admin")
+        assert approved["status"] == "queued"
+        app.state.engine.heartbeat(WorkerHeartbeatRequest(
+            worker_id="osaka-a1-01",
+            name="Osaka Codex canary",
+            capabilities=["codex", "linux", "server-ops"],
+            max_concurrency=1,
+        ))
+        legacy_claim = app.state.engine.claim(
+            "osaka-a1-01", ["codex", "linux", "server-ops"],
+            available_executors=["codex"],
+        )
+        assert legacy_claim["id"] == task["id"]
+
+
+def test_canary_runs_through_muse_worker_and_human_acceptance_with_isolated_email(settings):
+    with _client(settings) as (app, client):
+        task_id = _create_canary_task(client)
+        _enable_canary(app.state.settings, task_id)
+
+        # The preview is available before creating any persistent graph rows.
+        shadow = client.get(
+            f"/api/admin/tasks/{task_id}/requirement-graph/shadow",
+            headers=ADMIN,
+        )
+        assert shadow.status_code == 200, shadow.text
+        assert shadow.json()["template_key"] == "research"
+        assert shadow.json()["parity_ok"] is True
+
+        draft_result = _muse_call(client, "create_requirement_graph_draft", {"task_id": task_id})
+        assert draft_result["isError"] is not True, draft_result
+        draft = draft_result["structuredContent"]
+        assert draft["active"] is False
+        assert draft["task_status"] == "draft"
+        assert draft["graph"]["requirements"][0]["template_key"] == "research"
+        assert len(draft["graph"]["nodes"]) == 1
+        assert draft["graph"]["nodes"][0]["permission_mode"] == "readonly"
+
+        approved = client.post(f"/api/ui/tasks/{task_id}/approve", headers=ADMIN, json={})
+        assert approved.status_code == 200, approved.text
+        sealed_result = _muse_call(client, "seal_requirement_graph", {
+            "task_id": task_id,
+            "expected_revision": 0,
+        })
+        assert sealed_result["isError"] is not True, sealed_result
+        sealed = sealed_result["structuredContent"]
+        assert sealed["active"] is True
+        node = sealed["graph"]["nodes"][0]
+
+        heartbeat = client.post("/api/workers/heartbeat", headers=WORKER, json={
+            "worker_id": "osaka-a1-01",
+            "name": "Osaka Codex canary",
+            "capabilities": ["codex", "linux", "server-ops"],
+            "max_concurrency": 1,
+        })
+        assert heartbeat.status_code == 200, heartbeat.text
+        claim_response = client.post("/api/workers/requirement-graph/claim", headers=WORKER, json={
+            "worker_id": "osaka-a1-01",
+            "available_executors": ["codex"],
+        })
+        assert claim_response.status_code == 200, claim_response.text
+        claim = claim_response.json()["claim"]
+        assert claim["task_id"] == task_id
+        assert claim["node_id"] == node["node_id"]
+        assert claim["permission_mode"] == "readonly"
+
+        result_response = client.post(
+            f"/api/workers/tasks/{task_id}/nodes/{node['node_id']}/result",
+            headers=WORKER,
+            json={
+                "worker_id": "osaka-a1-01",
+                "attempt_id": claim["attempt_id"],
+                "fence": claim["fence"],
+                "exit_code": 0,
+                "summary": f"CANARY task={task_id} template=research read-only no-op",
+            },
+        )
+        assert result_response.status_code == 200, result_response.text
+        assert result_response.json()["root_status"] == "awaiting_acceptance"
+        assert result_response.json()["task_status"] == "in_review"
+
+        outbox = app.state.db.query_one(
+            "SELECT recipient,subject,body,status FROM notifications_outbox WHERE task_id=?",
+            (task_id,),
+        )
+        assert outbox["recipient"] == "wally@example.test"
+        assert f"[{task_id}]" in outbox["subject"]
+
+        accepted = client.post(
+            f"/api/ui/tasks/{task_id}/complete", headers=ADMIN, json={"note": "canary accepted"},
+        )
+        assert accepted.status_code == 200, accepted.text
+        final_state = _muse_call(client, "get_requirement_graph_state", {"task_id": task_id})
+        assert final_state["structuredContent"]["task_status"] == "done"
+        assert final_state["structuredContent"]["root_acceptance"]["accepted"] is True
+        task = app.state.db.get_task(task_id)
+        assert task["repo"] == "agent-todo"
+        assert task["status"] == "done"
+
+
+def test_canary_kill_switch_leaves_legacy_tasks_claimable_and_cancels_only_canary(settings):
+    with _client(settings) as (app, client):
+        canary_task_id = _create_canary_task(client)
+        _enable_canary(app.state.settings, canary_task_id)
+        draft_result = _muse_call(client, "create_requirement_graph_draft", {
+            "task_id": canary_task_id,
+        })
+        assert draft_result["isError"] is not True, draft_result
+        assert client.post(
+            f"/api/ui/tasks/{canary_task_id}/approve", headers=ADMIN, json={},
+        ).status_code == 200
+        sealed_result = _muse_call(client, "seal_requirement_graph", {
+            "task_id": canary_task_id,
+            "expected_revision": 0,
+        })
+        assert sealed_result["isError"] is not True, sealed_result
+
+        legacy_task = app.state.engine.create_task(TaskCreate(
+            title="legacy path remains available",
+            workflow_type="simple",
+            stage_executor="codex",
+            required_capabilities=["server-ops"],
+        ))
+        app.state.engine.heartbeat(WorkerHeartbeatRequest(
+            worker_id="osaka-a1-01",
+            name="Osaka Codex canary",
+            capabilities=["codex", "linux", "server-ops"],
+            max_concurrency=2,
+        ))
+
+        # One switch stops graph claims for the allowlisted task. Legacy tasks
+        # have no Requirement rows and continue through the old claim path.
+        app.state.settings.requirement_graph_canary_enabled = False
+        assert app.state.engine.claim_next_requirement_graph_node(
+            "osaka-a1-01", available_executors=["codex"],
+        ) is None
+        legacy_claim = app.state.engine.claim(
+            "osaka-a1-01", ["codex", "linux", "server-ops"],
+            available_executors=["codex"],
+        )
+        assert legacy_claim["id"] == legacy_task["id"]
+        assert legacy_claim["id"] != canary_task_id
+
+        # A running/active canary remains under TaskEngine ownership and is
+        # cancelled through its existing guarded transition, preserving graph history.
+        cancelled = app.state.engine.cancel_task(
+            canary_task_id, "T-588 canary rollback", actor="admin",
+        )
+        assert cancelled["status"] == "cancelled"
+        assert app.state.db.query_one(
+            "SELECT COUNT(*) AS n FROM requirements WHERE task_id=?", (canary_task_id,),
+        )["n"] == 1
+
+
+def test_canary_rejects_other_tasks_and_mutating_graph_edits(settings):
+    with _client(settings) as (app, client):
+        task_id = _create_canary_task(client)
+        _enable_canary(app.state.settings, task_id)
+        other_task = app.state.engine.create_task(TaskCreate(
+            title="ordinary research task",
+            workflow_type="research",
+            stage_executor="codex",
+        ))
+        rejected = _muse_call(client, "create_requirement_graph_draft", {
+            "task_id": other_task["id"],
+        })
+        assert rejected["isError"] is True
+        assert rejected["structuredContent"]["error"]["code"] == "graph_canary_not_allowed"
+        assert app.state.db.query_one(
+            "SELECT COUNT(*) AS n FROM requirements WHERE task_id=?", (other_task["id"],),
+        )["n"] == 0
+
+        draft_result = _muse_call(client, "create_requirement_graph_draft", {"task_id": task_id})
+        assert draft_result["isError"] is not True, draft_result
+        edited = _muse_call(client, "edit_requirement_graph_draft", {
+            "task_id": task_id,
+            "expected_revision": 0,
+            "nodes": [{
+                "node_key": "research",
+                "instruction": "write to a repository",
+                "acceptance": "done",
+                "permission_mode": "workspace-write",
+                "required_permissions": ["code.write"],
+                "session_permissions_max": ["code.write"],
+            }],
+        })
+        assert edited["isError"] is True
+        assert edited["structuredContent"]["error"]["code"] == "graph_canary_not_safe"
+
+
+def test_queued_canary_cannot_be_migrated_after_legacy_claim_window_opens(settings):
+    with _client(settings) as (app, client):
+        response = client.post("/api/ui/tasks", headers=ADMIN, json={
+            "title": "[CANARY] T-588 queued task is rejected",
+            "description": "Run a no-op read-only canary. Do not modify task data.",
+            "acceptance_criteria": "Return the task ID only.",
+            "workflow_type": "research",
+            "stage_executor": "codex",
+            "repo": "agent-todo",
+            "draft": False,
+            "required_capabilities": [],
+        })
+        assert response.status_code == 200, response.text
+        task_id = response.json()["id"]
+        _enable_canary(app.state.settings, task_id)
+
+        rejected = _muse_call(client, "create_requirement_graph_draft", {"task_id": task_id})
+        assert rejected["isError"] is True
+        assert rejected["structuredContent"]["error"]["code"] == "state_conflict"
+        assert app.state.db.get_task(task_id)["status"] == "queued"
+        assert app.state.db.query_one(
+            "SELECT COUNT(*) AS n FROM requirements WHERE task_id=?", (task_id,),
+        )["n"] == 0
+
+
+def test_canary_settings_require_single_task_and_recipient(tmp_path):
+    common = {
+        "db_path": str(tmp_path / "settings.db"),
+        "_env_file": None,
+        "requirement_graph_canary_enabled": True,
+        "requirement_graph_canary_recipient": "wally@example.test",
+    }
+    try:
+        Settings(**common)
+        raise AssertionError("canary enabled without a task allowlist")
+    except ValueError as exc:
+        assert "CANARY_TASK_ID" in str(exc)
+
+    with_task = {**common, "requirement_graph_canary_task_id": "T-588-canary"}
+    try:
+        Settings(**{**with_task, "requirement_graph_canary_recipient": "muse,wally"})
+        raise AssertionError("invalid canary recipient was accepted")
+    except ValueError as exc:
+        assert "CANARY_RECIPIENT" in str(exc)
