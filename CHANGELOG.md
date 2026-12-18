@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add guarded DAG v2 migration canary support with versioned legacy workflow mappings, read-only shadow parity previews, a single task-scoped canary allowlist, Wally-only notification routing, and kill-switch rollback coverage.
 - Restore `complete_task` on the Wally/Muse MCP for accepted `in_review` tasks; keep human gate, Requirement graph acceptance, and rework decisions on the authenticated Dashboard/API, and retain the verified no-diff exemption.
 - Keep read-only and research results outside the PR gate unless they publish their own verified `agent/<task_id>` branch, and clear stale PR state for those tasks when completing them.
 - Enforce `pr.merge`, `deploy`, and `agent.manage` as human-only permissions across assignment and legacy worker pull claims, record authenticated dashboard human identity on gate decisions, and bind design approval to a manifest digest. Add a unified dashboard review inbox for human decisions and Agent review stages. Codex and Antigravity CLI children now receive a shared explicit environment allowlist with exact-name opt-ins defaulting empty. Restricted action credentials remain deferred.
