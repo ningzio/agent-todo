@@ -40,6 +40,18 @@ _STATEMENTS = (
     "ON requirements(task_id) WHERE depth=0",
     "CREATE INDEX IF NOT EXISTS idx_requirements_parent "
     "ON requirements(parent_requirement_id, parent_node_id)",
+    """
+    CREATE TABLE IF NOT EXISTS requirement_graph_runtime (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(id),
+        root_requirement_id TEXT NOT NULL,
+        plan_sha256 TEXT NOT NULL CHECK(length(plan_sha256) = 64 AND plan_sha256 NOT GLOB '*[^0-9a-f]*'),
+        activated_status_revision INTEGER NOT NULL CHECK(activated_status_revision >= 0),
+        activated_at TEXT NOT NULL,
+        activated_by TEXT NOT NULL,
+        FOREIGN KEY(task_id, root_requirement_id)
+            REFERENCES requirements(task_id, requirement_id)
+    )
+    """,
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_requirements_one_child_per_node "
     "ON requirements(task_id, parent_node_id) WHERE depth=1",
     """
@@ -281,6 +293,8 @@ _STATEMENTS = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_attempt_history_node ON attempt_history(node_id, ordinal)",
     "CREATE INDEX IF NOT EXISTS idx_attempt_history_task ON attempt_history(task_id, created_at)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_attempt_history_one_live_per_node "
+    "ON attempt_history(node_id) WHERE outcome='running'",
     """
     CREATE TRIGGER IF NOT EXISTS attempt_history_validate_sequence_insert
     BEFORE INSERT ON attempt_history

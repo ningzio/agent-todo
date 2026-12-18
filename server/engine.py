@@ -26,6 +26,17 @@ from shared.models import (
     WorkflowType,
 )
 from shared.permissions import HUMAN_ONLY_PERMISSION_ATOMS
+from shared.requirement_graph import (
+    Artifact as GraphArtifact,
+    AttemptHistory as GraphAttemptHistory,
+    Deliverable as GraphDeliverable,
+    DependencyEdge as GraphDependencyEdge,
+    Node as GraphNode,
+    Requirement as GraphRequirement,
+    RequirementGraph,
+    ResultSummary as GraphResultSummary,
+    canonical_json,
+)
 from shared.workflows import (
     StageDef,
     WorkflowCatalog,
@@ -172,7 +183,127 @@ class TaskEngine(MergeQueueMixin):
             raise EngineError(f"task {task_id} not found", code="not_found")
         return task
 
+    def _is_requirement_graph_active(self, task_id: str) -> bool:
+        return self.db.query_one(
+            "SELECT 1 FROM requirement_graph_runtime WHERE task_id=?", (task_id,)
+        ) is not None
+
+    @staticmethod
+    def _graph_plan_sha256(task: dict[str, Any]) -> str:
+        payload = canonical_json({
+            "plan": task.get("plan") or {},
+            "stage_routes": task.get("stage_routes") or {},
+        })
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _require_legacy_execution(self, task_id: str) -> None:
+        if self._is_requirement_graph_active(task_id):
+            raise EngineError(
+                f"task {task_id} is owned by the Requirement graph scheduler",
+                code="state_conflict",
+            )
+
+    def _require_graph_runtime(self, conn, task_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        task = self._get(task_id)
+        row = conn.execute(
+            "SELECT * FROM requirement_graph_runtime WHERE task_id=?", (task_id,)
+        ).fetchone()
+        if row is None:
+            raise EngineError(
+                f"task {task_id} has no active Requirement graph",
+                code="graph_not_active",
+            )
+        runtime = dict(row)
+        if runtime["plan_sha256"] != self._graph_plan_sha256(task):
+            raise EngineError(
+                "the frozen task plan changed after Requirement graph activation",
+                code="state_conflict",
+            )
+        return task, runtime
+
+    def _load_requirement_graph(self, conn, task_id: str) -> RequirementGraph:
+        """Load and validate the normalized graph while holding the caller's DB lock."""
+        requirements = []
+        for raw in conn.execute(
+            "SELECT * FROM requirements WHERE task_id=? ORDER BY depth, requirement_id",
+            (task_id,),
+        ).fetchall():
+            row = dict(raw)
+            row["manifest"] = json.loads(row.pop("manifest_json"))
+            row["permission_ceiling_snapshot"] = json.loads(
+                row.pop("permission_ceiling_snapshot_json") or "[]"
+            )
+            requirements.append(GraphRequirement.model_validate(row))
+
+        edge_rows = conn.execute(
+            "SELECT requirement_id,node_id,depends_on_node_id FROM node_dependencies "
+            "WHERE requirement_id IN (SELECT requirement_id FROM requirements WHERE task_id=?)",
+            (task_id,),
+        ).fetchall()
+        dependencies = [GraphDependencyEdge.model_validate(dict(row)) for row in edge_rows]
+        dependencies_by_node: dict[str, list[str]] = {}
+        for edge in dependencies:
+            dependencies_by_node.setdefault(edge.node_id, []).append(edge.depends_on_node_id)
+
+        nodes = []
+        for raw in conn.execute(
+            "SELECT * FROM nodes WHERE task_id=? ORDER BY requirement_id,node_key,node_id",
+            (task_id,),
+        ).fetchall():
+            row = dict(raw)
+            row["depends_on"] = sorted(dependencies_by_node.get(row["node_id"], []))
+            row["required_permissions"] = json.loads(row.pop("required_permissions_json") or "[]")
+            row["required_capabilities"] = json.loads(row.pop("required_capabilities_json") or "[]")
+            row["session_permissions_max"] = json.loads(row.pop("session_permissions_max_json") or "[]")
+            row["legacy_stage_config"] = json.loads(row.pop("legacy_stage_config_json") or "{}")
+            for key in (
+                "can_expand", "require_code_delivery", "require_verdict", "required_gate",
+            ):
+                row[key] = bool(row[key])
+            nodes.append(GraphNode.model_validate(row))
+
+        attempts = []
+        for raw in conn.execute(
+            "SELECT * FROM attempt_history WHERE task_id=? ORDER BY node_id,ordinal", (task_id,)
+        ).fetchall():
+            row = dict(raw)
+            row.pop("created_at", None)
+            row["permissions_snapshot"] = json.loads(row.pop("permissions_snapshot_json") or "[]")
+            row["capabilities_snapshot"] = json.loads(row.pop("capabilities_snapshot_json") or "[]")
+            row["session_ref"] = json.loads(row.pop("session_ref_json") or "{}")
+            attempts.append(GraphAttemptHistory.model_validate(row))
+
+        summaries = [GraphResultSummary.model_validate(dict(row)) for row in conn.execute(
+            "SELECT * FROM result_summaries WHERE task_id=? ORDER BY created_at,summary_id", (task_id,)
+        ).fetchall()]
+        deliverables = []
+        for raw in conn.execute(
+            "SELECT * FROM deliverables WHERE task_id=? ORDER BY deliverable_id", (task_id,)
+        ).fetchall():
+            row = dict(raw)
+            row["required"] = bool(row["required"])
+            deliverables.append(GraphDeliverable.model_validate(row))
+        artifacts = []
+        for raw in conn.execute(
+            "SELECT * FROM artifacts WHERE task_id=? ORDER BY artifact_id", (task_id,)
+        ).fetchall():
+            row = dict(raw)
+            row["legacy"] = bool(row["legacy"])
+            encoded_payload = row.pop("legacy_payload_json")
+            row["legacy_payload"] = json.loads(encoded_payload) if encoded_payload is not None else None
+            artifacts.append(GraphArtifact.model_validate(row))
+        return RequirementGraph.model_validate({
+            "requirements": requirements,
+            "nodes": nodes,
+            "dependencies": dependencies,
+            "attempt_history": attempts,
+            "result_summaries": summaries,
+            "deliverables": deliverables,
+            "artifacts": artifacts,
+        })
+
     def _require_status(self, task: dict[str, Any], *allowed: TaskStatus) -> None:
+        self._require_legacy_execution(task["id"])
         if TaskStatus(task["status"]) not in allowed:
             names = "/".join(s.value for s in allowed)
             raise EngineError(
@@ -757,6 +888,7 @@ class TaskEngine(MergeQueueMixin):
             queued = [task for task in tasks if (
                 task["status"] == TaskStatus.QUEUED.value
                 and (task.get("repo") or "_none") in enabled_projects
+                and not self._is_requirement_graph_active(task["id"])
             )]
             queued.sort(key=lambda task: (task.get("created_at") or "", task["id"]))
             for task in queued:
@@ -1365,7 +1497,12 @@ class TaskEngine(MergeQueueMixin):
                 "SELECT 1 FROM tasks WHERE locked_by_worker_id=? AND status='running' LIMIT 1",
                 (worker_id,),
             ).fetchone()
-            if worker["running_count"] > 0 or running:
+            graph_running = conn.execute(
+                "SELECT 1 FROM attempt_history WHERE outcome='running' AND lease_expires_at>? "
+                "AND json_extract(session_ref_json,'$.worker_id')=? LIMIT 1",
+                (now_iso(), worker_id),
+            ).fetchone()
+            if worker["running_count"] > 0 or running or graph_running:
                 raise WorkerBusyError("该 Worker 仍有运行中的任务，无法注销。请等待任务结束后重试。")
             conn.execute("DELETE FROM workers WHERE id=?", (worker_id,))
             self.db.add_event(
@@ -1377,6 +1514,8 @@ class TaskEngine(MergeQueueMixin):
         return True
 
     def _claimable_stage(self, task: dict[str, Any]) -> bool:
+        if self._is_requirement_graph_active(task["id"]):
+            return False
         stage = task_stage(task)
         if stage.human_gate or task["stage_executor"] == "human":
             return False
@@ -1469,6 +1608,1244 @@ class TaskEngine(MergeQueueMixin):
                 )
             return results
 
+    # ------------------------------------------------ Requirement graph scheduler
+
+    def activate_requirement_graph(
+        self,
+        task_id: str,
+        root_requirement_id: str,
+        *,
+        expected_status_revision: int,
+        expected_plan_sha256: str,
+        actor: str = "muse",
+    ) -> dict[str, Any]:
+        """Atomically make a validated v2 graph the sole execution owner of a task.
+
+        Shadow graphs created by the legacy mapper have no runtime row, so merely
+        projecting a task never moves it onto this scheduler.
+        """
+        with self.db.transaction() as conn:
+            task = self._get(task_id)
+            existing = conn.execute(
+                "SELECT * FROM requirement_graph_runtime WHERE task_id=?", (task_id,)
+            ).fetchone()
+            if existing is not None:
+                if (existing["root_requirement_id"] == root_requirement_id
+                        and existing["plan_sha256"] == expected_plan_sha256):
+                    return dict(existing)
+                raise EngineError("task already has a different active Requirement graph", code="state_conflict")
+            if task["status"] != TaskStatus.QUEUED.value:
+                raise EngineError("only a queued task without an active legacy attempt can activate a graph",
+                                  code="state_conflict")
+            if task.get("locked_by_worker_id") or task.get("lease_expires_at"):
+                raise EngineError("legacy task lease must be clear before graph activation", code="state_conflict")
+            if any(attempt.get("outcome") == "running" for attempt in task.get("stage_history") or []):
+                raise EngineError("legacy attempt history still contains a running attempt", code="state_conflict")
+            if task["status_revision"] != expected_status_revision:
+                raise EngineError("task status changed before graph activation", code="state_conflict")
+            plan_sha256 = self._graph_plan_sha256(task)
+            if plan_sha256 != expected_plan_sha256:
+                raise EngineError("task plan changed before graph activation", code="state_conflict")
+            try:
+                graph = self._load_requirement_graph(conn, task_id)
+            except ValueError as exc:
+                raise EngineError(f"invalid Requirement graph: {exc}", code="invalid_graph") from exc
+            root = next((item for item in graph.requirements
+                         if item.requirement_id == root_requirement_id), None)
+            if root is None or root.depth != 0 or root.status != "sealed":
+                raise EngineError("activation requires the sealed root Requirement", code="invalid_graph")
+            activated_at = now_iso()
+            conn.execute(
+                "INSERT INTO requirement_graph_runtime(task_id,root_requirement_id,plan_sha256,"
+                "activated_status_revision,activated_at,activated_by) VALUES (?,?,?,?,?,?)",
+                (task_id, root_requirement_id, plan_sha256, expected_status_revision, activated_at, actor),
+            )
+            self.db.auto_assignment.release_stale_assignment(
+                task_id, task["current_stage"], reason="requirement_graph_activated",
+            )
+            conn.execute(
+                "UPDATE nodes SET status='ready' WHERE requirement_id=? AND status='pending' "
+                "AND NOT EXISTS (SELECT 1 FROM node_dependencies d JOIN nodes predecessor "
+                "ON predecessor.node_id=d.depends_on_node_id WHERE d.node_id=nodes.node_id "
+                "AND predecessor.status NOT IN ('succeeded','skipped'))",
+                (root_requirement_id,),
+            )
+            self.db.add_event(
+                task_id, actor, "requirement_graph_activated",
+                "Requirement graph activated after status-revision and plan-digest checks",
+                {"root_requirement_id": root_requirement_id,
+                 "plan_sha256": plan_sha256,
+                 "activated_status_revision": expected_status_revision},
+            )
+            return dict(conn.execute(
+                "SELECT * FROM requirement_graph_runtime WHERE task_id=?", (task_id,)
+            ).fetchone())
+
+    @staticmethod
+    def _decode_graph_node(row, dependencies: list[str] | None = None) -> dict[str, Any]:
+        node = dict(row)
+        node["depends_on"] = dependencies or []
+        node["required_permissions"] = json.loads(node.pop("required_permissions_json") or "[]")
+        node["required_capabilities"] = json.loads(node.pop("required_capabilities_json") or "[]")
+        node["session_permissions_max"] = json.loads(node.pop("session_permissions_max_json") or "[]")
+        node["legacy_stage_config"] = json.loads(node.pop("legacy_stage_config_json") or "{}")
+        for key in ("can_expand", "require_code_delivery", "require_verdict", "required_gate"):
+            node[key] = bool(node[key])
+        return node
+
+    def _graph_nodes(self, conn, task_id: str, requirement_id: str | None = None) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM nodes WHERE task_id=?"
+        args: tuple[Any, ...] = (task_id,)
+        if requirement_id is not None:
+            sql += " AND requirement_id=?"
+            args = (task_id, requirement_id)
+        sql += " ORDER BY requirement_id,node_key,node_id"
+        rows = conn.execute(sql, args).fetchall()
+        result = []
+        for row in rows:
+            edges = conn.execute(
+                "SELECT depends_on_node_id FROM node_dependencies WHERE requirement_id=? AND node_id=? "
+                "ORDER BY depends_on_node_id", (row["requirement_id"], row["node_id"]),
+            ).fetchall()
+            result.append(self._decode_graph_node(row, [edge[0] for edge in edges]))
+        return result
+
+    def _graph_ready_nodes_locked(self, conn, task_id: str, root_requirement_id: str) -> list[dict[str, Any]]:
+        nodes = self._graph_nodes(conn, task_id)
+        by_id = {node["node_id"]: node for node in nodes}
+        requirements = {
+            row["requirement_id"]: dict(row)
+            for row in conn.execute(
+                "SELECT requirement_id,status,depth,parent_node_id FROM requirements WHERE task_id=?",
+                (task_id,),
+            ).fetchall()
+        }
+        ready = []
+        for node in nodes:
+            requirement = requirements.get(node["requirement_id"])
+            if (node["status"] not in {"pending", "ready"} or requirement is None
+                    or requirement["status"] not in {"sealed", "running", "waiting_children"}):
+                continue
+            if requirement["depth"] == 1:
+                parent = by_id.get(requirement["parent_node_id"])
+                if parent is None or parent["status"] != "waiting_children":
+                    continue
+            if any(by_id[dependency]["status"] not in {"succeeded", "skipped"}
+                   for dependency in node["depends_on"]):
+                continue
+            # Rework to another sibling waits for that exact target to finish.
+            latest = conn.execute(
+                "SELECT outcome FROM attempt_history WHERE node_id=? ORDER BY ordinal DESC LIMIT 1",
+                (node["node_id"],),
+            ).fetchone()
+            on_reject = node.get("on_reject")
+            if (latest and latest["outcome"] == "rejected" and on_reject
+                    and on_reject not in {"needs_human", node["node_id"]}
+                    and by_id[on_reject]["status"] not in {"succeeded", "skipped"}):
+                continue
+            ready.append({**node, "status": "ready"})
+        return ready
+
+    def list_ready_requirement_nodes(self, task_id: str) -> list[dict[str, Any]]:
+        """Return graph nodes whose same-Requirement predecessors are all done or skipped."""
+        with self.db.read_snapshot():
+            task, runtime = self._require_graph_runtime(self.db._conn, task_id)
+            if task.get("status") in {TaskStatus.CANCELLED.value, TaskStatus.DONE.value}:
+                return []
+            # The snapshot makes readiness and predecessor states consistent.
+            return self._graph_ready_nodes_locked(
+                self.db._conn, task_id, runtime["root_requirement_id"]
+            )
+
+    def _graph_identity_candidate(
+        self,
+        task: dict[str, Any],
+        node: dict[str, Any],
+        worker_id: str,
+        executor: str,
+        *,
+        now: str,
+        workers: list[dict[str, Any]] | None = None,
+        registry: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        if (not self.settings.agent_registry_enabled or node["kind"] != "agent"
+                or node["execution_mode"] != "auto" or executor == "human"):
+            return None
+        workers = workers if workers is not None else self.db.list_workers(
+            self.settings.lease_seconds, as_of=now
+        )
+        registry = registry if registry is not None else self.db.agent_registry.snapshot()
+        worker = next((item for item in workers if item["id"] == worker_id), None)
+        if (worker is None or not worker["online"] or worker["draining"]
+                or worker["node_kind"] == "push_mcp" or executor not in worker["capabilities"]):
+            return None
+        routing = self._graph_node_routing(task, node)
+        if routing["executor"] not in {None, "auto", executor}:
+            return None
+        required_permissions = set(node["required_permissions"])
+        session_ceiling = set(node["session_permissions_max"])
+        if not required_permissions <= session_ceiling:
+            return None
+        if required_permissions & HUMAN_ONLY_PERMISSION_ATOMS:
+            return None
+        if node["permission_mode"] == "readonly" and required_permissions & {"code.write", "code.push"}:
+            return None
+        required_capabilities = set(routing["required_capabilities"]) | {executor}
+        project_id = task.get("repo") or "_none"
+        for instance in registry["instances"]:
+            if (instance["worker_id"] != worker_id or instance["executor"] not in {executor, "*"}
+                    or instance["status"] != "active"):
+                continue
+            agent = next((item for item in registry["agents"]
+                          if item["id"] == instance["agent_id"]), None)
+            grant = next((item for item in registry["grants"] if (
+                item["project_id"] == project_id and item["agent_id"] == instance["agent_id"]
+                and item["workspace_id"] == instance["workspace_id"]
+                and item["enabled"]
+            )), None)
+            pinned_agent_id = routing["pinned_agent_id"]
+            if (agent is None or grant is None or agent["status"] != "active"
+                    or agent["workspace_id"] != instance["workspace_id"]
+                    or (pinned_agent_id and pinned_agent_id != agent["id"])):
+                continue
+            if (not required_permissions <= set(agent["permissions"])
+                    or not required_permissions <= set(grant["permissions"])
+                    or not required_permissions <= session_ceiling):
+                continue
+            if (not required_capabilities <= set(agent["capabilities"])
+                    or not required_capabilities <= set(worker["capabilities"])):
+                continue
+            effective_permissions = (
+                set(agent["permissions"]) & set(grant["permissions"]) & session_ceiling
+            ) - HUMAN_ONLY_PERMISSION_ATOMS
+            if node["permission_mode"] == "readonly":
+                effective_permissions -= {"code.write", "code.push"}
+            return {
+                "worker": worker,
+                "agent": agent,
+                "instance": instance,
+                "grant": grant,
+                "executor": executor,
+                "permissions_snapshot": sorted(effective_permissions),
+                "capabilities_snapshot": sorted(
+                    set(agent["capabilities"]) & set(worker["capabilities"])
+                ),
+            }
+        return None
+
+    @staticmethod
+    def _graph_node_routing(task: dict[str, Any], node: dict[str, Any]) -> dict[str, Any]:
+        """Resolve frozen per-stage routing overrides for legacy-mapped Nodes."""
+        stage_config = node.get("legacy_stage_config") or {}
+        stage_name = stage_config.get("name") or node.get("node_key")
+        routes = task.get("stage_routes") or {}
+        route = routes.get(stage_name, {}) if isinstance(routes, dict) else {}
+        if not isinstance(route, dict):
+            route = {}
+        routed_capabilities = route.get("required_capabilities")
+        required_capabilities = (
+            routed_capabilities
+            if routed_capabilities is not None
+            else node["required_capabilities"]
+        )
+        return {
+            "executor": route.get("executor") or stage_config.get("default_executor", "codex"),
+            "pinned_agent_id": route.get("pinned_agent_id")
+            or stage_config.get("pinned_agent_id"),
+            "required_capabilities": required_capabilities or [],
+        }
+
+    def _graph_capacity_available(self, conn, candidate: dict[str, Any], *, now: str) -> bool:
+        worker = candidate["worker"]
+        agent = candidate["agent"]
+        executor = candidate["executor"]
+        running_by_executor = self.db.running_counts_by_executor(
+            worker["id"], worker["capabilities"],
+        )
+        worker_load = sum(running_by_executor.values())
+        executor_load = running_by_executor.get(executor, 0)
+        graph_agent_load = conn.execute(
+            "SELECT COUNT(*) FROM attempt_history WHERE outcome='running' AND lease_expires_at>? "
+            "AND owner_kind='agent' AND owner_id=?", (now, agent["id"]),
+        ).fetchone()[0]
+        legacy_agent_load = conn.execute(
+            "SELECT COUNT(*) FROM tasks AS task, json_each(task.stage_history_json) AS attempt "
+            "WHERE task.status='running' AND json_extract(attempt.value,'$.outcome')='running' "
+            "AND json_extract(attempt.value,'$.agent_id')=?", (agent["id"],),
+        ).fetchone()[0]
+        reserved_worker_load = conn.execute(
+            "SELECT COUNT(*) FROM task_auto_assignments WHERE worker_id=? AND status='assigned' "
+            "AND lease_expires_at>?", (worker["id"], now),
+        ).fetchone()[0]
+        reserved_executor_load = conn.execute(
+            "SELECT COUNT(*) FROM task_auto_assignments WHERE worker_id=? AND executor=? "
+            "AND status='assigned' AND lease_expires_at>?", (worker["id"], executor, now),
+        ).fetchone()[0]
+        reserved_agent_load = conn.execute(
+            "SELECT COUNT(*) FROM task_auto_assignments WHERE agent_id=? AND status='assigned' "
+            "AND lease_expires_at>?", (agent["id"], now),
+        ).fetchone()[0]
+        worker_limit = worker.get("max_concurrency")
+        if worker_limit is not None and worker_load + reserved_worker_load >= worker_limit:
+            return False
+        executor_limit = worker.get("executor_concurrency", {}).get(executor)
+        instance_limit = candidate["instance"].get("max_concurrency")
+        executor_limits = [
+            int(limit) for limit in (executor_limit, instance_limit) if limit is not None
+        ]
+        if executor_limits and executor_load + reserved_executor_load >= min(executor_limits):
+            return False
+        agent_limit = agent.get("max_concurrency")
+        if agent_limit is not None and (
+            graph_agent_load + legacy_agent_load + reserved_agent_load >= agent_limit
+        ):
+            return False
+        return True
+
+    def graph_authorized_candidates(
+        self, task_id: str, node_id: str, *, executor: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Match an active ready Node against live workers, Agent identity, and project grants."""
+        now = now_iso()
+        with self.db.read_snapshot():
+            task, runtime = self._require_graph_runtime(self.db._conn, task_id)
+            row = self.db.query_one("SELECT * FROM nodes WHERE task_id=? AND node_id=?", (task_id, node_id))
+            if row is None:
+                raise EngineError(f"Node {node_id} not found", code="not_found")
+            node = self._decode_graph_node(row)
+            if not any(item["node_id"] == node_id for item in self._graph_ready_nodes_locked(
+                self.db._conn, task_id, runtime["root_requirement_id"]
+            )):
+                return []
+            configured = self._graph_node_routing(task, node)["executor"]
+            if executor is not None and configured not in {None, "auto", executor}:
+                return []
+            executors = [executor] if executor else (
+                ["codex", "antigravity"] if configured in {None, "auto"} else [configured]
+            )
+            workers = self.db.list_workers(self.settings.lease_seconds, as_of=now)
+            registry = self.db.agent_registry.snapshot() if self.settings.agent_registry_enabled else {
+                "agents": [], "instances": [], "grants": [],
+            }
+            candidates = []
+            for worker in workers:
+                for executor_name in executors:
+                    match = self._graph_identity_candidate(
+                        task, node, worker["id"], executor_name, now=now,
+                        workers=workers, registry=registry,
+                    )
+                    if match and self._graph_capacity_available(self.db._conn, match, now=now):
+                        candidates.append({
+                            "worker_id": worker["id"],
+                            "executor": executor_name,
+                            "agent_id": match["agent"]["id"],
+                            "agent_instance_id": match["instance"]["id"],
+                            "permissions": match["permissions_snapshot"],
+                            "capabilities": match["capabilities_snapshot"],
+                        })
+            return candidates
+
+    def refresh_requirement_graph(self, task_id: str) -> dict[str, Any]:
+        """Persist dependency unlocks, child convergence, and deadlock guardrails."""
+        with self.db.transaction() as conn:
+            task, runtime = self._require_graph_runtime(conn, task_id)
+            result = self._refresh_requirement_graph_locked(conn, task_id, runtime["root_requirement_id"])
+            rolled = self._rollup_requirement_graph_locked(conn, task, runtime["root_requirement_id"])
+            return {**result, **rolled}
+
+    def _refresh_requirement_graph_locked(
+        self, conn, task_id: str, root_requirement_id: str,
+    ) -> dict[str, Any]:
+        requirements = [dict(row) for row in conn.execute(
+            "SELECT * FROM requirements WHERE task_id=? ORDER BY depth DESC,requirement_id",
+            (task_id,),
+        ).fetchall()]
+        nodes = self._graph_nodes(conn, task_id)
+        by_id = {node["node_id"]: node for node in nodes}
+        changed = 0
+        deadlock: str | None = None
+
+        # The schema trigger rejects cycles on write. Repeat a bounded Kahn
+        # check here so imported or manually repaired databases fail closed.
+        for requirement in requirements:
+            scoped = [node for node in nodes if node["requirement_id"] == requirement["requirement_id"]]
+            indegree = {node["node_id"]: 0 for node in scoped}
+            outgoing: dict[str, list[str]] = {node["node_id"]: [] for node in scoped}
+            for node in scoped:
+                for predecessor in node["depends_on"]:
+                    if predecessor not in indegree:
+                        deadlock = "dependency references a non-sibling Node"
+                        break
+                    indegree[node["node_id"]] += 1
+                    outgoing[predecessor].append(node["node_id"])
+            queue = [node_id for node_id, degree in indegree.items() if degree == 0]
+            visited = 0
+            while queue:
+                node_id = queue.pop()
+                visited += 1
+                for successor in outgoing[node_id]:
+                    indegree[successor] -= 1
+                    if indegree[successor] == 0:
+                        queue.append(successor)
+            if deadlock or visited != len(scoped):
+                deadlock = deadlock or "dependency cycle detected"
+                break
+
+        if deadlock:
+            conn.execute(
+                "UPDATE nodes SET status='blocked' WHERE task_id=? AND status IN ('pending','ready')",
+                (task_id,),
+            )
+            conn.execute(
+                "UPDATE requirements SET status='needs_review' WHERE task_id=? "
+                "AND status IN ('sealed','running','waiting_children')", (task_id,),
+            )
+            self.db.add_event(
+                task_id, "system", "requirement_graph_deadlock",
+                f"Requirement graph scheduler stopped: {deadlock}",
+                {"root_requirement_id": root_requirement_id, "reason": deadlock},
+            )
+            return {"deadlock": True, "reason": deadlock, "unlocked_nodes": 0}
+
+        # Child Requirements settle independently. A successful child wakes
+        # its yielded parent Node, which receives a fresh attempt on claim.
+        for requirement in requirements:
+            if requirement["depth"] != 1 or requirement["status"] not in {
+                "sealed", "running", "waiting_children",
+            }:
+                continue
+            scoped = [node for node in nodes if node["requirement_id"] == requirement["requirement_id"]]
+            statuses = {node["status"] for node in scoped}
+            if statuses and statuses <= {"succeeded", "skipped"}:
+                conn.execute(
+                    "UPDATE requirements SET status='succeeded' WHERE requirement_id=?",
+                    (requirement["requirement_id"],),
+                )
+                parent = by_id.get(requirement["parent_node_id"])
+                if parent and parent["status"] == "waiting_children":
+                    conn.execute("UPDATE nodes SET status='ready' WHERE node_id=?", (parent["node_id"],))
+                    conn.execute(
+                        "UPDATE requirements SET status='running' WHERE requirement_id=? "
+                        "AND status='waiting_children'", (requirement["parent_requirement_id"],),
+                    )
+                    self.db.add_event(
+                        task_id, "system", "requirement_graph_children_settled",
+                        "child Requirement converged; parent Node is ready to resume",
+                        {"parent_node_id": parent["node_id"],
+                         "child_requirement_id": requirement["requirement_id"]},
+                    )
+                    parent["status"] = "ready"
+                changed += 1
+            elif "failed" in statuses:
+                conn.execute(
+                    "UPDATE requirements SET status='failed' WHERE requirement_id=?",
+                    (requirement["requirement_id"],),
+                )
+                if requirement["parent_node_id"]:
+                    conn.execute(
+                        "UPDATE nodes SET status='failed' WHERE node_id=? AND status='waiting_children'",
+                        (requirement["parent_node_id"],),
+                    )
+                changed += 1
+            elif "blocked" in statuses or "in_review" in statuses:
+                conn.execute(
+                    "UPDATE requirements SET status='needs_review' WHERE requirement_id=?",
+                    (requirement["requirement_id"],),
+                )
+            elif "waiting_children" in statuses:
+                conn.execute(
+                    "UPDATE requirements SET status='waiting_children' WHERE requirement_id=?",
+                    (requirement["requirement_id"],),
+                )
+            elif "running" in statuses:
+                conn.execute(
+                    "UPDATE requirements SET status='running' WHERE requirement_id=?",
+                    (requirement["requirement_id"],),
+                )
+
+        # A failed predecessor blocks its transitive successors. Iterate until
+        # no more nodes can be classified so a stranded graph cannot look live.
+        while True:
+            newly_blocked = []
+            fresh_nodes = self._graph_nodes(conn, task_id)
+            fresh_by_id = {node["node_id"]: node for node in fresh_nodes}
+            for node in fresh_nodes:
+                if node["status"] != "pending":
+                    continue
+                if any(fresh_by_id[dep]["status"] in {"failed", "cancelled", "blocked"}
+                       for dep in node["depends_on"]):
+                    newly_blocked.append(node["node_id"])
+            if not newly_blocked:
+                break
+            marks = ",".join("?" for _ in newly_blocked)
+            conn.execute(
+                f"UPDATE nodes SET status='blocked' WHERE node_id IN ({marks})", newly_blocked,
+            )
+            changed += len(newly_blocked)
+
+        unlocked = 0
+        for node in self._graph_nodes(conn, task_id):
+            if node["status"] != "pending":
+                continue
+            req = conn.execute(
+                "SELECT status FROM requirements WHERE requirement_id=?", (node["requirement_id"],)
+            ).fetchone()
+            if req is None or req["status"] not in {"sealed", "running", "waiting_children"}:
+                continue
+            if any(by_id[dep]["status"] not in {"succeeded", "skipped"} for dep in node["depends_on"]):
+                continue
+            latest = conn.execute(
+                "SELECT outcome FROM attempt_history WHERE node_id=? ORDER BY ordinal DESC LIMIT 1",
+                (node["node_id"],),
+            ).fetchone()
+            target_id = node.get("on_reject")
+            if (latest and latest["outcome"] == "rejected" and target_id
+                    and target_id not in {"needs_human", node["node_id"]}
+                    and by_id[target_id]["status"] not in {"succeeded", "skipped"}):
+                continue
+            conn.execute("UPDATE nodes SET status='ready' WHERE node_id=? AND status='pending'", (node["node_id"],))
+            unlocked += 1
+
+        # With no live, ready, review, or child-waiting work, pending Nodes
+        # indicate an invalid rejection route or an unreachable dependency.
+        for requirement in requirements:
+            if requirement["status"] not in {"sealed", "running", "waiting_children"}:
+                continue
+            if requirement["depth"] == 1:
+                parent = conn.execute(
+                    "SELECT status FROM nodes WHERE node_id=?", (requirement["parent_node_id"],)
+                ).fetchone()
+                if parent is None or parent["status"] != "waiting_children":
+                    continue
+            scoped = [node for node in self._graph_nodes(conn, task_id)
+                      if node["requirement_id"] == requirement["requirement_id"]]
+            statuses = {node["status"] for node in scoped}
+            if ("pending" in statuses and not statuses & {
+                "ready", "running", "waiting_children", "in_review",
+            }):
+                conn.execute(
+                    "UPDATE nodes SET status='blocked' WHERE requirement_id=? AND status='pending'",
+                    (requirement["requirement_id"],),
+                )
+                conn.execute(
+                    "UPDATE requirements SET status='needs_review' WHERE requirement_id=?",
+                    (requirement["requirement_id"],),
+                )
+                deadlock = "pending Nodes have no runnable predecessor or valid rework target"
+                self.db.add_event(
+                    task_id, "system", "requirement_graph_deadlock",
+                    f"Requirement graph scheduler stopped: {deadlock}",
+                    {"requirement_id": requirement["requirement_id"], "reason": deadlock},
+                )
+                changed += 1
+        return {"deadlock": bool(deadlock), "reason": deadlock,
+                "unlocked_nodes": unlocked, "state_changes": changed}
+
+    def _rollup_requirement_graph_locked(
+        self, conn, task: dict[str, Any], root_requirement_id: str,
+    ) -> dict[str, Any]:
+        task = self._get(task["id"])
+        root = conn.execute(
+            "SELECT * FROM requirements WHERE requirement_id=?", (root_requirement_id,)
+        ).fetchone()
+        nodes = self._graph_nodes(conn, task["id"])
+        child_requirements = conn.execute(
+            "SELECT status FROM requirements WHERE task_id=? AND depth=1", (task["id"],)
+        ).fetchall()
+        statuses = {node["status"] for node in nodes}
+        children = {row["status"] for row in child_requirements}
+        if root["status"] in {"cancelled", "succeeded"} or task["status"] in {
+            TaskStatus.CANCELLED.value, TaskStatus.DONE.value,
+        }:
+            return {"root_status": root["status"], "task_status": task["status"], "changed": False}
+
+        if "failed" in statuses or "failed" in children:
+            root_status = "failed"
+            task_status = TaskStatus.FAILED.value
+            needs_human = True
+        elif "blocked" in statuses or "needs_review" in children:
+            root_status = "needs_review"
+            task_status = TaskStatus.BLOCKED.value
+            needs_human = True
+        elif "in_review" in statuses:
+            root_status = "needs_review"
+            task_status = TaskStatus.IN_REVIEW.value
+            needs_human = True
+        elif statuses and statuses <= {"succeeded", "skipped"} and children <= {"succeeded"}:
+            root_status = "awaiting_acceptance"
+            task_status = TaskStatus.IN_REVIEW.value
+            needs_human = True
+        elif "waiting_children" in statuses and not statuses & {"ready", "running", "pending"}:
+            root_status = "waiting_children"
+            task_status = TaskStatus.RUNNING.value
+            needs_human = False
+        elif statuses & {"ready", "running", "pending", "waiting_children"}:
+            root_status = "running"
+            task_status = TaskStatus.RUNNING.value
+            needs_human = False
+        else:
+            root_status = "sealed"
+            task_status = TaskStatus.QUEUED.value
+            needs_human = False
+
+        if root_status == "failed" or (root_status == "needs_review" and "blocked" in statuses):
+            stopped_status = "cancelled" if root_status == "failed" else "blocked"
+            conn.execute(
+                "UPDATE attempt_history SET outcome='cancelled',finished_at=? "
+                "WHERE task_id=? AND outcome='running'", (now_iso(), task["id"]),
+            )
+            conn.execute(
+                "UPDATE nodes SET status=? WHERE task_id=? AND status IN "
+                "('pending','ready','running','waiting_children')",
+                (stopped_status, task["id"]),
+            )
+            child_status = "cancelled" if root_status == "failed" else "needs_review"
+            conn.execute(
+                "UPDATE requirements SET status=? WHERE task_id=? AND depth=1 "
+                "AND status IN ('draft','sealed','running','waiting_children')",
+                (child_status, task["id"]),
+            )
+
+        before_root = root["status"]
+        before_task = task["status"]
+        if before_root != root_status:
+            conn.execute(
+                "UPDATE requirements SET status=? WHERE requirement_id=?",
+                (root_status, root_requirement_id),
+            )
+        fields: dict[str, Any] = {}
+        if before_task != task_status:
+            fields["status"] = task_status
+        if task.get("needs_human") != needs_human:
+            fields["needs_human"] = needs_human
+        terminal = task_status in {TaskStatus.DONE.value, TaskStatus.FAILED.value}
+        if terminal and not task.get("finished_at"):
+            fields["finished_at"] = now_iso()
+        if task_status in {TaskStatus.QUEUED.value, TaskStatus.RUNNING.value, TaskStatus.IN_REVIEW.value}:
+            if task.get("finished_at"):
+                fields["finished_at"] = None
+        changed = before_root != root_status or bool(fields)
+        updated = self.db.update_task(task["id"], **fields) if fields else task
+        if changed:
+            self.db.add_event(
+                task["id"], "system", "requirement_graph_rolled_up",
+                f"Requirement graph root {before_root} -> {root_status}; task {before_task} -> {task_status}",
+                {"root_requirement_id": root_requirement_id,
+                 "root_status": root_status, "task_status": task_status},
+            )
+            if task_status in {TaskStatus.DONE.value, TaskStatus.FAILED.value}:
+                self.cleanup.mark_terminal(task["id"])
+            if before_task != task_status and task_status in {
+                TaskStatus.BLOCKED.value, TaskStatus.FAILED.value, TaskStatus.IN_REVIEW.value,
+            }:
+                trigger = "in_review" if task_status == TaskStatus.IN_REVIEW.value else task_status
+                self.notifier.maybe_enqueue_for_task(self._get(task["id"]), trigger)
+        return {"root_status": root_status, "task_status": task_status, "changed": changed}
+
+    def _graph_fenced_attempt(
+        self,
+        conn,
+        task_id: str,
+        node_id: str,
+        attempt_id: str,
+        fence: int,
+        worker_id: str,
+        *,
+        now: str,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        node_row = conn.execute(
+            "SELECT * FROM nodes WHERE task_id=? AND node_id=?", (task_id, node_id)
+        ).fetchone()
+        attempt_row = conn.execute(
+            "SELECT * FROM attempt_history WHERE task_id=? AND node_id=? AND attempt_id=?",
+            (task_id, node_id, attempt_id),
+        ).fetchone()
+        if node_row is None or attempt_row is None:
+            raise EngineError("unknown graph Node attempt", code="not_found")
+        node = self._decode_graph_node(node_row)
+        attempt = dict(attempt_row)
+        ref = json.loads(attempt.pop("session_ref_json") or "{}")
+        if (attempt["outcome"] != "running" or node["status"] != "running"
+                or attempt["ordinal"] != fence or ref.get("worker_id") != worker_id):
+            raise EngineError("stale Requirement graph attempt fence", code="stale_attempt")
+        if not attempt["lease_expires_at"] or attempt["lease_expires_at"] <= now:
+            raise EngineError("Requirement graph attempt lease expired", code="stale_attempt")
+        attempt["session_ref"] = ref
+        requirement = conn.execute(
+            "SELECT * FROM requirements WHERE requirement_id=?", (node["requirement_id"],)
+        ).fetchone()
+        return node, attempt, dict(requirement)
+
+    @staticmethod
+    def _graph_attempt_identity_matches(
+        candidate: dict[str, Any] | None, attempt: dict[str, Any],
+    ) -> bool:
+        if candidate is None:
+            return False
+        session_ref = attempt.get("session_ref") or {}
+        return (
+            candidate["agent"]["id"] == attempt.get("owner_id")
+            and candidate["agent"]["id"] == session_ref.get("agent_id")
+            and candidate["instance"]["id"] == session_ref.get("agent_instance_id")
+            and candidate["executor"] == attempt.get("executor")
+        )
+
+    @staticmethod
+    def _graph_node_input_digest(manifest_sha256: str, node: dict[str, Any]) -> str:
+        contract = {
+            key: node.get(key)
+            for key in (
+                "node_id", "node_key", "instruction", "acceptance", "kind",
+                "execution_mode", "depends_on", "can_expand", "permission_mode",
+                "required_permissions", "required_capabilities", "session_permissions_max",
+                "require_code_delivery", "require_verdict", "required_gate", "on_reject",
+                "max_reject_rounds", "legacy_stage_config",
+            )
+        }
+        digest_payload = canonical_json({
+            "manifest_sha256": manifest_sha256,
+            "node_contract": contract,
+        })
+        return hashlib.sha256(digest_payload.encode("utf-8")).hexdigest()
+
+    def _finish_graph_attempt_locked(
+        self,
+        conn,
+        task_id: str,
+        node: dict[str, Any],
+        attempt: dict[str, Any],
+        *,
+        outcome: str,
+        summary: str,
+        verdict: str | None,
+        finished_at: str,
+    ) -> None:
+        cursor = conn.execute(
+            "UPDATE attempt_history SET outcome=?,finished_at=?,verdict=? "
+            "WHERE attempt_id=? AND outcome='running'",
+            (outcome, finished_at, verdict, attempt["attempt_id"]),
+        )
+        if cursor.rowcount != 1:
+            raise EngineError("Requirement graph attempt was already settled", code="stale_attempt")
+        requirement = conn.execute(
+            "SELECT manifest_sha256 FROM requirements WHERE requirement_id=?",
+            (node["requirement_id"],),
+        ).fetchone()
+        input_digest = attempt.get("input_digest") or self._graph_node_input_digest(
+            requirement["manifest_sha256"], node,
+        )
+        conn.execute(
+            "INSERT INTO result_summaries(summary_id,task_id,requirement_id,node_id,source_attempt_id,"
+            "input_version,outcome,verdict,summary,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (uuid4().hex, task_id, node["requirement_id"], node["node_id"],
+             attempt["attempt_id"], input_digest, outcome, verdict, summary, finished_at),
+        )
+
+    def _revoke_graph_attempt_locked(
+        self, conn, task_id: str, root_requirement_id: str,
+        node: dict[str, Any], attempt: dict[str, Any], *, now: str,
+    ) -> None:
+        conn.execute(
+            "UPDATE attempt_history SET outcome='revoked',finished_at=? "
+            "WHERE attempt_id=? AND outcome='running'", (now, attempt["attempt_id"]),
+        )
+        conn.execute(
+            "UPDATE nodes SET status='pending' WHERE node_id=? AND status='running'",
+            (node["node_id"],),
+        )
+        self.db.add_event(
+            task_id, "system", "requirement_graph_attempt_revoked",
+            "active graph attempt lost its required authorization",
+            {"node_id": node["node_id"], "attempt_id": attempt["attempt_id"],
+             "worker_id": attempt["session_ref"].get("worker_id")},
+        )
+        self._refresh_requirement_graph_locked(conn, task_id, root_requirement_id)
+        task = self._get(task_id)
+        self._rollup_requirement_graph_locked(conn, task, root_requirement_id)
+
+    def _graph_candidate_for_worker_locked(
+        self, conn, task: dict[str, Any], node: dict[str, Any], worker_id: str,
+        executor: str | None, *, now: str,
+    ) -> dict[str, Any] | None:
+        workers = self.db.list_workers(self.settings.lease_seconds, as_of=now)
+        registry = self.db.agent_registry.snapshot() if self.settings.agent_registry_enabled else {
+            "agents": [], "instances": [], "grants": [],
+        }
+        configured = self._graph_node_routing(task, node)["executor"]
+        if executor is not None and configured not in {None, "auto", executor}:
+            return None
+        executor_names = [executor] if executor else (
+            ["codex", "antigravity"] if configured in {None, "auto"} else [configured]
+        )
+        for name in executor_names:
+            candidate = self._graph_identity_candidate(
+                task, node, worker_id, name, now=now, workers=workers, registry=registry,
+            )
+            if candidate and self._graph_capacity_available(conn, candidate, now=now):
+                return candidate
+        return None
+
+    def claim_requirement_graph_node(
+        self,
+        task_id: str,
+        node_id: str,
+        worker_id: str,
+        *,
+        executor: str | None = None,
+    ) -> dict[str, Any]:
+        """Claim one ready graph Node with a 90-second lease and monotonic fence."""
+        denied: str | None = None
+        claim: dict[str, Any] | None = None
+        at = now_dt()
+        now = iso(at)
+        with self.db.transaction() as conn:
+            task, runtime = self._require_graph_runtime(conn, task_id)
+            if task["status"] not in {TaskStatus.QUEUED.value, TaskStatus.RUNNING.value}:
+                denied = f"task is {task['status']}, not queueable"
+            else:
+                refreshed = self._refresh_requirement_graph_locked(
+                    conn, task_id, runtime["root_requirement_id"],
+                )
+                task = self._get(task_id)
+                self._rollup_requirement_graph_locked(conn, task, runtime["root_requirement_id"])
+                if refreshed["deadlock"]:
+                    denied = refreshed["reason"] or "Requirement graph is deadlocked"
+            row = conn.execute(
+                "SELECT * FROM nodes WHERE task_id=? AND node_id=?", (task_id, node_id)
+            ).fetchone()
+            if denied is None and row is None:
+                denied = f"Node {node_id} not found"
+            if denied is None:
+                dependencies = conn.execute(
+                    "SELECT depends_on_node_id FROM node_dependencies WHERE requirement_id=? "
+                    "AND node_id=? ORDER BY depends_on_node_id",
+                    (row["requirement_id"], node_id),
+                ).fetchall()
+                node = self._decode_graph_node(row, [edge[0] for edge in dependencies])
+                ready_ids = {item["node_id"] for item in self._graph_ready_nodes_locked(
+                    conn, task_id, runtime["root_requirement_id"],
+                )}
+                if node_id not in ready_ids:
+                    denied = "Node is not ready because its Requirement or dependencies are unsettled"
+                else:
+                    candidate = self._graph_candidate_for_worker_locked(
+                        conn, task, node, worker_id, executor, now=now,
+                    )
+                    if candidate is None:
+                        denied = "worker is not an authorized, available candidate for this Node"
+            if denied is None:
+                prior = conn.execute(
+                    "SELECT attempt_id,ordinal FROM attempt_history WHERE node_id=? "
+                    "ORDER BY ordinal DESC LIMIT 1", (node_id,),
+                ).fetchone()
+                ordinal = (prior["ordinal"] if prior else 0) + 1
+                attempt_id = uuid4().hex
+                deadline = iso(at + timedelta(seconds=90))
+                requirement = conn.execute(
+                    "SELECT manifest_sha256 FROM requirements WHERE requirement_id=?",
+                    (node["requirement_id"],),
+                ).fetchone()
+                input_digest = self._graph_node_input_digest(
+                    requirement["manifest_sha256"], node,
+                )
+                session_ref = {
+                    "worker_id": worker_id,
+                    "agent_id": candidate["agent"]["id"],
+                    "agent_instance_id": candidate["instance"]["id"],
+                    "executor": candidate["executor"],
+                    "fence": ordinal,
+                    "permission_mode": node["permission_mode"],
+                }
+                conn.execute(
+                    "INSERT INTO attempt_history(attempt_id,task_id,requirement_id,node_id,ordinal,"
+                    "owner_kind,owner_id,executor,started_at,lease_expires_at,outcome,"
+                    "permissions_snapshot_json,capabilities_snapshot_json,input_digest,previous_attempt_id,"
+                    "session_ref_json,created_at) VALUES (?,?,?,?,?,'agent',?,?,?,?, 'running',?,?,?,?,?,?)",
+                    (attempt_id, task_id, node["requirement_id"], node_id, ordinal,
+                     candidate["agent"]["id"], candidate["executor"], now, deadline,
+                     canonical_json(candidate["permissions_snapshot"]),
+                     canonical_json(candidate["capabilities_snapshot"]),
+                     input_digest,
+                     prior["attempt_id"] if prior else None,
+                     canonical_json(session_ref), now),
+                )
+                conn.execute("UPDATE nodes SET status='running' WHERE node_id=?", (node_id,))
+                conn.execute(
+                    "UPDATE requirements SET status='running' WHERE requirement_id=? "
+                    "AND status IN ('sealed','waiting_children')", (node["requirement_id"],),
+                )
+                task_fields: dict[str, Any] = {}
+                if task["status"] != TaskStatus.RUNNING.value:
+                    task_fields["status"] = TaskStatus.RUNNING.value
+                if task.get("needs_human"):
+                    task_fields["needs_human"] = False
+                if task.get("finished_at"):
+                    task_fields["finished_at"] = None
+                if task_fields:
+                    task = self.db.update_task(task_id, **task_fields)
+                self.db.add_event(
+                    task_id, f"worker:{worker_id}", "requirement_graph_node_claimed",
+                    f"claimed Node {node_id} with a 90-second lease",
+                    {"node_id": node_id, "attempt_id": attempt_id, "fence": ordinal,
+                     "worker_id": worker_id, "agent_id": candidate["agent"]["id"],
+                     "executor": candidate["executor"], "lease_expires_at": deadline},
+                )
+                self._rollup_requirement_graph_locked(
+                    conn, self._get(task_id), runtime["root_requirement_id"],
+                )
+                claim = {
+                    "task_id": task_id, "requirement_id": node["requirement_id"],
+                    "node_id": node_id, "attempt_id": attempt_id, "fence": ordinal,
+                    "worker_id": worker_id, "agent_id": candidate["agent"]["id"],
+                    "agent_instance_id": candidate["instance"]["id"],
+                    "executor": candidate["executor"], "lease_expires_at": deadline,
+                    "lease_seconds": 90,
+                    "permission_mode": node["permission_mode"],
+                    "permissions": candidate["permissions_snapshot"],
+                    "capabilities": candidate["capabilities_snapshot"],
+                }
+        if denied:
+            raise EngineError(denied, code="not_ready" if "not ready" in denied or "deadlocked" in denied else "forbidden")
+        assert claim is not None
+        return claim
+
+    def renew_requirement_graph_lease(
+        self, task_id: str, node_id: str, attempt_id: str, fence: int, worker_id: str,
+    ) -> dict[str, Any]:
+        """Renew only a live, authorized attempt whose monotonic fence still matches."""
+        now_dt_value = now_dt()
+        now = iso(now_dt_value)
+        revoked = False
+        result = None
+        with self.db.transaction() as conn:
+            task, runtime = self._require_graph_runtime(conn, task_id)
+            node, attempt, _ = self._graph_fenced_attempt(
+                conn, task_id, node_id, attempt_id, fence, worker_id, now=now,
+            )
+            identity = self._graph_identity_candidate(
+                task, node, worker_id, attempt["executor"], now=now,
+            )
+            if not self._graph_attempt_identity_matches(identity, attempt):
+                self._revoke_graph_attempt_locked(
+                    conn, task_id, runtime["root_requirement_id"], node, attempt, now=now,
+                )
+                revoked = True
+            else:
+                deadline = iso(now_dt_value + timedelta(seconds=90))
+                conn.execute(
+                    "UPDATE attempt_history SET lease_expires_at=? WHERE attempt_id=? AND outcome='running'",
+                    (deadline, attempt_id),
+                )
+                self.db.add_event(
+                    task_id, f"worker:{worker_id}", "requirement_graph_lease_renewed",
+                    f"renewed Node {node_id} lease",
+                    {"node_id": node_id, "attempt_id": attempt_id, "fence": fence,
+                     "lease_expires_at": deadline},
+                )
+                result = {"attempt_id": attempt_id, "fence": fence,
+                          "lease_expires_at": deadline, "lease_seconds": 90}
+        if revoked:
+            return {"ok": False, "reason": "authorization_revoked", "attempt_id": attempt_id}
+        assert result is not None
+        return {"ok": True, **result}
+
+    def finish_requirement_graph_node(
+        self,
+        task_id: str,
+        node_id: str,
+        attempt_id: str,
+        fence: int,
+        worker_id: str,
+        summary: str,
+        *,
+        outcome: str = "completed",
+        verdict: str | None = None,
+    ) -> dict[str, Any]:
+        """Finish or retry a Node attempt without allowing stale owners to write."""
+        if outcome not in {"completed", "failed"}:
+            raise EngineError("outcome must be completed or failed", code="invalid_arguments")
+        now = now_iso()
+        result: dict[str, Any] | None = None
+        with self.db.transaction() as conn:
+            task, runtime = self._require_graph_runtime(conn, task_id)
+            node, attempt, _ = self._graph_fenced_attempt(
+                conn, task_id, node_id, attempt_id, fence, worker_id, now=now,
+            )
+            identity = self._graph_identity_candidate(
+                task, node, worker_id, attempt["executor"], now=now,
+            )
+            if not self._graph_attempt_identity_matches(identity, attempt):
+                self._revoke_graph_attempt_locked(
+                    conn, task_id, runtime["root_requirement_id"], node, attempt, now=now,
+                )
+                result = {"ok": False, "reason": "authorization_revoked", "attempt_id": attempt_id}
+            else:
+                if outcome == "completed" and node["require_verdict"]:
+                    if verdict not in {ReviewVerdict.APPROVED.value, ReviewVerdict.CHANGES_REQUESTED.value}:
+                        raise EngineError(
+                            "an explicit approved or changes_requested verdict is required",
+                            code="verdict_required",
+                        )
+                elif verdict is not None:
+                    raise EngineError("verdict is only accepted on a require_verdict Node",
+                                      code="invalid_arguments")
+
+                settled_outcome = (
+                    "rejected" if outcome == "completed"
+                    and verdict == ReviewVerdict.CHANGES_REQUESTED.value else outcome
+                )
+                self._finish_graph_attempt_locked(
+                    conn, task_id, node, attempt, outcome=settled_outcome,
+                    summary=summary, verdict=verdict, finished_at=now,
+                )
+                if outcome == "failed":
+                    failures = conn.execute(
+                        "SELECT COUNT(*) FROM attempt_history WHERE node_id=? "
+                        "AND outcome IN ('failed','lease_expired')", (node_id,),
+                    ).fetchone()[0]
+                    task_retry_limit = max(0, int(task.get("max_retries", 2)))
+                    node_status = "pending" if failures <= task_retry_limit else "failed"
+                    conn.execute("UPDATE nodes SET status=? WHERE node_id=?", (node_status, node_id))
+                elif settled_outcome == "rejected":
+                    rejections = conn.execute(
+                        "SELECT COUNT(*) FROM attempt_history WHERE node_id=? AND outcome='rejected'",
+                        (node_id,),
+                    ).fetchone()[0]
+                    target_id = node.get("on_reject")
+                    if (not target_id or target_id == "needs_human"
+                            or rejections > node["max_reject_rounds"]):
+                        conn.execute("UPDATE nodes SET status='blocked' WHERE node_id=?", (node_id,))
+                    elif target_id == node_id:
+                        conn.execute("UPDATE nodes SET status='pending' WHERE node_id=?", (node_id,))
+                    else:
+                        target = conn.execute(
+                            "SELECT status FROM nodes WHERE task_id=? AND node_id=?",
+                            (task_id, target_id),
+                        ).fetchone()
+                        if target is None or target["status"] in {
+                            "running", "waiting_children", "in_review", "blocked", "cancelled",
+                        }:
+                            conn.execute("UPDATE nodes SET status='blocked' WHERE node_id=?", (node_id,))
+                        else:
+                            conn.execute("UPDATE nodes SET status='pending' WHERE node_id=?", (node_id,))
+                            conn.execute("UPDATE nodes SET status='pending' WHERE node_id=?", (target_id,))
+                    self.db.add_event(
+                        task_id, f"worker:{worker_id}", "requirement_graph_node_rejected",
+                        summary or f"Node {node_id} rejected",
+                        {"node_id": node_id, "attempt_id": attempt_id,
+                         "verdict": verdict, "rejection_round": rejections,
+                         "max_reject_rounds": node["max_reject_rounds"],
+                         "on_reject": target_id},
+                    )
+                else:
+                    conn.execute("UPDATE nodes SET status='succeeded' WHERE node_id=?", (node_id,))
+
+                if settled_outcome != "rejected":
+                    self.db.add_event(
+                        task_id, f"worker:{worker_id}", "requirement_graph_node_finished",
+                        summary or f"Node {node_id} {settled_outcome}",
+                        {"node_id": node_id, "attempt_id": attempt_id, "fence": fence,
+                         "outcome": settled_outcome, "verdict": verdict},
+                    )
+                refreshed = self._refresh_requirement_graph_locked(
+                    conn, task_id, runtime["root_requirement_id"],
+                )
+                rolled = self._rollup_requirement_graph_locked(
+                    conn, self._get(task_id), runtime["root_requirement_id"],
+                )
+                result = {"ok": True, "attempt_id": attempt_id,
+                          "node_status": conn.execute(
+                              "SELECT status FROM nodes WHERE node_id=?", (node_id,)
+                          ).fetchone()["status"], **refreshed, **rolled}
+        assert result is not None
+        return result
+
+    def yield_requirement_graph_node_for_children(
+        self,
+        task_id: str,
+        node_id: str,
+        attempt_id: str,
+        fence: int,
+        worker_id: str,
+        child_requirement_id: str,
+        summary: str = "",
+    ) -> dict[str, Any]:
+        """Yield an expandable root Node and release its lease while children run."""
+        now = now_iso()
+        with self.db.transaction() as conn:
+            task, runtime = self._require_graph_runtime(conn, task_id)
+            node, attempt, _ = self._graph_fenced_attempt(
+                conn, task_id, node_id, attempt_id, fence, worker_id, now=now,
+            )
+            if node["kind"] != "agent" or not node["can_expand"] or node["requirement_id"] != runtime["root_requirement_id"]:
+                raise EngineError("only an expandable root agent Node can yield for children", code="invalid_graph")
+            child = conn.execute(
+                "SELECT * FROM requirements WHERE task_id=? AND requirement_id=?",
+                (task_id, child_requirement_id),
+            ).fetchone()
+            if (child is None or child["depth"] != 1
+                    or child["parent_requirement_id"] != runtime["root_requirement_id"]
+                    or child["parent_node_id"] != node_id or child["status"] != "draft"):
+                raise EngineError("child Requirement must be a draft owned by this Node", code="invalid_graph")
+            try:
+                self._load_requirement_graph(conn, task_id)
+            except ValueError as exc:
+                raise EngineError(f"invalid child Requirement: {exc}", code="invalid_graph") from exc
+            identity = self._graph_identity_candidate(
+                task, node, worker_id, attempt["executor"], now=now,
+            )
+            if not self._graph_attempt_identity_matches(identity, attempt):
+                self._revoke_graph_attempt_locked(
+                    conn, task_id, runtime["root_requirement_id"], node, attempt, now=now,
+                )
+                return {"ok": False, "reason": "authorization_revoked", "attempt_id": attempt_id}
+            self._finish_graph_attempt_locked(
+                conn, task_id, node, attempt, outcome="yielded", summary=summary,
+                verdict=None, finished_at=now,
+            )
+            conn.execute("UPDATE nodes SET status='waiting_children' WHERE node_id=?", (node_id,))
+            conn.execute(
+                "UPDATE requirements SET status='sealed' WHERE requirement_id=? AND status='draft'",
+                (child_requirement_id,),
+            )
+            conn.execute(
+                "UPDATE requirements SET status='waiting_children' WHERE requirement_id=?",
+                (runtime["root_requirement_id"],),
+            )
+            self.db.add_event(
+                task_id, f"worker:{worker_id}", "requirement_graph_waiting_children",
+                summary or f"Node {node_id} yielded for child Requirement",
+                {"node_id": node_id, "attempt_id": attempt_id,
+                 "child_requirement_id": child_requirement_id},
+            )
+            refreshed = self._refresh_requirement_graph_locked(
+                conn, task_id, runtime["root_requirement_id"],
+            )
+            rolled = self._rollup_requirement_graph_locked(
+                conn, self._get(task_id), runtime["root_requirement_id"],
+            )
+            return {"ok": True, "node_status": "waiting_children",
+                    "child_requirement_id": child_requirement_id,
+                    "unlocked_nodes": refreshed["unlocked_nodes"], **rolled}
+
+    def reclaim_expired_requirement_graph_leases(self, *, as_of=None) -> int:
+        """Fence timed-out graph attempts, append their outcome, and retry within task limits."""
+        now_value = as_of or now_dt()
+        now = iso(now_value) if isinstance(now_value, datetime) else str(now_value)
+        reclaimed = 0
+        with self.db.transaction() as conn:
+            expired = conn.execute(
+                "SELECT attempt_id,task_id,node_id FROM attempt_history "
+                "WHERE outcome='running' AND lease_expires_at<=? ORDER BY lease_expires_at,attempt_id",
+                (now,),
+            ).fetchall()
+            for row in expired:
+                runtime_row = conn.execute(
+                    "SELECT root_requirement_id FROM requirement_graph_runtime WHERE task_id=?",
+                    (row["task_id"],),
+                ).fetchone()
+                if runtime_row is None:
+                    continue
+                attempt_row = conn.execute(
+                    "SELECT * FROM attempt_history WHERE attempt_id=? AND outcome='running'",
+                    (row["attempt_id"],),
+                ).fetchone()
+                node_row = conn.execute("SELECT * FROM nodes WHERE node_id=?", (row["node_id"],)).fetchone()
+                if attempt_row is None or node_row is None or node_row["status"] != "running":
+                    continue
+                attempt = dict(attempt_row)
+                attempt["session_ref"] = json.loads(attempt.pop("session_ref_json") or "{}")
+                node = self._decode_graph_node(node_row)
+                task = self._get(row["task_id"])
+                self._finish_graph_attempt_locked(
+                    conn, row["task_id"], node, attempt, outcome="lease_expired",
+                    summary="lease expired", verdict=None, finished_at=now,
+                )
+                failures = conn.execute(
+                    "SELECT COUNT(*) FROM attempt_history WHERE node_id=? "
+                    "AND outcome IN ('failed','lease_expired')", (row["node_id"],),
+                ).fetchone()[0]
+                next_status = (
+                    "pending" if failures <= max(0, int(task.get("max_retries", 2))) else "failed"
+                )
+                conn.execute("UPDATE nodes SET status=? WHERE node_id=?", (next_status, row["node_id"]))
+                self.db.add_event(
+                    row["task_id"], "system", "requirement_graph_lease_expired",
+                    f"Node {row['node_id']} lease expired; attempt fenced",
+                    {"node_id": row["node_id"], "attempt_id": row["attempt_id"],
+                     "next_node_status": next_status},
+                )
+                root_id = runtime_row["root_requirement_id"]
+                self._refresh_requirement_graph_locked(conn, row["task_id"], root_id)
+                self._rollup_requirement_graph_locked(conn, self._get(row["task_id"]), root_id)
+                reclaimed += 1
+        return reclaimed
+
+    def accept_requirement_graph(self, task_id: str, note: str = "", *, actor: str = "admin") -> dict[str, Any]:
+        """Record final human acceptance after all graph Nodes have settled."""
+        with self.db.transaction() as conn:
+            self._require_authenticated_human_actor(actor)
+            task, runtime = self._require_graph_runtime(conn, task_id)
+            root = conn.execute(
+                "SELECT status FROM requirements WHERE requirement_id=?",
+                (runtime["root_requirement_id"],),
+            ).fetchone()
+            if root is None or root["status"] != "awaiting_acceptance":
+                raise EngineError("Requirement graph is not awaiting final acceptance", code="state_conflict")
+            if task["status"] != TaskStatus.IN_REVIEW.value:
+                raise EngineError("task is not awaiting graph acceptance", code="state_conflict")
+            conn.execute(
+                "UPDATE requirements SET status='succeeded' WHERE requirement_id=?",
+                (runtime["root_requirement_id"],),
+            )
+            self.db.update_task(
+                task_id, status=TaskStatus.DONE.value, finished_at=now_iso(),
+                needs_human=False, result_summary=note or task.get("result_summary"),
+            )
+            self.db.add_event(
+                task_id, actor, EventType.COMPLETED, note or "Requirement graph accepted",
+                {"root_requirement_id": runtime["root_requirement_id"],
+                 "verdict": "approved", "execution_owner": "requirement_graph"},
+            )
+            self.cleanup.mark_terminal(task_id)
+            return self._get(task_id)
+
+    def _cancel_requirement_graph_locked(
+        self, conn, task: dict[str, Any], reason: str, actor: str,
+    ) -> dict[str, Any]:
+        runtime = conn.execute(
+            "SELECT root_requirement_id FROM requirement_graph_runtime WHERE task_id=?",
+            (task["id"],),
+        ).fetchone()
+        if runtime is None:
+            raise EngineError("task has no active Requirement graph", code="graph_not_active")
+        now = now_iso()
+        conn.execute(
+            "UPDATE attempt_history SET outcome='cancelled',finished_at=? WHERE task_id=? AND outcome='running'",
+            (now, task["id"]),
+        )
+        conn.execute(
+            "UPDATE nodes SET status='cancelled' WHERE task_id=? AND status NOT IN ('succeeded','skipped')",
+            (task["id"],),
+        )
+        conn.execute(
+            "UPDATE requirements SET status='cancelled' WHERE task_id=? AND status!='succeeded'",
+            (task["id"],),
+        )
+        updated = self.db.update_task(
+            task["id"], status=TaskStatus.CANCELLED.value, finished_at=now,
+            locked_by_worker_id=None, lease_expires_at=None, needs_human=False,
+            blocking_question=None,
+        )
+        self.db.add_event(
+            task["id"], actor, EventType.CANCELLED, reason or "cancelled",
+            {"root_requirement_id": runtime["root_requirement_id"],
+             "execution_owner": "requirement_graph"},
+        )
+        self.cleanup.mark_terminal(task["id"])
+        self.notifier.maybe_enqueue_for_task(updated, "cancelled")
+        return updated
+
     def claim(
         self, worker_id: str, capabilities: list[str],
         *, available_executors: list[str] | None = None,
@@ -1481,6 +2858,8 @@ class TaskEngine(MergeQueueMixin):
 
         def eligible(task: dict[str, Any]) -> bool:
             nonlocal assignment_registry
+            if self._is_requirement_graph_active(task["id"]):
+                return False
             if task["stage_executor"] == "dot":
                 return False  # Push nodes claim only a fenced, explicit dispatch.
             if not self._claimable_stage(task):
@@ -2090,6 +3469,7 @@ class TaskEngine(MergeQueueMixin):
     ) -> str | None:
         with self.db.transaction():
             task = self._get(task_id)
+            self._require_legacy_execution(task_id)
             if task["status"] != TaskStatus.RUNNING.value:
                 return None
             stage = task["current_stage"]
@@ -2386,6 +3766,13 @@ class TaskEngine(MergeQueueMixin):
         """Deterministic fallback after the executor process exits."""
         with self.db.transaction():
             task = self._get(task_id)
+            if self._is_requirement_graph_active(task_id):
+                self.db.add_event(
+                    task_id, f"worker:{req.worker_id}", EventType.FINALIZED,
+                    "ignored legacy finalizer for Requirement graph-owned task",
+                    {"reason": "graph_owned", "attempt_id": req.stage_attempt_id},
+                )
+                return task
             stage = req.stage or task["current_stage"]
             design_first = task["workflow_type"] == WorkflowType.DESIGN_FIRST.value
             stage_ref = task["session_refs"].get(stage, {})
@@ -2954,6 +4341,8 @@ class TaskEngine(MergeQueueMixin):
             if TaskStatus(task["status"]) in TERMINAL_STATUSES:
                 raise EngineError(f"task {task_id} is already {task['status']}")
             self.invalidate_pending_merge_jobs(task_id, reason or "Task cancelled before the merge completed")
+            if self._is_requirement_graph_active(task_id):
+                return self._cancel_requirement_graph_locked(self.db._conn, task, reason, actor)
             if task["status"] == TaskStatus.RUNNING.value:
                 self._finish_attempt(task, "cancelled", reason or "cancelled")
             self._release(
