@@ -304,6 +304,7 @@ class Database:
             for col_name, col_type in TASK_COLUMNS.items():
                 if col_name not in existing_cols:
                     c.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_type}")
+            self._initialize_execution_graph_schema(c)
             from .agent_registry.assignment import initialize_schema as initialize_auto_assignment_schema
 
             initialize_auto_assignment_schema(c)
@@ -425,6 +426,128 @@ class Database:
             )
         self._migrate_pr_state_check()
         self._migrate_merge_status_check()
+
+    @staticmethod
+    def _initialize_execution_graph_schema(c: sqlite3.Connection) -> None:
+        """Add graph tables without migrating or changing legacy task rows."""
+
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS execution_plans ("
+            "plan_id TEXT PRIMARY KEY,"
+            "task_id TEXT NOT NULL REFERENCES tasks(id),"
+            "parent_plan_id TEXT REFERENCES execution_plans(plan_id),"
+            "parent_node_id TEXT,"
+            "depth INTEGER NOT NULL CHECK(depth IN (0,1)),"
+            "schema_version INTEGER NOT NULL CHECK(schema_version > 0),"
+            "revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0),"
+            "status TEXT NOT NULL CHECK(status IN "
+            "('draft','sealed','running','blocked','in_review','done','failed','cancelled','needs_review')),"
+            "source_preset TEXT,"
+            "manifest_json TEXT NOT NULL,"
+            "manifest_sha256 TEXT NOT NULL CHECK(length(manifest_sha256)=64),"
+            "sealed_at TEXT,"
+            "created_by_agent_id TEXT,"
+            "permission_ceiling_snapshot_json TEXT NOT NULL DEFAULT '[]',"
+            "created_at TEXT NOT NULL,"
+            "CHECK((depth=0 AND parent_plan_id IS NULL AND parent_node_id IS NULL) OR "
+            "(depth=1 AND parent_plan_id IS NOT NULL AND parent_node_id IS NOT NULL)))"
+        )
+        c.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_execution_plans_one_root_per_task "
+            "ON execution_plans(task_id) WHERE depth=0"
+        )
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS execution_nodes ("
+            "node_id TEXT PRIMARY KEY,"
+            "plan_id TEXT NOT NULL REFERENCES execution_plans(plan_id),"
+            "node_key TEXT NOT NULL,"
+            "position INTEGER NOT NULL CHECK(position >= 0),"
+            "node_type TEXT NOT NULL CHECK(node_type IN ('agent','human_gate','unknown')),"
+            "title TEXT NOT NULL,"
+            "instruction TEXT NOT NULL DEFAULT '',"
+            "acceptance TEXT NOT NULL DEFAULT '',"
+            "role TEXT NOT NULL DEFAULT '',"
+            "executor TEXT NOT NULL DEFAULT '',"
+            "model TEXT,"
+            "effort TEXT,"
+            "required_permissions_json TEXT NOT NULL DEFAULT '[]',"
+            "required_capabilities_json TEXT NOT NULL DEFAULT '[]',"
+            "session_permissions_max_json TEXT NOT NULL DEFAULT '[]',"
+            "pinned_agent_id TEXT,"
+            "effective_route_json TEXT NOT NULL DEFAULT '{}',"
+            "workspace_ref TEXT NOT NULL DEFAULT 'base',"
+            "repo TEXT,"
+            "resource_key TEXT,"
+            "human_gate INTEGER NOT NULL DEFAULT 0 CHECK(human_gate IN (0,1)),"
+            "requires_verdict INTEGER NOT NULL DEFAULT 0 CHECK(requires_verdict IN (0,1)),"
+            "allow_subplans INTEGER NOT NULL DEFAULT 0 CHECK(allow_subplans IN (0,1)),"
+            "retry_policy_json TEXT NOT NULL DEFAULT '{}',"
+            "status TEXT NOT NULL CHECK(status IN "
+            "('pending','ready','assigned','running','succeeded','failed','blocked','in_review',"
+            "'skipped','stale','cancelled','needs_review')),"
+            "source_stage_snapshot_json TEXT NOT NULL DEFAULT '{}',"
+            "created_at TEXT NOT NULL,"
+            "updated_at TEXT NOT NULL,"
+            "UNIQUE(plan_id,node_id),"
+            "UNIQUE(plan_id,node_key))"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_execution_nodes_ready "
+            "ON execution_nodes(plan_id,status,position)"
+        )
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS execution_edges ("
+            "edge_id TEXT PRIMARY KEY,"
+            "plan_id TEXT NOT NULL,"
+            "from_node_id TEXT NOT NULL,"
+            "to_node_id TEXT NOT NULL,"
+            "condition TEXT NOT NULL DEFAULT 'on_success' CHECK(condition='on_success'),"
+            "created_at TEXT NOT NULL,"
+            "CHECK(from_node_id != to_node_id),"
+            "UNIQUE(plan_id,from_node_id,to_node_id),"
+            "FOREIGN KEY(plan_id) REFERENCES execution_plans(plan_id),"
+            "FOREIGN KEY(plan_id,from_node_id) REFERENCES execution_nodes(plan_id,node_id),"
+            "FOREIGN KEY(plan_id,to_node_id) REFERENCES execution_nodes(plan_id,node_id))"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_execution_edges_target "
+            "ON execution_edges(plan_id,to_node_id)"
+        )
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS node_attempts ("
+            "attempt_id TEXT PRIMARY KEY,"
+            "plan_id TEXT NOT NULL,"
+            "node_id TEXT NOT NULL,"
+            "ordinal INTEGER NOT NULL CHECK(ordinal > 0),"
+            "worker_id TEXT,"
+            "agent_id TEXT,"
+            "instance_id TEXT,"
+            "executor TEXT,"
+            "lease_token_hash TEXT,"
+            "lease_expires_at TEXT,"
+            "outcome TEXT NOT NULL CHECK(outcome IN "
+            "('running','succeeded','rejected','blocked','failed','cancelled','unknown')),"
+            "verdict TEXT,"
+            "permission_snapshot_json TEXT NOT NULL DEFAULT '{}',"
+            "capability_snapshot_json TEXT NOT NULL DEFAULT '[]',"
+            "stage_config_snapshot_json TEXT NOT NULL DEFAULT '{}',"
+            "started_at TEXT,"
+            "finished_at TEXT,"
+            "session_ref_json TEXT NOT NULL DEFAULT '{}',"
+            "result_summary TEXT,"
+            "input_manifest_sha256 TEXT,"
+            "created_at TEXT NOT NULL,"
+            "UNIQUE(plan_id,node_id,ordinal),"
+            "FOREIGN KEY(plan_id,node_id) REFERENCES execution_nodes(plan_id,node_id))"
+        )
+        c.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_node_attempts_one_running_per_node "
+            "ON node_attempts(plan_id,node_id) WHERE outcome='running'"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_node_attempts_node_ordinal "
+            "ON node_attempts(plan_id,node_id,ordinal)"
+        )
 
     def _migrate_merge_status_check(self) -> None:
         """Extend the legacy CHECK while retaining queue rows and unique indexes."""

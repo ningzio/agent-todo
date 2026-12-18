@@ -1,0 +1,1136 @@
+{
+  "adviser": {
+    "expected": {
+      "artifact_parity": true,
+      "edge_keys": [],
+      "manifest_sha256": "353a818033a7984771b367d85316402b353617fd1fe01dc7cecc7462cb19eb59",
+      "node_keys": [
+        "advice"
+      ],
+      "projected_status": "queued",
+      "source_status": "queued",
+      "stage_artifact_parity": true,
+      "status_parity": true,
+      "task_artifact_parity": true,
+      "topological_order": [
+        "advice"
+      ]
+    },
+    "task": {
+      "artifacts": {
+        "fixture_marker": "artifact-parity:adviser",
+        "output_files": [
+          "/scratch/fixture-adviser.txt"
+        ]
+      },
+      "created_at": "2026-12-18T00:00:00+00:00",
+      "current_stage": "advice",
+      "id": "fixture-adviser",
+      "max_retries": 2,
+      "max_review_rounds": 2,
+      "plan": {
+        "preset_stages": [
+          {
+            "allow_fallback_advance": false,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "dot",
+            "default_permission": "readonly",
+            "effort": null,
+            "human_gate": false,
+            "label": "只读咨询",
+            "model": null,
+            "name": "advice",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "Act as a readonly adviser. Submit your report and an explicit approved or changes_requested verdict; do not modify repository files.",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "requires_verdict": true,
+            "reroutable": true,
+            "role": "adviser",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "workspace_ref": "base"
+          }
+        ],
+        "skipped_stages": [],
+        "stages": [
+          {
+            "allow_fallback_advance": false,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "dot",
+            "default_permission": "readonly",
+            "effort": null,
+            "human_gate": false,
+            "label": "只读咨询",
+            "model": null,
+            "name": "advice",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "Act as a readonly adviser. Submit your report and an explicit approved or changes_requested verdict; do not modify repository files.",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "requires_verdict": true,
+            "reroutable": true,
+            "role": "adviser",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "workspace_ref": "base"
+          }
+        ],
+        "triage": null,
+        "version": 1,
+        "workflow_type": "adviser"
+      },
+      "repo": "agent-todo",
+      "retry_count": 0,
+      "review_round": 0,
+      "session_refs": {},
+      "stage_executor": "dot",
+      "stage_history": [],
+      "stage_routes": {},
+      "status": "queued",
+      "workflow_type": "adviser"
+    }
+  },
+  "bug_ui": {
+    "expected": {
+      "artifact_parity": true,
+      "edge_keys": [
+        [
+          "qc_repro",
+          "dev"
+        ],
+        [
+          "dev",
+          "qc_verify"
+        ]
+      ],
+      "manifest_sha256": "7c02161d749153272cc38b4832e58dcb15fea22a50e846193ebf9c65fbf9668f",
+      "node_keys": [
+        "qc_repro",
+        "dev",
+        "qc_verify"
+      ],
+      "projected_status": "queued",
+      "source_status": "queued",
+      "stage_artifact_parity": true,
+      "status_parity": true,
+      "task_artifact_parity": true,
+      "topological_order": [
+        "qc_repro",
+        "dev",
+        "qc_verify"
+      ]
+    },
+    "task": {
+      "artifacts": {
+        "fixture_marker": "artifact-parity:bug_ui",
+        "output_files": [
+          "/scratch/fixture-bug_ui.txt"
+        ]
+      },
+      "created_at": "2026-12-18T00:00:00+00:00",
+      "current_stage": "qc_repro",
+      "id": "fixture-bug_ui",
+      "max_retries": 2,
+      "max_review_rounds": 2,
+      "plan": {
+        "preset_stages": [
+          {
+            "allow_fallback_advance": false,
+            "allow_human": true,
+            "default_enabled": true,
+            "default_executor": "cue",
+            "default_permission": "readonly",
+            "effort": null,
+            "human_gate": false,
+            "label": "前置确认",
+            "model": null,
+            "name": "qc_repro",
+            "on_reject": "block_human",
+            "optional": true,
+            "output_scope": "stage",
+            "pinned_agent_id": null,
+            "prompt_contract": "Perform read-only verification. Do not modify code. Upload browser evidence and submit an explicit verdict.",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "requires_verdict": true,
+            "reroutable": true,
+            "role": "qc",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "workspace_ref": "base"
+          },
+          {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "codex",
+            "default_permission": "workspace-write",
+            "effort": null,
+            "human_gate": false,
+            "label": "开发",
+            "model": null,
+            "name": "dev",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "dev",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "workspace_ref": "base"
+          },
+          {
+            "allow_fallback_advance": false,
+            "allow_human": true,
+            "default_enabled": true,
+            "default_executor": "human",
+            "default_permission": "readonly",
+            "effort": null,
+            "human_gate": true,
+            "label": "验收",
+            "model": null,
+            "name": "qc_verify",
+            "on_reject": "dev",
+            "optional": false,
+            "output_scope": "stage",
+            "pinned_agent_id": null,
+            "prompt_contract": "Verify the change in a real browser and record the evidence and acceptance decision.",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.review",
+              "project.view"
+            ],
+            "requires_verdict": true,
+            "reroutable": true,
+            "role": "human_gate",
+            "session_permissions_max": [
+              "task.review",
+              "project.view"
+            ],
+            "workspace_ref": "task_branch"
+          }
+        ],
+        "skipped_stages": [],
+        "stages": [
+          {
+            "allow_fallback_advance": false,
+            "allow_human": true,
+            "default_enabled": true,
+            "default_executor": "cue",
+            "default_permission": "readonly",
+            "effort": null,
+            "human_gate": false,
+            "label": "前置确认",
+            "model": null,
+            "name": "qc_repro",
+            "on_reject": "block_human",
+            "optional": true,
+            "output_scope": "stage",
+            "pinned_agent_id": null,
+            "prompt_contract": "Perform read-only verification. Do not modify code. Upload browser evidence and submit an explicit verdict.",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "requires_verdict": true,
+            "reroutable": true,
+            "role": "qc",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "workspace_ref": "base"
+          },
+          {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "codex",
+            "default_permission": "workspace-write",
+            "effort": null,
+            "human_gate": false,
+            "label": "开发",
+            "model": null,
+            "name": "dev",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "dev",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "workspace_ref": "base"
+          },
+          {
+            "allow_fallback_advance": false,
+            "allow_human": true,
+            "default_enabled": true,
+            "default_executor": "human",
+            "default_permission": "readonly",
+            "effort": null,
+            "human_gate": true,
+            "label": "验收",
+            "model": null,
+            "name": "qc_verify",
+            "on_reject": "dev",
+            "optional": false,
+            "output_scope": "stage",
+            "pinned_agent_id": null,
+            "prompt_contract": "Verify the change in a real browser and record the evidence and acceptance decision.",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.review",
+              "project.view"
+            ],
+            "requires_verdict": true,
+            "reroutable": true,
+            "role": "human_gate",
+            "session_permissions_max": [
+              "task.review",
+              "project.view"
+            ],
+            "workspace_ref": "task_branch"
+          }
+        ],
+        "triage": null,
+        "version": 1,
+        "workflow_type": "bug_ui"
+      },
+      "repo": "agent-todo",
+      "retry_count": 0,
+      "review_round": 0,
+      "session_refs": {},
+      "stage_executor": "cue",
+      "stage_history": [],
+      "stage_routes": {},
+      "status": "queued",
+      "workflow_type": "bug_ui"
+    }
+  },
+  "design_first": {
+    "expected": {
+      "artifact_parity": true,
+      "edge_keys": [
+        [
+          "design",
+          "design_review"
+        ],
+        [
+          "design_review",
+          "develop"
+        ]
+      ],
+      "manifest_sha256": "3edef2d5f67d24f8da4071fff4c5894703aed08952f011544fb9a5a5ca5ac1a1",
+      "node_keys": [
+        "design",
+        "design_review",
+        "develop"
+      ],
+      "projected_status": "queued",
+      "source_status": "queued",
+      "stage_artifact_parity": true,
+      "status_parity": true,
+      "task_artifact_parity": true,
+      "topological_order": [
+        "design",
+        "design_review",
+        "develop"
+      ]
+    },
+    "task": {
+      "artifacts": {
+        "fixture_marker": "artifact-parity:design_first",
+        "output_files": [
+          "/scratch/fixture-design_first.txt"
+        ]
+      },
+      "created_at": "2026-12-18T00:00:00+00:00",
+      "current_stage": "design",
+      "id": "fixture-design_first",
+      "max_retries": 2,
+      "max_review_rounds": 2,
+      "plan": {
+        "preset_stages": [
+          {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "codex",
+            "default_permission": "readonly",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "design",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "stage",
+            "pinned_agent_id": null,
+            "prompt_contract": "Produce design artifacts in output_dir without modifying repository files.",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "ui",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "workspace_ref": "base"
+          },
+          {
+            "allow_fallback_advance": true,
+            "allow_human": true,
+            "default_enabled": true,
+            "default_executor": "human",
+            "default_permission": "readonly",
+            "effort": null,
+            "human_gate": true,
+            "label": "",
+            "model": null,
+            "name": "design_review",
+            "on_reject": "design",
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.review",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": false,
+            "role": "human_gate",
+            "session_permissions_max": [
+              "task.review",
+              "project.view"
+            ],
+            "workspace_ref": "base"
+          },
+          {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "codex",
+            "default_permission": "workspace-write",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "develop",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "dev",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "workspace_ref": "base"
+          },
+          {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": false,
+            "default_executor": "antigravity",
+            "default_permission": "readonly",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "review",
+            "on_reject": "develop",
+            "optional": true,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "task.review",
+              "code.read",
+              "project.view"
+            ],
+            "requires_verdict": true,
+            "reroutable": true,
+            "role": "reviewer",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "task.review",
+              "code.read",
+              "project.view"
+            ],
+            "workspace_ref": "task_branch"
+          }
+        ],
+        "skipped_stages": [
+          {
+            "name": "review",
+            "reason": "optional_disabled"
+          }
+        ],
+        "stages": [
+          {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "codex",
+            "default_permission": "readonly",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "design",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "stage",
+            "pinned_agent_id": null,
+            "prompt_contract": "Produce design artifacts in output_dir without modifying repository files.",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "ui",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "workspace_ref": "base"
+          },
+          {
+            "allow_fallback_advance": true,
+            "allow_human": true,
+            "default_enabled": true,
+            "default_executor": "human",
+            "default_permission": "readonly",
+            "effort": null,
+            "human_gate": true,
+            "label": "",
+            "model": null,
+            "name": "design_review",
+            "on_reject": "design",
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.review",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": false,
+            "role": "human_gate",
+            "session_permissions_max": [
+              "task.review",
+              "project.view"
+            ],
+            "workspace_ref": "base"
+          },
+          {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "codex",
+            "default_permission": "workspace-write",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "develop",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "dev",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "workspace_ref": "base"
+          }
+        ],
+        "triage": null,
+        "version": 1,
+        "workflow_type": "design_first"
+      },
+      "repo": "agent-todo",
+      "retry_count": 0,
+      "review_round": 0,
+      "session_refs": {},
+      "stage_executor": "codex",
+      "stage_history": [],
+      "stage_routes": {},
+      "status": "queued",
+      "workflow_type": "design_first"
+    }
+  },
+  "dev_review": {
+    "expected": {
+      "artifact_parity": true,
+      "edge_keys": [
+        [
+          "dev",
+          "review"
+        ]
+      ],
+      "manifest_sha256": "d19e30e71de020ff285f1f479da4f2911b08306a28d5d9147931cc9a16f8dbbd",
+      "node_keys": [
+        "dev",
+        "review"
+      ],
+      "projected_status": "queued",
+      "source_status": "queued",
+      "stage_artifact_parity": true,
+      "status_parity": true,
+      "task_artifact_parity": true,
+      "topological_order": [
+        "dev",
+        "review"
+      ]
+    },
+    "task": {
+      "artifacts": {
+        "fixture_marker": "artifact-parity:dev_review",
+        "output_files": [
+          "/scratch/fixture-dev_review.txt"
+        ]
+      },
+      "created_at": "2026-12-18T00:00:00+00:00",
+      "current_stage": "dev",
+      "id": "fixture-dev_review",
+      "max_retries": 2,
+      "max_review_rounds": 2,
+      "plan": {
+        "preset_stages": [
+          {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "codex",
+            "default_permission": "workspace-write",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "dev",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "dev",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "workspace_ref": "base"
+          },
+          {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "antigravity",
+            "default_permission": "readonly",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "review",
+            "on_reject": "dev",
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "task.review",
+              "code.read",
+              "project.view"
+            ],
+            "requires_verdict": true,
+            "reroutable": true,
+            "role": "reviewer",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "task.review",
+              "code.read",
+              "project.view"
+            ],
+            "workspace_ref": "task_branch"
+          }
+        ],
+        "skipped_stages": [],
+        "stages": [
+          {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "codex",
+            "default_permission": "workspace-write",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "dev",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "dev",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "workspace_ref": "base"
+          },
+          {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "antigravity",
+            "default_permission": "readonly",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "review",
+            "on_reject": "dev",
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "task.review",
+              "code.read",
+              "project.view"
+            ],
+            "requires_verdict": true,
+            "reroutable": true,
+            "role": "reviewer",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "task.review",
+              "code.read",
+              "project.view"
+            ],
+            "workspace_ref": "task_branch"
+          }
+        ],
+        "triage": null,
+        "version": 1,
+        "workflow_type": "dev_review"
+      },
+      "repo": "agent-todo",
+      "retry_count": 0,
+      "review_round": 0,
+      "session_refs": {},
+      "stage_executor": "codex",
+      "stage_history": [],
+      "stage_routes": {},
+      "status": "queued",
+      "workflow_type": "dev_review"
+    }
+  },
+  "research": {
+    "expected": {
+      "artifact_parity": true,
+      "edge_keys": [],
+      "manifest_sha256": "1cce9d74c9069474dc9063ca7bc6c4c155e828da95f2e68c1542a7db6801db68",
+      "node_keys": [
+        "research"
+      ],
+      "projected_status": "queued",
+      "source_status": "queued",
+      "stage_artifact_parity": true,
+      "status_parity": true,
+      "task_artifact_parity": true,
+      "topological_order": [
+        "research"
+      ]
+    },
+    "task": {
+      "artifacts": {
+        "fixture_marker": "artifact-parity:research",
+        "output_files": [
+          "/scratch/fixture-research.txt"
+        ]
+      },
+      "created_at": "2026-12-18T00:00:00+00:00",
+      "current_stage": "research",
+      "id": "fixture-research",
+      "max_retries": 2,
+      "max_review_rounds": 2,
+      "plan": {
+        "preset_stages": [
+          {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "antigravity",
+            "default_permission": "readonly",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "research",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "researcher",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "workspace_ref": "base"
+          }
+        ],
+        "skipped_stages": [],
+        "stages": [
+          {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "antigravity",
+            "default_permission": "readonly",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "research",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "researcher",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "project.view"
+            ],
+            "workspace_ref": "base"
+          }
+        ],
+        "triage": null,
+        "version": 1,
+        "workflow_type": "research"
+      },
+      "repo": "agent-todo",
+      "retry_count": 0,
+      "review_round": 0,
+      "session_refs": {},
+      "stage_executor": "antigravity",
+      "stage_history": [],
+      "stage_routes": {},
+      "status": "queued",
+      "workflow_type": "research"
+    }
+  },
+  "simple": {
+    "expected": {
+      "artifact_parity": true,
+      "edge_keys": [],
+      "manifest_sha256": "879cd37ebe8a2362be1ef2efbff86890ad899cb1d3ad883c82d10eee799cef8a",
+      "node_keys": [
+        "execute"
+      ],
+      "projected_status": "queued",
+      "source_status": "queued",
+      "stage_artifact_parity": true,
+      "status_parity": true,
+      "task_artifact_parity": true,
+      "topological_order": [
+        "execute"
+      ]
+    },
+    "task": {
+      "artifacts": {
+        "fixture_marker": "artifact-parity:simple",
+        "output_files": [
+          "/scratch/fixture-simple.txt"
+        ]
+      },
+      "created_at": "2026-12-18T00:00:00+00:00",
+      "current_stage": "execute",
+      "id": "fixture-simple",
+      "max_retries": 2,
+      "max_review_rounds": 2,
+      "plan": {
+        "preset_stages": [
+          {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "codex",
+            "default_permission": "workspace-write",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "execute",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "dev",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "workspace_ref": "base"
+          }
+        ],
+        "skipped_stages": [],
+        "stages": [
+          {
+            "allow_fallback_advance": true,
+            "allow_human": false,
+            "default_enabled": true,
+            "default_executor": "codex",
+            "default_permission": "workspace-write",
+            "effort": null,
+            "human_gate": false,
+            "label": "",
+            "model": null,
+            "name": "execute",
+            "on_reject": null,
+            "optional": false,
+            "output_scope": "task",
+            "pinned_agent_id": null,
+            "prompt_contract": "",
+            "required_capabilities": [],
+            "required_permissions": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view"
+            ],
+            "requires_verdict": false,
+            "reroutable": true,
+            "role": "dev",
+            "session_permissions_max": [
+              "task.claim",
+              "task.submit",
+              "code.read",
+              "code.write",
+              "project.view",
+              "code.push"
+            ],
+            "workspace_ref": "base"
+          }
+        ],
+        "triage": null,
+        "version": 1,
+        "workflow_type": "simple"
+      },
+      "repo": "agent-todo",
+      "retry_count": 0,
+      "review_round": 0,
+      "session_refs": {},
+      "stage_executor": "codex",
+      "stage_history": [],
+      "stage_routes": {},
+      "status": "queued",
+      "workflow_type": "simple"
+    }
+  }
+}
