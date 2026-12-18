@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 
+import pytest
 from fastapi.testclient import TestClient
 
 from server.config import Settings
@@ -196,20 +197,55 @@ def test_canary_runs_through_muse_worker_and_human_acceptance_with_isolated_emai
         assert claim["node_id"] == node["node_id"]
         assert claim["permission_mode"] == "readonly"
 
-        result_response = client.post(
-            f"/api/workers/tasks/{task_id}/nodes/{node['node_id']}/result",
-            headers=WORKER,
-            json={
-                "worker_id": "osaka-a1-01",
-                "attempt_id": claim["attempt_id"],
-                "fence": claim["fence"],
-                "exit_code": 0,
-                "summary": f"CANARY task={task_id} template=research read-only no-op",
+        result_payload = {
+            "worker_id": "osaka-a1-01",
+            "attempt_id": claim["attempt_id"],
+            "fence": claim["fence"],
+            "exit_code": 0,
+            "summary": f"CANARY task={task_id} template=research read-only no-op",
+            "session_ref": {
+                "executor": "codex",
+                "thread_id": "codex-session-for-result-retry-test",
             },
+        }
+        result_url = (
+            f"/api/workers/tasks/{task_id}/nodes/{node['node_id']}/result"
+        )
+        incomplete_payload = {**result_payload}
+        incomplete_payload.pop("attempt_id")
+        incomplete = client.post(result_url, headers=WORKER, json=incomplete_payload)
+        assert incomplete.status_code == 422
+        assert isinstance(incomplete.json().get("detail"), list)
+
+        invalid_payload = {**result_payload, "verdict": "approved"}
+        invalid = client.post(result_url, headers=WORKER, json=invalid_payload)
+        assert invalid.status_code == 400
+        assert invalid.json()["error"]["code"] == "invalid_arguments"
+
+        result_response = client.post(
+            result_url,
+            headers=WORKER,
+            json=result_payload,
         )
         assert result_response.status_code == 200, result_response.text
         assert result_response.json()["root_status"] == "awaiting_acceptance"
         assert result_response.json()["task_status"] == "in_review"
+
+        # The worker retries a result when a response is lost. An exact replay
+        # must acknowledge the already committed result without creating rows.
+        replay = client.post(result_url, headers=WORKER, json=result_payload)
+        assert replay.status_code == 200, replay.text
+        assert replay.json()["idempotent_replay"] is True
+        assert app.state.db.query_one(
+            "SELECT COUNT(*) AS n FROM result_summaries WHERE task_id=?", (task_id,),
+        )["n"] == 1
+        conflicting_payload = {**result_payload, "summary": "different result"}
+        conflict = client.post(result_url, headers=WORKER, json=conflicting_payload)
+        assert conflict.status_code == 400
+        assert conflict.json()["error"]["code"] == "result_conflict"
+        assert app.state.db.query_one(
+            "SELECT COUNT(*) AS n FROM result_summaries WHERE task_id=?", (task_id,),
+        )["n"] == 1
 
         outbox = app.state.db.query_one(
             "SELECT recipient,subject,body,status FROM notifications_outbox WHERE task_id=?",
@@ -228,6 +264,40 @@ def test_canary_runs_through_muse_worker_and_human_acceptance_with_isolated_emai
         task = app.state.db.get_task(task_id)
         assert task["repo"] == "agent-todo"
         assert task["status"] == "done"
+
+
+def test_graph_result_internal_failure_is_structured_and_logs_attempt_context(
+    settings, caplog, monkeypatch,
+):
+    with _client(settings) as (app, client):
+        task_id = "T-602-error-test"
+        node_id = f"node:{task_id}:research"
+        attempt_id = "attempt-602-error-test"
+
+        def fail_result(*args, **kwargs):
+            raise RuntimeError("synthetic database failure")
+
+        monkeypatch.setattr(app.state.engine, "report_requirement_graph_node_result", fail_result)
+        caplog.set_level("ERROR", logger="agent_todo")
+        response = client.post(
+            f"/api/workers/tasks/{task_id}/nodes/{node_id}/result",
+            headers=WORKER,
+            json={
+                "worker_id": "osaka-a1-01",
+                "attempt_id": attempt_id,
+                "fence": 1,
+                "exit_code": 1,
+                "summary": "safe test summary",
+                "session_ref": {"executor": "codex"},
+            },
+        )
+
+        assert response.status_code == 500
+        assert response.json()["error"]["code"] == "graph_result_failed"
+        assert "synthetic database failure" not in response.text
+        assert task_id in caplog.text
+        assert node_id in caplog.text
+        assert attempt_id in caplog.text
 
 
 def test_canary_kill_switch_leaves_legacy_tasks_claimable_and_cancels_only_canary(settings):
