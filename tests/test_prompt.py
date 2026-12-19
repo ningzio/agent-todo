@@ -4,7 +4,7 @@ import re
 
 import pytest
 
-from worker.prompt import build_prompt
+from worker.prompt import build_graph_prompt, build_prompt
 from worker.worktree import WorktreeHandle
 
 
@@ -75,6 +75,45 @@ def test_resume_retains_output_path_and_delivery_and_stop_rules(tmp_path):
     assert "reports/verification notes in summary" in prompt and "attachments" in prompt
     assert "request_clarification" in prompt and "STOP immediately" in prompt
     assert "baseline conflicts" in prompt and "never bypass boundaries or guess" in prompt
+
+
+def test_graph_prompt_prioritizes_rework_feedback_and_acceptance_marker(tmp_path):
+    handle = WorktreeHandle(
+        workdir=tmp_path / "repo", repo_path=tmp_path / "repo",
+        branch_name=None, is_git=True, output_dir=tmp_path / "scratch" / "T-641",
+    )
+    acceptance = "Return six findings with source evidence and a scope note."
+    feedback = "Address the six specified findings and include the acceptance confirmation."
+    prompt = build_graph_prompt(
+        {
+            "id": "T-641", "title": "Graph rework test", "permission_mode": "readonly",
+            "workflow_type": "research",
+        },
+        {
+            "node_id": "node:T-641:research", "node_key": "research",
+            "instruction": "Audit the runbook.", "acceptance": acceptance,
+            "rework_feedback": {
+                "reason": feedback, "previous_attempt_id": "attempt-5",
+                "previous_fence": 5, "previous_outcome": "blocked",
+                "previous_status": "in_review", "previous_reason": "acceptance_unconfirmed",
+            },
+        },
+        handle,
+        attempt_id="attempt-6", fence=6, worker_id="osaka-a1-01",
+    )
+
+    assert "Orchestrator rework feedback" in prompt
+    assert "previous attempt attempt-5 (fence 5) ended with outcome `blocked`" in prompt
+    assert "Node status `in_review`" in prompt
+    assert "Previous attempt outcome reason\nacceptance_unconfirmed" in prompt
+    assert feedback in prompt
+    assert "MANDATORY NODE ACCEPTANCE CHECK" in prompt
+    assert f"Node acceptance criteria (verbatim)\n{acceptance}" in prompt
+    assert "end with exactly `AgentTodo acceptance: satisfied`" in prompt
+    assert "ending with exactly `AgentTodo acceptance: incomplete`" in prompt
+    assert prompt.rstrip().endswith(
+        "Use exactly one acceptance marker. The marker must be the final line, with no text after it."
+    )
 
 
 @pytest.mark.parametrize("stage", ["design", "develop"])

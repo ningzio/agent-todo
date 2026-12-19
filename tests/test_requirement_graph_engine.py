@@ -319,6 +319,23 @@ def test_request_rework_reopens_t618_shape_without_admission_and_fences_old_atte
         "SELECT previous_attempt_id FROM attempt_history WHERE attempt_id=?",
         (second["attempt_id"],),
     )["previous_attempt_id"] == first["attempt_id"]
+    first_input_digest = stack.db.query_one(
+        "SELECT input_digest FROM attempt_history WHERE attempt_id=?",
+        (first["attempt_id"],),
+    )["input_digest"]
+    second_input_digest = stack.db.query_one(
+        "SELECT input_digest FROM attempt_history WHERE attempt_id=?",
+        (second["attempt_id"],),
+    )["input_digest"]
+    assert second_input_digest != first_input_digest
+    assert second["node"]["rework_feedback"] == {
+        "reason": "请完成只读审计并提交证据。",
+        "previous_status": "succeeded",
+        "previous_attempt_id": first["attempt_id"],
+        "previous_fence": first["fence"],
+        "previous_outcome": "completed",
+        "previous_reason": None,
+    }
     assert stack.db.query_one(
         "SELECT COUNT(*) AS n FROM requirement_graph_batch_tasks WHERE rollout_id=?",
         (rollout_id,),
@@ -347,6 +364,76 @@ def test_request_rework_reopens_t618_shape_without_admission_and_fences_old_atte
     assert stack.db.query_one(
         "SELECT status FROM requirements WHERE requirement_id=?", (root,),
     )["status"] != "awaiting_acceptance"
+
+
+def test_changed_rework_feedback_changes_the_next_attempt_digest(stack):
+    task, _, node_id, first, _ = _t618_like_enrolled_graph(stack)
+    stack.engine.request_rework(
+        task["id"], "Complete the findings with source evidence.",
+        actor="muse", node_id=node_id,
+    )
+    second = stack.engine.claim_next_requirement_graph_node(
+        "osaka-a1-01", available_executors=["codex"],
+    )
+    assert second is not None
+    second_digest = stack.db.query_one(
+        "SELECT input_digest FROM attempt_history WHERE attempt_id=?",
+        (second["attempt_id"],),
+    )["input_digest"]
+
+    stack.engine.finish_requirement_graph_node(
+        task["id"], node_id, second["attempt_id"], second["fence"],
+        "osaka-a1-01", "Findings were returned, but acceptance was not confirmed.",
+    )
+    stack.engine.request_rework(
+        task["id"], "Address exactly six findings and preserve the evidence references.",
+        actor="muse", node_id=node_id,
+    )
+    third = stack.engine.claim_next_requirement_graph_node(
+        "osaka-a1-01", available_executors=["codex"],
+    )
+    assert third is not None
+    third_digest = stack.db.query_one(
+        "SELECT input_digest FROM attempt_history WHERE attempt_id=?",
+        (third["attempt_id"],),
+    )["input_digest"]
+
+    assert third_digest != second_digest
+    assert third["node"]["rework_feedback"] == {
+        "reason": "Address exactly six findings and preserve the evidence references.",
+        "previous_status": "in_review",
+        "previous_attempt_id": second["attempt_id"],
+        "previous_fence": second["fence"],
+        "previous_outcome": "blocked",
+        "previous_reason": "acceptance_unconfirmed",
+    }
+    assert stack.db.query_one(
+        "SELECT outcome FROM attempt_history WHERE attempt_id=?", (first["attempt_id"],),
+    )["outcome"] == "completed"
+
+
+def test_graph_node_input_digest_tracks_feedback_text():
+    node = {
+        "node_id": "node:T-digest:research",
+        "node_key": "research",
+        "instruction": "Review the runbook.",
+        "acceptance": "Return evidence.",
+    }
+    rework = {
+        "reason": "Use the six specified findings.",
+        "previous_status": "in_review",
+        "previous_attempt_id": "attempt-5",
+        "previous_fence": 5,
+        "previous_outcome": "blocked",
+        "previous_reason": "acceptance_unconfirmed",
+    }
+
+    first_digest = TaskEngine._graph_node_input_digest("a" * 64, node, rework)
+    changed_digest = TaskEngine._graph_node_input_digest(
+        "a" * 64, node, {**rework, "reason": "Use the original six findings and sources."},
+    )
+
+    assert changed_digest != first_digest
 
 
 def test_request_rework_rejects_running_or_leased_agent_node(stack):

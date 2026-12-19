@@ -208,8 +208,27 @@ def build_graph_prompt(
         "Node instruction",
         node.get("instruction") or "Complete the assigned work for this Node.",
     ])
-    if node.get("acceptance"):
-        lines.extend(["", "Node acceptance criteria", node["acceptance"]])
+    rework_feedback = node.get("rework_feedback")
+    if rework_feedback:
+        previous_attempt = rework_feedback.get("previous_attempt_id") or "unknown"
+        previous_fence = rework_feedback.get("previous_fence")
+        previous_outcome = rework_feedback.get("previous_outcome") or "unknown"
+        previous_status = rework_feedback.get("previous_status") or "unknown"
+        previous_reason = rework_feedback.get("previous_reason")
+        lines.extend([
+            "",
+            "Orchestrator rework feedback",
+            (
+                f"This Node was reopened after previous attempt {previous_attempt} "
+                f"(fence {previous_fence if previous_fence is not None else 'unknown'}) "
+                f"ended with outcome `{previous_outcome}` and Node status `{previous_status}`."
+            ),
+            "Rework reason and instructions",
+            rework_feedback.get("reason") or "No rework reason was recorded.",
+            "Address this feedback while still satisfying the Node acceptance criteria.",
+        ])
+        if previous_reason:
+            lines.extend(["Previous attempt outcome reason", str(previous_reason)])
     if node.get("depends_on"):
         lines.extend(["", "Completed prerequisite Nodes", ", ".join(node["depends_on"])])
     lines.extend([
@@ -226,17 +245,33 @@ def build_graph_prompt(
         "Stop after the clarification request succeeds.",
         "Keep task reports and verification evidence in the writable output directory when one is provided.",
     ])
+    if node.get("require_verdict"):
+        if node.get("acceptance"):
+            lines.append(
+                "This Node also requires an explicit approved or changes_requested verdict. Include "
+                "exactly one machine-readable line, `AgentTodo verdict: approved` or "
+                "`AgentTodo verdict: changes_requested`, before the final Node acceptance marker. "
+                "The worker forwards this verdict separately."
+            )
+        else:
+            lines.append(
+                "This Node requires an explicit approved or changes_requested verdict. End your response "
+                "with exactly one machine-readable line, `AgentTodo verdict: approved` or "
+                "`AgentTodo verdict: changes_requested`. The worker forwards only that explicit marker to the Hub."
+            )
     if node.get("acceptance"):
         lines.extend([
-            "Compare the result against the Node acceptance criteria. Include the evidence that supports "
-            "completion, then end with exactly one line `AgentTodo acceptance: satisfied` only when all "
-            "criteria are met. If any criterion is unmet, end with `AgentTodo acceptance: incomplete` "
-            "and explain what remains.",
+            "",
+            "MANDATORY NODE ACCEPTANCE CHECK",
+            "Node acceptance criteria (verbatim)",
+            node["acceptance"],
+            "",
+            "Check every criterion against the evidence in your result. Do not claim completion "
+            "unless all criteria are satisfied.",
+            "Required final line of your result",
+            "If every criterion is satisfied, end with exactly `AgentTodo acceptance: satisfied`.",
+            "If any criterion is unmet, explain what remains before ending with exactly "
+            "`AgentTodo acceptance: incomplete`.",
+            "Use exactly one acceptance marker. The marker must be the final line, with no text after it.",
         ])
-    if node.get("require_verdict"):
-        lines.append(
-            "This Node requires an explicit approved or changes_requested verdict. End your response "
-            "with exactly one machine-readable line, `AgentTodo verdict: approved` or "
-            "`AgentTodo verdict: changes_requested`. The worker forwards only that explicit marker to the Hub."
-        )
     return "\n".join(lines)

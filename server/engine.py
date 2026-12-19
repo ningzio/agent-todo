@@ -3169,7 +3169,45 @@ class TaskEngine(MergeQueueMixin):
         )
 
     @staticmethod
-    def _graph_node_input_digest(manifest_sha256: str, node: dict[str, Any]) -> str:
+    def _latest_graph_node_rework_feedback_locked(
+        conn, task_id: str, node_id: str,
+    ) -> dict[str, Any] | None:
+        event = conn.execute(
+            "SELECT content,payload_json FROM task_events "
+            "WHERE task_id=? AND event_type='requirement_graph_node_reopened' "
+            "AND json_extract(payload_json,'$.node_id')=? ORDER BY id DESC LIMIT 1",
+            (task_id, node_id),
+        ).fetchone()
+        if event is None:
+            return None
+        payload = json.loads(event["payload_json"] or "{}")
+        previous_attempt_id = payload.get("previous_attempt_id")
+        previous_reason = None
+        if previous_attempt_id:
+            reason_event = conn.execute(
+                "SELECT payload_json FROM task_events "
+                "WHERE task_id=? AND event_type='requirement_graph_node_incomplete' "
+                "AND json_extract(payload_json,'$.node_id')=? "
+                "AND json_extract(payload_json,'$.attempt_id')=? ORDER BY id DESC LIMIT 1",
+                (task_id, node_id, previous_attempt_id),
+            ).fetchone()
+            if reason_event is not None:
+                previous_reason = json.loads(reason_event["payload_json"] or "{}").get("reason")
+        return {
+            "reason": event["content"] or payload.get("reason") or "",
+            "previous_status": payload.get("previous_status"),
+            "previous_attempt_id": previous_attempt_id,
+            "previous_fence": payload.get("previous_fence"),
+            "previous_outcome": payload.get("previous_outcome"),
+            "previous_reason": previous_reason,
+        }
+
+    @staticmethod
+    def _graph_node_input_digest(
+        manifest_sha256: str,
+        node: dict[str, Any],
+        rework_feedback: dict[str, Any] | None = None,
+    ) -> str:
         contract = {
             key: node.get(key)
             for key in (
@@ -3180,10 +3218,13 @@ class TaskEngine(MergeQueueMixin):
                 "max_reject_rounds", "legacy_stage_config",
             )
         }
-        digest_payload = canonical_json({
+        digest_material = {
             "manifest_sha256": manifest_sha256,
             "node_contract": contract,
-        })
+        }
+        if rework_feedback is not None:
+            digest_material["orchestrator_rework"] = rework_feedback
+        digest_payload = canonical_json(digest_material)
         return hashlib.sha256(digest_payload.encode("utf-8")).hexdigest()
 
     def _finish_graph_attempt_locked(
@@ -3400,8 +3441,11 @@ class TaskEngine(MergeQueueMixin):
                     "SELECT manifest_sha256 FROM requirements WHERE requirement_id=?",
                     (node["requirement_id"],),
                 ).fetchone()
+                rework_feedback = self._latest_graph_node_rework_feedback_locked(
+                    conn, task_id, node_id,
+                )
                 input_digest = self._graph_node_input_digest(
-                    requirement["manifest_sha256"], node,
+                    requirement["manifest_sha256"], node, rework_feedback,
                 )
                 session_ref = {
                     "worker_id": worker_id,
@@ -3458,6 +3502,7 @@ class TaskEngine(MergeQueueMixin):
                     "permission_mode": node["permission_mode"],
                     "permissions": candidate["permissions_snapshot"],
                     "capabilities": candidate["capabilities_snapshot"],
+                    "rework_feedback": rework_feedback,
                 }
         if denied:
             code = (
@@ -3537,6 +3582,9 @@ class TaskEngine(MergeQueueMixin):
                     (row["requirement_id"], node_id),
                 ).fetchall()
                 node = self._decode_graph_node(row, [edge[0] for edge in dependencies])
+            rework_feedback = claim.pop("rework_feedback", None)
+            if rework_feedback is not None:
+                node["rework_feedback"] = rework_feedback
             return {**claim, "task": task, "node": node}
         return None
 
