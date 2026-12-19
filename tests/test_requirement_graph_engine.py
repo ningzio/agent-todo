@@ -597,3 +597,99 @@ def test_rework_route_deadlock_and_corrupt_cycle_fail_closed(stack):
     assert stack.db.query_one(
         "SELECT 1 FROM requirement_graph_runtime WHERE task_id=?", (corrupt["id"],)
     ) is None
+
+
+def test_graph_clarification_holds_attempt_and_resumes_with_a_fresh_fence(stack):
+    task, _ = _root_graph(stack)
+    node_id = f"node:{task['id']}:only"
+    claim = stack.engine.claim_requirement_graph_node(task["id"], node_id, "osaka-a1-01")
+
+    with pytest.raises(EngineError) as missing_identity:
+        stack.engine.request_clarification(task["id"], "Need a decision")
+    assert missing_identity.value.code == "state_conflict"
+    assert "node_id, attempt_id, and fence" in str(missing_identity.value)
+
+    held = stack.engine.request_clarification(
+        task["id"], "Which scope should the audit cover?",
+        attempt_id=claim["attempt_id"], node_id=node_id, fence=claim["fence"],
+    )
+    assert held["status"] == "in_review"
+    assert held["needs_human"] is True
+    assert held["blocking_question"] == "Which scope should the audit cover?"
+    assert stack.db.query_one(
+        "SELECT outcome FROM attempt_history WHERE attempt_id=?", (claim["attempt_id"],)
+    )["outcome"] == "blocked"
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (node_id,)
+    )["status"] == "in_review"
+    with pytest.raises(EngineError) as no_live_attempt:
+        stack.engine.get_my_requirement_graph_node(
+            task["id"], node_id, claim["attempt_id"], claim["fence"],
+        )
+    assert no_live_attempt.value.code == "stale_attempt"
+    assert "scheduler policy decide whether to retry" in str(no_live_attempt.value)
+
+    resumed = stack.engine.answer_clarification(task["id"], "Audit the listed docs and cite each finding.")
+    assert resumed["status"] == "running"
+    assert resumed["blocking_question"] is None
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (node_id,)
+    )["status"] == "ready"
+    next_claim = stack.engine.claim_requirement_graph_node(task["id"], node_id, "osaka-a1-01")
+    assert next_claim["attempt_id"] != claim["attempt_id"]
+    assert next_claim["fence"] == claim["fence"] + 1
+
+
+@pytest.mark.parametrize(("summary", "reason"), [
+    ("", "empty_result"),
+    (
+        "无法开始审计：节点查询返回 stale_attempt。当前没有可交付的 findings。",
+        "acceptance_unconfirmed",
+    ),
+    (
+        "Reviewed the rollout docs.\nAgentTodo acceptance: satisfied\nMore findings were omitted.",
+        "acceptance_unconfirmed",
+    ),
+])
+def test_graph_completion_with_empty_or_unconfirmed_acceptance_is_held(stack, summary, reason):
+    task, _ = _root_graph(stack)
+    node_id = f"node:{task['id']}:only"
+    acceptance = "Findings list with source citations and checked scope."
+    with stack.db.transaction() as conn:
+        conn.execute("UPDATE nodes SET acceptance=? WHERE node_id=?", (acceptance, node_id))
+    claim = stack.engine.claim_requirement_graph_node(task["id"], node_id, "osaka-a1-01")
+
+    held = stack.engine.finish_requirement_graph_node(
+        task["id"], node_id, claim["attempt_id"], claim["fence"], "osaka-a1-01", summary,
+    )
+    assert held["ok"] is True
+    assert held["completion_status"] == "needs_human_guidance"
+    assert held["completion_reason"] == reason
+    assert held["node_status"] == "in_review"
+    assert held["root_status"] == "needs_review"
+    assert held["task_status"] == "in_review"
+    assert stack.db.query_one(
+        "SELECT outcome FROM attempt_history WHERE attempt_id=?", (claim["attempt_id"],)
+    )["outcome"] == "blocked"
+    stored_result = stack.db.query_one(
+        "SELECT outcome,summary FROM result_summaries WHERE source_attempt_id=?",
+        (claim["attempt_id"],),
+    )
+    assert stored_result["outcome"] == "blocked"
+    assert stored_result["summary"] == summary
+    assert stack.db.query_one(
+        "SELECT status FROM requirements WHERE task_id=? AND depth=0", (task["id"],)
+    )["status"] == "needs_review"
+    assert stack.engine.finalize_requirement_graph_attempt(
+        task["id"], node_id, claim["attempt_id"], claim["fence"], "osaka-a1-01",
+    )["ok"] is True
+
+    stack.engine.answer_clarification(task["id"], "Continue and provide evidence for each acceptance item.")
+    retry = stack.engine.claim_requirement_graph_node(task["id"], node_id, "osaka-a1-01")
+    completed = stack.engine.finish_requirement_graph_node(
+        task["id"], node_id, retry["attempt_id"], retry["fence"], "osaka-a1-01",
+        "Reviewed the documented rollout path and cited each relevant file and line.\n"
+        "AgentTodo acceptance: satisfied",
+    )
+    assert completed["node_status"] == "succeeded"
+    assert completed["root_status"] == "awaiting_acceptance"

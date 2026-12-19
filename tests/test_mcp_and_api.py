@@ -373,6 +373,27 @@ def test_agent_mcp_expansion_checks_revision_and_permission_ceiling(client):
     assert attempt_view["node"]["node_key"] == "expandable-parent"
     assert attempt_view["attempt"]["outcome"] == "running"
     assert "graph" not in attempt_view and "nodes" not in attempt_view
+    stale_worker_read = rpc(client, "/mcp/agent", "agent-tok", "tools/call", {
+        "name": "get_my_requirement_graph_node",
+        "arguments": {
+            "task_id": task_id,
+            "node_id": parent["node_id"],
+            "attempt_id": claim["attempt_id"],
+            "fence": claim["fence"],
+            "worker_id": "wrong-worker",
+        },
+    }).json()["result"]
+    assert stale_worker_read["isError"] is True
+    assert stale_worker_read["structuredContent"]["error"]["code"] == "stale_attempt"
+    refreshed_attempt = call(client, "/mcp/agent", "agent-tok", "get_my_requirement_graph_node", {
+        "task_id": task_id,
+        "node_id": parent["node_id"],
+        "attempt_id": claim["attempt_id"],
+        "fence": claim["fence"],
+    })
+    assert refreshed_attempt["attempt"]["attempt_id"] == claim["attempt_id"]
+    assert refreshed_attempt["attempt"]["ordinal"] == claim["fence"]
+    assert refreshed_attempt["attempt"]["session_ref"]["worker_id"] == claim["worker_id"]
     stale_read = rpc(client, "/mcp/agent", "agent-tok", "tools/call", {
         "name": "get_my_requirement_graph_node",
         "arguments": {
@@ -472,6 +493,29 @@ def test_agent_mcp_expansion_checks_revision_and_permission_ceiling(client):
     assert child["node_key"] == "child-work"
     assert child["status"] == "ready"
     assert child["session_permissions_max"] == ["code.read"]
+
+    engine = client.app.state.engine
+    child_claim = engine.claim_requirement_graph_node(
+        task_id, child["node_id"], "osaka-a1-01",
+    )
+    clarification = call(client, "/mcp/agent", "agent-tok", "request_clarification", {
+        "task_id": task_id,
+        "node_id": child["node_id"],
+        "attempt_id": child_claim["attempt_id"],
+        "fence": child_claim["fence"],
+        "question": "Which output format should the child use?",
+    })
+    assert "held for clarification" in clarification
+    held_state = call(client, "/mcp/muse", "muse-tok", "get_requirement_graph_state", {
+        "task_id": task_id,
+    })
+    assert held_state["root_status"] == "needs_review"
+    assert held_state["task_status"] == "in_review"
+    assert next(item for item in held_state["graph"]["nodes"] if item["node_id"] == child["node_id"])["status"] == "in_review"
+    resumed = engine.answer_clarification(task_id, "Use Markdown with file and line references.")
+    assert resumed["status"] == "running"
+    retry_claim = engine.claim_requirement_graph_node(task_id, child["node_id"], "osaka-a1-01")
+    assert retry_claim["fence"] == child_claim["fence"] + 1
 
 
 def test_muse_retry_review_rejects_non_dev_review_and_incomplete_dev(client):

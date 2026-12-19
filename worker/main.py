@@ -573,6 +573,7 @@ class WorkerDaemon:
                         "node_id": graph_claim["node_id"],
                         "attempt_id": attempt_id,
                         "fence": graph_claim["fence"],
+                        "worker_id": graph_claim["worker_id"],
                     },
                 })
                 for field in ("model", "effort", "timeout_sec", "max_turns"):
@@ -712,6 +713,7 @@ class WorkerDaemon:
                 )
             prompt = build_graph_prompt(
                 task, node, execution_handle, attempt_id=attempt_id, fence=fence,
+                worker_id=claim["worker_id"],
             )
             timeout_sec = float(task.get("timeout_sec") or 3600)
             result = await asyncio.wait_for(
