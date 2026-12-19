@@ -90,6 +90,10 @@ class FeedbackBody(BaseModel):
     feedback: str
 
 
+class ReworkBody(FeedbackBody):
+    node_id: str | None = None
+
+
 class NoteBody(BaseModel):
     note: str = ""
 
@@ -802,8 +806,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return summarize(engine.request_design_rework(task_id, body.feedback, actor="admin"))
 
     @app.post("/api/ui/tasks/{task_id}/rework", dependencies=task_admin)
-    def ui_rework(task_id: str, body: FeedbackBody) -> dict[str, Any]:
-        return summarize(engine.request_rework(task_id, body.feedback, actor="admin"))
+    def ui_rework(task_id: str, body: ReworkBody) -> dict[str, Any]:
+        return summarize(engine.request_rework(
+            task_id, body.feedback, actor="admin", node_id=body.node_id,
+        ))
 
     @app.post("/api/ui/tasks/{task_id}/retry-review", dependencies=task_admin)
     def ui_retry_review(task_id: str) -> dict[str, Any]:

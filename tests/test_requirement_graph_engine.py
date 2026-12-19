@@ -36,15 +36,17 @@ def _insert_requirement(
     db, task_id: str, requirement_id: str, *, status: str = "sealed",
     depth: int = 0, parent_requirement_id: str | None = None,
     parent_node_id: str | None = None, permission_ceiling: list[str] | None = None,
+    manifest_fields: dict | None = None, template_key: str | None = None,
+    template_revision: int | None = None,
 ):
-    manifest = {"task_id": task_id, "requirement_id": requirement_id}
+    manifest = {"task_id": task_id, "requirement_id": requirement_id, **(manifest_fields or {})}
     with db.transaction() as conn:
         conn.execute(
             "INSERT INTO requirements(requirement_id,task_id,parent_requirement_id,parent_node_id,"
-            "depth,manifest_json,manifest_sha256,status,permission_ceiling_snapshot_json,created_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "depth,template_key,template_revision,manifest_json,manifest_sha256,status,"
+            "permission_ceiling_snapshot_json,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (requirement_id, task_id, parent_requirement_id, parent_node_id, depth,
-             canonical_json(manifest), manifest_digest(manifest), status,
+             template_key, template_revision, canonical_json(manifest), manifest_digest(manifest), status,
              canonical_json(permission_ceiling or []), now_iso()),
         )
 
@@ -57,6 +59,10 @@ def _insert_node(
     require_code_delivery: bool = False,
     permissions: list[str] | None = None,
     capabilities: list[str] | None = None,
+    instruction: str = "",
+    acceptance: str = "",
+    session_permissions: list[str] | None = None,
+    legacy_stage_config: dict | None = None,
 ):
     if permissions is None:
         permissions = [*_PERMISSIONS]
@@ -65,6 +71,7 @@ def _insert_node(
     else:
         permissions = list(permissions)
     capabilities = list(_CAPABILITIES if capabilities is None else capabilities)
+    session_permissions = list(permissions if session_permissions is None else session_permissions)
     with db.transaction() as conn:
         conn.execute(
             "INSERT INTO nodes(node_id,task_id,requirement_id,node_key,kind,execution_mode,status,"
@@ -73,9 +80,13 @@ def _insert_node(
             "max_reject_rounds,legacy_stage_config_json) "
             "VALUES (?,?,?,?, 'agent','auto','pending',?,?,?,?,?,?,?,?,?,?,'{}')",
             (node_id, task_id, requirement_id, key, int(can_expand), permission_mode,
-             canonical_json(permissions), canonical_json(capabilities), canonical_json(permissions),
+             canonical_json(permissions), canonical_json(capabilities), canonical_json(session_permissions),
              int(require_code_delivery), int(require_verdict), int(require_verdict),
              on_reject, max_reject_rounds),
+        )
+        conn.execute(
+            "UPDATE nodes SET instruction=?,acceptance=?,legacy_stage_config_json=? WHERE node_id=?",
+            (instruction, acceptance, canonical_json(legacy_stage_config or {}), node_id),
         )
         for dependency in dependencies:
             conn.execute(
@@ -99,9 +110,13 @@ def _root_graph(stack, *, max_retries: int = 2, nodes: list[dict] | None = None)
     nodes = nodes or [{"id": f"node:{task['id']}:only", "key": "only"}]
     for spec in nodes:
         node_id = spec.get("id") or f"node:{task['id']}:{spec['key']}"
+        dependencies = tuple(
+            f"node:{task['id']}:{item[1:]}" if item.startswith("@") else item
+            for item in spec.get("dependencies", ())
+        )
         _insert_node(
             stack.db, task["id"], root, node_id, key=spec["key"],
-            dependencies=tuple(spec.get("dependencies", ())),
+            dependencies=dependencies,
             can_expand=spec.get("can_expand", False),
             require_verdict=spec.get("require_verdict", False),
             require_code_delivery=spec.get("require_code_delivery", False),
@@ -113,6 +128,314 @@ def _root_graph(stack, *, max_retries: int = 2, nodes: list[dict] | None = None)
         )
     _activate(stack.engine, task, root)
     return task, root
+
+
+def _t618_like_enrolled_graph(stack):
+    """Seed the historical empty-success shape on one existing batch enrollment."""
+    task = stack.engine.create_task(TaskCreate(
+        title="[DAG batch 1/3] Requirement graph research fixture",
+        description="Read the runbook and report concrete gaps.",
+        acceptance_criteria="Return findings with source evidence.",
+        workflow_type="research",
+        stage_executor="codex",
+        model="gpt-6.3-astra",
+        required_capabilities=["server-ops"],
+        repo="agent-todo",
+    ))
+    rollout_id = "test-osaka-batch"
+    stack.settings.requirement_graph_batch_enabled = True
+    stack.settings.requirement_graph_batch_rollout_id = rollout_id
+    stack.settings.requirement_graph_batch_task_ids = task["id"]
+    with stack.db.transaction() as conn:
+        now = now_iso()
+        conn.execute(
+            "INSERT INTO requirement_graph_batch_rollouts(rollout_id,created_at,updated_at) "
+            "VALUES (?,?,?)", (rollout_id, now, now),
+        )
+        conn.execute(
+            "INSERT INTO requirement_graph_batch_tasks(rollout_id,task_id,admitted_at) "
+            "VALUES (?,?,?)", (rollout_id, task["id"], now),
+        )
+
+    root = f"req:{task['id']}"
+    node_id = f"node:{task['id']}:research"
+    stage = task["plan"]["stages"][0]
+    _insert_requirement(
+        stack.db, task["id"], root,
+        manifest_fields={
+            "source": "legacy_task_plan",
+            "plan": task["plan"],
+            "stage_routes": task["stage_routes"],
+        },
+        template_key="research", template_revision=1,
+    )
+    _insert_node(
+        stack.db, task["id"], root, node_id, key="research",
+        instruction=task["description"], acceptance=task["acceptance_criteria"],
+        permissions=stage["required_permissions"],
+        session_permissions=stage["session_permissions_max"],
+        capabilities=stage["required_capabilities"], legacy_stage_config=stage,
+    )
+    _activate(stack.engine, task, root)
+    stack.engine.heartbeat(WorkerHeartbeatRequest(
+        worker_id="osaka-a1-01", name="Osaka Codex",
+        capabilities=["codex", "linux", "server-ops"], max_concurrency=5,
+    ))
+    first_claim = stack.engine.claim_requirement_graph_node(
+        task["id"], node_id, "osaka-a1-01", executor="codex",
+    )
+
+    # T-618 predates the empty-result guard. Reproduce its persisted graph shape
+    # directly so the test does not weaken the current result-submission rule.
+    with stack.db.transaction() as conn:
+        row = conn.execute(
+            "SELECT * FROM nodes WHERE task_id=? AND node_id=?", (task["id"], node_id),
+        ).fetchone()
+        node = stack.engine._decode_graph_node(row)
+        attempt = dict(conn.execute(
+            "SELECT * FROM attempt_history WHERE attempt_id=?", (first_claim["attempt_id"],),
+        ).fetchone())
+        stack.engine._finish_graph_attempt_locked(
+            conn, task["id"], node, attempt, outcome="completed", summary="",
+            verdict=None, finished_at=now_iso(),
+        )
+        conn.execute("UPDATE nodes SET status='succeeded' WHERE node_id=?", (node_id,))
+        stack.engine._rollup_requirement_graph_locked(
+            conn, stack.engine._get(task["id"]), root,
+        )
+    return task, root, node_id, first_claim, rollout_id
+
+
+def test_request_rework_reopens_t618_shape_without_admission_and_fences_old_attempt(stack):
+    task, root, node_id, first, rollout_id = _t618_like_enrolled_graph(stack)
+    assert stack.db.get_task(task["id"])["status"] == "in_review"
+    assert stack.db.query_one(
+        "SELECT status FROM requirements WHERE requirement_id=?", (root,),
+    )["status"] == "awaiting_acceptance"
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (node_id,),
+    )["status"] == "succeeded"
+    prior_result = dict(stack.db.query_one(
+        "SELECT source_attempt_id,outcome,summary FROM result_summaries WHERE node_id=?",
+        (node_id,),
+    ))
+    assert prior_result == {
+        "source_attempt_id": first["attempt_id"], "outcome": "completed", "summary": "",
+    }
+
+    enrollment_before = dict(stack.db.query_one(
+        "SELECT rollout_id,task_id,admitted_at FROM requirement_graph_batch_tasks WHERE task_id=?",
+        (task["id"],),
+    ))
+    rollout_before = dict(stack.db.query_one(
+        "SELECT rollout_id,tripped_at,trigger_reason,affected_task_ids_json,created_at,updated_at "
+        "FROM requirement_graph_batch_rollouts WHERE rollout_id=?", (rollout_id,),
+    ))
+    admitted_before = stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM requirement_graph_batch_tasks WHERE rollout_id=?",
+        (rollout_id,),
+    )["n"]
+    allowlist_before = stack.settings.requirement_graph_batch_task_ids
+
+    reopened = stack.engine.request_rework(
+        task["id"], "请完成只读审计并提交证据。", actor="muse",
+    )
+    assert reopened["status"] == "running"
+    assert reopened["graph_rework"]["node_id"] == node_id
+    assert reopened["graph_rework"]["previous_attempt_id"] == first["attempt_id"]
+    assert reopened["graph_rework"]["previous_fence"] == first["fence"] == 1
+    assert reopened["graph_rework"]["reason"] == "请完成只读审计并提交证据。"
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (node_id,),
+    )["status"] == "pending"
+    assert stack.db.query_one(
+        "SELECT status FROM requirements WHERE requirement_id=?", (root,),
+    )["status"] == "running"
+
+    old_attempt = dict(stack.db.query_one(
+        "SELECT attempt_id,ordinal,outcome FROM attempt_history WHERE attempt_id=?",
+        (first["attempt_id"],),
+    ))
+    assert old_attempt == {
+        "attempt_id": first["attempt_id"], "ordinal": 1, "outcome": "completed",
+    }
+    assert dict(stack.db.query_one(
+        "SELECT source_attempt_id,outcome,summary FROM result_summaries WHERE node_id=?",
+        (node_id,),
+    )) == prior_result
+
+    event = dict(stack.db.query_one(
+        "SELECT actor,event_type,content,payload_json,created_at FROM task_events "
+        "WHERE task_id=? AND event_type='requirement_graph_node_reopened' ORDER BY id DESC LIMIT 1",
+        (task["id"],),
+    ))
+    audit = json.loads(event["payload_json"])
+    assert event["actor"] == "muse"
+    assert event["event_type"] == "requirement_graph_node_reopened"
+    assert event["content"] == "请完成只读审计并提交证据。"
+    assert event["created_at"] and audit["reason"] == event["content"]
+    assert audit["node_id"] == node_id
+    assert audit["previous_attempt_id"] == first["attempt_id"]
+    assert audit["previous_fence"] == first["fence"]
+
+    assert dict(stack.db.query_one(
+        "SELECT rollout_id,task_id,admitted_at FROM requirement_graph_batch_tasks WHERE task_id=?",
+        (task["id"],),
+    )) == enrollment_before
+    assert dict(stack.db.query_one(
+        "SELECT rollout_id,tripped_at,trigger_reason,affected_task_ids_json,created_at,updated_at "
+        "FROM requirement_graph_batch_rollouts WHERE rollout_id=?", (rollout_id,),
+    )) == rollout_before
+    assert stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM requirement_graph_batch_tasks WHERE rollout_id=?",
+        (rollout_id,),
+    )["n"] == admitted_before == 1
+    assert stack.settings.requirement_graph_batch_task_ids == allowlist_before
+
+    with pytest.raises(EngineError) as stale_submit:
+        stack.engine.report_requirement_graph_node_result(
+            task["id"], node_id, first["attempt_id"], first["fence"],
+            "osaka-a1-01", exit_code=0, summary="",
+        )
+    assert stale_submit.value.code == "stale_attempt"
+    assert dict(stack.db.query_one(
+        "SELECT rollout_id,tripped_at,trigger_reason,affected_task_ids_json,created_at,updated_at "
+        "FROM requirement_graph_batch_rollouts WHERE rollout_id=?", (rollout_id,),
+    )) == rollout_before
+    with pytest.raises(EngineError) as stale_renewal:
+        stack.engine.renew_requirement_graph_lease(
+            task["id"], node_id, first["attempt_id"], first["fence"], "osaka-a1-01",
+        )
+    assert stale_renewal.value.code == "stale_attempt"
+
+    second = stack.engine.claim_next_requirement_graph_node(
+        "osaka-a1-01", available_executors=["codex"],
+    )
+    assert second is not None and second["task_id"] == task["id"]
+    assert second["node"]["node_id"] == node_id
+    assert second["fence"] > first["fence"]
+    assert second["fence"] == 2
+    assert stack.db.query_one(
+        "SELECT previous_attempt_id FROM attempt_history WHERE attempt_id=?",
+        (second["attempt_id"],),
+    )["previous_attempt_id"] == first["attempt_id"]
+    assert stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM requirement_graph_batch_tasks WHERE rollout_id=?",
+        (rollout_id,),
+    )["n"] == admitted_before
+    assert dict(stack.db.query_one(
+        "SELECT tripped_at,trigger_reason,affected_task_ids_json,updated_at "
+        "FROM requirement_graph_batch_rollouts WHERE rollout_id=?", (rollout_id,),
+    )) == {
+        key: rollout_before[key]
+        for key in ("tripped_at", "trigger_reason", "affected_task_ids_json", "updated_at")
+    }
+
+    empty = stack.engine.finish_requirement_graph_node(
+        task["id"], node_id, second["attempt_id"], second["fence"],
+        "osaka-a1-01", "",
+    )
+    assert empty["node_status"] == "in_review"
+    assert empty["root_status"] == "needs_review"
+    assert empty["task_status"] == "in_review"
+    held = stack.db.query_one(
+        "SELECT payload_json FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_node_incomplete' ORDER BY id DESC LIMIT 1",
+        (task["id"],),
+    )
+    assert json.loads(held["payload_json"])["reason"] == "empty_result"
+    assert stack.db.query_one(
+        "SELECT status FROM requirements WHERE requirement_id=?", (root,),
+    )["status"] != "awaiting_acceptance"
+
+
+def test_request_rework_rejects_running_or_leased_agent_node(stack):
+    task, _ = _root_graph(stack)
+    node_id = f"node:{task['id']}:only"
+    active = stack.engine.claim_requirement_graph_node(task["id"], node_id, "osaka-a1-01")
+
+    with pytest.raises(EngineError, match="running or leased") as denied:
+        stack.engine.request_rework(task["id"], "restart", actor="muse", node_id=node_id)
+    assert denied.value.code == "state_conflict"
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (node_id,),
+    )["status"] == "running"
+    assert stack.db.query_one(
+        "SELECT outcome FROM attempt_history WHERE attempt_id=?", (active["attempt_id"],),
+    )["outcome"] == "running"
+    assert stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_node_reopened'", (task["id"],),
+    )["n"] == 0
+
+
+def test_request_rework_rejects_started_downstream_node(stack):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "first"}, {"key": "downstream", "dependencies": ("@first",)},
+    ])
+    first_id = f"node:{task['id']}:first"
+    downstream_id = f"node:{task['id']}:downstream"
+    first = stack.engine.claim_requirement_graph_node(task["id"], first_id, "osaka-a1-01")
+    stack.engine.finish_requirement_graph_node(
+        task["id"], first_id, first["attempt_id"], first["fence"],
+        "osaka-a1-01", "first completed",
+    )
+    downstream = stack.engine.claim_requirement_graph_node(
+        task["id"], downstream_id, "osaka-a1-01",
+    )
+    stack.engine.finish_requirement_graph_node(
+        task["id"], downstream_id, downstream["attempt_id"], downstream["fence"],
+        "osaka-a1-01", "downstream completed",
+    )
+
+    with pytest.raises(EngineError, match="downstream Node.*already started or succeeded") as denied:
+        stack.engine.request_rework(task["id"], "rerun upstream", actor="muse", node_id=first_id)
+    assert denied.value.code == "state_conflict"
+    assert denied.value.context["downstream_node_ids"] == [downstream_id]
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (first_id,),
+    )["status"] == "succeeded"
+
+
+def test_request_rework_requires_explicit_node_when_multiple_agents_are_reopenable(stack):
+    task, _ = _root_graph(stack, nodes=[{"key": "one"}, {"key": "two"}])
+    node_ids = [f"node:{task['id']}:one", f"node:{task['id']}:two"]
+    for node_id in node_ids:
+        claim = stack.engine.claim_requirement_graph_node(task["id"], node_id, "osaka-a1-01")
+        stack.engine.finish_requirement_graph_node(
+            task["id"], node_id, claim["attempt_id"], claim["fence"],
+            "osaka-a1-01", f"completed {node_id}",
+        )
+
+    with pytest.raises(EngineError, match="multiple reopenable agent Nodes") as denied:
+        stack.engine.request_rework(task["id"], "redo", actor="muse")
+    assert denied.value.code == "invalid_arguments"
+    assert denied.value.field == "node_id"
+    assert denied.value.context["candidate_node_ids"] == node_ids
+    assert stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_node_reopened'", (task["id"],),
+    )["n"] == 0
+
+
+def test_repeated_request_rework_for_pending_node_is_a_noop_error(stack):
+    task, _, node_id, _, _ = _t618_like_enrolled_graph(stack)
+    stack.engine.request_rework(task["id"], "redo", actor="muse", node_id=node_id)
+    before_events = stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM task_events WHERE task_id=?", (task["id"],),
+    )["n"]
+    before_task = stack.db.get_task(task["id"])
+
+    with pytest.raises(EngineError, match="already pending/ready") as duplicate:
+        stack.engine.request_rework(task["id"], "duplicate redo", actor="muse", node_id=node_id)
+    assert duplicate.value.code == "state_conflict"
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (node_id,),
+    )["status"] == "pending"
+    assert stack.db.get_task(task["id"]) == before_task
+    assert stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM task_events WHERE task_id=?", (task["id"],),
+    )["n"] == before_events
 
 
 def test_ready_claim_and_real_concurrent_double_claim_is_serialized(stack):

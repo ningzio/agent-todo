@@ -33,10 +33,13 @@ INSTRUCTIONS = (
     "AgentTodo orchestrator. Register tasks for local agents (Codex / Antigravity), "
     "inspect task and Requirement graph state, edit and seal queued Requirement plans, "
     "answer clarification questions, and retry/reassign failed legacy stages with retry_stage. "
+    "Use request_rework for legacy workflow rework or to reopen a terminal agent Node on an "
+    "in_review Requirement graph task. For a graph, provide feedback and pass node_id when "
+    "more than one agent Node can be reopened. "
     "Wally may use complete_task to accept an in_review task after checking its result and "
-    "acceptance criteria. Human gate decisions, Requirement graph acceptance, and rework "
-    "decisions use the authenticated Dashboard/API. This MCP provides no approval, rejection, "
-    "skip, or rework actions. "
+    "acceptance criteria. Human gate decisions, Requirement graph approval/rejection, and "
+    "Requirement graph root acceptance use the authenticated Dashboard/API. This MCP provides "
+    "no approval, rejection, or skip actions. "
     "You are woken by email when a task is blocked, failed or ready for review. "
     "Write clear acceptance_criteria: executors use it to know when they are done. "
     "Use description for the task brief; unknown tool arguments are rejected. "
@@ -447,6 +450,25 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         This tool is available only on the Wally/Muse MCP endpoint.
         """
         return summarize(engine.complete_task(task_id, note, actor="muse"))
+
+    @mcp.tool()
+    def request_rework(
+        task_id: str,
+        feedback: Annotated[str, Field(min_length=1)],
+        node_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Request rework as the orchestrator.
+
+        Legacy tasks retain first-stage rework. For an in_review Requirement graph,
+        this reopens one terminal agent Node in place, preserves prior attempts and
+        results, and leaves batch enrollment and admission unchanged. A sole safe
+        candidate may be selected automatically. Pass node_id when multiple candidates
+        exist. Running Nodes, approval Nodes, and Nodes with started downstream work
+        cannot be reopened.
+        """
+        return summarize(engine.request_rework(
+            task_id, feedback, actor="muse", node_id=node_id,
+        ))
 
     @mcp.tool()
     def retry_review(task_id: str) -> dict[str, Any]:

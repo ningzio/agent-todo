@@ -370,7 +370,7 @@ def test_blank_feedback_preserves_task_history_and_outbox(client, action, text):
     assert result["status"] == "queued"
 
 
-def test_request_rework_is_dashboard_only_and_blank_feedback_preserves_state(client):
+def test_request_rework_is_available_to_muse_and_dashboard_and_blank_feedback_preserves_state(client):
     engine, db = client.app.state.engine, client.app.state.db
     task = engine.create_task(TaskCreate(title="dashboard-only rework"))
     engine.claim("synthetic", ["codex"])
@@ -379,12 +379,12 @@ def test_request_rework_is_dashboard_only_and_blank_feedback_preserves_state(cli
     with db._lock:
         outbox = [dict(row) for row in db._conn.execute("SELECT * FROM notifications_outbox")]
 
-    denied = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+    invalid_muse = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
         "name": "request_rework",
-        "arguments": {"task_id": task["id"], "feedback": "send it back"},
+        "arguments": {"task_id": task["id"], "feedback": " \t"},
     }).json()["result"]
-    assert denied["isError"] is True
-    assert denied["structuredContent"]["error"]["code"] == "unknown_tool"
+    assert invalid_muse["isError"] is True
+    assert invalid_muse["structuredContent"]["error"]["code"] == "invalid_arguments"
 
     invalid = client.post(f"/api/ui/tasks/{task['id']}/rework",
                           headers={"Authorization": "Bearer adm"},
@@ -399,6 +399,16 @@ def test_request_rework_is_dashboard_only_and_blank_feedback_preserves_state(cli
                            json={"feedback": "please address the missing evidence"})
     assert accepted.status_code == 200
     assert accepted.json()["status"] == "queued"
+
+    graph_task = engine.create_task(TaskCreate(title="Muse rework authorization"))
+    first_claim = engine.claim("synthetic", ["codex"])
+    engine.submit_stage_result(first_claim["id"], "finish earlier rework")
+    graph_claim = engine.claim("synthetic", ["codex"])
+    assert graph_claim["id"] == graph_task["id"]
+    engine.submit_stage_result(graph_task["id"], "result")
+    muse_accepted = muse(client, "request_rework", task_id=graph_task["id"],
+                         feedback="please add the missing evidence")
+    assert muse_accepted["status"] == "queued"
 
 
 @pytest.mark.parametrize("tool, arguments, code, field", [

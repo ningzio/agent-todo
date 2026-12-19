@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from server.auth import COOKIE_NAME
 from server.db import now_iso
 from server.main import create_app
-from shared.models import TaskCreate, WorkerFinalizeRequest, WorkflowType
+from shared.models import TaskCreate, WorkerFinalizeRequest, WorkerHeartbeatRequest, WorkflowType
 from shared.requirement_graph import Requirement, manifest_digest
 from shared.version import VersionInfo
 
@@ -22,7 +22,7 @@ MUSE_TOOLS = {
     "list_workers", "list_attachments", "get_attachment",
     "retry_stage", "list_workflow_presets",
     "set_task_pr",
-    "complete_task",
+    "complete_task", "request_rework",
     "list_merge_jobs", "enqueue_merge", "retry_merge",
     "get_requirement_graph_state", "create_requirement_graph_draft",
     "edit_requirement_graph_draft", "seal_requirement_graph",
@@ -93,6 +93,30 @@ def insert_direct_graph_draft(client, task_id, initial_nodes):
         engine._insert_graph_dependencies_locked(conn, dependencies)
 
 
+def prepare_in_review_graph(client, title: str):
+    engine = client.app.state.engine
+    task = engine.create_task(TaskCreate(
+        title=title, repo="agent-todo", stage_executor="codex",
+    ))
+    insert_direct_graph_draft(client, task["id"], [{
+        "node_key": "research", "instruction": "Complete a small read-only report.",
+    }])
+    engine.seal_requirement_graph(task["id"], expected_revision=0)
+    engine.heartbeat(WorkerHeartbeatRequest(
+        worker_id="osaka-a1-01", name="Osaka Codex",
+        capabilities=["codex", "linux", "server-ops"], max_concurrency=5,
+    ))
+    node = engine.get_requirement_graph_state(task["id"])["graph"]["nodes"][0]
+    claim = engine.claim_requirement_graph_node(
+        task["id"], node["node_id"], "osaka-a1-01", executor="codex",
+    )
+    engine.finish_requirement_graph_node(
+        task["id"], node["node_id"], claim["attempt_id"], claim["fence"],
+        "osaka-a1-01", "Read-only report complete.",
+    )
+    return task["id"], node["node_id"]
+
+
 WORKER = {"Authorization": "Bearer work-tok"}
 
 
@@ -129,10 +153,10 @@ def test_tools_lists_are_role_separated(client):
     assert agent_names == AGENT_TOOLS
     assert "complete_task" in MUSE_INSTRUCTIONS
     assert all(action not in MUSE_INSTRUCTIONS for action in (
-        "approve_gate", "reject_gate", "skip_node", "request_rework",
+        "approve_gate", "reject_gate", "skip_node",
     ))
     forbidden_human_actions = {"approve_proposal", "approve_design", "approve_gate",
-                               "reject_gate", "skip_node", "request_rework"}
+                               "reject_gate", "skip_node"}
     assert not forbidden_human_actions & muse_names
     assert "complete_task" in muse_names and "complete_task" not in agent_names
     assert not {"create_requirement_graph_draft", "edit_requirement_graph_draft",
@@ -142,12 +166,13 @@ def test_tools_lists_are_role_separated(client):
     denied_calls = [
         ("/mcp/muse", "muse-tok", name) for name in (
             "approve_proposal", "approve_design", "approve_gate", "reject_gate",
-            "skip_node", "request_rework", "expand_requirement_graph",
+            "skip_node", "expand_requirement_graph",
             "get_my_requirement_graph_node",
         )
     ] + [
         ("/mcp/agent", "agent-tok", name) for name in (
             "approve_gate", "reject_gate", "skip_node", "complete_task",
+            "request_rework",
             "create_requirement_graph_draft", "edit_requirement_graph_draft",
             "seal_requirement_graph", "get_requirement_graph_state",
         )
@@ -158,6 +183,48 @@ def test_tools_lists_are_role_separated(client):
         }).json()["result"]
         assert denied["isError"] is True, (path, name, denied)
         assert denied["structuredContent"]["error"]["code"] == "unknown_tool"
+
+
+def test_orchestrator_mcp_and_dashboard_reopen_graph_through_same_engine(client):
+    engine, db = client.app.state.engine, client.app.state.db
+    task_id, node_id = prepare_in_review_graph(client, "Muse graph Node rework")
+    response = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "request_rework",
+        "arguments": {
+            "task_id": task_id,
+            "feedback": "Add the missing read-only evidence.",
+        },
+    })
+    assert response.status_code == 200
+    result = response.json()["result"]
+    assert result.get("isError") is not True, result
+    assert result["structuredContent"]["graph_rework"]["node_id"] == node_id
+    assert result["structuredContent"]["graph_rework"]["status"] == "pending"
+    assert engine.get_requirement_graph_state(task_id)["graph"]["nodes"][0]["status"] == "pending"
+    event = db.query_one(
+        "SELECT actor FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_node_reopened' ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    )
+    assert event["actor"] == "muse"
+
+    dashboard_task_id, dashboard_node_id = prepare_in_review_graph(
+        client, "Dashboard graph Node rework",
+    )
+    dashboard = client.post(
+        f"/api/ui/tasks/{dashboard_task_id}/rework",
+        headers={"Authorization": "Bearer adm"},
+        json={"feedback": "Repeat the report with sources.", "node_id": dashboard_node_id},
+    )
+    assert dashboard.status_code == 200, dashboard.text
+    assert dashboard.json()["graph_rework"]["node_id"] == dashboard_node_id
+    assert engine.get_requirement_graph_state(dashboard_task_id)["graph"]["nodes"][0]["status"] == "pending"
+    event = db.query_one(
+        "SELECT actor FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_node_reopened' ORDER BY id DESC LIMIT 1",
+        (dashboard_task_id,),
+    )
+    assert event["actor"] == "admin"
 
 
 def test_wally_complete_task_uses_verified_no_diff_waiver_and_is_not_on_agent_mcp(client, monkeypatch):
