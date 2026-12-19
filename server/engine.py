@@ -133,7 +133,7 @@ def _normalize_progress(text: str, max_len: int = 300) -> str:
 def summarize(task: dict[str, Any]) -> dict[str, Any]:
     """Compact task view (keeps Muse's context small)."""
     last_msg = _normalize_progress(task.get("last_progress_message") or "", 200)
-    return {
+    result = {
         "id": task["id"],
         "title": task["title"],
         "status": task["status"],
@@ -164,6 +164,9 @@ def summarize(task: dict[str, Any]) -> dict[str, Any]:
         "last_progress_message": last_msg or None,
         "updated_at": task["updated_at"],
     }
+    if isinstance(task.get("graph_rework"), dict):
+        result["graph_rework"] = task["graph_rework"]
+    return result
 
 
 class TaskEngine(MergeQueueMixin):
@@ -3796,6 +3799,16 @@ class TaskEngine(MergeQueueMixin):
                     settled_node = self._decode_graph_node(settled_node_row)
                     if self._graph_completion_hold_reason(settled_node, summary):
                         expected_outcome = "blocked"
+                current_node_status = conn.execute(
+                    "SELECT status FROM nodes WHERE task_id=? AND node_id=?",
+                    (task_id, node_id),
+                ).fetchone()
+                if (current_node_status is not None
+                        and current_node_status["status"] in {"pending", "ready"}):
+                    raise EngineError(
+                        "stale Requirement graph attempt fence",
+                        code="stale_attempt",
+                    )
                 stored_ref = json.loads(settled["session_ref_json"] or "{}")
                 stored_result = conn.execute(
                     "SELECT outcome,verdict,summary FROM result_summaries "
@@ -4005,9 +4018,20 @@ class TaskEngine(MergeQueueMixin):
             )
         except EngineError as exc:
             if exc.code in {"not_found", "result_conflict", "stale_attempt", "state_conflict"}:
-                self.db.trip_requirement_graph_batch_for_task(
-                    task_id, "graph_result_state_mismatch",
-                )
+                intentionally_reopened = False
+                if exc.code == "stale_attempt":
+                    with self.db.read_snapshot():
+                        intentionally_reopened = self.db._conn.execute(
+                            "SELECT 1 FROM task_events WHERE task_id=? "
+                            "AND event_type='requirement_graph_node_reopened' "
+                            "AND json_extract(payload_json,'$.node_id')=? "
+                            "AND json_extract(payload_json,'$.previous_attempt_id')=? LIMIT 1",
+                            (task_id, node_id, attempt_id),
+                        ).fetchone() is not None
+                if not intentionally_reopened:
+                    self.db.trip_requirement_graph_batch_for_task(
+                        task_id, "graph_result_state_mismatch",
+                    )
             raise
 
     def yield_requirement_graph_node_for_children(
@@ -5961,12 +5985,293 @@ class TaskEngine(MergeQueueMixin):
             self._transition_event(task_id, actor, EventType.COMPLETED, note or "accepted", before=task)
         return self._get(task_id)
 
+    def _graph_started_downstream_nodes_locked(
+        self, conn, task_id: str, nodes: list[dict[str, Any]],
+    ) -> dict[str, list[str]]:
+        """Return started descendants for every Node in the frozen DAG."""
+        outgoing: dict[str, set[str]] = {node["node_id"]: set() for node in nodes}
+        for node in nodes:
+            for predecessor in node["depends_on"]:
+                if predecessor in outgoing:
+                    outgoing[predecessor].add(node["node_id"])
+
+        child_rows = conn.execute(
+            "SELECT child.parent_node_id,node.node_id "
+            "FROM requirements AS child JOIN nodes AS node "
+            "ON node.requirement_id=child.requirement_id "
+            "WHERE child.task_id=? AND child.depth=1",
+            (task_id,),
+        ).fetchall()
+        for row in child_rows:
+            if row["parent_node_id"] in outgoing:
+                outgoing[row["parent_node_id"]].add(row["node_id"])
+
+        started_by_attempt = {
+            row["node_id"] for row in conn.execute(
+                "SELECT DISTINCT node_id FROM attempt_history WHERE task_id=?", (task_id,),
+            ).fetchall()
+        }
+        status_by_id = {node["node_id"]: node["status"] for node in nodes}
+        started_statuses = {
+            "running", "waiting_children", "in_review", "needs_review", "blocked",
+            "succeeded", "failed", "cancelled", "skipped",
+        }
+        result: dict[str, list[str]] = {}
+        for node in nodes:
+            seen: set[str] = set()
+            pending = list(outgoing[node["node_id"]])
+            while pending:
+                descendant = pending.pop()
+                if descendant in seen:
+                    continue
+                seen.add(descendant)
+                pending.extend(outgoing.get(descendant, ()))
+            result[node["node_id"]] = sorted(
+                descendant for descendant in seen
+                if (status_by_id.get(descendant) in started_statuses
+                    or descendant in started_by_attempt)
+            )
+        return result
+
+    def _request_requirement_graph_rework(
+        self, task_id: str, feedback: str, *, actor: str, node_id: str | None,
+    ) -> dict[str, Any]:
+        """Reopen one terminal agent Node without changing enrollment or attempts."""
+        if actor not in {"muse", "admin"}:
+            raise EngineError(
+                "Requirement graph Node rework is available only to the orchestrator or authenticated dashboard admin",
+                code="forbidden",
+            )
+        if actor == "admin":
+            self._require_authenticated_human_actor(actor)
+        if node_id is not None and not node_id.strip():
+            raise EngineError("node_id must be nonblank when supplied",
+                              code="invalid_arguments", field="node_id")
+
+        with self.db.transaction() as conn:
+            task, runtime = self._require_graph_runtime(conn, task_id)
+            nodes = self._graph_nodes(conn, task_id)
+            nodes_by_id = {node["node_id"]: node for node in nodes}
+            selected: dict[str, Any] | None = None
+
+            if node_id is not None:
+                selected = nodes_by_id.get(node_id)
+                if selected is None:
+                    raise EngineError(f"Node {node_id} not found", code="not_found")
+                latest = conn.execute(
+                    "SELECT attempt_id,ordinal,outcome FROM attempt_history "
+                    "WHERE node_id=? ORDER BY ordinal DESC LIMIT 1", (node_id,),
+                ).fetchone()
+                active = conn.execute(
+                    "SELECT 1 FROM attempt_history WHERE node_id=? AND outcome='running' LIMIT 1",
+                    (node_id,),
+                ).fetchone()
+                if selected["status"] in {"pending", "ready"}:
+                    raise EngineError(
+                        f"Node {node_id} is already pending/ready; repeated rework has no effect",
+                        code="state_conflict",
+                    )
+                if selected["status"] == "running" or active is not None:
+                    raise EngineError(
+                        f"Node {node_id} is running or leased and cannot be reopened",
+                        code="state_conflict",
+                    )
+                if selected["kind"] != "agent":
+                    raise EngineError(
+                        "only terminal agent Nodes can be reopened; approval Nodes keep their existing reject flow",
+                        code="forbidden",
+                    )
+                if selected["status"] not in {"succeeded", "in_review", "needs_review"}:
+                    raise EngineError(
+                        f"Node {node_id} has status {selected['status']}; only succeeded or in_review agent Nodes can be reopened",
+                        code="state_conflict",
+                    )
+                if latest is None:
+                    raise EngineError(
+                        f"Node {node_id} has no prior attempt to preserve and fence",
+                        code="state_conflict",
+                    )
+            elif task["status"] != TaskStatus.IN_REVIEW.value:
+                raise EngineError(
+                    f"graph task is {task['status']}, not in_review",
+                    code="state_conflict",
+                )
+
+            if task["status"] != TaskStatus.IN_REVIEW.value:
+                raise EngineError(
+                    f"graph task is {task['status']}, not in_review",
+                    code="state_conflict",
+                )
+            root = conn.execute(
+                "SELECT * FROM requirements WHERE requirement_id=?",
+                (runtime["root_requirement_id"],),
+            ).fetchone()
+            if root is None or root["status"] not in {"awaiting_acceptance", "needs_review"}:
+                raise EngineError(
+                    "Requirement graph is not held for acceptance or review",
+                    code="state_conflict",
+                )
+
+            rollout_id = self.db.requirement_graph_batch_rollout_id_for_task(task_id, conn=conn)
+            if rollout_id:
+                # Reopening stays inside the existing enrollment and honors the
+                # same closed/allowlist gate used by the scheduler.
+                self._require_requirement_graph_batch_member(task, conn)
+
+            downstream_by_node = self._graph_started_downstream_nodes_locked(
+                conn, task_id, nodes,
+            )
+            if selected is None:
+                candidates = []
+                for node in nodes:
+                    if node["kind"] != "agent" or node["status"] not in {
+                        "succeeded", "in_review", "needs_review",
+                    }:
+                        continue
+                    latest = conn.execute(
+                        "SELECT attempt_id,ordinal,outcome FROM attempt_history "
+                        "WHERE node_id=? ORDER BY ordinal DESC LIMIT 1", (node["node_id"],),
+                    ).fetchone()
+                    active = conn.execute(
+                        "SELECT 1 FROM attempt_history WHERE node_id=? AND outcome='running' LIMIT 1",
+                        (node["node_id"],),
+                    ).fetchone()
+                    if latest is not None and latest["outcome"] != "running" and active is None \
+                            and not downstream_by_node[node["node_id"]]:
+                        candidates.append((node, latest))
+                if len(candidates) > 1:
+                    candidate_ids = [item[0]["node_id"] for item in candidates]
+                    raise EngineError(
+                        "multiple reopenable agent Nodes; supply node_id to choose one",
+                        code="invalid_arguments", field="node_id",
+                        context={"candidate_node_ids": candidate_ids},
+                    )
+                if not candidates:
+                    raise EngineError(
+                        "no terminal agent Node is safe to reopen; a Node may be active, missing attempt history, or have started downstream Nodes",
+                        code="state_conflict",
+                    )
+                selected, latest = candidates[0]
+            else:
+                latest = conn.execute(
+                    "SELECT attempt_id,ordinal,outcome FROM attempt_history "
+                    "WHERE node_id=? ORDER BY ordinal DESC LIMIT 1", (selected["node_id"],),
+                ).fetchone()
+                downstream = downstream_by_node[selected["node_id"]]
+                if downstream:
+                    raise EngineError(
+                        f"cannot reopen Node {selected['node_id']} because downstream Node(s) already started or succeeded: {', '.join(downstream)}",
+                        code="state_conflict",
+                        context={"node_id": selected["node_id"], "downstream_node_ids": downstream},
+                    )
+
+            assert selected is not None and latest is not None
+            other_held = [
+                node["node_id"] for node in nodes
+                if node["node_id"] != selected["node_id"]
+                and node["status"] in {"running", "waiting_children", "in_review", "needs_review", "blocked"}
+            ]
+            if other_held:
+                raise EngineError(
+                    "resolve other active or human-held graph Nodes before reopening this Node",
+                    code="state_conflict",
+                    context={"node_ids": other_held},
+                )
+            if task.get("blocking_question") and selected["status"] not in {
+                "in_review", "needs_review",
+            }:
+                raise EngineError(
+                    "task is held by a different graph question; resolve it before reopening this Node",
+                    code="state_conflict",
+                )
+
+            owner = conn.execute(
+                "SELECT * FROM requirements WHERE requirement_id=?",
+                (selected["requirement_id"],),
+            ).fetchone()
+            if owner is None:
+                raise EngineError("Node Requirement not found", code="state_conflict")
+            if owner["depth"] == 1:
+                parent = conn.execute(
+                    "SELECT * FROM nodes WHERE task_id=? AND node_id=?",
+                    (task_id, owner["parent_node_id"]),
+                ).fetchone()
+                parent_active = conn.execute(
+                    "SELECT 1 FROM attempt_history WHERE node_id=? AND outcome='running' LIMIT 1",
+                    (owner["parent_node_id"],),
+                ).fetchone()
+                if parent is None or parent["status"] not in {
+                    "succeeded", "ready", "waiting_children",
+                } or parent_active is not None:
+                    raise EngineError(
+                        "the parent Node is active or cannot resume its child Requirement safely",
+                        code="state_conflict",
+                        context={"parent_node_id": owner["parent_node_id"]},
+                    )
+                conn.execute(
+                    "UPDATE nodes SET status='waiting_children' WHERE node_id=?",
+                    (owner["parent_node_id"],),
+                )
+            if owner["depth"] == 1:
+                conn.execute(
+                    "UPDATE requirements SET status='running' WHERE requirement_id=?",
+                    (owner["requirement_id"],),
+                )
+            conn.execute(
+                "UPDATE nodes SET status='pending' WHERE node_id=?",
+                (selected["node_id"],),
+            )
+            if task.get("blocking_question"):
+                self.db.update_task(
+                    task_id, blocking_question=None, needs_human=False, finished_at=None,
+                )
+
+            now = now_iso()
+            audit = {
+                "node_id": selected["node_id"],
+                "reason": feedback,
+                "previous_status": selected["status"],
+                "previous_attempt_id": latest["attempt_id"],
+                "previous_fence": latest["ordinal"],
+                "previous_outcome": latest["outcome"],
+                "root_requirement_id": runtime["root_requirement_id"],
+            }
+            self.db.add_event(
+                task_id, actor, "requirement_graph_node_reopened", feedback,
+                audit, created_at=now,
+            )
+            rolled = self._rollup_requirement_graph_locked(
+                conn, self._get(task_id), runtime["root_requirement_id"],
+            )
+            result = self._get(task_id)
+            result["graph_rework"] = {
+                **audit,
+                "status": "pending",
+                "requested_at": now,
+                "root_status": rolled["root_status"],
+                "task_status": rolled["task_status"],
+            }
+            return result
+
     def request_rework(
-        self, task_id: str, feedback: str, actor: str = "muse"
+        self, task_id: str, feedback: str, actor: str = "muse",
+        node_id: str | None = None,
     ) -> dict[str, Any]:
         if not feedback.strip():
             raise EngineError("feedback must contain non-whitespace characters",
                               code="invalid_arguments", field="feedback")
+        if self._has_requirement_graph(task_id):
+            if not self._is_requirement_graph_active(task_id):
+                raise EngineError(
+                    "task has a Requirement graph that is not active",
+                    code="graph_not_active",
+                )
+            return self._request_requirement_graph_rework(
+                task_id, feedback, actor=actor, node_id=node_id,
+            )
+        if node_id is not None:
+            raise EngineError("node_id is only valid for a Requirement graph task",
+                              code="invalid_arguments", field="node_id")
         with self.db.transaction():
             task = self._get(task_id)
             self._require_status(task, TaskStatus.IN_REVIEW, TaskStatus.FAILED)

@@ -213,10 +213,13 @@ clarification or requesting rework requires non-whitespace text in every
 entry point; rejected blank text leaves task state and history intact.
 
 Prefer `approve_gate` / `reject_gate` for human gate decisions and
-`complete_task` for final acceptance. `request_rework` reruns development;
-`retry_stage` retries/reassigns the current failed/blocked stage. Existing
-design-specific and review-specific tools remain supported because their
-validation and retry semantics are not all interchangeable.
+`complete_task` for final acceptance. `request_rework` reruns a legacy workflow
+from its first stage. For an in-review Requirement graph, it reopens one terminal
+agent Node in place, with feedback and an optional `node_id`. If several Nodes
+are eligible, specify the one to reopen. `retry_stage` retries/reassigns the
+current failed/blocked legacy stage. Existing design-specific and review-specific
+tools remain supported because their validation and retry semantics are not all
+interchangeable.
 
 ## Reading related tasks as an executor
 
@@ -415,8 +418,11 @@ The dashboard provides **仅重试审查** for eligible tasks via the admin-prot
 `POST /api/ui/tasks/<id>/retry-review`. A `stage_retried` event records the actor,
 stage, retained dev checkout, unchanged review round, and retry counter reset;
 it is visible in task detail, the dashboard timeline and executor history.
-`request_rework` keeps its existing meaning: restart the workflow from its first
-stage (dev for `dev_review`).
+For legacy tasks, `request_rework` keeps its existing meaning: restart the
+workflow from its first stage (dev for `dev_review`). For an in-review graph
+task, it reopens a terminal agent Node in place while retaining earlier attempt
+and result history. Running Nodes and Nodes with started downstream work cannot
+be reopened.
 
 ## Artifact retention and cleanup
 

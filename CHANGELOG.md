@@ -4,7 +4,7 @@
 
 - Add a persistent fail-closed Requirement graph batch gate for up to three explicitly allowlisted, read-only research tasks on the Osaka worker, with a one-task concurrency cap, automatic rollback triggers, and an admin status view; retain the isolated single-task canary path.
 - Add guarded DAG v2 migration canary support with versioned legacy workflow mappings, read-only shadow parity previews, a single task-scoped canary allowlist, Wally-only notification routing, and kill-switch rollback coverage.
-- Restore `complete_task` on the Wally/Muse MCP for accepted `in_review` tasks; keep human gate, Requirement graph acceptance, and rework decisions on the authenticated Dashboard/API, and retain the verified no-diff exemption.
+- Restore `complete_task` on the Wally/Muse MCP for accepted `in_review` tasks; keep human gate decisions and Requirement graph acceptance on the authenticated Dashboard/API, and retain the verified no-diff exemption.
 - Keep read-only and research results outside the PR gate unless they publish their own verified `agent/<task_id>` branch, and clear stale PR state for those tasks when completing them.
 - Enforce `pr.merge`, `deploy`, and `agent.manage` as human-only permissions across assignment and legacy worker pull claims, record authenticated dashboard human identity on gate decisions, and bind design approval to a manifest digest. Add a unified dashboard review inbox for human decisions and Agent review stages. Codex and Antigravity CLI children now receive a shared explicit environment allowlist with exact-name opt-ins defaulting empty. Restricted action credentials remain deferred.
 - Add an opt-in per-project automatic assignment policy with grant-first candidate filtering, capacity-backed claim leases, refusal/assignment audit events, rollback to legacy claims, and actual-versus-shadow reporting.
@@ -50,6 +50,7 @@
 
 ### 新功能
 
+- Muse `request_rework` can reopen one terminal agent Node on an in-review Requirement graph, keeping its task and batch enrollment while preserving prior attempts and results. Ambiguous selection, active Nodes, and started downstream work are rejected.
 - Dot 可在项目授权范围内读取任务附件元数据、分块读取原件，并通过 SHA-256 校验完整内容。
 - 新任务生命周期事件提供版本化迁移字段，关联前后状态、阶段、执行尝试和下一负责人；历史事件及受限的实时事件字段保持兼容。
 - Worker 心跳超时与恢复记录持久边沿事件，保留实际超时和观测时间，正常心跳不产生通知噪音。
@@ -65,6 +66,7 @@
 
 ### 修复
 
+- Graph Node 重开后，旧 attempt 的结果重放会被 fence 拒绝；再次提交空结果仍进入 `empty_result` 人工处理，不会回到 awaiting_acceptance。
 - Requirement Graph 执行提示现包含认领的 Worker 身份；节点查询可刷新当前 attempt。Graph 澄清通过节点 fence 暂停并在答复后生成新 attempt，空结果或未确认验收的结果会进入人工处理状态。
 - 修复 Requirement Graph Node 完成时保存执行会话引用触发 AttemptHistory 保护错误的问题；结果提交可安全重试，worker 在结果待提交期间继续续租并保留恢复日志。
 - 自动派单启用项目的接单诊断现在核对 Agent 与项目权限，避免权限拒绝仍显示为可接单；看板与任务详情同时展示缺权限、缺能力、离线和并发原因。
