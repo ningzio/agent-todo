@@ -77,6 +77,12 @@ from .task_eligibility import eligibility_snapshot
 from .workflow_config import WorkflowConfig
 
 MAX_SUBTASKS = 3
+BATCH_ROLLOUT_WORKER_ID = "osaka-a1-01"
+BATCH_ROLLOUT_MAX_ACTIVE_TASKS = 1
+BATCH_ROLLOUT_MAX_TASKS = 3
+BATCH_ROLLOUT_PERMISSIONS = frozenset({
+    "task.claim", "task.submit", "code.read", "project.view",
+})
 log = logging.getLogger(__name__)
 
 
@@ -1439,7 +1445,7 @@ class TaskEngine(MergeQueueMixin):
                         "only an unsealed legacy canary graph draft can be approved",
                         code="state_conflict",
                     )
-                self._require_safe_requirement_graph_canary(task, graph)
+                self._require_safe_requirement_graph_migration(task, graph, self.db._conn)
                 if (task["status"] != TaskStatus.DRAFT.value
                         or any(value is not None for value in overrides.values())):
                     raise EngineError(
@@ -1749,6 +1755,163 @@ class TaskEngine(MergeQueueMixin):
                 code="graph_canary_not_safe",
             )
 
+    def _require_requirement_graph_batch_candidate(
+        self, task: dict[str, Any], conn,
+    ) -> str:
+        rollout_id = self.settings.requirement_graph_batch_rollout_id
+        if (not self.settings.requirement_graph_batch_enabled
+                or not rollout_id
+                or task["id"] not in self.settings.parsed_requirement_graph_batch_task_ids):
+            raise EngineError(
+                "task is not explicitly enabled for the Requirement graph batch",
+                code="graph_batch_not_allowed",
+            )
+        state = conn.execute(
+            "SELECT tripped_at,trigger_reason FROM requirement_graph_batch_rollouts "
+            "WHERE rollout_id=?", (rollout_id,),
+        ).fetchone()
+        if state and state["tripped_at"]:
+            raise EngineError(
+                f"Requirement graph batch rollout is closed: {state['trigger_reason']}",
+                code="graph_rollout_tripped",
+            )
+        if task.get("workflow_type") != "research" or task.get("notify_policy") != "immediate":
+            raise EngineError(
+                "batch tasks must use the research workflow and immediate notification policy",
+                code="graph_batch_not_safe",
+            )
+        if (task.get("parent_id") or task.get("depends_on") or task.get("allow_subtasks")
+                or task.get("artifacts") or task.get("stage_history")
+                or task.get("locked_by_worker_id") or task.get("lease_expires_at")):
+            raise EngineError(
+                "batch tasks must be new standalone tasks without prior work",
+                code="graph_batch_not_safe",
+            )
+        if task.get("repo") and task.get("repo") not in self.settings.github_repos:
+            raise EngineError("batch task repository is not allowed", code="graph_batch_not_safe")
+        stages = (task.get("plan") or {}).get("stages")
+        if not isinstance(stages, list) or len(stages) != 1:
+            raise EngineError(
+                "batch research tasks must contain exactly one stage",
+                code="graph_batch_not_safe",
+            )
+        try:
+            stage = task_stage(task, str(stages[0].get("name") or ""))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise EngineError("batch stage cannot be resolved", code="graph_batch_not_safe") from exc
+        permissions = set(stage.required_permissions) | set(stage.session_permissions_max)
+        if (stage.name != "research" or stage.default_executor != "codex"
+                or stage.default_permission != "readonly" or stage.human_gate
+                or stage.requires_verdict or stage.model != "gpt-6.3-astra"
+                or not permissions <= BATCH_ROLLOUT_PERMISSIONS):
+            raise EngineError(
+                "batch stage must be one read-only Codex research stage with the approved model and permissions",
+                code="graph_batch_not_safe",
+            )
+        return rollout_id
+
+    def _require_requirement_graph_batch_member(
+        self, task: dict[str, Any], conn, *, worker_id: str | None = None,
+    ) -> str:
+        rollout_id = self.db.requirement_graph_batch_rollout_id_for_task(task["id"], conn=conn)
+        if rollout_id is None:
+            raise EngineError("task is not enrolled in a Requirement graph batch",
+                              code="graph_batch_not_allowed")
+        if (
+            not self.settings.requirement_graph_batch_enabled
+            or rollout_id != self.settings.requirement_graph_batch_rollout_id
+            or task["id"] not in self.settings.parsed_requirement_graph_batch_task_ids
+        ):
+            raise EngineError(
+                "Requirement graph batch gate is disabled for this rollout",
+                code="graph_rollout_disabled",
+            )
+        state = conn.execute(
+            "SELECT tripped_at,trigger_reason FROM requirement_graph_batch_rollouts "
+            "WHERE rollout_id=?", (rollout_id,),
+        ).fetchone()
+        if state and state["tripped_at"]:
+            raise EngineError(
+                f"Requirement graph batch rollout is closed: {state['trigger_reason']}",
+                code="graph_rollout_tripped",
+            )
+        if worker_id is not None and worker_id != BATCH_ROLLOUT_WORKER_ID:
+            raise EngineError("batch graph claims are restricted to Osaka", code="forbidden")
+        return rollout_id
+
+    def _require_safe_requirement_graph_batch(
+        self, task: dict[str, Any], graph: RequirementGraph,
+    ) -> None:
+        if (len(graph.requirements) != 1 or len(graph.nodes) != 1
+                or graph.dependencies or graph.attempt_history or graph.artifacts):
+            raise EngineError(
+                "batch graph must be one root and one untouched Node without dependencies",
+                code="graph_batch_not_safe",
+            )
+        root = graph.requirements[0]
+        node = graph.nodes[0]
+        permissions = set(node.required_permissions) | set(node.session_permissions_max)
+        if (root.depth != 0 or root.template_key != "research"
+                or node.kind != "agent" or node.execution_mode != "auto"
+                or node.permission_mode != "readonly" or node.can_expand
+                or node.require_code_delivery or node.require_verdict or node.required_gate
+                or node.depends_on or node.node_key != "research"
+                or node.instruction != str(task.get("description") or "")
+                or node.acceptance != str(task.get("acceptance_criteria") or "")
+                or not permissions <= BATCH_ROLLOUT_PERMISSIONS):
+            raise EngineError(
+                "batch graph must remain one read-only research Node with no write permissions",
+                code="graph_batch_not_safe",
+            )
+
+    def _require_safe_requirement_graph_migration(
+        self, task: dict[str, Any], graph: RequirementGraph, conn,
+    ) -> None:
+        if self.db.requirement_graph_batch_rollout_id_for_task(task["id"], conn=conn):
+            self._require_requirement_graph_batch_member(task, conn)
+            self._require_safe_requirement_graph_batch(task, graph)
+        else:
+            self._require_safe_requirement_graph_canary(task, graph)
+
+    def _require_requirement_graph_claim_mode(
+        self, task: dict[str, Any], conn, worker_id: str,
+    ) -> str:
+        if self.db.requirement_graph_batch_rollout_id_for_task(task["id"], conn=conn):
+            self._require_requirement_graph_batch_member(task, conn, worker_id=worker_id)
+            return "batch"
+        self._require_requirement_graph_canary(task)
+        return "canary"
+
+    def requirement_graph_batch_rollout_status(
+        self, rollout_id: str | None = None,
+    ) -> dict[str, Any]:
+        configured_rollout_id = self.settings.requirement_graph_batch_rollout_id
+        rollout_id = rollout_id or configured_rollout_id
+        if not rollout_id:
+            return {
+                "enabled": self.settings.requirement_graph_batch_enabled,
+                "gate_open": False,
+                "rollout_id": None,
+                "task_ids": self.settings.parsed_requirement_graph_batch_task_ids,
+                "admitted_count": 0,
+                "active_task_ids": [],
+                "tripped": False,
+                "trigger_reason": None,
+                "affected_task_ids": [],
+                "events": [],
+            }
+        state = self.db.get_requirement_graph_batch_rollout(rollout_id)
+        enabled = bool(
+            self.settings.requirement_graph_batch_enabled
+            and rollout_id == configured_rollout_id
+        )
+        return {
+            **state,
+            "enabled": enabled,
+            "gate_open": enabled and not state["tripped"],
+            "task_ids": self.settings.parsed_requirement_graph_batch_task_ids,
+        }
+
     def preview_requirement_graph_shadow(self, task_id: str) -> dict[str, Any]:
         """Return a read-only legacy-to-v2 comparison without persisting graph rows."""
         if not self.settings.requirement_graph_shadow_enabled:
@@ -1905,80 +2068,155 @@ class TaskEngine(MergeQueueMixin):
             )
         return nodes, dependencies
 
+    def _create_requirement_graph_draft_locked(
+        self, conn, task: dict[str, Any], *, actor: str, batch: bool,
+    ) -> None:
+        if task["status"] != TaskStatus.DRAFT.value:
+            raise EngineError("only a new draft task can start a Requirement graph draft",
+                              code="state_conflict")
+        if task.get("locked_by_worker_id") or task.get("lease_expires_at"):
+            raise EngineError("task has a legacy worker lease", code="state_conflict")
+        if task.get("stage_history"):
+            raise EngineError("graph drafts require a task with no legacy attempts",
+                              code="state_conflict")
+        if conn.execute("SELECT 1 FROM requirements WHERE task_id=?", (task["id"],)).fetchone():
+            raise EngineError("task already has a Requirement graph", code="state_conflict")
+        try:
+            shadow = map_legacy_task_to_requirement_graph(task)
+            mapped_root = shadow.requirements[0]
+            manifest = {
+                **mapped_root.manifest,
+                "mapping_warnings": list(shadow.mapping_warnings),
+                "editable_nodes": [],
+            }
+            root = mapped_root.model_copy(update={
+                "manifest": manifest,
+                "manifest_sha256": manifest_digest(manifest),
+                "revision": 0,
+                "status": "draft",
+                "sealed_at": None,
+                "created_by": actor,
+            })
+            nodes = [node.model_copy(update={"status": "pending"}) for node in shadow.nodes]
+            graph = RequirementGraph.model_validate({
+                "requirements": [root], "nodes": nodes,
+                "dependencies": shadow.dependencies,
+                "attempt_history": [],
+                "result_summaries": shadow.result_summaries,
+                "deliverables": [], "artifacts": shadow.artifacts,
+            })
+            if batch:
+                self._require_safe_requirement_graph_batch(task, graph)
+            else:
+                self._require_safe_requirement_graph_canary(task, graph)
+        except (TypeError, ValueError) as exc:
+            if isinstance(exc, EngineError):
+                raise
+            raise EngineError(f"cannot create Requirement graph draft: {exc}",
+                              code="invalid_graph") from exc
+        self._insert_graph_requirement_locked(conn, graph.requirements[0])
+        for node in graph.nodes:
+            self._insert_graph_node_locked(conn, node)
+        self._insert_graph_dependencies_locked(conn, graph.dependencies)
+        for summary in graph.result_summaries:
+            conn.execute(
+                "INSERT INTO result_summaries(summary_id,task_id,requirement_id,node_id,"
+                "source_attempt_id,input_version,outcome,verdict,summary,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (summary.summary_id, summary.task_id, summary.requirement_id,
+                 summary.node_id, summary.source_attempt_id, summary.input_version,
+                 summary.outcome, summary.verdict, summary.summary, summary.created_at),
+            )
+        for artifact in graph.artifacts:
+            conn.execute(
+                "INSERT INTO artifacts(artifact_id,task_id,requirement_id,node_id,attempt_id,"
+                "name,media_type,size_bytes,sha256,uri,legacy,legacy_payload_json,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (artifact.artifact_id, artifact.task_id, artifact.requirement_id,
+                 artifact.node_id, artifact.attempt_id, artifact.name, artifact.media_type,
+                 artifact.size_bytes, artifact.sha256, artifact.uri, int(artifact.legacy),
+                 canonical_json(artifact.legacy_payload) if artifact.legacy else None,
+                 artifact.created_at),
+            )
+        self.db.add_event(
+            task["id"], actor, "requirement_graph_draft_created",
+            "Requirement graph draft created from the frozen task plan",
+            {"root_requirement_id": root.requirement_id, "revision": root.revision,
+             "rollout_mode": "batch" if batch else "canary"},
+        )
+
+    def _batch_admission_overrun_locked(
+        self, conn, rollout_id: str, candidate_task_id: str,
+    ) -> tuple[str, list[str]] | None:
+        member_rows = conn.execute(
+            "SELECT batch.task_id,tasks.status FROM requirement_graph_batch_tasks AS batch "
+            "JOIN tasks ON tasks.id=batch.task_id ORDER BY batch.admitted_at,batch.task_id"
+        ).fetchall()
+        active_ids = [
+            row["task_id"] for row in member_rows
+            if row["status"] not in {TaskStatus.DONE.value, TaskStatus.FAILED.value,
+                                     TaskStatus.CANCELLED.value}
+        ]
+        admitted_count = conn.execute(
+            "SELECT COUNT(*) FROM requirement_graph_batch_tasks WHERE rollout_id=?",
+            (rollout_id,),
+        ).fetchone()[0]
+        if admitted_count >= BATCH_ROLLOUT_MAX_TASKS:
+            return "cumulative_limit_exceeded", sorted({*active_ids, candidate_task_id})
+        if len(active_ids) >= BATCH_ROLLOUT_MAX_ACTIVE_TASKS:
+            return "concurrency_limit_exceeded", sorted({*active_ids, candidate_task_id})
+        return None
+
     def create_requirement_graph_draft(self, task_id: str, *, actor: str = "muse") -> dict[str, Any]:
-        """Create a canary-only graph draft from a fresh frozen legacy plan."""
+        """Create a guarded single-task canary or explicitly allowlisted batch graph."""
+        deferred_error: EngineError | None = None
         with self.db.transaction() as conn:
             task = self._get(task_id)
-            self._require_requirement_graph_canary(task)
-            if task["status"] != TaskStatus.DRAFT.value:
-                raise EngineError("only a new draft canary task can start a Requirement graph draft",
-                                  code="state_conflict")
-            if task.get("locked_by_worker_id") or task.get("lease_expires_at"):
-                raise EngineError("task has a legacy worker lease", code="state_conflict")
-            if task.get("stage_history"):
-                raise EngineError("graph drafts require a task with no legacy attempts",
-                                  code="state_conflict")
-            if conn.execute("SELECT 1 FROM requirements WHERE task_id=?", (task_id,)).fetchone():
-                raise EngineError("task already has a Requirement graph", code="state_conflict")
-            try:
-                shadow = map_legacy_task_to_requirement_graph(task)
-                mapped_root = shadow.requirements[0]
-                manifest = {
-                    **mapped_root.manifest,
-                    "mapping_warnings": list(shadow.mapping_warnings),
-                    "editable_nodes": [],
-                }
-                root = mapped_root.model_copy(update={
-                    "manifest": manifest,
-                    "manifest_sha256": manifest_digest(manifest),
-                    "revision": 0,
-                    "status": "draft",
-                    "sealed_at": None,
-                    "created_by": actor,
-                })
-                nodes = [node.model_copy(update={"status": "pending"}) for node in shadow.nodes]
-                graph = RequirementGraph.model_validate({
-                    "requirements": [root], "nodes": nodes,
-                    "dependencies": shadow.dependencies,
-                    "attempt_history": [],
-                    "result_summaries": shadow.result_summaries,
-                    "deliverables": [], "artifacts": shadow.artifacts,
-                })
-                self._require_safe_requirement_graph_canary(task, graph)
-            except (TypeError, ValueError) as exc:
-                if isinstance(exc, EngineError):
-                    raise
-                raise EngineError(f"cannot create Requirement graph draft: {exc}",
-                                  code="invalid_graph") from exc
-            self._insert_graph_requirement_locked(conn, graph.requirements[0])
-            for node in graph.nodes:
-                self._insert_graph_node_locked(conn, node)
-            self._insert_graph_dependencies_locked(conn, graph.dependencies)
-            for summary in graph.result_summaries:
-                conn.execute(
-                    "INSERT INTO result_summaries(summary_id,task_id,requirement_id,node_id,"
-                    "source_attempt_id,input_version,outcome,verdict,summary,created_at) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (summary.summary_id, summary.task_id, summary.requirement_id,
-                     summary.node_id, summary.source_attempt_id, summary.input_version,
-                     summary.outcome, summary.verdict, summary.summary, summary.created_at),
-                )
-            for artifact in graph.artifacts:
-                conn.execute(
-                    "INSERT INTO artifacts(artifact_id,task_id,requirement_id,node_id,attempt_id,"
-                    "name,media_type,size_bytes,sha256,uri,legacy,legacy_payload_json,created_at) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (artifact.artifact_id, artifact.task_id, artifact.requirement_id,
-                     artifact.node_id, artifact.attempt_id, artifact.name, artifact.media_type,
-                     artifact.size_bytes, artifact.sha256, artifact.uri, int(artifact.legacy),
-                     canonical_json(artifact.legacy_payload) if artifact.legacy else None,
-                     artifact.created_at),
-                )
-            self.db.add_event(
-                task_id, actor, "requirement_graph_draft_created",
-                "Requirement graph draft created from the frozen task plan",
-                {"root_requirement_id": root.requirement_id, "revision": root.revision},
-            )
+            is_canary = task_id == self.settings.requirement_graph_canary_task_id
+            if is_canary:
+                self._require_requirement_graph_canary(task)
+                self._create_requirement_graph_draft_locked(conn, task, actor=actor, batch=False)
+            elif self.settings.requirement_graph_batch_enabled:
+                rollout_id = self._require_requirement_graph_batch_candidate(task, conn)
+                enrolled = conn.execute(
+                    "SELECT rollout_id FROM requirement_graph_batch_tasks WHERE task_id=?",
+                    (task_id,),
+                ).fetchone()
+                if enrolled is not None:
+                    raise EngineError(
+                        "task is already enrolled in a Requirement graph batch",
+                        code="state_conflict",
+                    )
+                overrun = self._batch_admission_overrun_locked(conn, rollout_id, task_id)
+                if overrun:
+                    reason, affected_ids = overrun
+                    self.db.trip_requirement_graph_batch_rollout(
+                        rollout_id, reason, affected_ids,
+                    )
+                    deferred_error = EngineError(
+                        f"Requirement graph batch limit exceeded: {reason}",
+                        code="graph_rollout_tripped",
+                        context={"rollout_id": rollout_id, "trigger_reason": reason,
+                                 "affected_task_ids": affected_ids},
+                    )
+                else:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO requirement_graph_batch_rollouts "
+                        "(rollout_id,created_at,updated_at) VALUES (?,?,?)",
+                        (rollout_id, now_iso(), now_iso()),
+                    )
+                    conn.execute(
+                        "INSERT INTO requirement_graph_batch_tasks(rollout_id,task_id,admitted_at) "
+                        "VALUES (?,?,?)",
+                        (rollout_id, task_id, now_iso()),
+                    )
+                    self._create_requirement_graph_draft_locked(
+                        conn, task, actor=actor, batch=True,
+                    )
+            else:
+                self._require_requirement_graph_canary(task)
+        if deferred_error:
+            raise deferred_error
         return self.get_requirement_graph_state(task_id)
 
     def get_requirement_graph_state(self, task_id: str) -> dict[str, Any]:
@@ -2091,7 +2329,7 @@ class TaskEngine(MergeQueueMixin):
                                   if item.node_id is None],
                 })
                 if root.manifest.get("source") == "legacy_task_plan":
-                    self._require_safe_requirement_graph_canary(task, replacement)
+                    self._require_safe_requirement_graph_migration(task, replacement, conn)
             except (TypeError, ValueError) as exc:
                 if isinstance(exc, EngineError):
                     raise
@@ -2150,7 +2388,7 @@ class TaskEngine(MergeQueueMixin):
             except ValueError as exc:
                 raise EngineError(f"invalid Requirement graph: {exc}", code="invalid_graph") from exc
             if requirement.manifest.get("source") == "legacy_task_plan":
-                self._require_safe_requirement_graph_canary(task, graph)
+                self._require_safe_requirement_graph_migration(task, graph, conn)
             if any(
                 node.permission_mode == "workspace-write"
                 and "code.write" not in node.required_permissions
@@ -2242,7 +2480,7 @@ class TaskEngine(MergeQueueMixin):
             if root is None or root.depth != 0 or root.status != "sealed":
                 raise EngineError("activation requires the sealed root Requirement", code="invalid_graph")
             if root.manifest.get("source") == "legacy_task_plan":
-                self._require_safe_requirement_graph_canary(task, graph)
+                self._require_safe_requirement_graph_migration(task, graph, conn)
             activated_at = now_iso()
             conn.execute(
                 "INSERT INTO requirement_graph_runtime(task_id,root_requirement_id,plan_sha256,"
@@ -2841,7 +3079,37 @@ class TaskEngine(MergeQueueMixin):
             }:
                 trigger = "in_review" if task_status == TaskStatus.IN_REVIEW.value else task_status
                 self.notifier.maybe_enqueue_for_task(self._get(task["id"]), trigger)
+        rollout_id = self.db.requirement_graph_batch_rollout_id_for_task(task["id"], conn=conn)
+        if rollout_id and task_status in {TaskStatus.BLOCKED.value, TaskStatus.FAILED.value}:
+            self._trip_requirement_graph_batch_locked(
+                conn, rollout_id, "graph_task_failed_or_blocked", [task["id"]],
+            )
+        elif rollout_id and root_status == "awaiting_acceptance":
+            admitted = conn.execute(
+                "SELECT COUNT(*) FROM requirement_graph_batch_tasks WHERE rollout_id=?",
+                (rollout_id,),
+            ).fetchone()[0]
+            if admitted >= BATCH_ROLLOUT_MAX_TASKS:
+                members = conn.execute(
+                    "SELECT task_id FROM requirement_graph_batch_tasks WHERE rollout_id=?",
+                    (rollout_id,),
+                ).fetchall()
+                self._trip_requirement_graph_batch_locked(
+                    conn, rollout_id, "cumulative_limit_reached",
+                    [row["task_id"] for row in members],
+                )
         return {"root_status": root_status, "task_status": task_status, "changed": changed}
+
+    def _trip_requirement_graph_batch_locked(
+        self, conn, rollout_id: str, reason: str, task_ids: list[str],
+    ) -> None:
+        members = conn.execute(
+            "SELECT task_id FROM requirement_graph_batch_tasks WHERE rollout_id=?",
+            (rollout_id,),
+        ).fetchall()
+        self.db.trip_requirement_graph_batch_rollout(
+            rollout_id, reason, [*task_ids, *(row["task_id"] for row in members)],
+        )
 
     def _graph_fenced_attempt(
         self,
@@ -3012,6 +3280,7 @@ class TaskEngine(MergeQueueMixin):
         now = iso(at)
         with self.db.transaction() as conn:
             task, runtime = self._require_graph_runtime(conn, task_id)
+            rollout_mode = ""
             root_manifest_row = conn.execute(
                 "SELECT manifest_json FROM requirements WHERE requirement_id=?",
                 (runtime["root_requirement_id"],),
@@ -3019,10 +3288,35 @@ class TaskEngine(MergeQueueMixin):
             if root_manifest_row and json.loads(root_manifest_row["manifest_json"]).get(
                 "source"
             ) == "legacy_task_plan":
-                self._require_requirement_graph_canary(task)
-            if task["status"] not in {TaskStatus.QUEUED.value, TaskStatus.RUNNING.value}:
+                rollout_mode = self._require_requirement_graph_claim_mode(task, conn, worker_id)
+                if rollout_mode == "batch":
+                    rollout_id = self.db.requirement_graph_batch_rollout_id_for_task(
+                        task_id, conn=conn,
+                    )
+                    active_rows = conn.execute(
+                        "SELECT batch.task_id FROM requirement_graph_batch_tasks AS batch "
+                        "JOIN tasks ON tasks.id=batch.task_id "
+                        "WHERE tasks.status NOT IN ('done','failed','cancelled') "
+                        "ORDER BY batch.task_id"
+                    ).fetchall()
+                    if len(active_rows) > BATCH_ROLLOUT_MAX_ACTIVE_TASKS:
+                        affected_ids = [row["task_id"] for row in active_rows]
+                        self._trip_requirement_graph_batch_locked(
+                            conn, rollout_id, "concurrency_limit_exceeded", affected_ids,
+                        )
+                        denied = "Requirement graph batch concurrency limit exceeded"
+            if denied is None and task["status"] not in {
+                TaskStatus.QUEUED.value, TaskStatus.RUNNING.value,
+            }:
+                if rollout_mode == "batch":
+                    rollout_id = self.db.requirement_graph_batch_rollout_id_for_task(
+                        task_id, conn=conn,
+                    )
+                    self._trip_requirement_graph_batch_locked(
+                        conn, rollout_id, "duplicate_claim", [task_id],
+                    )
                 denied = f"task is {task['status']}, not queueable"
-            else:
+            elif denied is None:
                 refreshed = self._refresh_requirement_graph_locked(
                     conn, task_id, runtime["root_requirement_id"],
                 )
@@ -3046,6 +3340,15 @@ class TaskEngine(MergeQueueMixin):
                     conn, task_id, runtime["root_requirement_id"],
                 )}
                 if node_id not in ready_ids:
+                    if rollout_mode == "batch" and node["status"] in {
+                        "running", "succeeded", "failed", "in_review", "cancelled",
+                    }:
+                        rollout_id = self.db.requirement_graph_batch_rollout_id_for_task(
+                            task_id, conn=conn,
+                        )
+                        self._trip_requirement_graph_batch_locked(
+                            conn, rollout_id, "duplicate_claim", [task_id],
+                        )
                     denied = "Node is not ready because its Requirement or dependencies are unsettled"
                 else:
                     if node["permission_mode"] == "workspace-write" and task.get("repo"):
@@ -3186,7 +3489,9 @@ class TaskEngine(MergeQueueMixin):
                     "source"
                 ) == "legacy_task_plan":
                     try:
-                        self._require_requirement_graph_canary(task)
+                        self._require_requirement_graph_claim_mode(
+                            task, self.db._conn, worker_id,
+                        )
                     except EngineError:
                         continue
                 for node in self._graph_ready_nodes_locked(
@@ -3206,7 +3511,10 @@ class TaskEngine(MergeQueueMixin):
                     task_id, node_id, worker_id, executor=executor,
                 )
             except EngineError as exc:
-                if exc.code in {"not_ready", "forbidden", "repo_write_locked"}:
+                if exc.code in {
+                    "not_ready", "forbidden", "repo_write_locked", "graph_rollout_tripped",
+                    "graph_rollout_disabled",
+                }:
                     continue
                 raise
             with self.db.read_snapshot():
@@ -3430,6 +3738,13 @@ class TaskEngine(MergeQueueMixin):
                         "graph attempt was already settled with a different result",
                         code="result_conflict",
                     )
+                rollout_id = self.db.requirement_graph_batch_rollout_id_for_task(
+                    task_id, conn=conn,
+                )
+                if rollout_id:
+                    self._trip_requirement_graph_batch_locked(
+                        conn, rollout_id, "duplicate_result", [task_id],
+                    )
                 node_status = conn.execute(
                     "SELECT status FROM nodes WHERE task_id=? AND node_id=?",
                     (task_id, node_id),
@@ -3457,6 +3772,13 @@ class TaskEngine(MergeQueueMixin):
                 self._revoke_graph_attempt_locked(
                     conn, task_id, runtime["root_requirement_id"], node, attempt, now=now,
                 )
+                rollout_id = self.db.requirement_graph_batch_rollout_id_for_task(
+                    task_id, conn=conn,
+                )
+                if rollout_id:
+                    self._trip_requirement_graph_batch_locked(
+                        conn, rollout_id, "graph_result_state_mismatch", [task_id],
+                    )
                 result = {"ok": False, "reason": "authorization_revoked", "attempt_id": attempt_id}
             else:
                 finished_session_ref_json = None
@@ -3489,8 +3811,14 @@ class TaskEngine(MergeQueueMixin):
                         "SELECT COUNT(*) FROM attempt_history WHERE node_id=? "
                         "AND outcome IN ('failed','lease_expired')", (node_id,),
                     ).fetchone()[0]
-                    task_retry_limit = max(0, int(task.get("max_retries", 2)))
-                    node_status = "pending" if failures <= task_retry_limit else "failed"
+                    rollout_id = self.db.requirement_graph_batch_rollout_id_for_task(
+                        task_id, conn=conn,
+                    )
+                    if rollout_id:
+                        node_status = "failed"
+                    else:
+                        task_retry_limit = max(0, int(task.get("max_retries", 2)))
+                        node_status = "pending" if failures <= task_retry_limit else "failed"
                     conn.execute("UPDATE nodes SET status=? WHERE node_id=?", (node_status, node_id))
                 elif settled_outcome == "rejected":
                     rejections = conn.execute(
@@ -3567,12 +3895,19 @@ class TaskEngine(MergeQueueMixin):
         """Persist a worker result and finalize its Node in one fenced transaction."""
         if exit_code != 0 and verdict is not None:
             raise EngineError("failed Node results cannot include a verdict", code="invalid_arguments")
-        return self.finish_requirement_graph_node(
-            task_id, node_id, attempt_id, fence, worker_id, summary,
-            outcome="completed" if exit_code == 0 else "failed",
-            verdict=verdict,
-            session_ref=session_ref,
-        )
+        try:
+            return self.finish_requirement_graph_node(
+                task_id, node_id, attempt_id, fence, worker_id, summary,
+                outcome="completed" if exit_code == 0 else "failed",
+                verdict=verdict,
+                session_ref=session_ref,
+            )
+        except EngineError as exc:
+            if exc.code in {"not_found", "result_conflict", "stale_attempt", "state_conflict"}:
+                self.db.trip_requirement_graph_batch_for_task(
+                    task_id, "graph_result_state_mismatch",
+                )
+            raise
 
     def yield_requirement_graph_node_for_children(
         self,
@@ -3818,6 +4153,28 @@ class TaskEngine(MergeQueueMixin):
         now = iso(now_value) if isinstance(now_value, datetime) else str(now_value)
         reclaimed = 0
         with self.db.transaction() as conn:
+            workers = {
+                worker["id"]: worker
+                for worker in self.db.list_workers(self.settings.lease_seconds, as_of=now_value)
+            }
+            active_batch_attempts = conn.execute(
+                "SELECT attempt.task_id,attempt.node_id,"
+                "json_extract(attempt.session_ref_json,'$.worker_id') AS worker_id "
+                "FROM attempt_history AS attempt "
+                "JOIN requirement_graph_batch_tasks AS batch ON batch.task_id=attempt.task_id "
+                "WHERE attempt.outcome='running' AND attempt.lease_expires_at>?",
+                (now,),
+            ).fetchall()
+            for attempt in active_batch_attempts:
+                worker = workers.get(attempt["worker_id"])
+                if worker is None or not worker["online"]:
+                    rollout_id = self.db.requirement_graph_batch_rollout_id_for_task(
+                        attempt["task_id"], conn=conn,
+                    )
+                    if rollout_id:
+                        self._trip_requirement_graph_batch_locked(
+                            conn, rollout_id, "worker_heartbeat_lost", [attempt["task_id"]],
+                        )
             expired = conn.execute(
                 "SELECT attempt_id,task_id,node_id FROM attempt_history "
                 "WHERE outcome='running' AND lease_expires_at<=? ORDER BY lease_expires_at,attempt_id",
@@ -3849,9 +4206,16 @@ class TaskEngine(MergeQueueMixin):
                     "SELECT COUNT(*) FROM attempt_history WHERE node_id=? "
                     "AND outcome IN ('failed','lease_expired')", (row["node_id"],),
                 ).fetchone()[0]
-                next_status = (
+                rollout_id = self.db.requirement_graph_batch_rollout_id_for_task(
+                    row["task_id"], conn=conn,
+                )
+                next_status = "failed" if rollout_id else (
                     "pending" if failures <= max(0, int(task.get("max_retries", 2))) else "failed"
                 )
+                if rollout_id:
+                    self._trip_requirement_graph_batch_locked(
+                        conn, rollout_id, "graph_lease_expired", [row["task_id"]],
+                    )
                 conn.execute("UPDATE nodes SET status=? WHERE node_id=?", (next_status, row["node_id"]))
                 self.db.add_event(
                     row["task_id"], "system", "requirement_graph_lease_expired",

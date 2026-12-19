@@ -4,6 +4,7 @@ columns decoded (``depends_on_json`` -> ``depends_on`` etc.)."""
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import sqlite3
 import threading
@@ -1226,6 +1227,118 @@ class Database:
             )
 
     # -------------------------------------------------------------- outbox
+
+    def requirement_graph_batch_rollout_id_for_task(
+        self, task_id: str, *, conn: sqlite3.Connection | None = None,
+    ) -> str | None:
+        connection = conn or self._conn
+        row = connection.execute(
+            "SELECT rollout_id FROM requirement_graph_batch_tasks WHERE task_id=?",
+            (task_id,),
+        ).fetchone()
+        return row["rollout_id"] if row else None
+
+    def trip_requirement_graph_batch_rollout(
+        self, rollout_id: str, reason: str, affected_task_ids: list[str] | tuple[str, ...],
+    ) -> bool:
+        task_ids = sorted({task_id for task_id in affected_task_ids if task_id})
+        created_at = now_iso()
+        affected_json = json.dumps(task_ids, ensure_ascii=False)
+        dedup_source = f"{rollout_id}\n{reason}\n{affected_json}"
+        dedup_key = hashlib.sha256(dedup_source.encode("utf-8")).hexdigest()
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO requirement_graph_batch_rollouts "
+                "(rollout_id,created_at,updated_at) VALUES (?,?,?)",
+                (rollout_id, created_at, created_at),
+            )
+            state = conn.execute(
+                "SELECT * FROM requirement_graph_batch_rollouts WHERE rollout_id=?",
+                (rollout_id,),
+            ).fetchone()
+            first_trip = state["tripped_at"] is None
+            merged_task_ids = sorted({
+                *json.loads(state["affected_task_ids_json"] or "[]"), *task_ids,
+            })
+            conn.execute(
+                "UPDATE requirement_graph_batch_rollouts SET tripped_at=COALESCE(tripped_at,?),"
+                "trigger_reason=COALESCE(trigger_reason,?),affected_task_ids_json=?,updated_at=? "
+                "WHERE rollout_id=?",
+                (created_at, reason, json.dumps(merged_task_ids, ensure_ascii=False),
+                 created_at, rollout_id),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO requirement_graph_batch_events "
+                "(rollout_id,trigger_reason,affected_task_ids_json,dedup_key,created_at) "
+                "VALUES (?,?,?,?,?)",
+                (rollout_id, reason, affected_json, dedup_key, created_at),
+            )
+            if first_trip:
+                for task_id in task_ids:
+                    if conn.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone():
+                        self.add_event(
+                            task_id,
+                            "system",
+                            "requirement_graph_rollout_tripped",
+                            f"Requirement graph batch gate closed: {reason}",
+                            {"rollout_id": rollout_id, "trigger_reason": reason,
+                             "affected_task_ids": merged_task_ids, "gate_state": "closed"},
+                            created_at=created_at,
+                        )
+        return first_trip
+
+    def trip_requirement_graph_batch_for_task(
+        self, task_id: str, reason: str, *, extra_task_ids: list[str] | tuple[str, ...] = (),
+    ) -> bool:
+        with self.transaction() as conn:
+            rollout_id = self.requirement_graph_batch_rollout_id_for_task(task_id, conn=conn)
+            if rollout_id is None:
+                return False
+            self.trip_requirement_graph_batch_rollout(
+                rollout_id, reason, [task_id, *extra_task_ids],
+            )
+            return True
+
+    def get_requirement_graph_batch_rollout(self, rollout_id: str) -> dict[str, Any]:
+        with self._lock:
+            state_row = self._conn.execute(
+                "SELECT * FROM requirement_graph_batch_rollouts WHERE rollout_id=?",
+                (rollout_id,),
+            ).fetchone()
+            member_rows = self._conn.execute(
+                "SELECT batch.task_id,tasks.status,batch.admitted_at "
+                "FROM requirement_graph_batch_tasks AS batch "
+                "JOIN tasks ON tasks.id=batch.task_id "
+                "WHERE batch.rollout_id=? ORDER BY batch.admitted_at,batch.task_id",
+                (rollout_id,),
+            ).fetchall()
+            event_rows = self._conn.execute(
+                "SELECT trigger_reason,affected_task_ids_json,created_at "
+                "FROM requirement_graph_batch_events WHERE rollout_id=? ORDER BY id DESC LIMIT 20",
+                (rollout_id,),
+            ).fetchall()
+        state = dict(state_row) if state_row else {
+            "rollout_id": rollout_id,
+            "tripped_at": None,
+            "trigger_reason": None,
+            "affected_task_ids_json": "[]",
+        }
+        state["affected_task_ids"] = json.loads(state.pop("affected_task_ids_json") or "[]")
+        members = [dict(row) for row in member_rows]
+        state["tasks"] = members
+        state["admitted_count"] = len(members)
+        state["active_task_ids"] = [
+            row["task_id"] for row in members
+            if row["status"] not in {"done", "failed", "cancelled"}
+        ]
+        state["events"] = [
+            {**dict(row), "affected_task_ids": json.loads(row["affected_task_ids_json"])}
+            for row in event_rows
+        ]
+        for event in state["events"]:
+            event.pop("affected_task_ids_json", None)
+        state["tripped"] = bool(state["tripped_at"])
+        return state
 
     def insert_outbox(self, row: dict[str, Any]) -> int | None:
         """Insert; returns id, or None when ``dedup_key`` already exists."""

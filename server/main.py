@@ -468,6 +468,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.get("/api/admin/requirement-graph/batch-rollout", dependencies=admin)
+    def requirement_graph_batch_rollout_status(rollout_id: str | None = Query(default=None)) -> Response:
+        return JSONResponse(
+            engine.requirement_graph_batch_rollout_status(rollout_id),
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.get("/api/admin/auto-assignment/projects", dependencies=admin)
     def auto_assignment_projects() -> dict[str, Any]:
         return {"projects": db.auto_assignment.list_projects()}
