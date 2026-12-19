@@ -46,6 +46,9 @@ class Settings(BaseSettings):
     requirement_graph_canary_enabled: bool = False
     requirement_graph_canary_task_id: str = ""
     requirement_graph_canary_recipient: str = ""
+    requirement_graph_batch_enabled: bool = False
+    requirement_graph_batch_rollout_id: str = ""
+    requirement_graph_batch_task_ids: str = ""
 
     @model_validator(mode="after")
     def independent_dot_credential(self):
@@ -99,6 +102,34 @@ class Settings(BaseSettings):
                     "REQUIREMENT_GRAPH_CANARY_RECIPIENT must be one email address"
                 )
         return self
+
+    @model_validator(mode="after")
+    def validate_requirement_graph_batch(self):
+        raw_ids = self.requirement_graph_batch_task_ids
+        task_ids = raw_ids.split(",") if raw_ids else []
+        if any(not task_id or task_id != task_id.strip() for task_id in task_ids):
+            raise ValueError("REQUIREMENT_GRAPH_BATCH_TASK_IDS must contain trimmed task IDs")
+        if len(task_ids) != len(set(task_ids)):
+            raise ValueError("REQUIREMENT_GRAPH_BATCH_TASK_IDS must not contain duplicates")
+        if len(task_ids) > 3:
+            raise ValueError("REQUIREMENT_GRAPH_BATCH_TASK_IDS cannot exceed 3 entries")
+        if self.requirement_graph_batch_enabled:
+            rollout_id = self.requirement_graph_batch_rollout_id
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", rollout_id):
+                raise ValueError(
+                    "REQUIREMENT_GRAPH_BATCH_ROLLOUT_ID must be a nonempty 1-64 character identifier"
+                )
+            if not task_ids:
+                raise ValueError("REQUIREMENT_GRAPH_BATCH_TASK_IDS is required when the batch gate is enabled")
+            if self.requirement_graph_canary_enabled:
+                raise ValueError("canary and batch Requirement graph gates cannot be enabled together")
+            if self.requirement_graph_canary_task_id in task_ids:
+                raise ValueError("canary and batch Requirement graph task allowlists cannot overlap")
+        return self
+
+    @property
+    def parsed_requirement_graph_batch_task_ids(self) -> list[str]:
+        return [item.strip() for item in self.requirement_graph_batch_task_ids.split(",") if item.strip()]
 
     @property
     def dot_oauth_enabled(self) -> bool:

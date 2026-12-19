@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add a persistent fail-closed Requirement graph batch gate for up to three explicitly allowlisted, read-only research tasks on the Osaka worker, with a one-task concurrency cap, automatic rollback triggers, and an admin status view; retain the isolated single-task canary path.
 - Add guarded DAG v2 migration canary support with versioned legacy workflow mappings, read-only shadow parity previews, a single task-scoped canary allowlist, Wally-only notification routing, and kill-switch rollback coverage.
 - Restore `complete_task` on the Wally/Muse MCP for accepted `in_review` tasks; keep human gate, Requirement graph acceptance, and rework decisions on the authenticated Dashboard/API, and retain the verified no-diff exemption.
 - Keep read-only and research results outside the PR gate unless they publish their own verified `agent/<task_id>` branch, and clear stale PR state for those tasks when completing them.

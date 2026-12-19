@@ -100,6 +100,9 @@ class NotificationDispatcher:
             # A canary must never fall back to the general Muse mailbox when
             # its isolated recipient is missing, including during rollback.
             log.error("requirement_graph_canary_notification_suppressed: missing recipient for %s", tid)
+            self.db.trip_requirement_graph_batch_for_task(
+                tid, "notification_recipient_missing",
+            )
             return None
         status = task["status"]
         domain = self.settings.email_domain
@@ -136,6 +139,9 @@ class NotificationDispatcher:
                         "system",
                         EventType.NOTIFICATION_SUPPRESSED,
                         "notification cooldown hit; flagged needs_human",
+                    )
+                    self.db.trip_requirement_graph_batch_for_task(
+                        tid, "notification_suppressed",
                     )
                 return None
 
@@ -289,6 +295,9 @@ class NotificationDispatcher:
                 EventType.NOTIFICATION_RETRY if retryable else EventType.NOTIFICATION_FAILED,
                 f"notification delivery failed by {provider}" + ("; retry scheduled" if retryable else ""),
                 {"outbox_id": row["id"], "provider": provider, "next_attempt_at": next_attempt},
+            )
+            self.db.trip_requirement_graph_batch_for_task(
+                row["task_id"], "notification_delivery_failed",
             )
 
     def _supersede_stale_reminder(

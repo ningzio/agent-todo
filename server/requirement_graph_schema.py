@@ -52,6 +52,34 @@ _STATEMENTS = (
             REFERENCES requirements(task_id, requirement_id)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS requirement_graph_batch_rollouts (
+        rollout_id TEXT PRIMARY KEY,
+        tripped_at TEXT,
+        trigger_reason TEXT,
+        affected_task_ids_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS requirement_graph_batch_tasks (
+        rollout_id TEXT NOT NULL REFERENCES requirement_graph_batch_rollouts(rollout_id),
+        task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+        admitted_at TEXT NOT NULL,
+        PRIMARY KEY(rollout_id, task_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS requirement_graph_batch_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        rollout_id TEXT NOT NULL REFERENCES requirement_graph_batch_rollouts(rollout_id),
+        trigger_reason TEXT NOT NULL,
+        affected_task_ids_json TEXT NOT NULL DEFAULT '[]',
+        dedup_key TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL
+    )
+    """,
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_requirements_one_child_per_node "
     "ON requirements(task_id, parent_node_id) WHERE depth=1",
     """
