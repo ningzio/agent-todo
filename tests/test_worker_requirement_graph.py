@@ -104,6 +104,14 @@ async def test_worker_runs_ready_graph_siblings_concurrently_with_isolated_workt
                         self.both_started.set()
                     await asyncio.wait_for(self.both_started.wait(), timeout=3)
                     assert "Node instruction" in prompt
+                    assert "Worker ID osaka-a1-01" in prompt
+                    graph_attempt = current_task["_graph_execution"]
+                    assert (
+                        f"Attempt {graph_attempt['attempt_id']} | Fence {graph_attempt['fence']}"
+                        in prompt
+                    )
+                    assert "same task_id, node_id" in prompt
+                    assert "omitting worker_id" in prompt
                     assert "submit_stage_result" in prompt
                     return ExecutionResult(exit_code=0, summary="node completed")
 

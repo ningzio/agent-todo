@@ -122,7 +122,8 @@ def test_batch_graph_is_osaka_only_and_running_attempt_survives_manual_kill_swit
         assert renewed["ok"] is True
         result = app.state.engine.report_requirement_graph_node_result(
             task["id"], node["node_id"], claim["attempt_id"], claim["fence"],
-            "osaka-a1-01", exit_code=0, summary="research complete",
+            "osaka-a1-01", exit_code=0,
+            summary="research complete\nAgentTodo acceptance: satisfied",
             session_ref={"thread_id": "batch-session"},
         )
         assert result["task_status"] == "in_review"

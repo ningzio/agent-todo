@@ -187,9 +187,9 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         node_id: str,
         attempt_id: str,
         fence: Annotated[int, Field(gt=0)],
-        worker_id: str,
+        worker_id: str | None = None,
     ) -> dict[str, Any]:
-        """Read only your current live Node and attempt using its worker/fence identity."""
+        """Read your live Node. Omit worker_id to refresh its identity from the claim."""
         return engine.get_my_requirement_graph_node(
             task_id, node_id, attempt_id, fence, worker_id,
             actor=current_agent_actor.get(),
@@ -234,18 +234,25 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
     @mcp.tool()
     def request_clarification(
-        task_id: str, question: str, attempt_id: str | None = None
+        task_id: str, question: str, attempt_id: str | None = None,
+        node_id: str | None = None, fence: Annotated[int, Field(gt=0)] | None = None,
     ) -> str:
         """Pause the task and notify Muse, then STOP working immediately.
         Call this whenever blocked by missing info/decisions, secret/redaction/security
         boundaries, unauthorized destructive operations, or unexpected repo baseline
-        conflicts. Never bypass security boundaries or guess past ambiguity."""
+        conflicts. Never bypass security boundaries or guess past ambiguity.
+        For Requirement graph tasks, include the current node_id, attempt_id, and fence.
+        If a graph attempt is stale, retry get_my_requirement_graph_node with the same task_id, node_id, attempt_id, and fence while omitting worker_id."""
         engine.request_clarification(
             task_id,
             question,
             actor=current_agent_actor.get(),
             attempt_id=attempt_id,
+            node_id=node_id,
+            fence=fence,
         )
+        if node_id is not None:
+            return "Requirement graph Node held for clarification. Stop now. A human answer will schedule a fresh Node attempt."
         return "task blocked; stop now, you will be resumed with the answer"
 
     @mcp.tool()

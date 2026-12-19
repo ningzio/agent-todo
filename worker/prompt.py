@@ -166,6 +166,7 @@ def build_graph_prompt(
     *,
     attempt_id: str,
     fence: int,
+    worker_id: str,
 ) -> str:
     """Build an execution prompt scoped to one fenced Requirement graph Node."""
     permission = task.get("permission_mode", "readonly")
@@ -180,6 +181,7 @@ def build_graph_prompt(
         f"Execute Requirement graph Node {node['node_id']} for AgentTodo task {task['id']}.",
         f"Title {task.get('title') or task['id']}",
         f"Stage {stage} | Permission {permission_label}",
+        f"Worker ID {worker_id}",
         f"Attempt {attempt_id} | Fence {fence}",
     ]
     if handle.is_git and handle.branch_name:
@@ -215,8 +217,22 @@ def build_graph_prompt(
         "Work only within this Node's contract and workspace. Do not call the legacy task-level "
         "submit_stage_result or transition the root task. The worker records your returned summary "
         "against this attempt and its fencing token.",
+        "If get_my_requirement_graph_node returns stale_attempt, retry once with the same task_id, node_id, "
+        "attempt_id, and fence while omitting worker_id. The Hub will use the worker identity stored on "
+        "that claim. If it still returns stale_attempt, stop and report the assignment. Retry decisions "
+        "belong to scheduler policy. Do not guess identifiers or re-arm a batch.",
+        f"If you need a human decision, call request_clarification with task_id={task['id']}, "
+        f"node_id={node['node_id']}, attempt_id={attempt_id}, fence={fence}, and your question. "
+        "Stop after the clarification request succeeds.",
         "Keep task reports and verification evidence in the writable output directory when one is provided.",
     ])
+    if node.get("acceptance"):
+        lines.extend([
+            "Compare the result against the Node acceptance criteria. Include the evidence that supports "
+            "completion, then end with exactly one line `AgentTodo acceptance: satisfied` only when all "
+            "criteria are met. If any criterion is unmet, end with `AgentTodo acceptance: incomplete` "
+            "and explain what remains.",
+        ])
     if node.get("require_verdict"):
         lines.append(
             "This Node requires an explicit approved or changes_requested verdict. End your response "

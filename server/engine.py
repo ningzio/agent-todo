@@ -3002,6 +3002,12 @@ class TaskEngine(MergeQueueMixin):
             root_status = "failed"
             task_status = TaskStatus.FAILED.value
             needs_human = True
+        elif task.get("blocking_question") and "blocked" not in statuses:
+            # Graph clarification and incomplete acceptance are held for a
+            # human answer. Preserve that hold even while sibling Nodes run.
+            root_status = "needs_review"
+            task_status = TaskStatus.IN_REVIEW.value
+            needs_human = True
         elif "blocked" in statuses or "needs_review" in children:
             root_status = "needs_review"
             task_status = TaskStatus.BLOCKED.value
@@ -3570,7 +3576,7 @@ class TaskEngine(MergeQueueMixin):
         )
         if state["outcome"] == "running":
             raise EngineError("graph result has not been finalized", code="state_conflict")
-        if state["outcome"] not in {"completed", "failed", "rejected"}:
+        if state["outcome"] not in {"completed", "failed", "rejected", "blocked"}:
             return {"ok": False, "reason": "stale_attempt", **state}
         return {"ok": True, **state}
 
@@ -3578,19 +3584,49 @@ class TaskEngine(MergeQueueMixin):
         self,
         task_id: str,
         node_id: str,
-        attempt_id: str,
-        fence: int,
-        worker_id: str,
+        attempt_id: str | None = None,
+        fence: int | None = None,
+        worker_id: str | None = None,
         *,
         actor: str = "executor",
     ) -> dict[str, Any]:
-        """Read only the live Node owned by a fenced executor attempt."""
+        """Read a live fenced Node attempt, deriving its worker from the stored claim when omitted."""
         now = now_iso()
         with self.db.read_snapshot():
             task, runtime = self._require_graph_runtime(self.db._conn, task_id)
-            node, attempt, requirement = self._graph_fenced_attempt(
-                self.db._conn, task_id, node_id, attempt_id, fence, worker_id, now=now,
-            )
+            if attempt_id is None or fence is None:
+                raise EngineError(
+                    "attempt_id and fence are required. To refresh a stale worker identity, keep both claim values and omit worker_id.",
+                    code="invalid_arguments",
+                )
+            if fence is not None and fence <= 0:
+                raise EngineError("fence must be greater than zero", code="invalid_arguments")
+            if worker_id is None:
+                stored = self.db._conn.execute(
+                    "SELECT session_ref_json FROM attempt_history "
+                    "WHERE task_id=? AND node_id=? AND attempt_id=?",
+                    (task_id, node_id, attempt_id),
+                ).fetchone()
+                if stored is None:
+                    raise EngineError("unknown graph Node attempt", code="not_found")
+                worker_id = json.loads(stored["session_ref_json"] or "{}").get("worker_id")
+            if not worker_id:
+                raise EngineError(
+                    "the current Requirement graph attempt has no worker identity; stop and report this assignment",
+                    code="state_conflict",
+                )
+            try:
+                node, attempt, requirement = self._graph_fenced_attempt(
+                    self.db._conn, task_id, node_id, attempt_id, fence, worker_id, now=now,
+                )
+            except EngineError as exc:
+                if exc.code != "stale_attempt":
+                    raise
+                raise EngineError(
+                    f"{exc}. Retry once with the same attempt_id and fence but omit worker_id. "
+                    "If the attempt is still stale, stop and let scheduler policy decide whether to retry.",
+                    code="stale_attempt",
+                ) from exc
             identity = self._graph_identity_candidate(
                 task, node, worker_id, attempt["executor"], now=now,
             )
@@ -3681,6 +3717,40 @@ class TaskEngine(MergeQueueMixin):
         assert result is not None
         return {"ok": True, **result}
 
+    @staticmethod
+    def _graph_completion_hold_reason(node: dict[str, Any], summary: str) -> str | None:
+        """Return why a nominally successful Node result needs human clarification."""
+        if not summary.strip():
+            return "empty_result"
+        lines = summary.splitlines()
+        markers = [
+            (index, match.group(1).lower())
+            for index, line in enumerate(lines)
+            if (match := re.fullmatch(
+                r"\s*AgentTodo acceptance:\s*(satisfied|incomplete)\s*", line, re.IGNORECASE,
+            ))
+        ]
+        evidence = "\n".join(
+            line for line in lines
+            if not re.fullmatch(
+                r"\s*AgentTodo acceptance:\s*(?:satisfied|incomplete)\s*",
+                line, re.IGNORECASE,
+            )
+        ).strip()
+        if not evidence:
+            return "empty_result"
+        if len(markers) > 1 or (
+            markers and any(lines[index].strip() for index in range(markers[0][0] + 1, len(lines)))
+        ):
+            return "acceptance_unconfirmed"
+        if markers and markers[-1][1] == "incomplete":
+            return "acceptance_incomplete"
+        if node.get("acceptance", "").strip() and (
+            not markers or markers[-1][1] != "satisfied"
+        ):
+            return "acceptance_unconfirmed"
+        return None
+
     def finish_requirement_graph_node(
         self,
         task_id: str,
@@ -3706,7 +3776,7 @@ class TaskEngine(MergeQueueMixin):
                 (task_id, node_id, attempt_id),
             ).fetchone()
             if settled is not None and settled["outcome"] != "running":
-                if settled["outcome"] not in {"completed", "failed", "rejected"}:
+                if settled["outcome"] not in {"completed", "failed", "rejected", "blocked"}:
                     raise EngineError("stale Requirement graph attempt fence", code="stale_attempt")
                 latest = conn.execute(
                     "SELECT MAX(ordinal) FROM attempt_history WHERE node_id=?", (node_id,),
@@ -3717,6 +3787,15 @@ class TaskEngine(MergeQueueMixin):
                     "rejected" if outcome == "completed"
                     and verdict == ReviewVerdict.CHANGES_REQUESTED.value else outcome
                 )
+                settled_node_row = conn.execute(
+                    "SELECT * FROM nodes WHERE task_id=? AND node_id=?",
+                    (task_id, node_id),
+                ).fetchone()
+                if (expected_outcome == "completed" and settled_node_row is not None
+                        and verdict != ReviewVerdict.CHANGES_REQUESTED.value):
+                    settled_node = self._decode_graph_node(settled_node_row)
+                    if self._graph_completion_hold_reason(settled_node, summary):
+                        expected_outcome = "blocked"
                 stored_ref = json.loads(settled["session_ref_json"] or "{}")
                 stored_result = conn.execute(
                     "SELECT outcome,verdict,summary FROM result_summaries "
@@ -3801,6 +3880,11 @@ class TaskEngine(MergeQueueMixin):
                     "rejected" if outcome == "completed"
                     and verdict == ReviewVerdict.CHANGES_REQUESTED.value else outcome
                 )
+                completion_hold_reason = None
+                if settled_outcome == "completed":
+                    completion_hold_reason = self._graph_completion_hold_reason(node, summary)
+                    if completion_hold_reason:
+                        settled_outcome = "blocked"
                 self._finish_graph_attempt_locked(
                     conn, task_id, node, attempt, outcome=settled_outcome,
                     summary=summary, verdict=verdict, finished_at=now,
@@ -3851,6 +3935,20 @@ class TaskEngine(MergeQueueMixin):
                          "max_reject_rounds": node["max_reject_rounds"],
                          "on_reject": target_id},
                     )
+                elif settled_outcome == "blocked":
+                    conn.execute("UPDATE nodes SET status='in_review' WHERE node_id=?", (node_id,))
+                    question = {
+                        "empty_result": f"Node {node_id} returned no substantive result. Please provide the missing output or explain the blocker.",
+                        "acceptance_incomplete": f"Node {node_id} reported that its acceptance criteria are incomplete. Please provide guidance before it retries.",
+                        "acceptance_unconfirmed": f"Node {node_id} did not confirm its acceptance criteria. Please inspect the result and provide guidance before it retries.",
+                    }[completion_hold_reason or "acceptance_unconfirmed"]
+                    self.db.update_task(task_id, blocking_question=question, needs_human=True)
+                    self.db.add_event(
+                        task_id, "system", "requirement_graph_node_incomplete",
+                        question,
+                        {"node_id": node_id, "attempt_id": attempt_id, "fence": fence,
+                         "reason": completion_hold_reason or "acceptance_unconfirmed"},
+                    )
                 elif node["require_code_delivery"]:
                     # The delivery contract is implemented by the separate
                     # Results + Delivery unit. Keep this Node held for proof so
@@ -3859,7 +3957,7 @@ class TaskEngine(MergeQueueMixin):
                 else:
                     conn.execute("UPDATE nodes SET status='succeeded' WHERE node_id=?", (node_id,))
 
-                if settled_outcome != "rejected":
+                if settled_outcome not in {"rejected", "blocked"}:
                     self.db.add_event(
                         task_id, f"worker:{worker_id}", "requirement_graph_node_finished",
                         summary or f"Node {node_id} {settled_outcome}",
@@ -3876,6 +3974,9 @@ class TaskEngine(MergeQueueMixin):
                           "node_status": conn.execute(
                               "SELECT status FROM nodes WHERE node_id=?", (node_id,)
                           ).fetchone()["status"], **refreshed, **rolled}
+                if completion_hold_reason:
+                    result["completion_status"] = "needs_human_guidance"
+                    result["completion_reason"] = completion_hold_reason
         assert result is not None
         return result
 
@@ -5070,10 +5171,94 @@ class TaskEngine(MergeQueueMixin):
             )
             return {"ok": True, "last_progress_at": ts}
 
+    def request_requirement_graph_clarification(
+        self,
+        task_id: str,
+        node_id: str,
+        attempt_id: str,
+        fence: int,
+        question: str,
+        actor: str = "executor",
+    ) -> dict[str, Any]:
+        """Hold a fenced graph Node for a human answer and stop its live attempt."""
+        if not question.strip():
+            raise EngineError("question must contain non-whitespace characters",
+                              code="invalid_arguments", field="question")
+        now = now_iso()
+        with self.db.transaction() as conn:
+            task, runtime = self._require_graph_runtime(conn, task_id)
+            if self.db.has_attempt_event(
+                task_id, "requirement_graph_clarification_requested", attempt_id,
+            ):
+                return task
+            attempt_row = conn.execute(
+                "SELECT session_ref_json FROM attempt_history "
+                "WHERE task_id=? AND node_id=? AND attempt_id=?",
+                (task_id, node_id, attempt_id),
+            ).fetchone()
+            if attempt_row is None:
+                raise EngineError("unknown graph Node attempt", code="not_found")
+            worker_id = json.loads(attempt_row["session_ref_json"] or "{}").get("worker_id")
+            if not worker_id:
+                raise EngineError("graph attempt has no worker identity", code="state_conflict")
+            node, attempt, _ = self._graph_fenced_attempt(
+                conn, task_id, node_id, attempt_id, fence, worker_id, now=now,
+            )
+            identity = self._graph_identity_candidate(
+                task, node, worker_id, attempt["executor"], now=now,
+            )
+            if not self._graph_attempt_identity_matches(identity, attempt):
+                raise EngineError("agent authorization for this Node attempt was revoked",
+                                  code="authorization_revoked")
+            if actor != "executor":
+                actor_name = actor.partition(":")[2] if actor.startswith("executor:") else actor
+                agent = identity["agent"]
+                if actor_name not in {agent.get("id"), agent.get("name")}:
+                    raise EngineError("agent MCP identity does not own this Node attempt",
+                                      code="forbidden")
+            cursor = conn.execute(
+                "UPDATE attempt_history SET outcome='blocked',finished_at=? "
+                "WHERE attempt_id=? AND outcome='running'",
+                (now, attempt_id),
+            )
+            if cursor.rowcount != 1:
+                raise EngineError("graph attempt was already settled", code="stale_attempt")
+            cursor = conn.execute(
+                "UPDATE nodes SET status='in_review' WHERE task_id=? AND node_id=? AND status='running'",
+                (task_id, node_id),
+            )
+            if cursor.rowcount != 1:
+                raise EngineError("graph Node is no longer running", code="stale_attempt")
+            self.db.update_task(task_id, blocking_question=question, needs_human=True)
+            self.db.add_event(
+                task_id, actor, "requirement_graph_clarification_requested", question,
+                {"execution_owner": "requirement_graph", "node_id": node_id,
+                 "attempt_id": attempt_id, "fence": fence, "worker_id": worker_id},
+            )
+            self._refresh_requirement_graph_locked(
+                conn, task_id, runtime["root_requirement_id"],
+            )
+            self._rollup_requirement_graph_locked(conn, self._get(task_id), runtime["root_requirement_id"])
+        return self._get(task_id)
+
     def request_clarification(
         self, task_id: str, question: str, actor: str = "executor",
-        *, attempt_id: str | None = None,
+        *, attempt_id: str | None = None, node_id: str | None = None,
+        fence: int | None = None,
     ) -> dict[str, Any]:
+        if self._is_requirement_graph_active(task_id):
+            if not attempt_id or not node_id or fence is None:
+                raise EngineError(
+                    "This task is Requirement graph-owned. Pass the current node_id, attempt_id, and fence to request_clarification. "
+                    "If the attempt is stale, retry get_my_requirement_graph_node with the same task_id, node_id, attempt_id, and fence while omitting worker_id.",
+                    code="state_conflict",
+                )
+            return self.request_requirement_graph_clarification(
+                task_id, node_id, attempt_id, fence, question, actor,
+            )
+        if node_id is not None or fence is not None:
+            raise EngineError("node_id and fence are only valid for Requirement graph tasks",
+                              code="invalid_arguments")
         with self.db.transaction():
             task = self._get(task_id)
             stage = task["current_stage"]
@@ -5111,6 +5296,8 @@ class TaskEngine(MergeQueueMixin):
         if not answer.strip():
             raise EngineError("answer must contain non-whitespace characters",
                               code="invalid_arguments", field="answer")
+        if self._is_requirement_graph_active(task_id):
+            return self._answer_requirement_graph_clarification(task_id, answer, actor)
         with self.db.transaction():
             task = self._get(task_id)
             self._require_status(task, TaskStatus.BLOCKED)
@@ -5123,6 +5310,64 @@ class TaskEngine(MergeQueueMixin):
                 preferred_worker_id=home or task["preferred_worker_id"],
             )
             self._transition_event(task_id, actor, EventType.CLARIFICATION_ANSWERED, answer, before=task)
+        return self._get(task_id)
+
+    def _answer_requirement_graph_clarification(
+        self, task_id: str, answer: str, actor: str,
+    ) -> dict[str, Any]:
+        """Resume only graph Nodes held with a clarification or incomplete result."""
+        with self.db.transaction() as conn:
+            task, runtime = self._require_graph_runtime(conn, task_id)
+            if task["status"] != TaskStatus.IN_REVIEW.value or not task.get("blocking_question"):
+                raise EngineError(
+                    "Requirement graph has no pending clarification. Inspect the graph review state before answering.",
+                    code="state_conflict",
+                )
+            held = conn.execute(
+                "SELECT node.node_id,node.requirement_id,attempt.session_ref_json "
+                "FROM nodes AS node JOIN attempt_history AS attempt "
+                "ON attempt.attempt_id=(SELECT latest.attempt_id FROM attempt_history AS latest "
+                "WHERE latest.node_id=node.node_id ORDER BY latest.ordinal DESC LIMIT 1) "
+                "WHERE node.task_id=? AND node.status='in_review' AND attempt.outcome='blocked'",
+                (task_id,),
+            ).fetchall()
+            if not held:
+                raise EngineError(
+                    "No graph Node is waiting for clarification. Use Requirement graph review actions for this state.",
+                    code="state_conflict",
+                )
+            node_ids = [row["node_id"] for row in held]
+            requirement_ids = {row["requirement_id"] for row in held}
+            worker_ids = [
+                json.loads(row["session_ref_json"] or "{}").get("worker_id") for row in held
+            ]
+            conn.executemany(
+                "UPDATE nodes SET status='pending' WHERE task_id=? AND node_id=? AND status='in_review'",
+                [(task_id, node_id) for node_id in node_ids],
+            )
+            for requirement_id in requirement_ids:
+                conn.execute(
+                    "UPDATE requirements SET status='running' WHERE requirement_id=? AND status='needs_review'",
+                    (requirement_id,),
+                )
+            conn.execute(
+                "UPDATE requirements SET status='running' WHERE requirement_id=? AND status='needs_review'",
+                (runtime["root_requirement_id"],),
+            )
+            self.db.update_task(
+                task_id, status=TaskStatus.QUEUED.value, blocking_question=None,
+                needs_human=False, preferred_worker_id=next(
+                    (worker_id for worker_id in worker_ids if worker_id), task.get("preferred_worker_id"),
+                ),
+            )
+            self._refresh_requirement_graph_locked(
+                conn, task_id, runtime["root_requirement_id"],
+            )
+            self._rollup_requirement_graph_locked(conn, self._get(task_id), runtime["root_requirement_id"])
+            self._transition_event(
+                task_id, actor, EventType.CLARIFICATION_ANSWERED, answer,
+                {"execution_owner": "requirement_graph", "node_ids": node_ids}, before=task,
+            )
         return self._get(task_id)
 
     def _merge_artifacts(

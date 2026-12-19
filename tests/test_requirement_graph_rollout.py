@@ -202,7 +202,10 @@ def test_canary_runs_through_muse_worker_and_human_acceptance_with_isolated_emai
             "attempt_id": claim["attempt_id"],
             "fence": claim["fence"],
             "exit_code": 0,
-            "summary": f"CANARY task={task_id} template=research read-only no-op",
+            "summary": (
+                f"CANARY task={task_id} template=research read-only no-op\n"
+                "AgentTodo acceptance: satisfied"
+            ),
             "session_ref": {
                 "executor": "codex",
                 "thread_id": "codex-session-for-result-retry-test",

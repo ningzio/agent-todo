@@ -65,6 +65,7 @@
 
 ### 修复
 
+- Requirement Graph 执行提示现包含认领的 Worker 身份；节点查询可刷新当前 attempt。Graph 澄清通过节点 fence 暂停并在答复后生成新 attempt，空结果或未确认验收的结果会进入人工处理状态。
 - 修复 Requirement Graph Node 完成时保存执行会话引用触发 AttemptHistory 保护错误的问题；结果提交可安全重试，worker 在结果待提交期间继续续租并保留恢复日志。
 - 自动派单启用项目的接单诊断现在核对 Agent 与项目权限，避免权限拒绝仍显示为可接单；看板与任务详情同时展示缺权限、缺能力、离线和并发原因。
 - Dot 没有订阅 `task.resumed` 时，恢复后的 push_mcp 任务会通过现有 `task.assigned` 订阅唤醒，避免澄清答复后任务滞留。
