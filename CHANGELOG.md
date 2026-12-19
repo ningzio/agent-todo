@@ -22,6 +22,7 @@
 
 ### 优化
 
+- Requirement Graph acceptance prompts repeat the verbatim Node criteria beside a clear final-line marker contract, while keeping acceptance holds enforced.
 - 总控 MCP 的详情事件参数在完整和摘要视图中统一提示范围与出错字段，便于修正调用。
 - 总控建单工具直接列出 UI 复现分流依据的合法字段，拼写错误在参数校验时拒绝。
 - 任务详情移除“阶段与结果”页签中混算会话与报告的数字，保留阶段进度和完整报告入口。
@@ -66,6 +67,7 @@
 
 ### 修复
 
+- Requirement Graph claims now include the latest orchestrator rework feedback, previous attempt outcome, and any recorded acceptance-hold reason in the next Node input and its digest, while preserving the existing attempt history and batch enrollment.
 - Graph Node 重开后，旧 attempt 的结果重放会被 fence 拒绝；再次提交空结果仍进入 `empty_result` 人工处理，不会回到 awaiting_acceptance。
 - Requirement Graph 执行提示现包含认领的 Worker 身份；节点查询可刷新当前 attempt。Graph 澄清通过节点 fence 暂停并在答复后生成新 attempt，空结果或未确认验收的结果会进入人工处理状态。
 - 修复 Requirement Graph Node 完成时保存执行会话引用触发 AttemptHistory 保护错误的问题；结果提交可安全重试，worker 在结果待提交期间继续续租并保留恢复日志。
