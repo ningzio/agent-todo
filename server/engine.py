@@ -77,7 +77,8 @@ from .task_eligibility import eligibility_snapshot
 from .workflow_config import WorkflowConfig
 
 MAX_SUBTASKS = 3
-BATCH_ROLLOUT_WORKER_ID = "osaka-a1-01"
+OSAKA_GRAPH_WORKER_ID = "osaka-a1-01"
+BATCH_ROLLOUT_WORKER_ID = OSAKA_GRAPH_WORKER_ID
 BATCH_ROLLOUT_MAX_ACTIVE_TASKS = 1
 BATCH_ROLLOUT_MAX_TASKS = 3
 BATCH_ROLLOUT_PERMISSIONS = frozenset({
@@ -1312,7 +1313,34 @@ class TaskEngine(MergeQueueMixin):
                 {"source_task_id": source_task_id, "workflow_config": config.status},
                 before=None,
             )
+            task = self._get(task_id)
+            self._activate_default_requirement_graph_if_eligible(task, actor=actor)
         return self._get(task_id)
+
+    def _activate_default_requirement_graph_if_eligible(
+        self, task: dict[str, Any], *, actor: str,
+    ) -> None:
+        if not self._is_default_requirement_graph_candidate(task):
+            return
+        try:
+            # Keep task insertion/approval, graph draft, seal, and activation in
+            # one outer transaction so no legacy worker can claim between queue
+            # release and graph ownership transfer.
+            with self.db.transaction() as graph_conn:
+                self._create_requirement_graph_draft_locked(
+                    graph_conn, task, actor=actor, rollout_mode="default",
+                )
+                self._seal_requirement_graph_locked(
+                    graph_conn, task["id"], 0, actor=actor,
+                )
+        except EngineError as exc:
+            if exc.code not in {"graph_default_not_safe", "invalid_graph"}:
+                raise
+            self.db.add_event(
+                task["id"], "system", "requirement_graph_default_route_fallback",
+                "Default graph routing could not safely activate; task remains on legacy dispatch",
+                {"fallback_reason": exc.code},
+            )
 
     def _validate_plan_pins(self, plan: dict[str, Any], project_id: str | None) -> None:
         pinned_stages = [
@@ -1553,6 +1581,9 @@ class TaskEngine(MergeQueueMixin):
             fields["status"] = TaskStatus.IN_REVIEW.value if stage.human_gate else TaskStatus.QUEUED.value
             self.db.update_task(task_id, **fields)
             self._transition_event(task_id, actor, EventType.APPROVED, "approved", before=before)
+            self._activate_default_requirement_graph_if_eligible(
+                self._get(task_id), actor=actor,
+            )
         return self._get(task_id)
 
     # ------------------------------------------------------------- worker
@@ -1890,12 +1921,99 @@ class TaskEngine(MergeQueueMixin):
                 code="graph_batch_not_safe",
             )
 
+    def _is_default_requirement_graph_candidate(
+        self, task: dict[str, Any], *, require_switch: bool = True,
+    ) -> bool:
+        """Return whether a new standalone Codex research/simple task is in scope."""
+        if require_switch and not self.settings.requirement_graph_default_routing_enabled:
+            return False
+        if (task.get("status") != TaskStatus.QUEUED.value
+                or task.get("workflow_type") not in {"research", "simple"}
+                or task.get("parent_id") or task.get("depends_on")
+                or task.get("allow_subtasks") or task.get("artifacts")
+                or task.get("stage_history") or task.get("locked_by_worker_id")
+                or task.get("lease_expires_at")
+                or task.get("preferred_worker_id") not in {None, OSAKA_GRAPH_WORKER_ID}):
+            return False
+        if task.get("repo") and task.get("repo") not in self.settings.github_repos:
+            return False
+        stages = (task.get("plan") or {}).get("stages")
+        if not isinstance(stages, list) or len(stages) != 1:
+            return False
+        try:
+            stage = task_stage(task, str(stages[0].get("name") or ""))
+        except (KeyError, TypeError, ValueError):
+            return False
+        if stage.default_executor != "codex" or stage.human_gate or stage.requires_verdict:
+            return False
+        if stage.pinned_agent_id not in {None, "codex-osaka"}:
+            return False
+        permissions = set(stage.required_permissions) | set(stage.session_permissions_max)
+        if task["workflow_type"] == "research":
+            return (
+                stage.name == "research"
+                and stage.default_permission == "readonly"
+                and not permissions & {"code.write", "code.push", "pr.merge", "deploy"}
+            )
+        return (
+            stage.name == "execute"
+            and stage.default_permission == "workspace-write"
+            and "code.write" in stage.required_permissions
+            and not permissions & {"pr.merge", "deploy"}
+        )
+
+    def _require_safe_requirement_graph_default(
+        self, task: dict[str, Any], graph: RequirementGraph,
+    ) -> None:
+        if not self._is_default_requirement_graph_candidate(task, require_switch=False):
+            raise EngineError(
+                "default graph route only supports standalone one-stage Osaka Codex research/simple tasks",
+                code="graph_default_not_safe",
+            )
+        if (len(graph.requirements) != 1 or len(graph.nodes) != 1
+                or graph.dependencies or graph.attempt_history or graph.artifacts):
+            raise EngineError(
+                "default graph route requires one untouched root and one Node",
+                code="graph_default_not_safe",
+            )
+        root = graph.requirements[0]
+        node = graph.nodes[0]
+        expected_template = "research" if task["workflow_type"] == "research" else "quick_fix"
+        if (root.depth != 0 or root.template_key != expected_template
+                or node.kind != "agent" or node.execution_mode != "auto" or node.can_expand
+                or node.require_code_delivery or node.require_verdict or node.required_gate
+                or node.depends_on or node.node_key != task["current_stage"]
+                or node.instruction != str(task.get("description") or "")
+                or node.acceptance != str(task.get("acceptance_criteria") or "")):
+            raise EngineError(
+                "default graph route must remain one automatic, non-expandable agent Node",
+                code="graph_default_not_safe",
+            )
+        if task["workflow_type"] == "research":
+            if (node.permission_mode != "readonly"
+                    or set(node.required_permissions) & {"code.write", "code.push", "pr.merge", "deploy"}
+                    or set(node.session_permissions_max) & {"code.write", "code.push", "pr.merge", "deploy"}):
+                raise EngineError(
+                    "default research graph must remain read-only",
+                    code="graph_default_not_safe",
+                )
+        elif (node.permission_mode != "workspace-write"
+              or "code.write" not in node.required_permissions
+              or set(node.required_permissions) & {"pr.merge", "deploy"}
+              or set(node.session_permissions_max) & {"pr.merge", "deploy"}):
+            raise EngineError(
+                "default simple graph must retain its code-write permission contract",
+                code="graph_default_not_safe",
+            )
+
     def _require_safe_requirement_graph_migration(
         self, task: dict[str, Any], graph: RequirementGraph, conn,
     ) -> None:
         if self.db.requirement_graph_batch_rollout_id_for_task(task["id"], conn=conn):
             self._require_requirement_graph_batch_member(task, conn)
             self._require_safe_requirement_graph_batch(task, graph)
+        elif graph.requirements[0].manifest.get("rollout_mode") == "default":
+            self._require_safe_requirement_graph_default(task, graph)
         else:
             self._require_safe_requirement_graph_canary(task, graph)
 
@@ -1905,6 +2023,16 @@ class TaskEngine(MergeQueueMixin):
         if self.db.requirement_graph_batch_rollout_id_for_task(task["id"], conn=conn):
             self._require_requirement_graph_batch_member(task, conn, worker_id=worker_id)
             return "batch"
+        root = conn.execute(
+            "SELECT manifest_json FROM requirements WHERE task_id=? AND depth=0",
+            (task["id"],),
+        ).fetchone()
+        if root is not None:
+            manifest = json.loads(root["manifest_json"])
+            if manifest.get("rollout_mode") == "default":
+                if worker_id != OSAKA_GRAPH_WORKER_ID:
+                    raise EngineError("default graph claims are restricted to Osaka", code="forbidden")
+                return "default"
         self._require_requirement_graph_canary(task)
         return "canary"
 
@@ -2095,9 +2223,12 @@ class TaskEngine(MergeQueueMixin):
         return nodes, dependencies
 
     def _create_requirement_graph_draft_locked(
-        self, conn, task: dict[str, Any], *, actor: str, batch: bool,
+        self, conn, task: dict[str, Any], *, actor: str, rollout_mode: str,
     ) -> None:
-        if task["status"] != TaskStatus.DRAFT.value:
+        expected_status = (
+            TaskStatus.QUEUED.value if rollout_mode == "default" else TaskStatus.DRAFT.value
+        )
+        if task["status"] != expected_status:
             raise EngineError("only a new draft task can start a Requirement graph draft",
                               code="state_conflict")
         if task.get("locked_by_worker_id") or task.get("lease_expires_at"):
@@ -2112,6 +2243,7 @@ class TaskEngine(MergeQueueMixin):
             mapped_root = shadow.requirements[0]
             manifest = {
                 **mapped_root.manifest,
+                **({"rollout_mode": "default"} if rollout_mode == "default" else {}),
                 "mapping_warnings": list(shadow.mapping_warnings),
                 "editable_nodes": [],
             }
@@ -2131,8 +2263,10 @@ class TaskEngine(MergeQueueMixin):
                 "result_summaries": shadow.result_summaries,
                 "deliverables": [], "artifacts": shadow.artifacts,
             })
-            if batch:
+            if rollout_mode == "batch":
                 self._require_safe_requirement_graph_batch(task, graph)
+            elif rollout_mode == "default":
+                self._require_safe_requirement_graph_default(task, graph)
             else:
                 self._require_safe_requirement_graph_canary(task, graph)
         except (TypeError, ValueError) as exc:
@@ -2168,7 +2302,7 @@ class TaskEngine(MergeQueueMixin):
             task["id"], actor, "requirement_graph_draft_created",
             "Requirement graph draft created from the frozen task plan",
             {"root_requirement_id": root.requirement_id, "revision": root.revision,
-             "rollout_mode": "batch" if batch else "canary"},
+             "rollout_mode": rollout_mode},
         )
 
     def _batch_admission_overrun_locked(
@@ -2188,7 +2322,7 @@ class TaskEngine(MergeQueueMixin):
             (rollout_id,),
         ).fetchone()[0]
         if admitted_count >= BATCH_ROLLOUT_MAX_TASKS:
-            return "cumulative_limit_exceeded", sorted({*active_ids, candidate_task_id})
+            return "cumulative_limit_reached", [candidate_task_id]
         if len(active_ids) >= BATCH_ROLLOUT_MAX_ACTIVE_TASKS:
             return "concurrency_limit_exceeded", sorted({*active_ids, candidate_task_id})
         return None
@@ -2201,7 +2335,9 @@ class TaskEngine(MergeQueueMixin):
             is_canary = task_id == self.settings.requirement_graph_canary_task_id
             if is_canary:
                 self._require_requirement_graph_canary(task)
-                self._create_requirement_graph_draft_locked(conn, task, actor=actor, batch=False)
+                self._create_requirement_graph_draft_locked(
+                    conn, task, actor=actor, rollout_mode="canary",
+                )
             elif self.settings.requirement_graph_batch_enabled:
                 rollout_id = self._require_requirement_graph_batch_candidate(task, conn)
                 enrolled = conn.execute(
@@ -2216,12 +2352,14 @@ class TaskEngine(MergeQueueMixin):
                 overrun = self._batch_admission_overrun_locked(conn, rollout_id, task_id)
                 if overrun:
                     reason, affected_ids = overrun
-                    self.db.trip_requirement_graph_batch_rollout(
-                        rollout_id, reason, affected_ids,
-                    )
+                    if reason != "cumulative_limit_reached":
+                        self.db.trip_requirement_graph_batch_rollout(
+                            rollout_id, reason, affected_ids,
+                        )
                     deferred_error = EngineError(
                         f"Requirement graph batch limit exceeded: {reason}",
-                        code="graph_rollout_tripped",
+                        code=("graph_rollout_limit_reached" if reason == "cumulative_limit_reached"
+                              else "graph_rollout_tripped"),
                         context={"rollout_id": rollout_id, "trigger_reason": reason,
                                  "affected_task_ids": affected_ids},
                     )
@@ -2237,7 +2375,7 @@ class TaskEngine(MergeQueueMixin):
                         (rollout_id, task_id, now_iso()),
                     )
                     self._create_requirement_graph_draft_locked(
-                        conn, task, actor=actor, batch=True,
+                        conn, task, actor=actor, rollout_mode="batch",
                     )
             else:
                 self._require_requirement_graph_canary(task)
@@ -2385,81 +2523,86 @@ class TaskEngine(MergeQueueMixin):
     ) -> dict[str, Any]:
         """Seal a valid root draft and atomically activate graph execution."""
         with self.db.transaction() as conn:
-            task = self._get(task_id)
-            row = conn.execute(
-                "SELECT * FROM requirements WHERE task_id=? AND depth=0", (task_id,)
-            ).fetchone()
-            if row is None:
-                raise EngineError("task has no Requirement graph draft", code="graph_not_found")
-            root = dict(row)
-            root["manifest"] = json.loads(root.pop("manifest_json"))
-            root["permission_ceiling_snapshot"] = json.loads(
-                root.pop("permission_ceiling_snapshot_json") or "[]"
-            )
-            requirement = GraphRequirement.model_validate(root)
-            if expected_revision != requirement.revision:
-                raise self._graph_revision_conflict(expected_revision, requirement.revision)
-            if requirement.status != "draft":
-                raise EngineError("Requirement graph is already sealed", code="state_conflict")
-            if task["status"] != TaskStatus.QUEUED.value:
-                raise EngineError("only a queued task can seal its Requirement graph",
-                                  code="state_conflict")
-            if task.get("locked_by_worker_id") or task.get("lease_expires_at"):
-                raise EngineError("legacy task lease must be clear before graph activation",
-                                  code="state_conflict")
-            if any(attempt.get("outcome") == "running" for attempt in task.get("stage_history") or []):
-                raise EngineError("legacy task attempt is still running", code="state_conflict")
-            try:
-                graph = self._load_requirement_graph(conn, task_id)
-            except ValueError as exc:
-                raise EngineError(f"invalid Requirement graph: {exc}", code="invalid_graph") from exc
-            if requirement.manifest.get("source") == "legacy_task_plan":
-                self._require_safe_requirement_graph_migration(task, graph, conn)
-            if any(
-                node.permission_mode == "workspace-write"
-                and "code.write" not in node.required_permissions
-                for node in graph.nodes
-            ):
-                raise EngineError(
-                    "workspace-write Nodes must require code.write", code="invalid_graph",
-                )
-            plan = requirement.manifest.get("plan")
-            stage_routes = requirement.manifest.get("stage_routes") or {}
-            if not isinstance(plan, dict):
-                raise EngineError("Requirement draft is missing its frozen task plan",
-                                  code="invalid_graph")
-            expected_plan_sha256 = hashlib.sha256(canonical_json({
-                "plan": plan, "stage_routes": stage_routes,
-            }).encode("utf-8")).hexdigest()
-            if expected_plan_sha256 != self._graph_plan_sha256(task):
-                raise EngineError("the frozen task plan changed after graph draft creation",
-                                  code="state_conflict")
-            sealed_at = now_iso()
-            next_revision = requirement.revision + 1
-            cursor = conn.execute(
-                "UPDATE requirements SET status='sealed',sealed_at=?,revision=? "
-                "WHERE requirement_id=? AND status='draft' AND revision=?",
-                (sealed_at, next_revision, requirement.requirement_id, expected_revision),
-            )
-            if cursor.rowcount != 1:
-                current = conn.execute(
-                    "SELECT revision FROM requirements WHERE requirement_id=?",
-                    (requirement.requirement_id,),
-                ).fetchone()["revision"]
-                raise self._graph_revision_conflict(expected_revision, current)
-            self.db.add_event(
-                task_id, actor, "requirement_graph_sealed",
-                "Requirement graph sealed and activated",
-                {"root_requirement_id": requirement.requirement_id,
-                 "revision": next_revision, "plan_sha256": expected_plan_sha256},
-            )
-            self.activate_requirement_graph(
-                task_id, requirement.requirement_id,
-                expected_status_revision=task["status_revision"],
-                expected_plan_sha256=expected_plan_sha256,
-                actor=actor,
-            )
+            self._seal_requirement_graph_locked(conn, task_id, expected_revision, actor=actor)
         return self.get_requirement_graph_state(task_id)
+
+    def _seal_requirement_graph_locked(
+        self, conn, task_id: str, expected_revision: int, *, actor: str,
+    ) -> None:
+        task = self._get(task_id)
+        row = conn.execute(
+            "SELECT * FROM requirements WHERE task_id=? AND depth=0", (task_id,)
+        ).fetchone()
+        if row is None:
+            raise EngineError("task has no Requirement graph draft", code="graph_not_found")
+        root = dict(row)
+        root["manifest"] = json.loads(root.pop("manifest_json"))
+        root["permission_ceiling_snapshot"] = json.loads(
+            root.pop("permission_ceiling_snapshot_json") or "[]"
+        )
+        requirement = GraphRequirement.model_validate(root)
+        if expected_revision != requirement.revision:
+            raise self._graph_revision_conflict(expected_revision, requirement.revision)
+        if requirement.status != "draft":
+            raise EngineError("Requirement graph is already sealed", code="state_conflict")
+        if task["status"] != TaskStatus.QUEUED.value:
+            raise EngineError("only a queued task can seal its Requirement graph",
+                              code="state_conflict")
+        if task.get("locked_by_worker_id") or task.get("lease_expires_at"):
+            raise EngineError("legacy task lease must be clear before graph activation",
+                              code="state_conflict")
+        if any(attempt.get("outcome") == "running" for attempt in task.get("stage_history") or []):
+            raise EngineError("legacy task attempt is still running", code="state_conflict")
+        try:
+            graph = self._load_requirement_graph(conn, task_id)
+        except ValueError as exc:
+            raise EngineError(f"invalid Requirement graph: {exc}", code="invalid_graph") from exc
+        if requirement.manifest.get("source") == "legacy_task_plan":
+            self._require_safe_requirement_graph_migration(task, graph, conn)
+        if any(
+            node.permission_mode == "workspace-write"
+            and "code.write" not in node.required_permissions
+            for node in graph.nodes
+        ):
+            raise EngineError(
+                "workspace-write Nodes must require code.write", code="invalid_graph",
+            )
+        plan = requirement.manifest.get("plan")
+        stage_routes = requirement.manifest.get("stage_routes") or {}
+        if not isinstance(plan, dict):
+            raise EngineError("Requirement draft is missing its frozen task plan",
+                              code="invalid_graph")
+        expected_plan_sha256 = hashlib.sha256(canonical_json({
+            "plan": plan, "stage_routes": stage_routes,
+        }).encode("utf-8")).hexdigest()
+        if expected_plan_sha256 != self._graph_plan_sha256(task):
+            raise EngineError("the frozen task plan changed after graph draft creation",
+                              code="state_conflict")
+        sealed_at = now_iso()
+        next_revision = requirement.revision + 1
+        cursor = conn.execute(
+            "UPDATE requirements SET status='sealed',sealed_at=?,revision=? "
+            "WHERE requirement_id=? AND status='draft' AND revision=?",
+            (sealed_at, next_revision, requirement.requirement_id, expected_revision),
+        )
+        if cursor.rowcount != 1:
+            current = conn.execute(
+                "SELECT revision FROM requirements WHERE requirement_id=?",
+                (requirement.requirement_id,),
+            ).fetchone()["revision"]
+            raise self._graph_revision_conflict(expected_revision, current)
+        self.db.add_event(
+            task_id, actor, "requirement_graph_sealed",
+            "Requirement graph sealed and activated",
+            {"root_requirement_id": requirement.requirement_id,
+             "revision": next_revision, "plan_sha256": expected_plan_sha256},
+        )
+        self.activate_requirement_graph(
+            task_id, requirement.requirement_id,
+            expected_status_revision=task["status_revision"],
+            expected_plan_sha256=expected_plan_sha256,
+            actor=actor,
+        )
 
     def activate_requirement_graph(
         self,
@@ -3119,20 +3262,6 @@ class TaskEngine(MergeQueueMixin):
             self._trip_requirement_graph_batch_locked(
                 conn, rollout_id, "graph_task_failed_or_blocked", [task["id"]],
             )
-        elif rollout_id and root_status == "awaiting_acceptance":
-            admitted = conn.execute(
-                "SELECT COUNT(*) FROM requirement_graph_batch_tasks WHERE rollout_id=?",
-                (rollout_id,),
-            ).fetchone()[0]
-            if admitted >= BATCH_ROLLOUT_MAX_TASKS:
-                members = conn.execute(
-                    "SELECT task_id FROM requirement_graph_batch_tasks WHERE rollout_id=?",
-                    (rollout_id,),
-                ).fetchall()
-                self._trip_requirement_graph_batch_locked(
-                    conn, rollout_id, "cumulative_limit_reached",
-                    [row["task_id"] for row in members],
-                )
         return {"root_status": root_status, "task_status": task_status, "changed": changed}
 
     def _trip_requirement_graph_batch_locked(
