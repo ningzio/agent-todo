@@ -9,9 +9,9 @@ import pytest
 from pydantic import SecretStr
 
 from server.db import TASK_COLUMNS, Database
-from server.engine import EngineError
-from server.github import BranchComparison, GitHubClient, GitHubError
-from shared.models import PushCheckpoint, TaskCreate, WorkerFinalizeRequest
+from server.engine import EngineError, TaskEngine
+from server.github import BranchComparison, GitHubClient, GitHubError, PullRequest
+from shared.models import PRState, PushCheckpoint, TaskCreate, WorkerFinalizeRequest
 
 ORIGINAL_COMPARE = GitHubClient.compare_branches
 
@@ -148,6 +148,67 @@ def test_empty_published_branch_does_not_enqueue_merge_job(stack, monkeypatch):
     assert stack.db.list_merge_jobs(result["id"], limit=10) == []
     with pytest.raises(ValueError, match="no code diff"):
         stack.engine.enqueue_merge(result["id"])
+
+
+def test_external_merge_with_zero_diff_preserves_pr_and_supersedes_pending_job(stack, monkeypatch):
+    monkeypatch.setattr(stack.engine.github, "compare_branches",
+                        lambda repo, base, head: BranchComparison(True, "a" * 40, "b" * 40))
+    result = submit_code(stack, code_task(stack))
+    task_id = result["id"]
+    job_id = result["merge_job_id"]
+    assert job_id is not None and stack.db.get_merge_job(job_id)["status"] == "pending"
+    stack.engine.set_task_pr(task_id, 12, "open")
+
+    stack.settings.github_token = SecretStr("test-pat-never-log")
+    monkeypatch.setattr(stack.engine.github, "get", lambda repo, number, head, base: PullRequest(
+        12, "https://github.com/ningzio/agent-todo/pull/12", PRState.MERGED, base,
+    ))
+    monkeypatch.setattr(stack.engine.github, "compare_branches",
+                        lambda repo, base, head: BranchComparison(False, "a" * 40, "a" * 40))
+
+    updated = stack.engine.sync_pr_state(task_id)
+
+    assert (updated["pr_state"], updated["pr_number"], updated["pr_url"]) == (
+        "merged", 12, "https://github.com/ningzio/agent-todo/pull/12",
+    )
+    assert stack.db.get_merge_job(job_id)["status"] == "superseded"
+
+
+def test_readonly_nonresearch_workflow_ignores_forged_publish_and_legacy_pr(stack, tmp_path):
+    config = tmp_path / "readonly-workflows.toml"
+    config.write_text('''
+[roles.inspector]
+default_executor = "codex"
+default_permission = "readonly"
+
+[[workflows.audit.stages]]
+name = "inspect"
+role = "inspector"
+''')
+    stack.settings.workflow_config_path = str(config)
+    stack.engine = TaskEngine(stack.db, stack.settings, stack.notifier)
+    task = stack.engine.create_task(TaskCreate(
+        title="Configured readonly audit", repo="agent-todo", workflow_type="audit",
+    ))
+    assert all(stage["default_permission"] != "workspace-write" for stage in task["plan"]["stages"])
+    stack.engine.claim("readonly-worker", ["codex"])
+    result = stack.engine.submit_stage_result(task["id"], "Audit completed", {
+        "branch_name": f"agent/{task['id']}", "pushed": True,
+    })
+    assert result["status"] == "in_review"
+    assert result["artifacts"]["branch_name"] == f"agent/{task['id']}"
+    assert result["artifacts"].get("pushed") is not True
+
+    stack.db.update_task(task["id"], pr_number=42,
+                         pr_url="https://github.com/ningzio/agent-todo/pull/42",
+                         pr_state="pending", pr_base="main")
+    completed = stack.engine.complete_task(task["id"])
+
+    assert completed["status"] == "done" and completed["pr_state"] == "none"
+    assert all(completed[key] is None for key in ("pr_number", "pr_url", "pr_base"))
+    assert stack.db.list_merge_jobs(task["id"], limit=10) == []
+    events = [event["event_type"] for event in stack.db.list_events(task["id"])]
+    assert "pr_pending" not in events and "pr_diff_check_failed" not in events
 
 
 def test_legacy_empty_branch_is_backfilled_at_complete_time(stack, monkeypatch):
