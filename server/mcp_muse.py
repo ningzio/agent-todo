@@ -37,9 +37,10 @@ INSTRUCTIONS = (
     "in_review Requirement graph task. For a graph, provide feedback and pass node_id when "
     "more than one agent Node can be reopened. "
     "Wally may use complete_task to accept an in_review task after checking its result and "
-    "acceptance criteria. Human gate decisions, Requirement graph approval/rejection, and "
-    "Requirement graph root acceptance use the authenticated Dashboard/API. This MCP provides "
-    "no approval, rejection, or skip actions. "
+    "acceptance criteria, and approve_proposal to release a draft into the queue. "
+    "Human gate decisions, Requirement graph node approval/rejection, and Requirement graph "
+    "root acceptance use the authenticated Dashboard/API. This MCP provides no gate, rejection, "
+    "or skip actions. "
     "You are woken by email when a task is blocked, failed or ready for review. "
     "Write clear acceptance_criteria: executors use it to know when they are done. "
     "Use description for the task brief; unknown tool arguments are rejected. "
@@ -428,6 +429,28 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
     def answer_clarification(task_id: str, answer: str) -> dict[str, Any]:
         """Answer a blocked task's question; it returns to the queue and resumes."""
         return summarize(engine.answer_clarification(task_id, answer, actor="muse"))
+
+    @mcp.tool()
+    def approve_proposal(
+        task_id: str,
+        workflow_type: str | None = None,
+        required_capabilities: list[str] | None = None,
+        priority: Priority | None = None,
+        include_review: bool | None = None,
+    ) -> dict[str, Any]:
+        """Approve a draft so it is released to the queue.
+
+        Optional overrides match the Dashboard approval action. The engine keeps the
+        frozen-plan and Requirement graph batch guards in force. This tool is available
+        only on the Wally/Muse MCP endpoint.
+        """
+        overrides = {
+            "workflow_type": workflow_type,
+            "required_capabilities": required_capabilities,
+            "priority": priority,
+            "include_review": include_review,
+        }
+        return summarize(engine.approve_proposal(task_id, overrides, actor="muse"))
 
     @mcp.tool()
     def set_task_pr(task_id: str, pr_number: int, pr_state: str = "open",
