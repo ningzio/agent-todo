@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Route new or approved standalone one-stage Osaka Codex research/simple tasks through an atomically activated Requirement Graph by default, with a legacy kill switch and Osaka-only graph claims. Keep multi-stage workflows and unsupported task shapes on legacy dispatch, and make the legacy batch cumulative cap admission-only so awaiting acceptance does not block graph rework.
+- Route new or approved standalone one-stage Osaka Codex workspace-write `simple` execute tasks through an atomically activated Requirement Graph by default, with a legacy kill switch and Osaka-only graph claims. Keep multi-stage workflows and unsupported task shapes on legacy dispatch, and make the legacy batch cumulative cap admission-only so awaiting acceptance does not block graph rework.
 - Restore `approve_proposal` on the Wally/Muse MCP endpoint so draft tasks can be released to the queue, while keeping it off the read-only Dot endpoint and preserving engine batch-gate guards.
 - Add a persistent fail-closed Requirement graph batch gate for up to three explicitly allowlisted, read-only research tasks on the Osaka worker, with a one-task concurrency cap, automatic rollback triggers, and an admin status view; retain the isolated single-task canary path.
 - Add guarded DAG v2 migration canary support with versioned legacy workflow mappings, read-only shadow parity previews, a single task-scoped canary allowlist, Wally-only notification routing, and kill-switch rollback coverage.
@@ -69,6 +69,7 @@
 
 ### 修复
 
+- 默认 Requirement Graph 路由仅覆盖独立的 Codex workspace-write `simple` execute 阶段；只读 research（包括明确路由给 Codex 的 research）在创建和 proposal approval 后均走 legacy 派发。显式 batch/canary 准入保持不变，普通只读 DAG Node 仍受 worker 启动前隔离检查约束。
 - 只有显式要求 `server-ops` 且由具备该能力的 Worker 认领的可写 DAG 节点，才能沿用主机 Docker、Git、公网与命令提权配置。普通 Codex 可写节点保留工作区沙箱。因现有适配器无法保证文件隔离，Codex 只读节点和 Antigravity 普通节点会在启动前被拒绝并报告原因。Hub 授权、人工验收、租约校验和凭据禁读要求保持不变。
 - 零差异分支先同步已记录的 PR，外部合并会保留 PR 信息并将等待中的合并队列项标记为已取代；无 PR 的零差异豁免及非 research 只读工作流的 PR 门隔离保持不变。
 - Worker drain now replays pending Requirement Graph results before exiting. Draining workers can renew and submit still-valid attempts while new work remains closed; batch heartbeat-loss regression coverage verifies the same admission and in-flight behavior.

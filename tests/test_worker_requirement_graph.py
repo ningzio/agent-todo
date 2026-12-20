@@ -173,10 +173,20 @@ Path(args[args.index("-o") + 1]).write_text("Probes completed.\\nAgentTodo accep
             assert ordinary_state["task_status"] == "in_review"
 
             # A read-only claim on the same privileged worker must never start the CLI.
+            # Keep the T-658 worker fail-closed assertion as an explicit batch
+            # graph case. Default readonly research now remains on legacy dispatch.
             readonly = app.state.engine.create_task(TaskCreate(
                 title="Read-only probes", repo="agent-todo", workflow_type="research",
-                stage_executor="codex", max_retries=0,
+                stage_executor="codex", model="gpt-6.3-astra", max_retries=0, draft=True,
             ))
+            settings.requirement_graph_batch_enabled = True
+            settings.requirement_graph_batch_rollout_id = "explicit-readonly-fail-closed"
+            settings.requirement_graph_batch_task_ids = readonly["id"]
+            app.state.engine.create_requirement_graph_draft(readonly["id"])
+            app.state.engine.approve_proposal(readonly["id"])
+            explicit_state = app.state.engine.seal_requirement_graph(readonly["id"], 0)
+            assert explicit_state["active"] is True
+            assert app.state.db.requirement_graph_batch_rollout_id_for_task(readonly["id"])
             assert await daemon.poll_once()
             await asyncio.gather(*list(daemon._running.values()))
             failure = app.state.db.query_one(

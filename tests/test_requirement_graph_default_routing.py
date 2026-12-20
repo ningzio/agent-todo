@@ -34,28 +34,53 @@ def test_default_routing_switch_is_enabled_by_default():
     assert Settings.model_fields["requirement_graph_default_routing_enabled"].default is True
 
 
-def test_default_route_activates_simple_and_codex_research_on_osaka(stack):
+def test_default_route_keeps_readonly_research_legacy_without_fallback_event(stack):
     stack.settings.requirement_graph_default_routing_enabled = True
 
     research = _task(stack.engine, "research", stage_executor="codex")
+    assert research["status"] == "queued"
+    assert research["permission_mode"] == "readonly"
+    assert stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM requirements WHERE task_id=?", (research["id"],),
+    )["n"] == 0
+    assert stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM requirement_graph_runtime WHERE task_id=?",
+        (research["id"],),
+    )["n"] == 0
+    assert stack.db.query_one(
+        "SELECT 1 FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_default_route_fallback'",
+        (research["id"],),
+    ) is None
+
+    _heartbeat(stack.engine)
+    legacy_claim = stack.engine.claim(
+        "osaka-a1-01", ["codex", "linux", "server-ops"],
+        available_executors=["codex"],
+    )
+    assert legacy_claim["id"] == research["id"]
+
+
+def test_default_route_keeps_workspace_write_simple_on_osaka_graph(stack):
+    stack.settings.requirement_graph_default_routing_enabled = True
+
     simple = _task(stack.engine, "simple")
+    state = stack.engine.get_requirement_graph_state(simple["id"])
+    assert state["active"] is True
+    assert state["task_status"] == "queued"
+    assert state["root_status"] == "sealed"
+    manifest = stack.db.query_one(
+        "SELECT manifest_json FROM requirements WHERE task_id=? AND depth=0",
+        (simple["id"],),
+    )
+    assert '"rollout_mode":"default"' in manifest["manifest_json"]
+    assert stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM requirement_graph_batch_tasks WHERE task_id=?",
+        (simple["id"],),
+    )["n"] == 0
 
-    for task in (research, simple):
-        state = stack.engine.get_requirement_graph_state(task["id"])
-        assert state["active"] is True
-        assert state["task_status"] == "queued"
-        assert state["root_status"] == "sealed"
-        manifest = stack.db.query_one(
-            "SELECT manifest_json FROM requirements WHERE task_id=? AND depth=0",
-            (task["id"],),
-        )
-        assert '"rollout_mode":"default"' in manifest["manifest_json"]
-        assert stack.db.query_one(
-            "SELECT COUNT(*) AS n FROM requirement_graph_batch_tasks WHERE task_id=?",
-            (task["id"],),
-        )["n"] == 0
-
-    node = stack.engine.get_requirement_graph_state(simple["id"])["graph"]["nodes"][0]
+    node = state["graph"]["nodes"][0]
+    assert node["permission_mode"] == "workspace-write"
     with pytest.raises(EngineError) as denied:
         stack.engine.claim_requirement_graph_node(
             simple["id"], node["node_id"], "mac-worker", executor="codex",
@@ -115,6 +140,28 @@ def test_default_route_switch_and_workflow_scope_leave_legacy_tasks_unchanged(st
     assert len(complex_review["plan"]["stages"]) > 1
 
     # A parked proposal stays legacy until approval releases it to the queue.
+    readonly_draft = _task(
+        stack.engine, "research", stage_executor="codex", draft=True,
+    )
+    assert stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM requirements WHERE task_id=?", (readonly_draft["id"],),
+    )["n"] == 0
+    approved_readonly = stack.engine.approve_proposal(readonly_draft["id"])
+    assert approved_readonly["status"] == "queued"
+    assert stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM requirements WHERE task_id=?",
+        (readonly_draft["id"],),
+    )["n"] == 0
+    assert stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM requirement_graph_runtime WHERE task_id=?",
+        (readonly_draft["id"],),
+    )["n"] == 0
+    assert stack.db.query_one(
+        "SELECT 1 FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_default_route_fallback'",
+        (readonly_draft["id"],),
+    ) is None
+
     approved_draft = stack.engine.approve_proposal(draft["id"])
     assert approved_draft["status"] == "queued"
     assert stack.engine.get_requirement_graph_state(draft["id"])["active"] is True
