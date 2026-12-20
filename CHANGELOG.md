@@ -69,7 +69,7 @@
 
 ### 修复
 
-- Requirement Graph 节点沿用 Worker 的 legacy 执行配置。Codex 默认恢复主机 Docker、Git 和公网访问，命令提权请求交由 Codex 自动审查。Antigravity 恢复独立输出目录。只读仓库约定、凭据禁读、环境变量白名单及 Hub 授权、人工验收和租约校验保持不变。
+- 只有显式要求 `server-ops` 且由具备该能力的 Worker 认领的可写 DAG 节点，才能沿用主机 Docker、Git、公网与命令提权配置。普通 Codex 可写节点保留工作区沙箱。因现有适配器无法保证文件隔离，Codex 只读节点和 Antigravity 普通节点会在启动前被拒绝并报告原因。Hub 授权、人工验收、租约校验和凭据禁读要求保持不变。
 - 零差异分支先同步已记录的 PR，外部合并会保留 PR 信息并将等待中的合并队列项标记为已取代；无 PR 的零差异豁免及非 research 只读工作流的 PR 门隔离保持不变。
 - Worker drain now replays pending Requirement Graph results before exiting. Draining workers can renew and submit still-valid attempts while new work remains closed; batch heartbeat-loss regression coverage verifies the same admission and in-flight behavior.
 - Requirement Graph claims now include the latest orchestrator rework feedback, previous attempt outcome, and any recorded acceptance-hold reason in the next Node input and its digest, while preserving the existing attempt history and batch enrollment.

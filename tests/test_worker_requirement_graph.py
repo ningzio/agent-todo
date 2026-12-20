@@ -17,7 +17,7 @@ from worker.adapters.base import ExecutionResult
 from worker.config import WorkerConfig
 from worker.graph_attempt_journal import GraphAttemptJournal
 from worker.hub_client import HubClient
-from worker.main import WorkerDaemon, build_adapters
+from worker.main import WorkerDaemon, _graph_server_ops_allowed, build_adapters
 from worker.worktree import WorktreeManager
 
 
@@ -74,7 +74,7 @@ def _create_graph(engine, db, *, node_permissions: tuple[str, ...] = ("readonly"
 
 
 async def test_default_graph_runs_isolated_deployment_probes(tmp_path, settings, monkeypatch):
-    """Run the default graph through a stub CLI, local Git and the Hub acceptance gate."""
+    """One worker runs ops and ordinary writers separately, and refuses read-only exec."""
     monkeypatch.setenv("HOME", str(tmp_path))
     repo = _make_repo(tmp_path)
     tools = tmp_path / "bin"
@@ -87,13 +87,24 @@ async def test_default_graph_runs_isolated_deployment_probes(tmp_path, settings,
     monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret-sentinel")
     record = tmp_path / "probes.json"
+    launches = tmp_path / "launches"
     codex = tools / "codex"
     codex.write_text(f"""#!{sys.executable}
 import json, os, shutil, subprocess, sys
 from pathlib import Path
 
 args = sys.argv[1:]
-assert args[args.index("-s") + 1] == "danger-full-access", args
+mode = args[args.index("-s") + 1]
+with Path({str(launches)!r}).open("a") as log:
+    print(mode, file=log)
+if mode == "workspace-write":
+    assert 'approval_policy="never"' in args
+    assert "sandbox_workspace_write.network_access=false" in args
+    assert "No host operations" in args[-1]
+    Path(args[args.index("-o") + 1]).write_text("Work completed.\\nAgentTodo acceptance: satisfied")
+    sys.exit(0)
+assert mode == "danger-full-access"
+assert "configured origin" in args[-1]
 assert 'approval_policy="on-request"' in args and 'approvals_reviewer="auto_review"' in args
 assert "AWS_SECRET_ACCESS_KEY" not in os.environ
 assert os.environ["AGENT_TODO_MCP_TOKEN"] not in " ".join(args)
@@ -138,6 +149,7 @@ Path(args[args.index("-o") + 1]).write_text("Probes completed.\\nAgentTodo accep
             assert state["root_status"] == "awaiting_acceptance", state
             assert state["task_status"] == "in_review"
             assert state["graph"]["nodes"][0]["permission_mode"] == "workspace-write"
+            assert "server-ops" in state["graph"]["nodes"][0]["required_capabilities"]
             assert not daemon.graph_journal.load()
             attempt = app.state.db.query_one(
                 "SELECT session_ref_json FROM attempt_history WHERE task_id=?", (task["id"],),
@@ -150,10 +162,66 @@ Path(args[args.index("-o") + 1]).write_text("Probes completed.\\nAgentTodo accep
                 ["git", "rev-parse", delivery["published_branch"]], cwd=tmp_path / "origin.git",
                 text=True,
             ).strip() == delivery["commit_sha"]
+
+            ordinary = app.state.engine.create_task(TaskCreate(
+                title="Ordinary writer", repo="agent-todo", workflow_type="simple",
+            ))
+            assert await daemon.poll_once()
+            await asyncio.gather(*list(daemon._running.values()))
+            ordinary_state = app.state.engine.get_requirement_graph_state(ordinary["id"])
+            assert ordinary_state["root_status"] == "awaiting_acceptance"
+            assert ordinary_state["task_status"] == "in_review"
+
+            # A read-only claim on the same privileged worker must never start the CLI.
+            readonly = app.state.engine.create_task(TaskCreate(
+                title="Read-only probes", repo="agent-todo", workflow_type="research",
+                stage_executor="codex", max_retries=0,
+            ))
+            assert await daemon.poll_once()
+            await asyncio.gather(*list(daemon._running.values()))
+            failure = app.state.db.query_one(
+                "SELECT outcome,summary FROM result_summaries WHERE task_id=?", (readonly["id"],),
+            )
+            assert failure["outcome"] == "failed"
+            assert "cannot verify filesystem isolation" in failure["summary"]
+            assert not daemon.graph_journal.load()
+            assert launches.read_text().splitlines() == ["danger-full-access", "workspace-write"]
+            assert (repo / "README.md").read_text() == "base\n"
     assert json.loads(record.read_text()) == [
         "docker compose ps", "getent hosts deploy.test", "curl -fsS https://deploy.test/health",
         subprocess.check_output(["git", "rev-parse", "main"], cwd=repo, text=True).strip(),
     ]
+
+
+def test_graph_host_access_uses_the_claimed_node_and_worker(settings):
+    config = WorkerConfig(
+        worker_id="osaka-a1-01", hub_url="http://hub.test", worker_token=settings.worker_token,
+        agent_mcp_token=settings.agent_mcp_token, capabilities=["codex", "server-ops"],
+    )
+    node = {
+        "task_id": "T-1", "node_id": "node:T-1:1", "permission_mode": "workspace-write",
+        "required_capabilities": ["server-ops"],
+    }
+    claim = {
+        "task_id": "T-1", "task": {"id": "T-1", "repo": "app", "required_capabilities": ["server-ops"]},
+        "node_id": node["node_id"], "node": node, "permission_mode": "workspace-write",
+        "worker_id": config.worker_id, "capabilities": ["codex", "server-ops"],
+    }
+    assert _graph_server_ops_allowed(claim, config)
+    for caps in ([], ["codex"], "not-server-ops", None):
+        assert not _graph_server_ops_allowed({**claim, "node": {**node, "required_capabilities": caps}}, config)
+        assert not _graph_server_ops_allowed({**claim, "capabilities": caps}, config)
+    assert not _graph_server_ops_allowed(
+        {**claim, "permission_mode": "readonly", "node": {**node, "permission_mode": "readonly"}},
+        config,
+    )
+    assert not _graph_server_ops_allowed(claim, config.model_copy(update={"capabilities": ["codex"]}))
+    for override in (
+        {"worker_id": "other"}, {"task_id": "T-2"}, {"node_id": "other"},
+        {"permission_mode": "readonly"},
+    ):
+        with pytest.raises(PermissionError, match="graph claim does not match"):
+            _graph_server_ops_allowed({**claim, **override}, config)
 
 
 @pytest.mark.asyncio

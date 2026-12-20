@@ -410,26 +410,36 @@ print(json.dumps({{
     assert cmd[cmd.index("--mode") + 1] == "accept-edits"
     assert "--add-dir" in cmd and cmd[cmd.index("--add-dir") + 1] == str(out_dir)
 
-    graph_readonly_task = {
-        "id": "T-582", "permission_mode": "readonly",
-        "_graph_execution": {"node_id": "node:T-582:review", "attempt_id": "attempt-1"},
-    }
-    graph_readonly_cmd = adapter.build_command(
-        graph_readonly_task,
-        "review graph node",
-        is_resume=False,
-        session_id=None,
-        handle=repo_handle,
-    )
-    assert graph_readonly_cmd[graph_readonly_cmd.index("--mode") + 1] == "accept-edits"
-    assert graph_readonly_cmd[graph_readonly_cmd.index("--add-dir") + 1] == str(out_dir)
 
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("permission,grant", [
+    ("readonly", {"server_ops": True}),
+    ("readonly", {}),
+    ("workspace-write", {}),
+    ("workspace-write", {"server_ops": "true"}),
+])
+async def test_antigravity_rejects_ordinary_graph_nodes_before_cli_or_sdk(
+    tmp_path, monkeypatch, permission, grant, resume,
+):
+    handle = WorktreeHandle(
+        workdir=tmp_path / "checkout", repo_path=tmp_path / "repo",
+        branch_name=None, is_git=True, output_dir=tmp_path / "output",
+    )
+    task = {
+        "id": "T-658", "permission_mode": permission,
+        "required_capabilities": ["server-ops"],
+        "_graph_execution": {"node_id": "n", "attempt_id": "a", **grant},
+    }
+    cli = AntigravityCliAdapter(hub_url="http://hub.test", agent_mcp_token="tok")
+    monkeypatch.setattr(cli, "_scoped_mcp_config", lambda *_: pytest.fail("wrote CLI config"))
+    sdk = AntigravityAdapter(
+        hub_url="http://hub.test", agent_mcp_token="tok",
+        sdk_loader=lambda: pytest.fail("loaded SDK"),
+    )
+    for adapter in (cli, sdk):
+        with pytest.raises(PermissionError, match="cannot verify filesystem isolation"):
+            await adapter.run(task, handle, "node", is_resume=resume, session_ref={"session_id": "s"})
     loader, _, _ = make_fake_sdk()
-    sdk_adapter = AntigravityAdapter(
-        hub_url="http://127.0.0.1:8080", agent_mcp_token="tok", sdk_loader=loader,
-    )
-    sdk_config = sdk_adapter._build_config(
-        loader(), graph_readonly_task, repo_handle, "gemini-test",
-    )
-    assert sdk_config.workspaces == [str(repo_handle.workdir), str(out_dir)]
-    assert sdk_config.capabilities == FakeCapabilities(write=True)
+    with pytest.raises(PermissionError, match="cannot verify filesystem isolation"):
+        sdk._build_config(loader(), task, handle, "model")
+    assert not handle.workdir.exists()

@@ -11,12 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ..progress import iter_stream_lines, one_line
-from ..worktree import (
-    WorktreeHandle,
-    has_isolated_graph_output,
-    is_readonly_graph_repo,
-    is_strictly_readonly,
-)
+from ..worktree import WorktreeHandle, is_strictly_readonly
 from .base import (
     MAX_SUMMARY_CHARS,
     ExecutionResult,
@@ -199,26 +194,42 @@ class CodexAdapter:
         thread_id: str | None,
     ) -> list[str]:
         mcp_url = f"{self.hub_url}/mcp/agent"
-        isolated_graph_output = has_isolated_graph_output(task, handle)
-        execution_root = handle.output_dir if isolated_graph_output else handle.workdir
-        # The Hub's Node permission is independent of the worker's host sandbox.
+        execution = task.get("_graph_execution")
+        if "_graph_execution" in task and task.get("permission_mode") != "workspace-write":
+            # Both built-in restricted modes still allow reads outside the checkout.
+            raise PermissionError(
+                "Codex cannot verify filesystem isolation for a read-only graph Node "
+                "(external files remain readable). Refusing to launch."
+            )
+        server_ops = isinstance(execution, dict) and execution.get("server_ops") is True
+        confined = "_graph_execution" in task and not server_ops
         sandbox_mode = "read-only" if is_strictly_readonly(task, handle) else self.write_sandbox
-        # Non-interactive exec rejects requests sent to a human reviewer.
-        # Route Node command approvals to Codex review, independently of Hub gates.
-        if task.get("_graph_execution") and sandbox_mode != "bypass":
-            approval_flags = [
+        policy_flags = ["-c", 'approval_policy="never"']
+        if confined:
+            sandbox_mode = "workspace-write"
+            # Override additional roots inherited from the worker's CLI configuration.
+            # Fresh exec uses --add-dir. Resume accepts the equivalent config only.
+            roots = []
+            if is_resume and thread_id and handle.output_dir and handle.output_dir != handle.workdir:
+                roots.append(str(handle.output_dir))
+            policy_flags.extend([
+                "-c", "sandbox_workspace_write.network_access=false",
+                "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+                "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                "-c", f"sandbox_workspace_write.writable_roots={json.dumps(roots)}",
+            ])
+        elif server_ops and sandbox_mode != "bypass":
+            policy_flags = [
                 "-c", 'approval_policy="on-request"',
                 "-c", 'approvals_reviewer="auto_review"',
             ]
-        else:
-            approval_flags = ["-c", 'approval_policy="never"']
         shared_flags = [
             "--json",
             "-o",
             str(out_file),
             "--skip-git-repo-check",
             "--trust",
-            *approval_flags,
+            *policy_flags,
             "-c",
             f"mcp_servers.agent_todo.url={json.dumps(mcp_url)}",
             "-c",
@@ -247,13 +258,13 @@ class CodexAdapter:
                 prompt,
             ]
 
-        exec_flags = ["-C", str(execution_root)]
+        exec_flags = ["-C", str(handle.workdir)]
         if sandbox_mode == "bypass":
             exec_flags.append("--dangerously-bypass-approvals-and-sandbox")
         else:
             exec_flags.extend(["-s", sandbox_mode])
-            if sandbox_mode == "workspace-write" and not is_readonly_graph_repo(task, handle):
-                if handle.repo_path:
+            if sandbox_mode == "workspace-write":
+                if handle.repo_path and not confined:
                     exec_flags.extend(["--add-dir", str(handle.repo_path / ".git")])
                 if handle.output_dir and handle.output_dir != handle.workdir:
                     exec_flags.extend(["--add-dir", str(handle.output_dir)])
@@ -294,11 +305,7 @@ class CodexAdapter:
             )
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
-                cwd=str(
-                    handle.output_dir
-                    if has_isolated_graph_output(task, handle)
-                    else handle.workdir
-                ),
+                cwd=str(handle.workdir),
                 env=env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,

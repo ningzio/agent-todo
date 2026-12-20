@@ -231,13 +231,26 @@ def build_graph_prompt(
             lines.extend(["Previous attempt outcome reason", str(previous_reason)])
     if node.get("depends_on"):
         lines.extend(["", "Completed prerequisite Nodes", ", ".join(node["depends_on"])])
+    server_ops = (
+        permission == "workspace-write"
+        and (task.get("_graph_execution") or {}).get("server_ops") is True
+    )
     lines.extend([
         "",
         "Work only within this Node's contract and workspace. Do not call the legacy task-level "
         "submit_stage_result or transition the root task. The worker records your returned summary "
         "against this attempt and its fencing token.",
-        "Use host commands only for actions authorized by the brief. Do not read .env or credential "
-        "files. Do not scan the filesystem. Respect the Node's permissions and all human gates.",
+        "Respect the Node's permissions and all human gates. Do not read .env or credential files, "
+        "search for token variable names or access credential endpoints. Do not scan the filesystem "
+        "or internal networks.",
+        (
+            "Use host commands and Docker only as authorized by the brief. Use public network "
+            "access only for fetches and smoke checks. Fetch only from the checkout's configured "
+            "origin and push only the assigned attempt branch when authorized. Use existing Git "
+            "authentication helpers. Never force-push or change main/master."
+            if server_ops else
+            "No host operations, Docker access or privilege escalation are authorized for this Node."
+        ),
         "If get_my_requirement_graph_node returns stale_attempt, retry once with the same task_id, node_id, "
         "attempt_id, and fence while omitting worker_id. The Hub will use the worker identity stored on "
         "that claim. If it still returns stale_attempt, stop and report the assignment. Retry decisions "

@@ -313,17 +313,20 @@ def test_codex_research_and_scratch_tasks_get_writable_sandbox(tmp_path):
 
 @pytest.mark.parametrize("resume", [False, True])
 @pytest.mark.parametrize("sandbox", ["danger-full-access", "workspace-write", "bypass"])
-@pytest.mark.parametrize("permission", ["readonly", "workspace-write"])
-def test_graph_codex_honors_worker_sandbox_and_routes_approvals(
-    tmp_path, permission, sandbox, resume,
+@pytest.mark.parametrize("server_ops", [False, True])
+def test_graph_codex_only_uses_worker_sandbox_for_authorized_ops(
+    tmp_path, server_ops, sandbox, resume,
 ):
     handle = WorktreeHandle(
         workdir=tmp_path / "checkout", repo_path=tmp_path / "repo",
         branch_name=None, is_git=True, output_dir=tmp_path / "scratch",
     )
     task = {
-        "id": "T-655", "permission_mode": permission,
-        "_graph_execution": {"node_id": "node:T-655:check", "attempt_id": "attempt-1"},
+        "id": "T-655", "permission_mode": "workspace-write",
+        "required_capabilities": ["server-ops"],  # Task routing alone grants nothing.
+        "_graph_execution": {
+            "node_id": "node:T-655:check", "attempt_id": "attempt-1", "server_ops": server_ops,
+        },
     }
     cmd = CodexAdapter(
         hub_url="http://hub.test", agent_mcp_token="tok", write_sandbox=sandbox,
@@ -338,14 +341,28 @@ def test_graph_codex_honors_worker_sandbox_and_routes_approvals(
         assert cmd[:3] == ["codex", "exec", "resume"]
         assert not {"-s", "-C", "--add-dir"}.intersection(cmd)
     else:
-        cwd = handle.output_dir if permission == "readonly" else handle.workdir
-        assert cmd[cmd.index("-C") + 1] == str(cwd)
+        assert cmd[cmd.index("-C") + 1] == str(handle.workdir)
         add_dirs = [cmd[i + 1] for i, flag in enumerate(cmd) if flag == "--add-dir"]
-        if sandbox == "workspace-write" and permission == "workspace-write":
+        if not server_ops:
+            assert add_dirs == [str(handle.output_dir)]
+        elif sandbox == "workspace-write":
             assert add_dirs == [str(handle.repo_path / ".git"), str(handle.output_dir)]
         else:
             assert not add_dirs
-    if sandbox == "bypass":
+    if not server_ops:
+        assert "--dangerously-bypass-approvals-and-sandbox" not in cmd
+        assert 'approval_policy="never"' in cmd
+        assert not any(arg.startswith("approvals_reviewer=") for arg in cmd)
+        assert "sandbox_workspace_write.network_access=false" in cmd
+        assert "sandbox_workspace_write.exclude_slash_tmp=true" in cmd
+        assert "sandbox_workspace_write.exclude_tmpdir_env_var=true" in cmd
+        assert str(handle.repo_path / ".git") not in " ".join(cmd)
+        if resume:
+            assert 'sandbox_mode="workspace-write"' in cmd
+            assert f'sandbox_workspace_write.writable_roots={json.dumps([str(handle.output_dir)])}' in cmd
+        else:
+            assert cmd[cmd.index("-s") + 1] == "workspace-write"
+    elif sandbox == "bypass":
         assert "--dangerously-bypass-approvals-and-sandbox" in cmd
         assert 'approval_policy="never"' in cmd
         assert "-s" not in cmd and not any(arg.startswith("sandbox_mode=") for arg in cmd)
@@ -358,6 +375,26 @@ def test_graph_codex_honors_worker_sandbox_and_routes_approvals(
         assert 'approval_policy="on-request"' in cmd
         assert 'approvals_reviewer="auto_review"' in cmd
         assert 'approval_policy="never"' not in cmd
+
+
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("sandbox", ["danger-full-access", "workspace-write", "bypass"])
+@pytest.mark.parametrize("repo", [False, True])
+async def test_graph_codex_refuses_readonly_before_launch(tmp_path, monkeypatch, repo, sandbox, resume):
+    output = tmp_path / "output"
+    handle = WorktreeHandle(
+        workdir=tmp_path / "checkout" if repo else output,
+        repo_path=tmp_path / "repo" if repo else None, branch_name=None,
+        is_git=repo, output_dir=output,
+    )
+    adapter = CodexAdapter(hub_url="http://hub.test", agent_mcp_token="tok", write_sandbox=sandbox)
+    task = {
+        "id": "T-658", "permission_mode": "readonly", "current_stage": "research",
+        "_graph_execution": {"node_id": "n", "attempt_id": "a", "server_ops": True},
+    }
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", lambda *a, **kw: pytest.fail("launched"))
+    with pytest.raises(PermissionError, match="cannot verify filesystem isolation"):
+        await adapter.run(task, handle, "review", is_resume=resume, session_ref={"thread_id": "tid"})
 
 
 async def test_codex_preserves_long_summary_and_spills_oversized_to_disk(tmp_path):

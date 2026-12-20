@@ -26,6 +26,19 @@ from .environment import build_adapter_environment
 SDK_DEFAULT_MODEL = "gemini-4-hydrogen"
 
 
+def _check_graph_access(task: dict[str, Any]) -> None:
+    # CLI modes and SDK tool switches apply to the whole session, not individual paths.
+    execution = task.get("_graph_execution")
+    if "_graph_execution" in task and not (
+        task.get("permission_mode") == "workspace-write"
+        and isinstance(execution, dict) and execution.get("server_ops") is True
+    ):
+        raise PermissionError(
+            "Antigravity cannot verify filesystem isolation for an ordinary graph Node "
+            "(checkout, output and external files). Refusing to launch."
+        )
+
+
 def _default_sdk_loader() -> dict[str, Any]:
     try:
         from google.antigravity import Agent, LocalAgentConfig
@@ -145,6 +158,7 @@ class AntigravityCliAdapter:
         session_id: str | None,
         handle: WorktreeHandle | None = None,
     ) -> list[str]:
+        _check_graph_access(task)
         if handle is not None:
             readonly = is_strictly_readonly(task, handle)
         else:
@@ -461,6 +475,7 @@ class AntigravityAdapter:
         handle: WorktreeHandle,
         model: str,
     ) -> Any:
+        _check_graph_access(task)
         mcp_url = f"{self.hub_url}/mcp/agent"
         headers = {"Authorization": f"Bearer {self.agent_mcp_token}"}
         http_cls = sdk.get("McpStreamableHttpServer")
@@ -521,6 +536,8 @@ class AntigravityAdapter:
         session_ref: dict[str, Any],
         on_progress: ProgressCallback | None = None,
     ) -> ExecutionResult:
+        # A warm session can skip _build_config entirely.
+        _check_graph_access(task)
         sdk = self._sdk_loader()
         tid = task["id"]
         stage = task.get("current_stage") or "execute"

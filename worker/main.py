@@ -35,6 +35,28 @@ log = logging.getLogger("agent_todo.worker")
 GRAPH_RESULT_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
 
 
+def _graph_server_ops_allowed(claim: dict[str, Any], config: WorkerConfig) -> bool:
+    """Bind host access to the Hub-authorized Node and this worker, never task routing."""
+    node = claim["node"]
+    if (
+        claim["task_id"] != claim["task"]["id"]
+        or node.get("task_id") != claim["task_id"]
+        or node.get("node_id") != claim["node_id"]
+        or node.get("permission_mode") != claim["permission_mode"]
+        or claim["worker_id"] != config.worker_id
+    ):
+        raise PermissionError("graph claim does not match the task, Node or worker")
+
+    required = node.get("required_capabilities")
+    granted = claim.get("capabilities")  # Hub snapshot of agent and worker capabilities.
+    return (
+        node["permission_mode"] == "workspace-write"
+        and isinstance(required, list) and "server-ops" in required
+        and isinstance(granted, list) and "server-ops" in granted
+        and "server-ops" in config.capabilities
+    )
+
+
 def _merge_artifacts(
     base: dict[str, Any], extra: dict[str, Any]
 ) -> dict[str, Any]:
@@ -683,6 +705,7 @@ class WorkerDaemon:
         result_pending = False
 
         try:
+            task["_graph_execution"]["server_ops"] = _graph_server_ops_allowed(claim, self.config)
             adapter = self._pick_adapter(claim["executor"])
             handle = await self.worktrees.prepare(task)
             self.graph_journal.put(attempt_id, {
