@@ -497,11 +497,16 @@ async def test_worker_drain_replays_pending_graph_result_without_claiming_more_w
             monkeypatch.setattr("worker.main.GRAPH_RESULT_RETRY_DELAYS", (0.0,), raising=False)
             original_report = hub.report_requirement_graph_node_result
             report_calls = 0
+            exhausted_recovery = asyncio.Event()
+            release_final_failure = asyncio.Event()
 
-            async def fail_first_four_results(*args, **kwargs):
+            async def fail_first_six_results(*args, **kwargs):
                 nonlocal report_calls
                 report_calls += 1
-                if report_calls <= 4:
+                if report_calls <= 6:
+                    if report_calls == 6:
+                        exhausted_recovery.set()
+                        await release_final_failure.wait()
                     request = httpx.Request("POST", "http://hub.test/graph-result")
                     response = httpx.Response(500, request=request)
                     raise httpx.HTTPStatusError(
@@ -510,7 +515,7 @@ async def test_worker_drain_replays_pending_graph_result_without_claiming_more_w
                 return await original_report(*args, **kwargs)
 
             monkeypatch.setattr(
-                hub, "report_requirement_graph_node_result", fail_first_four_results,
+                hub, "report_requirement_graph_node_result", fail_first_six_results,
             )
             assert await daemon.poll_once()
             await asyncio.wait_for(asyncio.gather(*list(daemon._running.values())), 2)
@@ -540,29 +545,28 @@ async def test_worker_drain_replays_pending_graph_result_without_claiming_more_w
             marker.touch()
             stop_event = asyncio.Event()
             saved_claim = daemon._graph_claims[execution_id]
-            assert (await hub.get_requirement_graph_attempt_state(
-                task["id"], node_ids[0], worker_id=config.worker_id,
-                attempt_id=pending_attempt_id, fence=saved_claim["fence"],
-            ))["outcome"] == "running"
-            assert not await daemon.poll_once()
-            assert report_calls == 4  # Two bounded attempts in this drain recovery cycle.
-            assert not stop_event.is_set()
-            assert (await hub.get_requirement_graph_attempt_state(
-                task["id"], node_ids[0], worker_id=config.worker_id,
-                attempt_id=pending_attempt_id, fence=saved_claim["fence"],
-            ))["outcome"] == "running"
-            assert len(daemon.graph_journal.load()) == 1
-            assert execution_id in daemon._graph_claims
-            assert graph_claim_calls == 0
-            assert legacy_claim_calls == 0
-
-            # The mocked Hub now accepts the saved result on the next drain poll.
             runner = asyncio.create_task(daemon._poll_loop(stop_event))
             try:
+                await asyncio.wait_for(exhausted_recovery.wait(), 2)
+                assert report_calls == 6
+                assert not stop_event.is_set()
+                assert len(daemon.graph_journal.load()) == 1
+                assert execution_id in daemon._graph_claims
+                assert app.state.db.list_workers()[0]["draining"] is True
+                assert app.state.engine.claim_next_requirement_graph_node(
+                    config.worker_id, available_executors=["codex"],
+                ) is None
+                release_final_failure.set()
+                await asyncio.sleep(0.02)
+                assert report_calls == 6  # The next bounded recovery cycle waits for polling.
+                assert not stop_event.is_set()
+                assert len(daemon.graph_journal.load()) == 1
+                assert execution_id in daemon._graph_claims
+
                 await asyncio.wait_for(runner, 3)
                 assert stop_event.is_set()
                 assert not marker.exists()
-                assert report_calls == 5
+                assert report_calls == 7
                 assert graph_claim_calls == 0
                 assert legacy_claim_calls == 0
                 assert not daemon.graph_journal.load()
@@ -576,6 +580,7 @@ async def test_worker_drain_replays_pending_graph_result_without_claiming_more_w
                 assert app.state.db.get_task(legacy_task["id"])["status"] == "queued"
                 assert app.state.db.get_task(task["id"])["status"] == "running"
             finally:
+                release_final_failure.set()
                 if not runner.done():
                     stop_event.set()
                     await asyncio.wait_for(runner, 3)
