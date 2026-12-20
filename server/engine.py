@@ -492,6 +492,29 @@ class TaskEngine(MergeQueueMixin):
                     task_id, pr_number=None, pr_url=None,
                     pr_state=PRState.NONE.value, pr_base=base,
                 )
+        if comparison is not None and not comparison.has_diff:
+            if task["pr_state"] == PRState.MERGED.value:
+                self.invalidate_pending_merge_jobs(
+                    task_id, "Pull request was merged outside the Hub merge queue",
+                    reject_running=False, superseded=True,
+                )
+                return task
+            if task["pr_number"] is not None and self.github.enabled:
+                # A merged PR often makes base and head identical. Sync its
+                # recorded PR before treating the empty branch as an exemption.
+                try:
+                    pr = self.github.get(
+                        self.github.repository(task["repo"]), task["pr_number"], branch, base,
+                    )
+                except GitHubError as exc:
+                    self.db.add_event(
+                        task_id, "system", EventType.PR_SYNC_FAILED,
+                        f"PR sync failed: {exc}",
+                    )
+                    return task
+                task = self._record_pr(task, pr)
+                if task["pr_state"] == PRState.MERGED.value:
+                    return task
         if (comparison is not None and not comparison.has_diff
                 and task["artifacts"].get("pushed") is True):
             self.invalidate_pending_merge_jobs(
