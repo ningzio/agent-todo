@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Restore `approve_proposal` on the Wally/Muse MCP endpoint so draft tasks can be released to the queue, while keeping it off the read-only Dot endpoint and preserving engine batch-gate guards.
 - Add a persistent fail-closed Requirement graph batch gate for up to three explicitly allowlisted, read-only research tasks on the Osaka worker, with a one-task concurrency cap, automatic rollback triggers, and an admin status view; retain the isolated single-task canary path.
 - Add guarded DAG v2 migration canary support with versioned legacy workflow mappings, read-only shadow parity previews, a single task-scoped canary allowlist, Wally-only notification routing, and kill-switch rollback coverage.
 - Restore `complete_task` on the Wally/Muse MCP for accepted `in_review` tasks; keep human gate decisions and Requirement graph acceptance on the authenticated Dashboard/API, and retain the verified no-diff exemption.

@@ -18,6 +18,7 @@ MCP_HEADERS = {
 }
 MUSE_TOOLS = {
     "create_task", "list_tasks", "get_task_detail", "answer_clarification", "retry_review",
+    "approve_proposal",
     "cancel_task",
     "list_workers", "list_attachments", "get_attachment",
     "retry_stage", "list_workflow_presets",
@@ -155,9 +156,9 @@ def test_tools_lists_are_role_separated(client):
     assert all(action not in MUSE_INSTRUCTIONS for action in (
         "approve_gate", "reject_gate", "skip_node",
     ))
-    forbidden_human_actions = {"approve_proposal", "approve_design", "approve_gate",
-                               "reject_gate", "skip_node"}
+    forbidden_human_actions = {"approve_design", "approve_gate", "reject_gate", "skip_node"}
     assert not forbidden_human_actions & muse_names
+    assert "approve_proposal" in muse_names and "approve_proposal" not in agent_names
     assert "complete_task" in muse_names and "complete_task" not in agent_names
     assert not {"create_requirement_graph_draft", "edit_requirement_graph_draft",
                 "seal_requirement_graph"} & agent_names
@@ -165,13 +166,14 @@ def test_tools_lists_are_role_separated(client):
 
     denied_calls = [
         ("/mcp/muse", "muse-tok", name) for name in (
-            "approve_proposal", "approve_design", "approve_gate", "reject_gate",
+            "approve_design", "approve_gate", "reject_gate",
             "skip_node", "expand_requirement_graph",
             "get_my_requirement_graph_node",
         )
     ] + [
         ("/mcp/agent", "agent-tok", name) for name in (
             "approve_gate", "reject_gate", "skip_node", "complete_task",
+            "approve_proposal",
             "request_rework",
             "create_requirement_graph_draft", "edit_requirement_graph_draft",
             "seal_requirement_graph", "get_requirement_graph_state",
