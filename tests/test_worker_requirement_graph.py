@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import httpx
@@ -15,7 +17,7 @@ from worker.adapters.base import ExecutionResult
 from worker.config import WorkerConfig
 from worker.graph_attempt_journal import GraphAttemptJournal
 from worker.hub_client import HubClient
-from worker.main import WorkerDaemon
+from worker.main import WorkerDaemon, build_adapters
 from worker.worktree import WorktreeManager
 
 
@@ -69,6 +71,89 @@ def _create_graph(engine, db, *, node_permissions: tuple[str, ...] = ("readonly"
         expected_plan_sha256=engine._graph_plan_sha256(task),
     )
     return task, [f"node:{task['id']}:1", f"node:{task['id']}:2"]
+
+
+async def test_default_graph_runs_isolated_deployment_probes(tmp_path, settings, monkeypatch):
+    """Run the default graph through a stub CLI, local Git and the Hub acceptance gate."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo = _make_repo(tmp_path)
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    # These commands must never reach a Docker daemon or a network endpoint.
+    for name in ("docker", "getent", "curl"):
+        tool = tools / name
+        tool.write_text('#!/bin/sh\necho "${0##*/} $*"\n')
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret-sentinel")
+    record = tmp_path / "probes.json"
+    codex = tools / "codex"
+    codex.write_text(f"""#!{sys.executable}
+import json, os, shutil, subprocess, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+assert args[args.index("-s") + 1] == "danger-full-access", args
+assert 'approval_policy="on-request"' in args and 'approvals_reviewer="auto_review"' in args
+assert "AWS_SECRET_ACCESS_KEY" not in os.environ
+assert os.environ["AGENT_TODO_MCP_TOKEN"] not in " ".join(args)
+assert Path.cwd() == Path(args[args.index("-C") + 1])
+results = []
+for cmd in (["docker", "compose", "ps"], ["getent", "hosts", "deploy.test"],
+            ["curl", "-fsS", "https://deploy.test/health"]):
+    assert Path(shutil.which(cmd[0])).parent == Path(__file__).parent
+    results.append(subprocess.check_output(cmd, text=True).strip())
+subprocess.run(["git", "-c", "protocol.allow=never", "-c", "protocol.file.allow=always",
+                "fetch", "origin", "main"], check=True)
+results.append(subprocess.check_output(["git", "rev-parse", "FETCH_HEAD"], text=True).strip())
+Path({str(record)!r}).write_text(json.dumps(results))
+Path(args[args.index("-o") + 1]).write_text("Probes completed.\\nAgentTodo acceptance: satisfied")
+""")
+    codex.chmod(0o755)
+
+    settings.requirement_graph_default_routing_enabled = True
+    app = create_app(settings)
+    config = WorkerConfig(
+        worker_id="osaka-a1-01", hub_url="http://hub.test", worker_token=settings.worker_token,
+        agent_mcp_token=settings.agent_mcp_token, capabilities=["codex", "linux", "server-ops"],
+        codex_bin=str(codex), worktree_root=str(tmp_path / "worktrees"),
+        scratch_root=str(tmp_path / "scratch"), repos={"agent-todo": str(repo)},
+    )
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url=config.hub_url) as client:
+            hub = HubClient(config.hub_url, config.worker_token, client=client)
+            daemon = WorkerDaemon(
+                config, hub, WorktreeManager(config.repos, config.worktree_root, config.scratch_root),
+                build_adapters(config),
+            )
+            task = app.state.engine.create_task(TaskCreate(
+                title="Deployment probes", repo="agent-todo", workflow_type="simple",
+                required_capabilities=["server-ops"], acceptance_criteria="Report probe results.",
+            ))
+            await daemon.heartbeat_once()
+            assert await daemon.poll_once()
+            await asyncio.gather(*list(daemon._running.values()))
+            state = app.state.engine.get_requirement_graph_state(task["id"])
+            assert state["root_status"] == "awaiting_acceptance", state
+            assert state["task_status"] == "in_review"
+            assert state["graph"]["nodes"][0]["permission_mode"] == "workspace-write"
+            assert not daemon.graph_journal.load()
+            attempt = app.state.db.query_one(
+                "SELECT session_ref_json FROM attempt_history WHERE task_id=?", (task["id"],),
+            )
+            session = json.loads(attempt["session_ref_json"])
+            assert session["fence"] == 1
+            delivery = session["execution_session_ref"]
+            assert delivery["published_branch"].startswith(f"agent/{task['id']}/nodes/")
+            assert subprocess.check_output(
+                ["git", "rev-parse", delivery["published_branch"]], cwd=tmp_path / "origin.git",
+                text=True,
+            ).strip() == delivery["commit_sha"]
+    assert json.loads(record.read_text()) == [
+        "docker compose ps", "getent hosts deploy.test", "curl -fsS https://deploy.test/health",
+        subprocess.check_output(["git", "rev-parse", "main"], cwd=repo, text=True).strip(),
+    ]
 
 
 @pytest.mark.asyncio

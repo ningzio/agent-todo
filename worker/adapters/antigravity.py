@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from ..progress import iter_stream_lines
-from ..worktree import WorktreeHandle, is_readonly_graph_repo, is_strictly_readonly
+from ..worktree import WorktreeHandle, is_strictly_readonly
 from .base import (
     MAX_SUMMARY_CHARS,
     ExecutionResult,
@@ -146,7 +146,7 @@ class AntigravityCliAdapter:
         handle: WorktreeHandle | None = None,
     ) -> list[str]:
         if handle is not None:
-            readonly = is_strictly_readonly(task, handle) or is_readonly_graph_repo(task, handle)
+            readonly = is_strictly_readonly(task, handle)
         else:
             readonly = (
                 task.get("permission_mode") == "readonly"
@@ -474,7 +474,7 @@ class AntigravityAdapter:
                 "headers": headers,
             }
 
-        readonly = is_strictly_readonly(task, handle) or is_readonly_graph_repo(task, handle)
+        readonly = is_strictly_readonly(task, handle)
         workspaces = [str(handle.workdir)]
         if (
             handle.output_dir is not None

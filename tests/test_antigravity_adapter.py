@@ -421,8 +421,8 @@ print(json.dumps({{
         session_id=None,
         handle=repo_handle,
     )
-    assert graph_readonly_cmd[graph_readonly_cmd.index("--mode") + 1] == "plan"
-    assert "--add-dir" not in graph_readonly_cmd
+    assert graph_readonly_cmd[graph_readonly_cmd.index("--mode") + 1] == "accept-edits"
+    assert graph_readonly_cmd[graph_readonly_cmd.index("--add-dir") + 1] == str(out_dir)
 
     loader, _, _ = make_fake_sdk()
     sdk_adapter = AntigravityAdapter(
@@ -431,4 +431,5 @@ print(json.dumps({{
     sdk_config = sdk_adapter._build_config(
         loader(), graph_readonly_task, repo_handle, "gemini-test",
     )
-    assert sdk_config.workspaces == [str(repo_handle.workdir)]
+    assert sdk_config.workspaces == [str(repo_handle.workdir), str(out_dir)]
+    assert sdk_config.capabilities == FakeCapabilities(write=True)

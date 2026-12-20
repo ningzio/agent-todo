@@ -29,12 +29,7 @@ from .lifecycle_cleanup import TerminalArtifactCleaner, disk_report
 from .merger import MergeCoordinator
 from .progress import ProgressReporter
 from .prompt import build_graph_prompt, build_prompt
-from .worktree import (
-    FinalizePushError,
-    WorktreeHandle,
-    WorktreeManager,
-    is_readonly_graph_repo,
-)
+from .worktree import FinalizePushError, WorktreeHandle, WorktreeManager
 
 log = logging.getLogger("agent_todo.worker")
 GRAPH_RESULT_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
@@ -699,28 +694,14 @@ class WorkerDaemon:
                 "workdir": str(handle.workdir),
                 "output_dir": str(handle.output_dir) if handle.output_dir else None,
             })
-            execution_handle = handle
-            if (
-                is_readonly_graph_repo(task, handle)
-                and self._executor_name(claim["executor"]) == "antigravity"
-            ):
-                # Antigravity's plan mode keeps the checkout read-only. Avoid
-                # advertising its separate output directory as writable because
-                # the CLI and SDK cannot safely expose scratch writes here.
-                execution_handle = WorktreeHandle(
-                    workdir=handle.workdir,
-                    repo_path=handle.repo_path,
-                    branch_name=handle.branch_name,
-                    is_git=handle.is_git,
-                )
             prompt = build_graph_prompt(
-                task, node, execution_handle, attempt_id=attempt_id, fence=fence,
+                task, node, handle, attempt_id=attempt_id, fence=fence,
                 worker_id=claim["worker_id"],
             )
             timeout_sec = float(task.get("timeout_sec") or 3600)
             result = await asyncio.wait_for(
                 adapter.run(
-                    task, execution_handle, prompt,
+                    task, handle, prompt,
                     is_resume=False,
                     session_ref={},
                     on_progress=None,

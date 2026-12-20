@@ -190,8 +190,8 @@ def build_graph_prompt(
         )
     if has_isolated_graph_output(task, handle):
         lines.append(f"Read-only repository working tree {handle.workdir}")
-        lines.append(f"Current writable execution directory {handle.output_dir}")
         lines.append(f"Writable output directory {handle.output_dir}")
+        lines.append("Do not modify repository files. Write only to the Node output directory.")
     elif is_readonly_graph_repo(task, handle):
         lines.append(f"Read-only repository working tree {handle.workdir}")
         if handle.output_dir is not None:
@@ -236,6 +236,8 @@ def build_graph_prompt(
         "Work only within this Node's contract and workspace. Do not call the legacy task-level "
         "submit_stage_result or transition the root task. The worker records your returned summary "
         "against this attempt and its fencing token.",
+        "Use host commands only for actions authorized by the brief. Do not read .env or credential "
+        "files. Do not scan the filesystem. Respect the Node's permissions and all human gates.",
         "If get_my_requirement_graph_node returns stale_attempt, retry once with the same task_id, node_id, "
         "attempt_id, and fence while omitting worker_id. The Hub will use the worker identity stored on "
         "that claim. If it still returns stale_attempt, stop and report the assignment. Retry decisions "

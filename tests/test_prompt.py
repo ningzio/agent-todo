@@ -88,6 +88,7 @@ def test_graph_prompt_prioritizes_rework_feedback_and_acceptance_marker(tmp_path
         {
             "id": "T-641", "title": "Graph rework test", "permission_mode": "readonly",
             "workflow_type": "research",
+            "_graph_execution": {"node_id": "node:T-641:research", "attempt_id": "attempt-6"},
         },
         {
             "node_id": "node:T-641:research", "node_key": "research",
@@ -102,6 +103,11 @@ def test_graph_prompt_prioritizes_rework_feedback_and_acceptance_marker(tmp_path
         attempt_id="attempt-6", fence=6, worker_id="osaka-a1-01",
     )
 
+    assert f"Read-only repository working tree {handle.workdir}" in prompt
+    assert f"Writable output directory {handle.output_dir}" in prompt
+    assert "Do not modify repository files" in prompt
+    assert "Do not read .env or credential files" in prompt
+    assert "Do not scan the filesystem" in prompt
     assert "Orchestrator rework feedback" in prompt
     assert "previous attempt attempt-5 (fence 5) ended with outcome `blocked`" in prompt
     assert "Node status `in_review`" in prompt

@@ -310,46 +310,54 @@ def test_codex_research_and_scratch_tasks_get_writable_sandbox(tmp_path):
     add_dirs = [ws_cmd[i + 1] for i, flag in enumerate(ws_cmd) if flag == "--add-dir"]
     assert str(out_dir) in add_dirs
 
-    # Graph readonly Nodes use the scratch output as the only writable root.
-    # The repository checkout stays outside the workspace-write roots.
-    graph_readonly_task = {
-        "id": "T-582", "permission_mode": "readonly",
-        "_graph_execution": {"node_id": "node:T-582:review", "attempt_id": "attempt-1"},
-    }
-    graph_ro_cmd = adapter.build_command(
-        graph_readonly_task,
-        repo_handle,
-        "review graph node",
-        out_file=out,
-        is_resume=False,
-        thread_id=None,
-    )
-    graph_ro_add_dirs = [
-        graph_ro_cmd[i + 1] for i, flag in enumerate(graph_ro_cmd) if flag == "--add-dir"
-    ]
-    assert graph_ro_cmd[graph_ro_cmd.index("-C") + 1] == str(out_dir)
-    assert graph_ro_cmd[graph_ro_cmd.index("-s") + 1] == "workspace-write"
-    assert graph_ro_add_dirs == []
-    assert "--dangerously-bypass-approvals-and-sandbox" not in graph_ro_cmd
 
-    # Graph workspace-write is constrained to the task worktree even when the
-    # adapter's legacy configuration would bypass the Codex sandbox.
-    graph_write_task = {
-        **graph_readonly_task,
-        "permission_mode": "workspace-write",
-    }
-    graph_write_cmd = CodexAdapter(
-        hub_url="http://127.0.0.1:8080", agent_mcp_token="tok", write_sandbox="bypass",
-    ).build_command(
-        graph_write_task,
-        repo_handle,
-        "edit graph node",
-        out_file=out,
-        is_resume=False,
-        thread_id=None,
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("sandbox", ["danger-full-access", "workspace-write", "bypass"])
+@pytest.mark.parametrize("permission", ["readonly", "workspace-write"])
+def test_graph_codex_honors_worker_sandbox_and_routes_approvals(
+    tmp_path, permission, sandbox, resume,
+):
+    handle = WorktreeHandle(
+        workdir=tmp_path / "checkout", repo_path=tmp_path / "repo",
+        branch_name=None, is_git=True, output_dir=tmp_path / "scratch",
     )
-    assert graph_write_cmd[graph_write_cmd.index("-s") + 1] == "workspace-write"
-    assert "--dangerously-bypass-approvals-and-sandbox" not in graph_write_cmd
+    task = {
+        "id": "T-655", "permission_mode": permission,
+        "_graph_execution": {"node_id": "node:T-655:check", "attempt_id": "attempt-1"},
+    }
+    cmd = CodexAdapter(
+        hub_url="http://hub.test", agent_mcp_token="tok", write_sandbox=sandbox,
+    ).build_command(
+        task, handle, "check", out_file=tmp_path / "out",
+        is_resume=resume, thread_id="thread" if resume else None,
+    )
+    assert "--trust" in cmd
+    assert "--approve-for-me" not in cmd  # This preset would force workspace-write.
+    assert 'mcp_servers.agent_todo.default_tools_approval_mode="approve"' in cmd
+    if resume:
+        assert cmd[:3] == ["codex", "exec", "resume"]
+        assert not {"-s", "-C", "--add-dir"}.intersection(cmd)
+    else:
+        cwd = handle.output_dir if permission == "readonly" else handle.workdir
+        assert cmd[cmd.index("-C") + 1] == str(cwd)
+        add_dirs = [cmd[i + 1] for i, flag in enumerate(cmd) if flag == "--add-dir"]
+        if sandbox == "workspace-write" and permission == "workspace-write":
+            assert add_dirs == [str(handle.repo_path / ".git"), str(handle.output_dir)]
+        else:
+            assert not add_dirs
+    if sandbox == "bypass":
+        assert "--dangerously-bypass-approvals-and-sandbox" in cmd
+        assert 'approval_policy="never"' in cmd
+        assert "-s" not in cmd and not any(arg.startswith("sandbox_mode=") for arg in cmd)
+    else:
+        assert "--dangerously-bypass-approvals-and-sandbox" not in cmd
+        if resume:
+            assert f'sandbox_mode="{sandbox}"' in cmd
+        else:
+            assert cmd[cmd.index("-s") + 1] == sandbox
+        assert 'approval_policy="on-request"' in cmd
+        assert 'approvals_reviewer="auto_review"' in cmd
+        assert 'approval_policy="never"' not in cmd
 
 
 async def test_codex_preserves_long_summary_and_spills_oversized_to_disk(tmp_path):

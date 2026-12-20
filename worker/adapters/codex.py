@@ -200,24 +200,25 @@ class CodexAdapter:
     ) -> list[str]:
         mcp_url = f"{self.hub_url}/mcp/agent"
         isolated_graph_output = has_isolated_graph_output(task, handle)
-        graph_repo_readonly = is_readonly_graph_repo(task, handle)
-        readonly = is_strictly_readonly(task, handle) or (
-            graph_repo_readonly and not isolated_graph_output
-        )
         execution_root = handle.output_dir if isolated_graph_output else handle.workdir
-        graph_write = bool(task.get("_graph_execution")) and task.get("permission_mode") == "workspace-write"
-        sandbox_mode = (
-            "workspace-write" if isolated_graph_output or graph_write
-            else self.write_sandbox
-        )
+        # The Hub's Node permission is independent of the worker's host sandbox.
+        sandbox_mode = "read-only" if is_strictly_readonly(task, handle) else self.write_sandbox
+        # Non-interactive exec rejects requests sent to a human reviewer.
+        # Route Node command approvals to Codex review, independently of Hub gates.
+        if task.get("_graph_execution") and sandbox_mode != "bypass":
+            approval_flags = [
+                "-c", 'approval_policy="on-request"',
+                "-c", 'approvals_reviewer="auto_review"',
+            ]
+        else:
+            approval_flags = ["-c", 'approval_policy="never"']
         shared_flags = [
             "--json",
             "-o",
             str(out_file),
             "--skip-git-repo-check",
             "--trust",
-            "-c",
-            'approval_policy="never"',
+            *approval_flags,
             "-c",
             f"mcp_servers.agent_todo.url={json.dumps(mcp_url)}",
             "-c",
@@ -232,9 +233,7 @@ class CodexAdapter:
             # Note: `codex exec resume` does NOT accept `-C`, `-s`, or `--add-dir`;
             # cwd is passed via Popen and sandbox is configured via `-c` (or bypass).
             resume_flags: list[str] = []
-            if readonly:
-                resume_flags.extend(["-c", 'sandbox_mode="read-only"'])
-            elif sandbox_mode == "bypass":
+            if sandbox_mode == "bypass":
                 resume_flags.append("--dangerously-bypass-approvals-and-sandbox")
             else:
                 resume_flags.extend(["-c", f'sandbox_mode="{sandbox_mode}"'])
@@ -249,14 +248,12 @@ class CodexAdapter:
             ]
 
         exec_flags = ["-C", str(execution_root)]
-        if readonly:
-            exec_flags.extend(["-s", "read-only"])
-        elif sandbox_mode == "bypass":
+        if sandbox_mode == "bypass":
             exec_flags.append("--dangerously-bypass-approvals-and-sandbox")
         else:
             exec_flags.extend(["-s", sandbox_mode])
-            if sandbox_mode == "workspace-write" and not isolated_graph_output:
-                if handle.repo_path and not graph_repo_readonly:
+            if sandbox_mode == "workspace-write" and not is_readonly_graph_repo(task, handle):
+                if handle.repo_path:
                     exec_flags.extend(["--add-dir", str(handle.repo_path / ".git")])
                 if handle.output_dir and handle.output_dir != handle.workdir:
                     exec_flags.extend(["--add-dir", str(handle.output_dir)])
