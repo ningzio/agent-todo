@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from ..progress import iter_stream_lines
-from ..worktree import WorktreeHandle, is_readonly_graph_repo, is_strictly_readonly
+from ..worktree import WorktreeHandle, is_strictly_readonly
 from .base import (
     MAX_SUMMARY_CHARS,
     ExecutionResult,
@@ -24,6 +24,19 @@ from .base import (
 from .environment import build_adapter_environment
 
 SDK_DEFAULT_MODEL = "gemini-4-hydrogen"
+
+
+def _check_graph_access(task: dict[str, Any]) -> None:
+    # CLI modes and SDK tool switches apply to the whole session, not individual paths.
+    execution = task.get("_graph_execution")
+    if "_graph_execution" in task and not (
+        task.get("permission_mode") == "workspace-write"
+        and isinstance(execution, dict) and execution.get("server_ops") is True
+    ):
+        raise PermissionError(
+            "Antigravity cannot verify filesystem isolation for an ordinary graph Node "
+            "(checkout, output and external files). Refusing to launch."
+        )
 
 
 def _default_sdk_loader() -> dict[str, Any]:
@@ -145,8 +158,9 @@ class AntigravityCliAdapter:
         session_id: str | None,
         handle: WorktreeHandle | None = None,
     ) -> list[str]:
+        _check_graph_access(task)
         if handle is not None:
-            readonly = is_strictly_readonly(task, handle) or is_readonly_graph_repo(task, handle)
+            readonly = is_strictly_readonly(task, handle)
         else:
             readonly = (
                 task.get("permission_mode") == "readonly"
@@ -461,6 +475,7 @@ class AntigravityAdapter:
         handle: WorktreeHandle,
         model: str,
     ) -> Any:
+        _check_graph_access(task)
         mcp_url = f"{self.hub_url}/mcp/agent"
         headers = {"Authorization": f"Bearer {self.agent_mcp_token}"}
         http_cls = sdk.get("McpStreamableHttpServer")
@@ -474,7 +489,7 @@ class AntigravityAdapter:
                 "headers": headers,
             }
 
-        readonly = is_strictly_readonly(task, handle) or is_readonly_graph_repo(task, handle)
+        readonly = is_strictly_readonly(task, handle)
         workspaces = [str(handle.workdir)]
         if (
             handle.output_dir is not None
@@ -521,6 +536,8 @@ class AntigravityAdapter:
         session_ref: dict[str, Any],
         on_progress: ProgressCallback | None = None,
     ) -> ExecutionResult:
+        # A warm session can skip _build_config entirely.
+        _check_graph_access(task)
         sdk = self._sdk_loader()
         tid = task["id"]
         stage = task.get("current_stage") or "execute"

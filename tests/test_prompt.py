@@ -88,6 +88,7 @@ def test_graph_prompt_prioritizes_rework_feedback_and_acceptance_marker(tmp_path
         {
             "id": "T-641", "title": "Graph rework test", "permission_mode": "readonly",
             "workflow_type": "research",
+            "_graph_execution": {"node_id": "node:T-641:research", "attempt_id": "attempt-6"},
         },
         {
             "node_id": "node:T-641:research", "node_key": "research",
@@ -102,6 +103,12 @@ def test_graph_prompt_prioritizes_rework_feedback_and_acceptance_marker(tmp_path
         attempt_id="attempt-6", fence=6, worker_id="osaka-a1-01",
     )
 
+    assert f"Read-only repository working tree {handle.workdir}" in prompt
+    assert f"Writable output directory {handle.output_dir}" in prompt
+    assert "Do not modify repository files" in prompt
+    assert "Do not read .env or credential files" in prompt
+    assert "Do not scan the filesystem" in prompt
+    assert "No host operations" in prompt
     assert "Orchestrator rework feedback" in prompt
     assert "previous attempt attempt-5 (fence 5) ended with outcome `blocked`" in prompt
     assert "Node status `in_review`" in prompt
@@ -114,6 +121,27 @@ def test_graph_prompt_prioritizes_rework_feedback_and_acceptance_marker(tmp_path
     assert prompt.rstrip().endswith(
         "Use exactly one acceptance marker. The marker must be the final line, with no text after it."
     )
+
+
+@pytest.mark.parametrize("server_ops", [True, False])
+def test_graph_prompt_limits_host_git_network_and_credentials(tmp_path, server_ops):
+    prompt = build_graph_prompt(
+        {"id": "T-658", "repo": "app", "permission_mode": "workspace-write",
+         "_graph_execution": {"server_ops": server_ops}},
+        {"node_id": "n", "node_key": "execute"},
+        WorktreeHandle(workdir=tmp_path / "wt", repo_path=tmp_path / "app",
+                       branch_name="agent/T-658/nodes/n/a", is_git=True),
+        attempt_id="a", fence=1, worker_id="worker",
+    )
+    assert "Do not read .env or credential files" in prompt
+    assert "credential endpoints" in prompt and "internal networks" in prompt
+    if server_ops:
+        assert "configured origin" in prompt and "push only the assigned attempt branch" in prompt
+        assert "public network access only for fetches and smoke checks" in prompt
+        assert "Never force-push" in prompt
+    else:
+        assert "No host operations" in prompt
+        assert "Use host commands" not in prompt
 
 
 @pytest.mark.parametrize("stage", ["design", "develop"])

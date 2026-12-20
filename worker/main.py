@@ -29,15 +29,32 @@ from .lifecycle_cleanup import TerminalArtifactCleaner, disk_report
 from .merger import MergeCoordinator
 from .progress import ProgressReporter
 from .prompt import build_graph_prompt, build_prompt
-from .worktree import (
-    FinalizePushError,
-    WorktreeHandle,
-    WorktreeManager,
-    is_readonly_graph_repo,
-)
+from .worktree import FinalizePushError, WorktreeHandle, WorktreeManager
 
 log = logging.getLogger("agent_todo.worker")
 GRAPH_RESULT_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
+
+
+def _graph_server_ops_allowed(claim: dict[str, Any], config: WorkerConfig) -> bool:
+    """Bind host access to the Hub-authorized Node and this worker, never task routing."""
+    node = claim["node"]
+    if (
+        claim["task_id"] != claim["task"]["id"]
+        or node.get("task_id") != claim["task_id"]
+        or node.get("node_id") != claim["node_id"]
+        or node.get("permission_mode") != claim["permission_mode"]
+        or claim["worker_id"] != config.worker_id
+    ):
+        raise PermissionError("graph claim does not match the task, Node or worker")
+
+    required = node.get("required_capabilities")
+    granted = claim.get("capabilities")  # Hub snapshot of agent and worker capabilities.
+    return (
+        node["permission_mode"] == "workspace-write"
+        and isinstance(required, list) and "server-ops" in required
+        and isinstance(granted, list) and "server-ops" in granted
+        and "server-ops" in config.capabilities
+    )
 
 
 def _merge_artifacts(
@@ -688,6 +705,7 @@ class WorkerDaemon:
         result_pending = False
 
         try:
+            task["_graph_execution"]["server_ops"] = _graph_server_ops_allowed(claim, self.config)
             adapter = self._pick_adapter(claim["executor"])
             handle = await self.worktrees.prepare(task)
             self.graph_journal.put(attempt_id, {
@@ -699,28 +717,14 @@ class WorkerDaemon:
                 "workdir": str(handle.workdir),
                 "output_dir": str(handle.output_dir) if handle.output_dir else None,
             })
-            execution_handle = handle
-            if (
-                is_readonly_graph_repo(task, handle)
-                and self._executor_name(claim["executor"]) == "antigravity"
-            ):
-                # Antigravity's plan mode keeps the checkout read-only. Avoid
-                # advertising its separate output directory as writable because
-                # the CLI and SDK cannot safely expose scratch writes here.
-                execution_handle = WorktreeHandle(
-                    workdir=handle.workdir,
-                    repo_path=handle.repo_path,
-                    branch_name=handle.branch_name,
-                    is_git=handle.is_git,
-                )
             prompt = build_graph_prompt(
-                task, node, execution_handle, attempt_id=attempt_id, fence=fence,
+                task, node, handle, attempt_id=attempt_id, fence=fence,
                 worker_id=claim["worker_id"],
             )
             timeout_sec = float(task.get("timeout_sec") or 3600)
             result = await asyncio.wait_for(
                 adapter.run(
-                    task, execution_handle, prompt,
+                    task, handle, prompt,
                     is_resume=False,
                     session_ref={},
                     on_progress=None,
