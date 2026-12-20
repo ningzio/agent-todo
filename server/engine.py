@@ -1924,11 +1924,10 @@ class TaskEngine(MergeQueueMixin):
     def _is_default_requirement_graph_candidate(
         self, task: dict[str, Any], *, require_switch: bool = True,
     ) -> bool:
-        """Return whether a new standalone Codex research/simple task is in scope."""
+        """Return whether a new standalone writable Codex execute task is in scope."""
         if require_switch and not self.settings.requirement_graph_default_routing_enabled:
             return False
         if (task.get("status") != TaskStatus.QUEUED.value
-                or task.get("workflow_type") not in {"research", "simple"}
                 or task.get("parent_id") or task.get("depends_on")
                 or task.get("allow_subtasks") or task.get("artifacts")
                 or task.get("stage_history") or task.get("locked_by_worker_id")
@@ -1944,17 +1943,15 @@ class TaskEngine(MergeQueueMixin):
             stage = task_stage(task, str(stages[0].get("name") or ""))
         except (KeyError, TypeError, ValueError):
             return False
+        if stage.default_permission == "readonly":
+            return False
+        if task.get("workflow_type") != "simple":
+            return False
         if stage.default_executor != "codex" or stage.human_gate or stage.requires_verdict:
             return False
         if stage.pinned_agent_id not in {None, "codex-osaka"}:
             return False
         permissions = set(stage.required_permissions) | set(stage.session_permissions_max)
-        if task["workflow_type"] == "research":
-            return (
-                stage.name == "research"
-                and stage.default_permission == "readonly"
-                and not permissions & {"code.write", "code.push", "pr.merge", "deploy"}
-            )
         return (
             stage.name == "execute"
             and stage.default_permission == "workspace-write"
@@ -1967,7 +1964,7 @@ class TaskEngine(MergeQueueMixin):
     ) -> None:
         if not self._is_default_requirement_graph_candidate(task, require_switch=False):
             raise EngineError(
-                "default graph route only supports standalone one-stage Osaka Codex research/simple tasks",
+                "default graph route only supports standalone one-stage Osaka Codex workspace-write execute tasks",
                 code="graph_default_not_safe",
             )
         if (len(graph.requirements) != 1 or len(graph.nodes) != 1
@@ -1978,7 +1975,7 @@ class TaskEngine(MergeQueueMixin):
             )
         root = graph.requirements[0]
         node = graph.nodes[0]
-        expected_template = "research" if task["workflow_type"] == "research" else "quick_fix"
+        expected_template = "quick_fix"
         if (root.depth != 0 or root.template_key != expected_template
                 or node.kind != "agent" or node.execution_mode != "auto" or node.can_expand
                 or node.require_code_delivery or node.require_verdict or node.required_gate
