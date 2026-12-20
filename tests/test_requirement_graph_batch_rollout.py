@@ -209,6 +209,39 @@ def test_batch_concurrency_overrun_trips_gate_before_second_graph(settings):
         )["n"] == 0
 
 
+def test_batch_cumulative_limit_does_not_trip_at_acceptance_or_block_rework(settings):
+    with _client(settings) as (app, _client_instance):
+        tasks = [_batch_task(app.state.engine, f"sequential batch task {index}")
+                 for index in range(1, 4)]
+        _enable_batch(app.state.settings, [task["id"] for task in tasks])
+
+        for index, task in enumerate(tasks, start=1):
+            node = _activate_batch_task(app.state.engine, task["id"])
+            _heartbeat(app.state.engine)
+            claim = _claim(app.state.engine, task["id"], node["node_id"])
+            result = app.state.engine.report_requirement_graph_node_result(
+                task["id"], node["node_id"], claim["attempt_id"], claim["fence"],
+                "osaka-a1-01", exit_code=0,
+                summary="research complete\nAgentTodo acceptance: satisfied",
+            )
+            assert result["root_status"] == "awaiting_acceptance"
+            rollout = app.state.engine.requirement_graph_batch_rollout_status()
+            assert rollout["admitted_count"] == index
+            assert rollout["tripped"] is False
+
+            if index < 3:
+                app.state.engine.accept_requirement_graph(task["id"], "synthetic acceptance")
+                continue
+
+            reopened = app.state.engine.request_rework(
+                task["id"], "Please clarify the source evidence.",
+                actor="muse", node_id=node["node_id"],
+            )
+            assert reopened["graph_rework"]["status"] == "pending"
+            assert reopened["graph_rework"]["root_status"] == "running"
+            assert app.state.engine.requirement_graph_batch_rollout_status()["tripped"] is False
+
+
 def test_batch_lease_expiry_fails_without_automatic_retry(settings):
     with _client(settings) as (app, _client_instance):
         task = _batch_task(app.state.engine, "lease failure")

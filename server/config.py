@@ -43,6 +43,9 @@ class Settings(BaseSettings):
     # Requirement graph migration starts in read-only shadow mode. Canary
     # execution is limited to one explicitly configured task and recipient.
     requirement_graph_shadow_enabled: bool = True
+    # New, supported standalone Osaka Codex research/simple tasks use the
+    # Requirement Graph scheduler by default. Disable to keep new tasks legacy.
+    requirement_graph_default_routing_enabled: bool = True
     requirement_graph_canary_enabled: bool = False
     requirement_graph_canary_task_id: str = ""
     requirement_graph_canary_recipient: str = ""

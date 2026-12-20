@@ -1,57 +1,76 @@
-# Requirement Graph batch rollout
+# Osaka Requirement Graph rollout
 
-The batch rollout is a separate, opt-in path from the existing single-task
-`[CANARY]` flow. Both are disabled by default and cannot be enabled together.
-This feature does not automatically migrate an opted-in task back to the legacy
-dispatcher after a graph has been created.
+## Default routing
 
-## Eligibility and limits
+`REQUIREMENT_GRAPH_DEFAULT_ROUTING_ENABLED` defaults to `true`. When enabled,
+the Hub creates, seals, and activates a Requirement Graph in the same database
+transaction when a task enters the queue through creation or proposal approval
+and all of these conditions hold:
 
-Configure `REQUIREMENT_GRAPH_BATCH_ENABLED=true`, a unique
-`REQUIREMENT_GRAPH_BATCH_ROLLOUT_ID`, and an explicit comma-separated
-`REQUIREMENT_GRAPH_BATCH_TASK_IDS` allowlist. The Hub admits at most three tasks
-per rollout ID and at most one nonterminal batch task across rollouts at a time.
-An attempt to exceed either limit trips that rollout's persistent breaker.
-Only tasks created from the configured task IDs can enter the graph path;
-unlisted tasks continue using the legacy path.
+- The task is a published, standalone `research` or `simple` task with no
+  parent, task dependencies, subtasks, prior attempts, artifacts, or legacy
+  lease.
+- Its frozen plan has exactly one stage assigned to Codex. The stage is the
+  standard read-only `research` stage or workspace-write `execute` stage, with
+  no human gate or verdict requirement. A repository, when supplied, must be
+  in the Hub repository allowlist.
+- Its preferred worker is unset or `osaka-a1-01`. Graph claims for these tasks
+  are restricted to `osaka-a1-01`, including after the routing switch is
+  disabled.
 
-Each admitted task must be a new standalone `research` task with immediate
-notifications, exactly one read-only Codex `research` stage using
-`gpt-6.3-astra`, no code-write/push, merge, deploy, or other non-read-only
-permissions, no prior attempts/artifacts/dependencies, and no subtasks. Graph
-claims are restricted to worker ID `osaka-a1-01`; other workers, including Mac,
-cannot claim these Nodes. The graph remains one non-expandable read-only Node.
-The existing `MUSE_EMAIL` recipient and normal notification rendering are used;
-the batch adds no recipient or channel setting.
+The packaged `research` preset uses Antigravity. It enters this route only
+when the task's frozen stage is explicitly routed to Codex. A draft stays on
+legacy dispatch while it is parked, then enters this route when approved if its
+frozen plan is eligible. Other executors, pinned work for another worker, and
+unsupported task shapes stay on the legacy dispatcher. `design_first`,
+`dev_review`, and other multi-stage workflows remain legacy because their
+design gates, review and verdict handling, and cross-stage rework paths have
+not been migrated in this expansion.
 
-## Monitoring
+The default graph path does not use the batch allowlist or its three-task
+cohort count. A task that is out of scope stays legacy. If graph mapping or
+validation cannot safely activate an otherwise eligible task, the graph
+savepoint is rolled back and the task stays legacy with a
+`requirement_graph_default_route_fallback` event. Other activation errors
+abort task creation or proposal approval, so a queued task cannot be dispatched
+by both schedulers.
 
-Use the authenticated `GET /api/admin/requirement-graph/batch-rollout` endpoint
-to inspect the current configured rollout ID, gate state, admitted/active task
-IDs, first trip reason, affected task IDs, and recent trip events. Add the
-`rollout_id` query parameter to inspect a previous rollout. A first trip also
-emits a `requirement_graph_rollout_tripped` event on affected tasks.
+Set `REQUIREMENT_GRAPH_DEFAULT_ROUTING_ENABLED=false` to route future eligible
+tasks through legacy dispatch. Already active graphs keep graph ownership and
+continue through the Osaka worker. The switch does not rewrite graph or task
+history. Human acceptance remains Dashboard-only through the existing graph
+acceptance flow.
 
-The breaker closes on worker heartbeat loss, graph lease expiration, graph
-failure/blocking, duplicate claim/result or result-state mismatch, notification
-suppression/delivery failure, concurrency overrun, or cumulative-limit reach.
-Existing notification retry scheduling remains unchanged. Once the third
-admitted task reaches graph acceptance, the gate closes before another graph
-claim can begin.
+## Legacy canary and batch controls
 
-## Rollback and re-arm
+The single-task canary and explicit batch gate remain available while the
+default route is rolled out. Batch tasks still require
+`REQUIREMENT_GRAPH_BATCH_ENABLED=true`, a unique
+`REQUIREMENT_GRAPH_BATCH_ROLLOUT_ID`, and a comma-separated
+`REQUIREMENT_GRAPH_BATCH_TASK_IDS` allowlist. A batch admits at most three
+standalone, one-stage, read-only Codex research tasks and at most one
+nonterminal batch task across rollouts. Claims are limited to `osaka-a1-01`.
+Allowlist data and historical rollout rows are not migrated or deleted.
 
-An automatic trip is persisted in the Hub database per rollout ID, so a Hub
-restart cannot reopen that rollout. `REQUIREMENT_GRAPH_BATCH_ENABLED=false` is
-the manual kill switch; apply it through the normal deployment process. Closing
-the gate blocks new graph drafts and claims. A running attempt may renew and
-submit its result; existing graph state is never rewritten as legacy. A batch
-lease expiry is fenced and fails the task without an automatic retry. The
-orchestrator handles blocked/failed or inconsistent tasks; the Hub does not
-rerun or reassign them automatically.
+The three-task cumulative limit now applies only to new admission. Reaching
+three admitted tasks does not trip the persistent breaker when a task reaches
+`awaiting_acceptance`, so an orchestrator can request graph rework while the
+existing rollout remains open. A later admission beyond the limit is rejected
+with `graph_rollout_limit_reached` and does not close the gate for existing
+members. Concurrency overrun, worker heartbeat loss, lease expiry, graph
+failure/blocking, duplicate claim/result, result mismatch, and notification
+suppression/delivery failure continue to trip the persistent batch breaker.
 
-After Wally reviews the recorded trip and affected tasks, a new cohort requires
-a new unique rollout ID and an explicit allowlist. Do not reuse a tripped ID or
-re-arm by simply restarting the service. This repository change does not enable
-the production gate, change production environment/Compose settings, or restart
-the Hub; those actions remain with Wally after acceptance.
+## Monitoring and rollback
+
+The authenticated `GET /api/admin/requirement-graph/batch-rollout` endpoint
+continues to report the explicit batch rollout. Default-routed tasks are
+visible in task history and their graph state. A default-route fallback is
+recorded as a task event.
+
+Turning the default routing switch off affects new tasks only. Existing
+Requirement Graphs are never rewritten to legacy. Batch breaker trips remain
+persistent per rollout ID. A new explicit cohort requires a new rollout ID
+and allowlist. No production configuration, allowlist data, worker service,
+or Hub deployment is changed by this repository task. Production rollout
+requires the separately assigned Hub and Osaka worker alignment.
