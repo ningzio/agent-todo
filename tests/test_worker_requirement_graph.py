@@ -438,6 +438,150 @@ async def test_worker_retains_and_renews_graph_attempt_after_result_retries_exha
 
 
 @pytest.mark.asyncio
+async def test_worker_drain_replays_pending_graph_result_without_claiming_more_work(
+    tmp_path, settings, monkeypatch,
+):
+    app = create_app(settings)
+    repo = _make_repo(tmp_path)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://hub.test") as client:
+            hub = HubClient("http://hub.test", settings.worker_token, client=client)
+            task, node_ids = _create_graph(app.state.engine, app.state.db)
+            legacy_task = app.state.engine.create_task(TaskCreate(
+                title="legacy task must stay queued during drain",
+                stage_executor="codex",
+            ))
+            await hub.heartbeat(
+                worker_id="osaka-a1-01", name="Graph drain worker",
+                capabilities=["codex", "linux", "server-ops"],
+                max_concurrency=1, running_task_ids=[],
+            )
+
+            class ImmediateAdapter:
+                name = "codex"
+                external_execution = False
+
+                async def run(
+                    self, current_task, handle, prompt, *, is_resume, session_ref,
+                    on_progress=None,
+                ):
+                    return ExecutionResult(
+                        exit_code=0,
+                        summary=(
+                            "research node completed\nEvidence: synthetic result.\n"
+                            "AgentTodo acceptance: satisfied"
+                        ),
+                        session_ref={"executor": "codex", "thread_id": "drain-pending-result"},
+                    )
+
+                async def close(self):
+                    return None
+
+            marker = tmp_path / "worker.drain"
+            config = WorkerConfig(
+                worker_id="osaka-a1-01", hub_url="http://hub.test",
+                worker_token=settings.worker_token, agent_mcp_token=settings.agent_mcp_token,
+                capabilities=["codex", "linux", "server-ops"],
+                max_concurrency=1, poll_interval_sec=0.15, heartbeat_interval_sec=0.05,
+                drain_marker_path=str(marker),
+                scratch_root=str(tmp_path / "drain-scratch"),
+                worktree_root=str(tmp_path / "drain-worktrees"),
+                repos={"agent-todo": str(repo)},
+            )
+            daemon = WorkerDaemon(
+                config, hub,
+                WorktreeManager(config.repos, config.worktree_root, config.scratch_root),
+                {"codex": ImmediateAdapter()},
+            )
+            monkeypatch.setattr("worker.main.GRAPH_RESULT_RETRY_DELAYS", (0.0,), raising=False)
+            original_report = hub.report_requirement_graph_node_result
+            report_calls = 0
+
+            async def fail_first_four_results(*args, **kwargs):
+                nonlocal report_calls
+                report_calls += 1
+                if report_calls <= 4:
+                    request = httpx.Request("POST", "http://hub.test/graph-result")
+                    response = httpx.Response(500, request=request)
+                    raise httpx.HTTPStatusError(
+                        "synthetic Hub 500", request=request, response=response,
+                    )
+                return await original_report(*args, **kwargs)
+
+            monkeypatch.setattr(
+                hub, "report_requirement_graph_node_result", fail_first_four_results,
+            )
+            assert await daemon.poll_once()
+            await asyncio.wait_for(asyncio.gather(*list(daemon._running.values())), 2)
+            assert report_calls == 2
+            assert len(daemon.graph_journal.load()) == 1
+            pending_attempt_id = next(iter(daemon.graph_journal.load()))
+            execution_id = f"graph:{pending_attempt_id}"
+            assert execution_id in daemon._graph_claims
+
+            original_graph_claim = hub.claim_requirement_graph_node
+            original_legacy_claim = hub.claim
+            graph_claim_calls = 0
+            legacy_claim_calls = 0
+
+            async def count_graph_claims(*args, **kwargs):
+                nonlocal graph_claim_calls
+                graph_claim_calls += 1
+                return await original_graph_claim(*args, **kwargs)
+
+            async def count_legacy_claims(*args, **kwargs):
+                nonlocal legacy_claim_calls
+                legacy_claim_calls += 1
+                return await original_legacy_claim(*args, **kwargs)
+
+            monkeypatch.setattr(hub, "claim_requirement_graph_node", count_graph_claims)
+            monkeypatch.setattr(hub, "claim", count_legacy_claims)
+            marker.touch()
+            stop_event = asyncio.Event()
+            saved_claim = daemon._graph_claims[execution_id]
+            assert (await hub.get_requirement_graph_attempt_state(
+                task["id"], node_ids[0], worker_id=config.worker_id,
+                attempt_id=pending_attempt_id, fence=saved_claim["fence"],
+            ))["outcome"] == "running"
+            assert not await daemon.poll_once()
+            assert report_calls == 4  # Two bounded attempts in this drain recovery cycle.
+            assert not stop_event.is_set()
+            assert (await hub.get_requirement_graph_attempt_state(
+                task["id"], node_ids[0], worker_id=config.worker_id,
+                attempt_id=pending_attempt_id, fence=saved_claim["fence"],
+            ))["outcome"] == "running"
+            assert len(daemon.graph_journal.load()) == 1
+            assert execution_id in daemon._graph_claims
+            assert graph_claim_calls == 0
+            assert legacy_claim_calls == 0
+
+            # The mocked Hub now accepts the saved result on the next drain poll.
+            runner = asyncio.create_task(daemon._poll_loop(stop_event))
+            try:
+                await asyncio.wait_for(runner, 3)
+                assert stop_event.is_set()
+                assert not marker.exists()
+                assert report_calls == 5
+                assert graph_claim_calls == 0
+                assert legacy_claim_calls == 0
+                assert not daemon.graph_journal.load()
+                assert not daemon._graph_claims
+                assert app.state.db.query_one(
+                    "SELECT outcome FROM attempt_history WHERE attempt_id=?", (pending_attempt_id,),
+                )["outcome"] == "completed"
+                assert app.state.db.query_one(
+                    "SELECT COUNT(*) AS n FROM attempt_history WHERE node_id=?", (node_ids[1],),
+                )["n"] == 0
+                assert app.state.db.get_task(legacy_task["id"])["status"] == "queued"
+                assert app.state.db.get_task(task["id"])["status"] == "running"
+            finally:
+                if not runner.done():
+                    stop_event.set()
+                    await asyncio.wait_for(runner, 3)
+
+
+@pytest.mark.asyncio
 async def test_restart_recovery_settles_attempt_and_late_result_cannot_replace_new_attempt(
     tmp_path, settings,
 ):

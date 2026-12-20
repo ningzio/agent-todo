@@ -550,9 +550,11 @@ class WorkerDaemon:
         # Reserve the local slot before another poll can issue a claim.  Counts
         # include claimed tasks even before their adapter coroutine starts.
         async with self._claim_lock:
+            await self.recover_graph_attempts()
+            # Draining stops new claims, but pending graph results must keep
+            # replaying so their journals and leases can settle before exit.
             if self._read_drain_marker() is not None:
                 return False
-            await self.recover_graph_attempts()
             available = self.available_executors()
             if not available:
                 return False

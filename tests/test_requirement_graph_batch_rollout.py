@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from server.config import Settings
-from server.db import now_dt
+from server.db import iso, now_dt
 from server.engine import EngineError
 from server.main import create_app
 from server.notifier.base import SendResult
@@ -231,6 +231,67 @@ def test_batch_lease_expiry_fails_without_automatic_retry(settings):
         assert app.state.db.query_one(
             "SELECT COUNT(*) AS n FROM attempt_history WHERE node_id=?", (node["node_id"],),
         )["n"] == 1
+
+
+def test_batch_worker_heartbeat_loss_trips_admission_gate_but_preserves_running_attempt(settings):
+    with _client(settings) as (app, _client_instance):
+        task = _batch_task(app.state.engine, "stale worker heartbeat")
+        _enable_batch(app.state.settings, [task["id"]])
+        node = _activate_batch_task(app.state.engine, task["id"])
+        _heartbeat(app.state.engine)
+        claim = _claim(app.state.engine, task["id"], node["node_id"])
+
+        running_attempt = app.state.db.query_one(
+            "SELECT lease_expires_at FROM attempt_history WHERE attempt_id=?",
+            (claim["attempt_id"],),
+        )
+        assert running_attempt["lease_expires_at"] > iso(now_dt())
+        stale_heartbeat = iso(now_dt() - timedelta(seconds=app.state.settings.lease_seconds + 1))
+        with app.state.db.transaction() as conn:
+            conn.execute(
+                "UPDATE workers SET last_heartbeat_at=? WHERE id=?",
+                (stale_heartbeat, "osaka-a1-01"),
+            )
+
+        assert app.state.engine.reclaim_expired_requirement_graph_leases() == 0
+        rollout = app.state.db.query_one(
+            "SELECT tripped_at,trigger_reason FROM requirement_graph_batch_rollouts "
+            "WHERE rollout_id=?", ("osaka-first",),
+        )
+        assert rollout["tripped_at"] is not None
+        assert rollout["trigger_reason"] == "worker_heartbeat_lost"
+        status = app.state.engine.requirement_graph_batch_rollout_status()
+        assert status["tripped"] is True
+        assert status["trigger_reason"] == "worker_heartbeat_lost"
+
+        with pytest.raises(EngineError) as denied:
+            _claim(app.state.engine, task["id"], node["node_id"])
+        assert denied.value.code == "graph_rollout_tripped"
+
+        # A recovered worker can continue its still-live attempt after the
+        # persistent gate has stopped additional batch admissions.
+        _heartbeat(app.state.engine)
+        renewed = app.state.engine.renew_requirement_graph_lease(
+            task["id"], node["node_id"], claim["attempt_id"], claim["fence"],
+            "osaka-a1-01",
+        )
+        assert renewed["ok"] is True
+        result = app.state.engine.report_requirement_graph_node_result(
+            task["id"], node["node_id"], claim["attempt_id"], claim["fence"],
+            "osaka-a1-01", exit_code=0,
+            summary=(
+                "research complete\nEvidence: synthetic result.\n"
+                "AgentTodo acceptance: satisfied"
+            ),
+        )
+        assert result["task_status"] == "in_review"
+        assert result["root_status"] == "awaiting_acceptance"
+        assert app.state.db.query_one(
+            "SELECT outcome FROM attempt_history WHERE attempt_id=?", (claim["attempt_id"],),
+        )["outcome"] == "completed"
+        persisted_gate = app.state.engine.requirement_graph_batch_rollout_status()
+        assert persisted_gate["tripped"] is True
+        assert persisted_gate["trigger_reason"] == "worker_heartbeat_lost"
 
 
 def test_batch_result_failure_is_terminal_and_trips_breaker(settings):

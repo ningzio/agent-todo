@@ -69,6 +69,7 @@
 ### 修复
 
 - 零差异分支先同步已记录的 PR，外部合并会保留 PR 信息并将等待中的合并队列项标记为已取代；无 PR 的零差异豁免及非 research 只读工作流的 PR 门隔离保持不变。
+- Worker drain now replays pending Requirement Graph results before exiting, without taking new work; batch heartbeat-loss regression coverage verifies that the admission gate closes while a live attempt can still renew and submit.
 - Requirement Graph claims now include the latest orchestrator rework feedback, previous attempt outcome, and any recorded acceptance-hold reason in the next Node input and its digest, while preserving the existing attempt history and batch enrollment.
 - Graph Node 重开后，旧 attempt 的结果重放会被 fence 拒绝；再次提交空结果仍进入 `empty_result` 人工处理，不会回到 awaiting_acceptance。
 - Requirement Graph 执行提示现包含认领的 Worker 身份；节点查询可刷新当前 attempt。Graph 澄清通过节点 fence 暂停并在答复后生成新 attempt，空结果或未确认验收的结果会进入人工处理状态。
