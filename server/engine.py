@@ -2628,6 +2628,7 @@ class TaskEngine(MergeQueueMixin):
         now: str,
         workers: list[dict[str, Any]] | None = None,
         registry: dict[str, Any] | None = None,
+        allow_draining_worker: bool = False,
     ) -> dict[str, Any] | None:
         if (not self.settings.agent_registry_enabled or node["kind"] != "agent"
                 or node["execution_mode"] != "auto" or executor == "human"):
@@ -2637,7 +2638,9 @@ class TaskEngine(MergeQueueMixin):
         )
         registry = registry if registry is not None else self.db.agent_registry.snapshot()
         worker = next((item for item in workers if item["id"] == worker_id), None)
-        if (worker is None or not worker["online"] or worker["draining"]
+        # Renew and result callers opt in only after validating the existing attempt fence.
+        if (worker is None or not worker["online"]
+                or (worker["draining"] and not allow_draining_worker)
                 or worker["node_kind"] == "push_mcp" or executor not in worker["capabilities"]):
             return None
         routing = self._graph_node_routing(task, node)
@@ -3766,6 +3769,7 @@ class TaskEngine(MergeQueueMixin):
             )
             identity = self._graph_identity_candidate(
                 task, node, worker_id, attempt["executor"], now=now,
+                allow_draining_worker=True,
             )
             if not self._graph_attempt_identity_matches(identity, attempt):
                 self._revoke_graph_attempt_locked(
@@ -3930,6 +3934,7 @@ class TaskEngine(MergeQueueMixin):
             )
             identity = self._graph_identity_candidate(
                 task, node, worker_id, attempt["executor"], now=now,
+                allow_draining_worker=True,
             )
             if not self._graph_attempt_identity_matches(identity, attempt):
                 self._revoke_graph_attempt_locked(

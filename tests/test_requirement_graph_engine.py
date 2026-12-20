@@ -750,6 +750,127 @@ def test_failure_retry_expiry_and_attempt_fence_preserve_history(stack):
     assert stack.db.get_task(task["id"])["status"] == "failed"
 
 
+def _set_worker_draining(stack, draining: bool) -> None:
+    stack.engine.heartbeat(WorkerHeartbeatRequest(
+        worker_id="osaka-a1-01",
+        name="Osaka Codex",
+        capabilities=["codex", "linux", "server-ops"],
+        max_concurrency=5,
+        draining=draining,
+        drain_started_at=now_iso() if draining else None,
+    ))
+
+
+def test_draining_worker_can_renew_and_submit_existing_attempt_but_cannot_claim(stack):
+    task, _ = _root_graph(stack, nodes=[
+        {"id": "", "key": "first"},
+        {"id": "", "key": "second"},
+    ])
+    node_ids = {
+        row["node_key"]: row["node_id"]
+        for row in stack.db.query_all(
+            "SELECT node_key,node_id FROM nodes WHERE task_id=?", (task["id"],),
+        )
+    }
+    claim = stack.engine.claim_requirement_graph_node(
+        task["id"], node_ids["first"], "osaka-a1-01",
+    )
+    _set_worker_draining(stack, True)
+
+    assert stack.engine.claim_next_requirement_graph_node(
+        "osaka-a1-01", available_executors=["codex"],
+    ) is None
+    with pytest.raises(EngineError) as mismatched_worker:
+        stack.engine.renew_requirement_graph_lease(
+            task["id"], node_ids["first"], claim["attempt_id"], claim["fence"], "other-worker",
+        )
+    assert mismatched_worker.value.code == "stale_attempt"
+
+    renewed = stack.engine.renew_requirement_graph_lease(
+        task["id"], node_ids["first"], claim["attempt_id"], claim["fence"], "osaka-a1-01",
+    )
+    assert renewed["ok"] is True
+    result = stack.engine.report_requirement_graph_node_result(
+        task["id"], node_ids["first"], claim["attempt_id"], claim["fence"],
+        "osaka-a1-01", exit_code=0,
+        summary="Evidence: result completed during drain.\nAgentTodo acceptance: satisfied",
+    )
+    assert result["ok"] is True
+    assert stack.db.query_one(
+        "SELECT outcome FROM attempt_history WHERE attempt_id=?", (claim["attempt_id"],),
+    )["outcome"] == "completed"
+    assert stack.engine.claim_next_requirement_graph_node(
+        "osaka-a1-01", available_executors=["codex"],
+    ) is None
+
+
+def test_draining_worker_cannot_renew_expired_or_revoked_attempt(stack):
+    task, _ = _root_graph(stack, nodes=[
+        {"id": "", "key": "expired"},
+        {"id": "", "key": "revoked"},
+    ])
+    node_ids = {
+        row["node_key"]: row["node_id"]
+        for row in stack.db.query_all(
+            "SELECT node_key,node_id FROM nodes WHERE task_id=?", (task["id"],),
+        )
+    }
+    expired_claim = stack.engine.claim_requirement_graph_node(
+        task["id"], node_ids["expired"], "osaka-a1-01",
+    )
+    _set_worker_draining(stack, True)
+    with pytest.raises(EngineError) as mismatched_worker:
+        stack.engine.renew_requirement_graph_lease(
+            task["id"], node_ids["expired"], expired_claim["attempt_id"],
+            expired_claim["fence"], "other-worker",
+        )
+    assert mismatched_worker.value.code == "stale_attempt"
+
+    expired_at = datetime.fromisoformat(expired_claim["lease_expires_at"])
+    assert stack.engine.reclaim_expired_requirement_graph_leases(
+        as_of=expired_at + timedelta(seconds=1),
+    ) == 1
+    assert stack.db.query_one(
+        "SELECT outcome FROM attempt_history WHERE attempt_id=?", (expired_claim["attempt_id"],),
+    )["outcome"] == "lease_expired"
+    with pytest.raises(EngineError) as expired_attempt:
+        stack.engine.renew_requirement_graph_lease(
+            task["id"], node_ids["expired"], expired_claim["attempt_id"],
+            expired_claim["fence"], "osaka-a1-01",
+        )
+    assert expired_attempt.value.code == "stale_attempt"
+
+    _set_worker_draining(stack, False)
+    revoked_claim = stack.engine.claim_requirement_graph_node(
+        task["id"], node_ids["revoked"], "osaka-a1-01",
+    )
+    _set_worker_draining(stack, True)
+    with stack.db.transaction() as conn:
+        conn.execute(
+            "UPDATE project_agent_grants SET permissions_json='[]' "
+            "WHERE project_id='agent-todo' AND agent_id='codex-osaka'",
+        )
+    revoked = stack.engine.renew_requirement_graph_lease(
+        task["id"], node_ids["revoked"], revoked_claim["attempt_id"],
+        revoked_claim["fence"], "osaka-a1-01",
+    )
+    assert revoked == {
+        "ok": False, "reason": "authorization_revoked", "attempt_id": revoked_claim["attempt_id"],
+    }
+    with stack.db.transaction() as conn:
+        conn.execute(
+            "UPDATE project_agent_grants SET permissions_json=? "
+            "WHERE project_id='agent-todo' AND agent_id='codex-osaka'",
+            (canonical_json(_PERMISSIONS),),
+        )
+    with pytest.raises(EngineError) as revoked_attempt:
+        stack.engine.renew_requirement_graph_lease(
+            task["id"], node_ids["revoked"], revoked_claim["attempt_id"],
+            revoked_claim["fence"], "osaka-a1-01",
+        )
+    assert revoked_attempt.value.code == "stale_attempt"
+
+
 @pytest.mark.parametrize("route", [
     {"only": {"pinned_agent_id": "codex-mac"}},
     {"only": {"executor": "antigravity"}},
