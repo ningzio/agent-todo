@@ -258,7 +258,11 @@ def build_graph_prompt(
         f"If you need a human decision, call request_clarification with task_id={task['id']}, "
         f"node_id={node['node_id']}, attempt_id={attempt_id}, fence={fence}, and your question. "
         "Stop after the clarification request succeeds.",
-        "Keep task reports and verification evidence in the writable output directory when one is provided.",
+        "Keep task reports and verification evidence in the writable output directory when one is provided. "
+        "Upload report/log files with `upload_requirement_graph_node_evidence`, using this task_id, node_id, "
+        "attempt_id and fence. The upload stores structured, Hub-visible evidence on this Node attempt. "
+        "When the Node acceptance asks for evidence, a satisfied marker is held for review until a "
+        "structured evidence attachment is present.",
     ])
     if node.get("require_verdict"):
         if node.get("acceptance"):

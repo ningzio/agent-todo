@@ -27,8 +27,10 @@ INSTRUCTIONS = (
     "submit_stage_result. Use get_task_detail to read referenced tasks and search_tasks "
     "to find related tasks; these tools are read-only. Continue result.next_offset "
     "until null to read a complete result. Use get_my_requirement_graph_node with your "
-    "current attempt fence to read your live Requirement Node. You may only *propose* "
-    "follow-up work (it becomes a draft)."
+    "current attempt fence to read your live Requirement Node. Upload Node reports and "
+    "logs with upload_requirement_graph_node_evidence so they are attached to the live "
+    "Node attempt and visible for Hub review. You may only *propose* follow-up work "
+    "(it becomes a draft)."
 )
 
 READ_ONLY = ToolAnnotations(
@@ -192,6 +194,33 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         """Read your live Node. Omit worker_id to refresh its identity from the claim."""
         return engine.get_my_requirement_graph_node(
             task_id, node_id, attempt_id, fence, worker_id,
+            actor=current_agent_actor.get(),
+        )
+
+    @mcp.tool()
+    def upload_requirement_graph_node_evidence(
+        task_id: str,
+        node_id: str,
+        attempt_id: str,
+        fence: Annotated[int, Field(gt=0)],
+        filename: str,
+        content_base64: str,
+        media_type: str | None = None,
+        worker_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Upload one report or log to a live fenced Node attempt.
+
+        The Hub stores the bytes as a task attachment and a Node-owned Artifact,
+        making evidence visible to reviewers in the task detail. Upload evidence
+        before returning a satisfied Node acceptance marker.
+        """
+        return engine.upload_requirement_graph_node_evidence(
+            task_id, node_id, attempt_id, fence, worker_id,
+            AttachmentUpload(
+                filename=filename,
+                content_base64=content_base64,
+                media_type=media_type,
+            ),
             actor=current_agent_actor.get(),
         )
 

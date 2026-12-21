@@ -1763,7 +1763,11 @@ async function showDetail(id, { background = false } = {}) {
       view.expandedFilenames ||= new Set();
       const shown = attachments.slice(0, view.attachments);
       list.innerHTML = shown.map(attachment => {
-        const url = attachmentUrl(attachment), info = `<span class="attachment-info">${attachmentFilename(attachment.name)}<span class="muted attachment-meta">${esc(attachment.size_bytes)} 字节 · ${esc(attachment.media_type)}</span></span>`;
+        const nodeEvidence = attachment.node_key
+          ? ` · 节点证据 · ${esc(attachment.node_key)} · ${esc((attachment.attempt_id || "").slice(0, 8))}`
+          : "";
+        const metadata = `${esc(attachment.size_bytes)} 字节 · ${esc(attachment.media_type)}${nodeEvidence}`;
+        const url = attachmentUrl(attachment), info = `<span class="attachment-info">${attachmentFilename(attachment.name)}<span class="muted attachment-meta" title="${metadata}">${metadata}</span></span>`;
         const filename = `<details class="attachment-filename" data-attachment-id="${esc(attachment.id)}"${view.expandedFilenames.has(attachment.id) ? " open" : ""}><summary id="filename-${esc(attachment.id)}">完整名称</summary><div class="attachment-filename-content"><span class="attachment-full-name">${esc(attachment.name)}</span><button id="copy-filename-${esc(attachment.id)}" type="button" class="btn copy-filename" data-attachment-id="${esc(attachment.id)}" aria-label="复制名称 ${esc(attachment.name)}">复制名称</button><span class="filename-copy-status" role="status"></span></div></details>`;
         const type = attachmentPreviewType(attachment);
         if (!type) return `<li><div class="attachment-main"><a class="attachment-link" download href="${esc(url)}"><span class="attachment-type-icon" aria-hidden="true">${icon("file")}</span>${info}<span class="attachment-download">${icon("download")}下载</span></a></div>${filename}</li>`;
