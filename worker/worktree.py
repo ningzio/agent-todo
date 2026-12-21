@@ -211,7 +211,7 @@ class WorktreeManager:
             expected = raw.get("commit_sha")
             if not isinstance(branch, str) or not branch or not isinstance(expected, str) or not expected:
                 raise WorktreeError("graph upstream delivery ref is missing branch_name or commit_sha")
-            rc, _, err = await self._git(
+            rc, _, _ = await self._git(
                 repo_path, "check-ref-format", "--branch", branch, check=False,
             )
             if rc != 0:

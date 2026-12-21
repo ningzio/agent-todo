@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Build downstream Requirement graph Node worktrees from completed predecessor delivery refs and verify their commit SHA before checkout, preserving serial writer and test handoff.
 - Route explicit readonly custom graph Nodes through Cue pull-worker claims and Dot's existing fenced push dispatch path without widening the default Osaka-only graph route or research legacy dispatch.
 - Let Muse plan and edit a custom Requirement DAG for a fresh non-research draft before approval, and keep that graph unsealed until Muse explicitly activates it. Preserve read-only research legacy dispatch, guarded canary and batch rollouts, and the default route for unplanned tasks.
 - Route new or approved standalone one-stage Osaka Codex workspace-write `simple` execute tasks through an atomically activated Requirement Graph by default, with a legacy kill switch and Osaka-only graph claims. Keep multi-stage workflows and unsupported task shapes on legacy dispatch, and make the legacy batch cumulative cap admission-only so awaiting acceptance does not block graph rework.

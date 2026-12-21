@@ -423,6 +423,7 @@ async def test_worker_graph_downstream_checkout_inherits_predecessor_delivery(
                 capabilities=["codex", "linux", "server-ops"], concurrency_limit=1,
                 scratch_root=str(tmp_path / "scratch"),
                 worktree_root=str(tmp_path / "worktrees"),
+                drain_marker_path=str(tmp_path / "worker.drain"),
                 repos={"agent-todo": str(repo)},
             )
             daemon = WorkerDaemon(
