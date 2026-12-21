@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Route explicit readonly custom graph Nodes through Cue pull-worker claims and Dot's existing fenced push dispatch path without widening the default Osaka-only graph route or research legacy dispatch.
+- Let Muse plan and edit a custom Requirement DAG for a fresh non-research draft before approval, and keep that graph unsealed until Muse explicitly activates it. Preserve read-only research legacy dispatch, guarded canary and batch rollouts, and the default route for unplanned tasks.
 - Route new or approved standalone one-stage Osaka Codex workspace-write `simple` execute tasks through an atomically activated Requirement Graph by default, with a legacy kill switch and Osaka-only graph claims. Keep multi-stage workflows and unsupported task shapes on legacy dispatch, and make the legacy batch cumulative cap admission-only so awaiting acceptance does not block graph rework.
 - Restore `approve_proposal` on the Wally/Muse MCP endpoint so draft tasks can be released to the queue, while keeping it off the read-only Dot endpoint and preserving engine batch-gate guards.
 - Add a persistent fail-closed Requirement graph batch gate for up to three explicitly allowlisted, read-only research tasks on the Osaka worker, with a one-task concurrency cap, automatic rollback triggers, and an admin status view; retain the isolated single-task canary path.

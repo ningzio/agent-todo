@@ -2769,6 +2769,7 @@ class TaskEngine(MergeQueueMixin):
         workers: list[dict[str, Any]] | None = None,
         registry: dict[str, Any] | None = None,
         allow_draining_worker: bool = False,
+        allow_push_node: bool = False,
     ) -> dict[str, Any] | None:
         if (not self.settings.agent_registry_enabled or node["kind"] != "agent"
                 or node["execution_mode"] != "auto" or executor == "human"):
@@ -2781,7 +2782,18 @@ class TaskEngine(MergeQueueMixin):
         # Renew and result callers opt in only after validating the existing attempt fence.
         if (worker is None or not worker["online"]
                 or (worker["draining"] and not allow_draining_worker)
-                or worker["node_kind"] == "push_mcp" or executor not in worker["capabilities"]):
+                or (worker["node_kind"] == "push_mcp" and not allow_push_node)
+                or executor not in worker["capabilities"]):
+            return None
+        # Dot is a push-only readonly adviser. Its authenticated MCP fetch path
+        # may claim a graph Node after the Dot assignment fence is validated,
+        # while generic Worker graph claims remain pull-only.
+        if allow_push_node and (
+            worker["node_kind"] != "push_mcp"
+            or executor != "dot"
+            or node["permission_mode"] != "readonly"
+            or set(node["required_permissions"]) & {"code.write", "code.push", "pr.merge", "deploy"}
+        ):
             return None
         routing = self._graph_node_routing(task, node)
         if routing["executor"] not in {None, "auto", executor}:
@@ -3447,7 +3459,7 @@ class TaskEngine(MergeQueueMixin):
 
     def _graph_candidate_for_worker_locked(
         self, conn, task: dict[str, Any], node: dict[str, Any], worker_id: str,
-        executor: str | None, *, now: str,
+        executor: str | None, *, now: str, allow_push_node: bool = False,
     ) -> dict[str, Any] | None:
         workers = self.db.list_workers(self.settings.lease_seconds, as_of=now)
         registry = self.db.agent_registry.snapshot() if self.settings.agent_registry_enabled else {
@@ -3462,6 +3474,7 @@ class TaskEngine(MergeQueueMixin):
         for name in executor_names:
             candidate = self._graph_identity_candidate(
                 task, node, worker_id, name, now=now, workers=workers, registry=registry,
+                allow_push_node=allow_push_node,
             )
             if candidate and self._graph_capacity_available(conn, candidate, now=now):
                 return candidate
@@ -3474,6 +3487,7 @@ class TaskEngine(MergeQueueMixin):
         worker_id: str,
         *,
         executor: str | None = None,
+        allow_push_node: bool = False,
     ) -> dict[str, Any]:
         """Claim one ready graph Node with a 90-second lease and monotonic fence."""
         denied: str | None = None
@@ -3578,6 +3592,7 @@ class TaskEngine(MergeQueueMixin):
                     if denied is None:
                         candidate = self._graph_candidate_for_worker_locked(
                             conn, task, node, worker_id, executor, now=now,
+                            allow_push_node=allow_push_node,
                         )
                         if candidate is None:
                             denied = "worker is not an authorized, available candidate for this Node"
@@ -3882,6 +3897,7 @@ class TaskEngine(MergeQueueMixin):
 
     def renew_requirement_graph_lease(
         self, task_id: str, node_id: str, attempt_id: str, fence: int, worker_id: str,
+        *, allow_push_node: bool = False,
     ) -> dict[str, Any]:
         """Renew only a live, authorized attempt whose monotonic fence still matches."""
         now_dt_value = now_dt()
@@ -3896,6 +3912,7 @@ class TaskEngine(MergeQueueMixin):
             identity = self._graph_identity_candidate(
                 task, node, worker_id, attempt["executor"], now=now,
                 allow_draining_worker=True,
+                allow_push_node=allow_push_node,
             )
             if not self._graph_attempt_identity_matches(identity, attempt):
                 self._revoke_graph_attempt_locked(
@@ -3967,6 +3984,7 @@ class TaskEngine(MergeQueueMixin):
         outcome: str = "completed",
         verdict: str | None = None,
         session_ref: dict[str, Any] | None = None,
+        allow_push_node: bool = False,
     ) -> dict[str, Any]:
         """Finish or retry a Node attempt without allowing stale owners to write."""
         if outcome not in {"completed", "failed"}:
@@ -4061,6 +4079,7 @@ class TaskEngine(MergeQueueMixin):
             identity = self._graph_identity_candidate(
                 task, node, worker_id, attempt["executor"], now=now,
                 allow_draining_worker=True,
+                allow_push_node=allow_push_node,
             )
             if not self._graph_attempt_identity_matches(identity, attempt):
                 self._revoke_graph_attempt_locked(
@@ -5220,6 +5239,75 @@ class TaskEngine(MergeQueueMixin):
                 self.db.add_event(task["id"], "system:dot", "dot_assigned", "assigned to Dot; awaiting fetch",
                                   {"dispatch_id": dispatch_id, "worker_id": worker})
                 return 1
+
+            # A custom Requirement graph may explicitly route a readonly agent
+            # Node to Dot. Keep the existing subscription and assignment fence,
+            # then let the authenticated Dot fetch path claim the Node. Legacy
+            # research tasks remain on their unchanged dispatch route above.
+            graph_rows = c.execute(
+                "SELECT task.id FROM tasks AS task "
+                "JOIN requirement_graph_runtime AS runtime ON runtime.task_id=task.id "
+                "WHERE task.status IN ('queued','running') "
+                "ORDER BY CASE task.priority WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END,"
+                "task.created_at,task.id"
+            ).fetchall()
+            for row in graph_rows:
+                task = self._get(row["id"])
+                project = task["repo"] or "_none"
+                runtime = c.execute(
+                    "SELECT root_requirement_id FROM requirement_graph_runtime WHERE task_id=?",
+                    (task["id"],),
+                ).fetchone()
+                if runtime is None:
+                    continue
+                ready_nodes = self._graph_ready_nodes_locked(
+                    c, task["id"], runtime["root_requirement_id"],
+                )
+                for node in ready_nodes:
+                    routing = self._graph_node_routing(task, node)
+                    if (node["kind"] != "agent" or node["execution_mode"] != "auto"
+                            or node["permission_mode"] != "readonly"
+                            or routing["executor"] != "dot"):
+                        continue
+                    candidate = self._graph_candidate_for_worker_locked(
+                        c, task, node, worker, "dot", now=now_iso(), allow_push_node=True,
+                    )
+                    if candidate is None or project not in self.dot.projects(principal):
+                        continue
+                    subs = self.dot.rows(
+                        "SELECT * FROM dot_subscriptions WHERE principal_id=? AND worker_id=? "
+                        "AND project_key=? AND event_name='task.assigned' "
+                        "AND status='active' AND expires_at>?",
+                        (principal, worker, project, now_iso()),
+                    )
+                    subs.sort(key=lambda sub: (sub.get("delivery_mode") != "webhook", sub["created_at"]))
+                    if not subs:
+                        continue
+                    webhook_subs = [sub for sub in subs if sub.get("delivery_mode") == "webhook"]
+                    delivery_subs = webhook_subs or subs
+                    dispatch_id, ts = uuid4().hex, now_iso()
+                    sub = delivery_subs[0]
+                    c.execute(
+                        "INSERT INTO dot_dispatches(dispatch_id,task_id,stage,worker_id,principal_id,"
+                        "subscription_id,assigned_at,updated_at,node_id) VALUES(?,?,?,?,?,?,?,?,?)",
+                        (dispatch_id, task["id"], task["current_stage"], worker, principal,
+                         sub["id"], ts, ts, node["node_id"]),
+                    )
+                    for sub in delivery_subs:
+                        self.dot.enqueue(
+                            sub, task["id"], "task.assigned",
+                            {"project_key": project, "task_id": task["id"],
+                             "stage": task["current_stage"], "node_id": node["node_id"],
+                             "dispatch_id": dispatch_id},
+                            f"task.assigned:{dispatch_id}:{sub['id']}", dispatch_id,
+                        )
+                    self.db.add_event(
+                        task["id"], "system:dot", "dot_assigned",
+                        "assigned Requirement graph Node to Dot; awaiting fetch",
+                        {"dispatch_id": dispatch_id, "node_id": node["node_id"],
+                         "worker_id": worker},
+                    )
+                    return 1
         return 0
 
     def _dot_binding(self, task_id: str, dispatch_id: str, principal: str) -> tuple[dict, dict]:
@@ -5237,6 +5325,17 @@ class TaskEngine(MergeQueueMixin):
     def touch_activity_lease(self, task_id: str, dispatch_id: str, principal: str) -> dict:
         with self.db.transaction():
             task, dispatch = self._dot_binding(task_id, dispatch_id, principal)
+            if dispatch.get("node_id"):
+                if (dispatch["status"] != "claimed" or not dispatch.get("attempt_id")
+                        or not dispatch.get("fence")):
+                    raise EngineError("stale_dispatch")
+                renewed = self.renew_requirement_graph_lease(
+                    task_id, dispatch["node_id"], dispatch["attempt_id"], dispatch["fence"],
+                    self.settings.dot_worker_id, allow_push_node=True,
+                )
+                if not renewed.get("ok"):
+                    raise EngineError("stale_dispatch")
+                return self.db.get_task(task_id)
             ref = task["session_refs"].get(task["current_stage"], {})
             if (task["status"] != "running" or task["current_stage"] != dispatch["stage"]
                     or task["stage_executor"] != "dot" or task["permission_mode"] != "readonly"
@@ -5256,6 +5355,52 @@ class TaskEngine(MergeQueueMixin):
         with self.db.transaction() as c:
             task, dispatch = self._dot_binding(task_id, dispatch_id, principal)
             replay = dispatch["status"] == "claimed"
+            if dispatch.get("node_id"):
+                if replay:
+                    if not dispatch.get("attempt_id") or not dispatch.get("fence"):
+                        raise EngineError("stale_dispatch")
+                    self.touch_activity_lease(task_id, dispatch_id, principal)
+                else:
+                    if (dispatch["status"] not in {"assigned", "wake_accepted"}
+                            or task["status"] not in {"queued", "running"}):
+                        raise EngineError("stale_dispatch")
+                    claim = self.claim_requirement_graph_node(
+                        task_id, dispatch["node_id"], self.settings.dot_worker_id,
+                        executor="dot", allow_push_node=True,
+                    )
+                    ts = now_iso()
+                    c.execute(
+                        "UPDATE dot_dispatches SET status='claimed',claimed_at=?,updated_at=?,"
+                        "attempt_id=?,fence=? WHERE dispatch_id=? AND status IN ('assigned','wake_accepted')",
+                        (ts, ts, claim["attempt_id"], claim["fence"], dispatch_id),
+                    )
+                    c.execute(
+                        "UPDATE dot_event_outbox SET status='consumed' WHERE dispatch_id=? AND status='pending'",
+                        (dispatch_id,),
+                    )
+                    self.db._sync_running_count(dispatch["worker_id"])
+                    self._transition_event(
+                        task_id, f"dot:{principal}", EventType.CLAIMED,
+                        "Dot fetched assigned Requirement graph Node",
+                        {"attempt_id": claim["attempt_id"], "node_id": dispatch["node_id"]},
+                        before=task,
+                    )
+                    dispatch = self.dot.dispatch(dispatch_id)
+                context = self.my_task_context(task_id)
+                context.pop("branch", None)
+                context["graph_node_id"] = dispatch["node_id"]
+                context["graph_attempt_id"] = dispatch.get("attempt_id")
+                context["graph_fence"] = dispatch.get("fence")
+                context["execution_rules"] = [
+                    "Act as a readonly adviser. Submit only your own graph Node report.",
+                    "On stale_dispatch stop; never infer another assignment.",
+                ]
+                return {
+                    **context,
+                    "dispatch_id": dispatch_id,
+                    "idempotent_replay": replay,
+                    "already_claimed_at": dispatch.get("claimed_at"),
+                }
             if replay:
                 self.touch_activity_lease(task_id, dispatch_id, principal)
             else:
@@ -5312,6 +5457,23 @@ class TaskEngine(MergeQueueMixin):
                           verdict: str | None = None) -> dict:
         with self.db.transaction():
             task, dispatch = self._dot_binding(task_id, dispatch_id, principal)
+            if dispatch.get("node_id"):
+                if dispatch["status"] == "submitted":
+                    return {"ok": True, "idempotent_replay": True,
+                            "status": task["status"]}
+                if (dispatch["status"] != "claimed" or not dispatch.get("attempt_id")
+                        or not dispatch.get("fence")):
+                    raise EngineError("stale_dispatch")
+                result = self.finish_requirement_graph_node(
+                    task_id, dispatch["node_id"], dispatch["attempt_id"], dispatch["fence"],
+                    self.settings.dot_worker_id, summary, verdict=verdict,
+                    allow_push_node=True,
+                )
+                self.dot.settle(task_id, "submitted")
+                self.db._sync_running_count(dispatch["worker_id"])
+                return {"ok": bool(result.get("ok")), "idempotent_replay": False,
+                        "status": result.get("task_status"),
+                        "node_status": result.get("node_status")}
             if dispatch["status"] == "submitted":
                 ref = task["session_refs"].get(dispatch["stage"], {})
                 if (ref.get("claim_id") != dispatch_id
@@ -5329,6 +5491,16 @@ class TaskEngine(MergeQueueMixin):
     def clarify_from_dot(self, task_id: str, dispatch_id: str, principal: str, question: str) -> dict:
         with self.db.transaction():
             task, dispatch = self._dot_binding(task_id, dispatch_id, principal)
+            if dispatch.get("node_id"):
+                if (dispatch["status"] != "claimed" or not dispatch.get("attempt_id")
+                        or not dispatch.get("fence")):
+                    raise EngineError("stale_dispatch")
+                self.request_requirement_graph_clarification(
+                    task_id, dispatch["node_id"], dispatch["attempt_id"], dispatch["fence"],
+                    question, actor=f"dot:{principal}", allow_push_node=True,
+                )
+                self.dot.settle(task_id, "blocked")
+                return {"ok": True, "idempotent_replay": False}
             if dispatch["status"] == "blocked":
                 if task["status"] != "blocked":
                     raise EngineError("stale_dispatch")
@@ -5371,6 +5543,52 @@ class TaskEngine(MergeQueueMixin):
             self.db.update_task(task_id, **updates)
             return ts
 
+    def report_requirement_graph_progress(
+        self,
+        task_id: str,
+        node_id: str,
+        attempt_id: str,
+        fence: int,
+        worker_id: str,
+        content: str,
+        *,
+        actor: str = "executor",
+        allow_push_node: bool = False,
+    ) -> str | None:
+        """Record progress for a fenced graph attempt, including Dot push Nodes."""
+        with self.db.transaction() as conn:
+            task, _runtime = self._require_graph_runtime(conn, task_id)
+            node, attempt, _requirement = self._graph_fenced_attempt(
+                conn, task_id, node_id, attempt_id, fence, worker_id, now=now_iso(),
+            )
+            identity = self._graph_identity_candidate(
+                task, node, worker_id, attempt["executor"], now=now_iso(),
+                allow_push_node=allow_push_node,
+            )
+            if not self._graph_attempt_identity_matches(identity, attempt):
+                raise EngineError(
+                    "agent authorization for this Node attempt was revoked",
+                    code="authorization_revoked",
+                )
+            clean = _normalize_progress(content, 500)
+            if not clean:
+                return None
+            ts = now_iso()
+            self.db.add_event(
+                task_id, actor, EventType.PROGRESS, clean,
+                {"execution_owner": "requirement_graph", "node_id": node_id,
+                 "attempt_id": attempt_id, "fence": fence},
+                created_at=ts,
+            )
+            self.db.update_task(
+                task_id,
+                last_progress_at=ts,
+                last_progress_message=_normalize_progress(clean, 240),
+                agent_seen_at=task.get("agent_seen_at") or ts,
+                last_agent_activity_at=ts,
+            )
+            return ts
+
     def report_progress_from_worker(
         self, task_id: str, req: WorkerProgressRequest
     ) -> dict[str, Any]:
@@ -5405,6 +5623,8 @@ class TaskEngine(MergeQueueMixin):
         fence: int,
         question: str,
         actor: str = "executor",
+        *,
+        allow_push_node: bool = False,
     ) -> dict[str, Any]:
         """Hold a fenced graph Node for a human answer and stop its live attempt."""
         if not question.strip():
@@ -5432,12 +5652,18 @@ class TaskEngine(MergeQueueMixin):
             )
             identity = self._graph_identity_candidate(
                 task, node, worker_id, attempt["executor"], now=now,
+                allow_push_node=allow_push_node,
             )
             if not self._graph_attempt_identity_matches(identity, attempt):
                 raise EngineError("agent authorization for this Node attempt was revoked",
                                   code="authorization_revoked")
             if actor != "executor":
-                actor_name = actor.partition(":")[2] if actor.startswith("executor:") else actor
+                if actor.startswith("executor:"):
+                    actor_name = actor.partition(":")[2]
+                elif allow_push_node and actor.startswith("dot:"):
+                    actor_name = "dot"
+                else:
+                    actor_name = actor
                 agent = identity["agent"]
                 if actor_name not in {agent.get("id"), agent.get("name")}:
                     raise EngineError("agent MCP identity does not own this Node attempt",

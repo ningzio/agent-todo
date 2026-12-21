@@ -292,7 +292,7 @@ def create_dot_router(engine) -> APIRouter:
                 return q.get_task_detail(args.task_id, args.result_offset, args.result_length)
             if name == "list_assigned_tasks":
                 engine.prepare_dot_poll()
-                tasks = store.rows("SELECT task_id,stage,dispatch_id,status FROM dot_dispatches "
+                tasks = store.rows("SELECT task_id,stage,node_id,dispatch_id,status FROM dot_dispatches "
                                    "WHERE principal_id=? AND worker_id=? AND status IN ('assigned','wake_accepted','claimed') "
                                    "ORDER BY assigned_at LIMIT 100", (principal, settings.dot_worker_id))
                 return {"tasks": [t for t in tasks if (engine._get(t["task_id"])["repo"] or "_none") in store.projects(principal)]}
@@ -304,7 +304,15 @@ def create_dot_router(engine) -> APIRouter:
                 return engine.clarify_from_dot(args.task_id, args.attempt_id, principal, args.question)
             if name == "report_progress":
                 engine.touch_activity_lease(args.task_id, args.attempt_id, principal)
-                ts = engine.report_progress(args.task_id, args.message, actor=f"dot:{principal}", attempt_id=args.attempt_id)
+                dispatch = store.dispatch(args.attempt_id)
+                if dispatch and dispatch.get("node_id"):
+                    ts = engine.report_requirement_graph_progress(
+                        args.task_id, dispatch["node_id"], dispatch["attempt_id"],
+                        dispatch["fence"], settings.dot_worker_id, args.message,
+                        actor=f"dot:{principal}", allow_push_node=True,
+                    )
+                else:
+                    ts = engine.report_progress(args.task_id, args.message, actor=f"dot:{principal}", attempt_id=args.attempt_id)
                 return {"ok": True, "recorded_at": ts}
         raise EngineError("forbidden")
 
