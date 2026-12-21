@@ -47,7 +47,8 @@ def init_schema(c) -> None:
         "stage TEXT NOT NULL, worker_id TEXT NOT NULL, principal_id TEXT NOT NULL, "
         "subscription_id TEXT NOT NULL REFERENCES dot_subscriptions(id), "
         "status TEXT NOT NULL DEFAULT 'assigned', assigned_at TEXT NOT NULL, "
-        "claimed_at TEXT, settled_at TEXT, updated_at TEXT NOT NULL)",
+        "claimed_at TEXT, settled_at TEXT, updated_at TEXT NOT NULL, "
+        "node_id TEXT, attempt_id TEXT, fence INTEGER)",
         "CREATE TABLE IF NOT EXISTS dot_task_requests ("
         "principal_id TEXT NOT NULL, project_key TEXT NOT NULL, request_hash TEXT NOT NULL, "
         "task_id TEXT NOT NULL REFERENCES tasks(id), created_at TEXT NOT NULL, "
@@ -91,6 +92,14 @@ def init_schema(c) -> None:
         if name not in outbox_columns:
             c.execute(f"ALTER TABLE dot_event_outbox ADD COLUMN {name} {column_type}")
     c.execute("CREATE INDEX IF NOT EXISTS idx_dot_outbox_due ON dot_event_outbox(status,next_attempt_at,id)")
+    dispatch_columns = {row["name"] for row in c.execute("PRAGMA table_info(dot_dispatches)")}
+    for name, column_type in (
+        ("node_id", "TEXT"),
+        ("attempt_id", "TEXT"),
+        ("fence", "INTEGER"),
+    ):
+        if name not in dispatch_columns:
+            c.execute(f"ALTER TABLE dot_dispatches ADD COLUMN {name} {column_type}")
     _merge_duplicate_subscriptions(c)
     c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_dot_active_subscription "
               "ON dot_subscriptions(principal_id,project_key,event_name,delivery_mode) WHERE status='active'")
@@ -136,7 +145,7 @@ class DotStore:
     def active_dispatch_snapshot(self) -> list[dict[str, Any]]:
         """Expose routing fences without callback credentials or delivery mutations."""
         return self.db.query_all(
-            "SELECT task_id, stage, worker_id, status FROM dot_dispatches "
+            "SELECT task_id, stage, node_id, worker_id, status FROM dot_dispatches "
             "WHERE status IN ('assigned','wake_accepted','claimed')"
         )
 
@@ -156,7 +165,7 @@ class DotStore:
             (principal, worker_id),
         )
         dispatches = self.db.query_all(
-            "SELECT d.task_id, d.stage, d.worker_id, d.status, d.subscription_id, "
+            "SELECT d.task_id, d.stage, d.node_id, d.worker_id, d.status, d.subscription_id, "
             "s.project_key, s.event_name, s.status AS subscription_status, "
             "s.expires_at AS subscription_expires_at "
             "FROM dot_dispatches d LEFT JOIN dot_subscriptions s ON s.id=d.subscription_id "
