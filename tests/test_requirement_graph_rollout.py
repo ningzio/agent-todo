@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 
 from server.config import Settings
+from server.db import iso, now_dt
 from server.engine import EngineError
 from server.main import create_app
+from shared.requirement_graph import RequirementNodeSpec
 from shared.models import TaskCreate, WorkerHeartbeatRequest
 
 
@@ -343,6 +346,89 @@ def test_muse_can_plan_custom_graph_before_approval_and_unlock_dependencies(sett
         assert default_state["active"] is True
         assert len(default_state["graph"]["nodes"]) == 1
         assert default_state["graph"]["nodes"][0]["node_key"] == "execute"
+
+
+def test_custom_graph_routes_cue_and_dot_readonly_nodes(settings):
+    settings.requirement_graph_default_routing_enabled = True
+    settings.dot_enabled = True
+    settings.dot_mcp_token = "dot-tok"
+    with _client(settings) as (app, client):
+        permissions = ["task.claim", "task.submit", "code.read", "project.view"]
+
+        def custom_task(title: str, executor: str):
+            task = app.state.engine.create_task(TaskCreate(
+                title=title,
+                description="Run the readonly QC step.",
+                acceptance_criteria="The QC report is complete.",
+                workflow_type="simple",
+                repo="agent-todo",
+                required_capabilities=["server-ops"],
+                draft=True,
+            ))
+            app.state.engine.create_requirement_graph_draft(task["id"])
+            edited = app.state.engine.edit_requirement_graph_draft(
+                task["id"],
+                0,
+                [RequirementNodeSpec(
+                    node_key="qc",
+                    instruction="Run the readonly QC step.",
+                    acceptance="The QC report is complete.",
+                    permission_mode="readonly",
+                    required_permissions=permissions,
+                    required_capabilities=[executor],
+                    session_permissions_max=permissions,
+                    legacy_stage_config={"default_executor": executor},
+                )],
+            )
+            app.state.engine.approve_proposal(task["id"])
+            app.state.engine.seal_requirement_graph(task["id"], 1)
+            return task, edited["graph"]["nodes"][0]
+
+        cue_task, cue_node = custom_task("Cue graph QC", "cue")
+        app.state.engine.heartbeat(WorkerHeartbeatRequest(
+            worker_id="mac-local",
+            name="Cue browser QC",
+            capabilities=["cue", "macos", "local-dev"],
+            max_concurrency=1,
+        ))
+        cue_candidates = app.state.engine.graph_authorized_candidates(
+            cue_task["id"], cue_node["node_id"], executor="cue",
+        )
+        assert cue_candidates[0]["agent_id"] == "cue"
+        assert cue_candidates[0]["worker_id"] == "mac-local"
+        assert set(cue_candidates[0]["permissions"]) == set(permissions)
+        cue_claim = app.state.engine.claim_requirement_graph_node(
+            cue_task["id"], cue_node["node_id"], "mac-local", executor="cue",
+        )
+        app.state.engine.finish_requirement_graph_node(
+            cue_task["id"], cue_node["node_id"], cue_claim["attempt_id"],
+            cue_claim["fence"], "mac-local",
+            "Cue browser QC complete.\nAgentTodo acceptance: satisfied",
+        )
+        assert app.state.engine.get_requirement_graph_state(cue_task["id"])["graph"]["nodes"][0]["status"] == "succeeded"
+
+        dot_task, dot_node = custom_task("Dot graph review", "dot")
+        app.state.engine.register_dot_node()
+        app.state.engine.grant_dot_project("agent-todo")
+        app.state.engine.dot.subscribe(
+            "dot", "dot", "agent-todo", "task.assigned",
+            iso(now_dt() + timedelta(hours=1)),
+        )
+        assert app.state.engine.prepare_dot_dispatches() == 1
+        dispatch = app.state.engine.dot.latest_dispatch(dot_task["id"])
+        assert dispatch["node_id"] == dot_node["node_id"]
+        fetched = app.state.engine.claim_for_push_node(
+            dot_task["id"], dispatch["dispatch_id"], "dot",
+        )
+        assert fetched["graph_node_id"] == dot_node["node_id"]
+        assert fetched["graph_fence"] == 1
+        submitted = app.state.engine.submit_dot_result(
+            dot_task["id"], dispatch["dispatch_id"], "dot",
+            "Dot readonly review complete.\nAgentTodo acceptance: satisfied",
+        )
+        assert submitted["ok"] is True
+        state = app.state.engine.get_requirement_graph_state(dot_task["id"])
+        assert state["graph"]["nodes"][0]["status"] == "succeeded"
 
 
 def test_canary_runs_through_muse_worker_and_human_acceptance_with_isolated_email(settings):
