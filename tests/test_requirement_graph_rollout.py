@@ -415,6 +415,9 @@ def test_custom_graph_routes_cue_and_dot_readonly_nodes(settings):
             "Cue browser QC complete.\nAgentTodo acceptance: satisfied",
         )
         assert app.state.engine.get_requirement_graph_state(cue_task["id"])["graph"]["nodes"][0]["status"] == "succeeded"
+        cue_after = app.state.db.get_task(cue_task["id"])
+        assert cue_after["status"] == "in_review"
+        assert cue_after["needs_human"] is True
 
         dot_task, dot_node = custom_task("Dot graph review", "dot")
         app.state.engine.register_dot_node()
@@ -446,6 +449,9 @@ def test_custom_graph_routes_cue_and_dot_readonly_nodes(settings):
         assert submitted["ok"] is True
         state = app.state.engine.get_requirement_graph_state(dot_task["id"])
         assert state["graph"]["nodes"][0]["status"] == "succeeded"
+        dot_after = app.state.db.get_task(dot_task["id"])
+        assert dot_after["status"] == "in_review"
+        assert dot_after["needs_human"] is True
 
         clarify_task, clarify_node = custom_task("Dot graph clarification", "dot")
         assert app.state.engine.prepare_dot_dispatches() == 1
