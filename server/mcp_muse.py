@@ -31,8 +31,13 @@ READ_ONLY = ToolAnnotations(
 
 INSTRUCTIONS = (
     "AgentTodo orchestrator. Register tasks for local agents (Codex / Antigravity), "
-    "inspect task and Requirement graph state, edit and seal queued Requirement plans, "
-    "answer clarification questions, and retry/reassign failed legacy stages with retry_stage. "
+    "inspect task and Requirement graph state, and edit and seal Requirement plans. "
+    "For a custom multi-Node plan, create a fresh standalone non-research task with draft=true, "
+    "create and edit its Requirement graph before approval, approve the proposal without plan "
+    "overrides, then seal the queued graph. Approval leaves a planner-created graph unsealed. "
+    "Unplanned tasks keep their normal default route. Read-only research stays on legacy dispatch "
+    "except where existing rollout gates explicitly admit it. "
+    "You can also answer clarification questions and retry or reassign failed legacy stages with retry_stage. "
     "Use request_rework for legacy workflow rework or to reopen a terminal agent Node on an "
     "in_review Requirement graph task. For a graph, provide feedback and pass node_id when "
     "more than one agent Node can be reopened. "
@@ -399,7 +404,13 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
     @mcp.tool()
     def create_requirement_graph_draft(task_id: str) -> dict[str, Any]:
-        """Start a graph draft from a fresh queued task's frozen stage plan."""
+        """Start a custom graph draft for a fresh standalone non-research proposal.
+
+        Create the task with draft=true, then create and edit this graph before calling
+        approve_proposal without plan overrides. Approval leaves the graph unsealed so Muse
+        can finish planning before seal_requirement_graph activates it. Read-only research
+        remains on legacy dispatch, except for its separately guarded rollout paths.
+        """
         return engine.create_requirement_graph_draft(task_id, actor="muse")
 
     @mcp.tool()
@@ -422,7 +433,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
     def seal_requirement_graph(
         task_id: str, expected_revision: Annotated[int, Field(ge=0)],
     ) -> dict[str, Any]:
-        """Seal and activate a valid draft using expected_revision compare-and-swap."""
+        """Seal and activate a queued graph using expected_revision compare-and-swap."""
         return engine.seal_requirement_graph(task_id, expected_revision, actor="muse")
 
     @mcp.tool()

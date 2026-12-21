@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from server.config import Settings
+from server.engine import EngineError
 from server.main import create_app
 from shared.models import TaskCreate, WorkerHeartbeatRequest
 
@@ -144,6 +145,204 @@ def test_default_shadow_mode_blocks_graph_writes_and_keeps_legacy_claim_path(set
             available_executors=["codex"],
         )
         assert legacy_claim["id"] == task["id"]
+
+
+def test_muse_can_plan_custom_graph_before_approval_and_unlock_dependencies(settings):
+    settings.requirement_graph_default_routing_enabled = True
+    with _client(settings) as (app, client):
+        task = app.state.engine.create_task(TaskCreate(
+            title="custom design approval development and verification plan",
+            description="Implement the approved design and verify the result.",
+            acceptance_criteria="The planned nodes complete in dependency order.",
+            workflow_type="design_first",
+            repo="agent-todo",
+            required_capabilities=["server-ops"],
+            draft=True,
+        ))
+
+        created = _muse_call(client, "create_requirement_graph_draft", {
+            "task_id": task["id"],
+        })
+        assert created["isError"] is not True, created
+        draft = created["structuredContent"]
+        assert draft["task_status"] == "draft"
+        assert draft["active"] is False
+        assert draft["revision"] == 0
+        assert draft["graph"]["requirements"][0]["manifest"]["source"] == "orchestrator_plan"
+
+        write_permissions = [
+            "task.claim", "task.submit", "code.read", "code.write", "project.view",
+        ]
+        node_specs = [
+            {
+                "node_key": "design",
+                "instruction": "Prepare the implementation design.",
+                "acceptance": "The design is ready for human review.",
+                "kind": "agent",
+                "permission_mode": "workspace-write",
+                "required_permissions": write_permissions,
+                "session_permissions_max": write_permissions,
+                "required_capabilities": ["server-ops"],
+                "require_verdict": True,
+                "on_reject": "needs_human",
+            },
+            {
+                "node_key": "design_review",
+                "instruction": "Review and approve the design.",
+                "acceptance": "A human has approved the design.",
+                "kind": "approval",
+                "execution_mode": "interactive",
+                "depends_on": ["design"],
+                "permission_mode": "readonly",
+                "required_permissions": ["task.review", "project.view"],
+                "session_permissions_max": ["task.review", "project.view"],
+                "required_gate": True,
+            },
+            {
+                "node_key": "development",
+                "instruction": "Implement the approved design.",
+                "acceptance": "The implementation is complete.",
+                "kind": "agent",
+                "depends_on": ["design_review"],
+                "permission_mode": "workspace-write",
+                "required_permissions": write_permissions,
+                "session_permissions_max": write_permissions,
+                "required_capabilities": ["server-ops"],
+            },
+            {
+                "node_key": "verification",
+                "instruction": "Verify the implementation.",
+                "acceptance": "The implementation is verified.",
+                "kind": "agent",
+                "depends_on": ["development"],
+                "permission_mode": "workspace-write",
+                "required_permissions": write_permissions,
+                "session_permissions_max": write_permissions,
+                "required_capabilities": ["server-ops"],
+                "require_code_delivery": True,
+            },
+        ]
+        edited = _muse_call(client, "edit_requirement_graph_draft", {
+            "task_id": task["id"],
+            "expected_revision": 0,
+            "nodes": node_specs,
+        })
+        assert edited["isError"] is not True, edited
+        planned = edited["structuredContent"]
+        assert planned["revision"] == 1
+        by_key = {node["node_key"]: node for node in planned["graph"]["nodes"]}
+        assert set(by_key) == {"design", "design_review", "development", "verification"}
+        assert by_key["design"]["require_verdict"] is True
+        assert by_key["design"]["on_reject"] == "needs_human"
+        assert by_key["design_review"]["required_gate"] is True
+        assert by_key["verification"]["require_code_delivery"] is True
+
+        approved = _muse_call(client, "approve_proposal", {"task_id": task["id"]})
+        assert approved["isError"] is not True, approved
+        still_draft = _muse_call(client, "get_requirement_graph_state", {
+            "task_id": task["id"],
+        })["structuredContent"]
+        assert still_draft["task_status"] == "queued"
+        assert still_draft["active"] is False
+        assert still_draft["root_status"] == "draft"
+
+        app.state.engine.heartbeat(WorkerHeartbeatRequest(
+            worker_id="osaka-a1-01",
+            name="Osaka Codex",
+            capabilities=["codex", "linux", "server-ops"],
+            max_concurrency=1,
+        ))
+        assert app.state.engine.claim(
+            "osaka-a1-01", ["codex", "linux", "server-ops"],
+            available_executors=["codex"],
+        ) is None
+        with pytest.raises(EngineError) as unsealed:
+            app.state.engine.claim_requirement_graph_node(
+                task["id"], by_key["design"]["node_id"],
+                "osaka-a1-01", executor="codex",
+            )
+        assert unsealed.value.code == "graph_not_active"
+
+        sealed_result = _muse_call(client, "seal_requirement_graph", {
+            "task_id": task["id"],
+            "expected_revision": 1,
+        })
+        assert sealed_result["isError"] is not True, sealed_result
+        sealed = sealed_result["structuredContent"]
+        assert sealed["active"] is True
+        by_key = {node["node_key"]: node for node in sealed["graph"]["nodes"]}
+        assert by_key["design"]["status"] == "ready"
+        assert by_key["design_review"]["status"] == "pending"
+        assert by_key["development"]["status"] == "pending"
+        assert by_key["verification"]["status"] == "pending"
+
+        design = by_key["design"]
+        design_claim = app.state.engine.claim_requirement_graph_node(
+            task["id"], design["node_id"], "osaka-a1-01", executor="codex",
+        )
+        app.state.engine.finish_requirement_graph_node(
+            task["id"], design["node_id"], design_claim["attempt_id"],
+            design_claim["fence"], "osaka-a1-01",
+            "Design is ready.\nAgentTodo acceptance: satisfied",
+            verdict="approved",
+        )
+        approval = by_key["design_review"]
+        assert app.state.db.query_one(
+            "SELECT status FROM nodes WHERE node_id=?", (approval["node_id"],),
+        )["status"] == "in_review"
+        assert app.state.db.query_one(
+            "SELECT status FROM nodes WHERE node_id=?", (by_key["development"]["node_id"],),
+        )["status"] == "pending"
+
+        decision = client.post(
+            f"/api/ui/tasks/{task['id']}/nodes/{approval['node_id']}/approve",
+            headers=ADMIN,
+            json={"note": "Design approved"},
+        )
+        assert decision.status_code == 200, decision.text
+        development = by_key["development"]
+        development_claim = app.state.engine.claim_requirement_graph_node(
+            task["id"], development["node_id"], "osaka-a1-01", executor="codex",
+        )
+        app.state.engine.finish_requirement_graph_node(
+            task["id"], development["node_id"], development_claim["attempt_id"],
+            development_claim["fence"], "osaka-a1-01",
+            "Implementation is complete.\nAgentTodo acceptance: satisfied",
+        )
+        assert app.state.db.query_one(
+            "SELECT status FROM nodes WHERE node_id=?", (by_key["verification"]["node_id"],),
+        )["status"] == "ready"
+
+        # Read-only research remains legacy, and an unplanned simple proposal
+        # still receives the existing default one-Node route on approval.
+        research = app.state.engine.create_task(TaskCreate(
+            title="ordinary read-only research proposal",
+            workflow_type="research",
+            stage_executor="codex",
+            draft=True,
+        ))
+        research_graph = _muse_call(client, "create_requirement_graph_draft", {
+            "task_id": research["id"],
+        })
+        assert research_graph["isError"] is True
+        assert research_graph["structuredContent"]["error"]["code"] == "graph_rollout_disabled"
+        app.state.engine.approve_proposal(research["id"])
+        assert app.state.db.query_one(
+            "SELECT COUNT(*) AS n FROM requirements WHERE task_id=?", (research["id"],),
+        )["n"] == 0
+
+        unplanned = app.state.engine.create_task(TaskCreate(
+            title="unplanned default route proposal",
+            workflow_type="simple",
+            repo="agent-todo",
+            required_capabilities=["server-ops"],
+            draft=True,
+        ))
+        app.state.engine.approve_proposal(unplanned["id"])
+        default_state = app.state.engine.get_requirement_graph_state(unplanned["id"])
+        assert default_state["active"] is True
+        assert len(default_state["graph"]["nodes"]) == 1
+        assert default_state["graph"]["nodes"][0]["node_key"] == "execute"
 
 
 def test_canary_runs_through_muse_worker_and_human_acceptance_with_isolated_email(settings):
