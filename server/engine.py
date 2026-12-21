@@ -1320,7 +1320,10 @@ class TaskEngine(MergeQueueMixin):
     def _activate_default_requirement_graph_if_eligible(
         self, task: dict[str, Any], *, actor: str,
     ) -> None:
-        if not self._is_default_requirement_graph_candidate(task):
+        # A planner-created draft owns the task as soon as it is persisted.
+        # Approval must not replace that plan with the automatic one-Node map.
+        if (self._has_requirement_graph(task["id"])
+                or not self._is_default_requirement_graph_candidate(task)):
             return
         try:
             # Keep task insertion/approval, graph draft, seal, and activation in
@@ -1493,6 +1496,22 @@ class TaskEngine(MergeQueueMixin):
             if self._has_requirement_graph(task_id):
                 graph = self._load_requirement_graph(self.db._conn, task_id)
                 root = graph.requirements[0]
+                if root.manifest.get("source") == "orchestrator_plan":
+                    self._require_custom_requirement_graph_candidate(task)
+                    if (root.status != "draft"
+                            or any(value is not None for value in overrides.values())):
+                        raise EngineError(
+                            "approve the custom graph proposal without changing its frozen plan",
+                            code="state_conflict",
+                        )
+                    before = task
+                    self.db.update_task(task_id, status=TaskStatus.QUEUED.value)
+                    self._transition_event(
+                        task_id, actor, EventType.APPROVED,
+                        "approved proposal with its custom Requirement graph draft",
+                        before=before,
+                    )
+                    return self._get(task_id)
                 if (root.manifest.get("source") != "legacy_task_plan"
                         or self._is_requirement_graph_active(task_id)):
                     raise EngineError(
@@ -1959,6 +1978,52 @@ class TaskEngine(MergeQueueMixin):
             and not permissions & {"pr.merge", "deploy"}
         )
 
+    def _require_custom_requirement_graph_candidate(self, task: dict[str, Any]) -> None:
+        """Allow Muse to plan a fresh, parked non-research task before approval."""
+        if task.get("status") != TaskStatus.DRAFT.value:
+            raise EngineError(
+                "custom Requirement graphs can only be planned before proposal approval",
+                code="state_conflict",
+            )
+        if task.get("workflow_type") == "research":
+            raise EngineError(
+                "read-only research tasks remain on legacy dispatch",
+                code="graph_custom_not_allowed",
+            )
+        if (task.get("parent_id") or task.get("depends_on") or task.get("allow_subtasks")
+                or task.get("artifacts") or task.get("stage_history")
+                or task.get("locked_by_worker_id") or task.get("lease_expires_at")):
+            raise EngineError(
+                "custom Requirement graphs require a fresh standalone draft without prior work",
+                code="graph_custom_not_safe",
+            )
+        if task.get("repo") and task.get("repo") not in self.settings.github_repos:
+            raise EngineError(
+                "custom Requirement graph repository is not allowed",
+                code="graph_custom_not_safe",
+            )
+        stages = (task.get("plan") or {}).get("stages")
+        if not isinstance(stages, list) or not stages:
+            raise EngineError(
+                "custom Requirement graph requires a nonempty frozen task plan",
+                code="graph_custom_not_safe",
+            )
+        try:
+            resolved_stages = [
+                task_stage(task, str(raw_stage.get("name") or ""))
+                for raw_stage in stages
+            ]
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise EngineError(
+                "custom Requirement graph requires a valid frozen task plan",
+                code="graph_custom_not_safe",
+            ) from exc
+        if all(stage.default_permission == "readonly" for stage in resolved_stages):
+            raise EngineError(
+                "read-only plans remain on legacy dispatch",
+                code="graph_custom_not_allowed",
+            )
+
     def _require_safe_requirement_graph_default(
         self, task: dict[str, Any], graph: RequirementGraph,
     ) -> None:
@@ -2241,6 +2306,8 @@ class TaskEngine(MergeQueueMixin):
             manifest = {
                 **mapped_root.manifest,
                 **({"rollout_mode": "default"} if rollout_mode == "default" else {}),
+                **({"source": "orchestrator_plan", "rollout_mode": "custom"}
+                   if rollout_mode == "custom" else {}),
                 "mapping_warnings": list(shadow.mapping_warnings),
                 "editable_nodes": [],
             }
@@ -2264,6 +2331,8 @@ class TaskEngine(MergeQueueMixin):
                 self._require_safe_requirement_graph_batch(task, graph)
             elif rollout_mode == "default":
                 self._require_safe_requirement_graph_default(task, graph)
+            elif rollout_mode == "custom":
+                self._require_custom_requirement_graph_candidate(task)
             else:
                 self._require_safe_requirement_graph_canary(task, graph)
         except (TypeError, ValueError) as exc:
@@ -2325,7 +2394,7 @@ class TaskEngine(MergeQueueMixin):
         return None
 
     def create_requirement_graph_draft(self, task_id: str, *, actor: str = "muse") -> dict[str, Any]:
-        """Create a guarded single-task canary or explicitly allowlisted batch graph."""
+        """Create a custom draft for a fresh proposal or a guarded rollout graph."""
         deferred_error: EngineError | None = None
         with self.db.transaction() as conn:
             task = self._get(task_id)
@@ -2334,6 +2403,11 @@ class TaskEngine(MergeQueueMixin):
                 self._require_requirement_graph_canary(task)
                 self._create_requirement_graph_draft_locked(
                     conn, task, actor=actor, rollout_mode="canary",
+                )
+            elif task.get("workflow_type") != "research":
+                self._require_custom_requirement_graph_candidate(task)
+                self._create_requirement_graph_draft_locked(
+                    conn, task, actor=actor, rollout_mode="custom",
                 )
             elif self.settings.requirement_graph_batch_enabled:
                 rollout_id = self._require_requirement_graph_batch_candidate(task, conn)
