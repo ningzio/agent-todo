@@ -73,6 +73,52 @@ def _create_graph(engine, db, *, node_permissions: tuple[str, ...] = ("readonly"
     return task, [f"node:{task['id']}:1", f"node:{task['id']}:2"]
 
 
+def _create_dependent_write_graph(engine, db):
+    task = engine.create_task(TaskCreate(title="worker graph delivery integration", repo="agent-todo"))
+    requirement_id = f"req:{task['id']}"
+    manifest = {"task_id": task["id"], "requirement_id": requirement_id}
+    writer_id = f"node:{task['id']}:writer"
+    verifier_id = f"node:{task['id']}:verifier"
+    write_permissions = ["code.read", "code.write", "task.claim", "task.submit"]
+    readonly_permissions = ["code.read", "task.claim", "task.submit"]
+    with db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO requirements(requirement_id,task_id,depth,manifest_json,manifest_sha256,"
+            "status,permission_ceiling_snapshot_json,created_at) VALUES (?,?,0,?,?, 'sealed','[]',?)",
+            (requirement_id, task["id"], canonical_json(manifest), manifest_digest(manifest),
+             "2026-12-18T00:00:00+00:00"),
+        )
+        conn.execute(
+            "INSERT INTO nodes(node_id,task_id,requirement_id,node_key,kind,execution_mode,status,"
+            "can_expand,permission_mode,required_permissions_json,required_capabilities_json,"
+            "session_permissions_max_json,legacy_stage_config_json) "
+            "VALUES (?,?,?,?,'agent','auto','pending',0,?,?,?,?,?)",
+            (writer_id, task["id"], requirement_id, "writer", "workspace-write",
+             canonical_json(write_permissions), "[]", canonical_json(write_permissions),
+             canonical_json({"name": "writer", "default_executor": "codex", "required_capabilities": []})),
+        )
+        conn.execute(
+            "INSERT INTO nodes(node_id,task_id,requirement_id,node_key,kind,execution_mode,status,"
+            "can_expand,permission_mode,required_permissions_json,required_capabilities_json,"
+            "session_permissions_max_json,legacy_stage_config_json) "
+            "VALUES (?,?,?,?,'agent','auto','pending',0,?,?,?,?,?)",
+            (verifier_id, task["id"], requirement_id, "verifier", "readonly",
+             canonical_json(readonly_permissions), "[]", canonical_json(readonly_permissions),
+             canonical_json({"name": "verifier", "default_executor": "codex", "required_capabilities": []})),
+        )
+        conn.execute(
+            "INSERT INTO node_dependencies(requirement_id,node_id,depends_on_node_id,created_at) "
+            "VALUES (?,?,?,?)",
+            (requirement_id, verifier_id, writer_id, "2026-12-18T00:00:00+00:00"),
+        )
+    engine.activate_requirement_graph(
+        task["id"], requirement_id,
+        expected_status_revision=task["status_revision"],
+        expected_plan_sha256=engine._graph_plan_sha256(task),
+    )
+    return task, writer_id, verifier_id
+
+
 async def test_default_graph_runs_isolated_deployment_probes(tmp_path, settings, monkeypatch):
     """One worker runs ops and ordinary writers separately, and refuses read-only exec."""
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -323,6 +369,91 @@ async def test_worker_runs_ready_graph_siblings_concurrently_with_isolated_workt
                 ).fetchone()[0]
             assert {row["node_id"] for row in statuses if row["status"] == "succeeded"} == set(node_ids)
             assert result_count == 2
+
+
+@pytest.mark.asyncio
+async def test_worker_graph_downstream_checkout_inherits_predecessor_delivery(
+    tmp_path, settings,
+):
+    """A downstream graph Node must inspect the published predecessor commit."""
+    app = create_app(settings)
+    repo = _make_repo(tmp_path)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://hub.test") as client:
+            hub = HubClient("http://hub.test", settings.worker_token, client=client)
+            task, writer_id, verifier_id = _create_dependent_write_graph(
+                app.state.engine, app.state.db,
+            )
+            await hub.heartbeat(
+                worker_id="osaka-a1-01", name="Graph delivery worker",
+                capabilities=["codex", "linux", "server-ops"],
+                max_concurrency=1, running_task_ids=[],
+            )
+
+            class SequentialAdapter:
+                name = "codex"
+                external_execution = False
+
+                def __init__(self):
+                    self.calls: list[tuple[str, Path, dict]] = []
+
+                async def run(self, current_task, handle, prompt, *, is_resume, session_ref, on_progress=None):
+                    node_id = current_task["_graph_execution"]["node_id"]
+                    self.calls.append((node_id, handle.workdir, current_task["_graph_execution"]))
+                    if node_id == writer_id:
+                        (handle.workdir / "from-developer.txt").write_text(
+                            "published by writer\n", encoding="utf-8",
+                        )
+                    else:
+                        assert node_id == verifier_id
+                        assert current_task["_graph_execution"]["upstream_artifacts"]
+                        assert (handle.workdir / "from-developer.txt").read_text(encoding="utf-8") == (
+                            "published by writer\n"
+                        )
+                    return ExecutionResult(exit_code=0, summary=f"{node_id} complete")
+
+                async def close(self):
+                    return None
+
+            adapter = SequentialAdapter()
+            config = WorkerConfig(
+                worker_id="osaka-a1-01", hub_url="http://hub.test",
+                worker_token=settings.worker_token, agent_mcp_token=settings.agent_mcp_token,
+                capabilities=["codex", "linux", "server-ops"], concurrency_limit=1,
+                scratch_root=str(tmp_path / "scratch"),
+                worktree_root=str(tmp_path / "worktrees"),
+                repos={"agent-todo": str(repo)},
+            )
+            daemon = WorkerDaemon(
+                config, hub,
+                WorktreeManager(config.repos, config.worktree_root, config.scratch_root),
+                {"codex": adapter},
+            )
+            assert await daemon.poll_once()
+            await asyncio.gather(*list(daemon._running.values()))
+            writer_state = app.state.db.query_one(
+                "SELECT status FROM nodes WHERE node_id=?", (writer_id,),
+            )
+            assert writer_state["status"] == "succeeded"
+
+            assert await daemon.poll_once()
+            await asyncio.gather(*list(daemon._running.values()))
+            verifier_state = app.state.db.query_one(
+                "SELECT status FROM nodes WHERE node_id=?", (verifier_id,),
+            )
+            assert verifier_state["status"] == "succeeded"
+            assert [item[0] for item in adapter.calls] == [writer_id, verifier_id]
+            delivery = json.loads(app.state.db.query_one(
+                "SELECT session_ref_json FROM attempt_history WHERE node_id=?",
+                (writer_id,),
+            )["session_ref_json"])["execution_session_ref"]
+            assert delivery["commit_sha"]
+            assert delivery["published_branch"].startswith(f"agent/{task['id']}/nodes/")
+            assert subprocess.check_output(
+                ["git", "rev-parse", delivery["published_branch"]],
+                cwd=tmp_path / "origin.git", text=True,
+            ).strip() == delivery["commit_sha"]
 
 
 @pytest.mark.asyncio

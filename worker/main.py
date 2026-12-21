@@ -593,6 +593,7 @@ class WorkerDaemon:
                         "attempt_id": attempt_id,
                         "fence": graph_claim["fence"],
                         "worker_id": graph_claim["worker_id"],
+                        "upstream_artifacts": graph_claim.get("upstream_artifacts", []),
                     },
                 })
                 for field in ("model", "effort", "timeout_sec", "max_turns"):

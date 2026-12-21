@@ -2711,6 +2711,49 @@ class TaskEngine(MergeQueueMixin):
             result.append(self._decode_graph_node(row, [edge[0] for edge in edges]))
         return result
 
+    @staticmethod
+    def _graph_execution_delivery_ref(session_ref: dict[str, Any]) -> dict[str, str] | None:
+        """Extract the verified branch and commit a graph worker published."""
+        execution = session_ref.get("execution_session_ref")
+        if not isinstance(execution, dict):
+            execution = session_ref
+        branch = execution.get("published_branch") or execution.get("branch_name")
+        commit = execution.get("commit_sha")
+        if not isinstance(branch, str) or not branch or not isinstance(commit, str) or not commit:
+            return None
+        return {"branch_name": branch, "commit_sha": commit}
+
+    def _graph_upstream_delivery_refs_locked(
+        self, conn, node: dict[str, Any],
+    ) -> list[dict[str, str]]:
+        """Return completed predecessor deliveries for a ready graph Node.
+
+        Graph worktrees are created per Node attempt. A predecessor's verified
+        published branch is the only safe baseline for a downstream checkout.
+        Approval and readonly predecessors have no code delivery and therefore
+        contribute no ref.
+        """
+        refs: list[dict[str, str]] = []
+        for dependency_id in node.get("depends_on", []):
+            row = conn.execute(
+                "SELECT session_ref_json FROM attempt_history "
+                "WHERE node_id=? AND outcome='completed' "
+                "ORDER BY ordinal DESC LIMIT 1",
+                (dependency_id,),
+            ).fetchone()
+            if row is None:
+                continue
+            try:
+                session_ref = json.loads(row["session_ref_json"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(session_ref, dict):
+                continue
+            delivery = self._graph_execution_delivery_ref(session_ref)
+            if delivery is not None:
+                refs.append({"node_id": dependency_id, **delivery})
+        return refs
+
     def _graph_ready_nodes_locked(self, conn, task_id: str, root_requirement_id: str) -> list[dict[str, Any]]:
         nodes = self._graph_nodes(conn, task_id)
         by_id = {node["node_id"]: node for node in nodes}
@@ -3670,6 +3713,7 @@ class TaskEngine(MergeQueueMixin):
                     "permissions": candidate["permissions_snapshot"],
                     "capabilities": candidate["capabilities_snapshot"],
                     "rework_feedback": rework_feedback,
+                    "upstream_artifacts": self._graph_upstream_delivery_refs_locked(conn, node),
                 }
         if denied:
             code = (

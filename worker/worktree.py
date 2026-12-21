@@ -194,6 +194,57 @@ class WorktreeManager:
         # Pin checkout to the verified object even if another stage fetches later.
         return sha
 
+    async def _resolve_graph_upstream_ref(
+        self, repo_path: Path, graph_execution: dict[str, Any] | None,
+    ) -> str | None:
+        """Fetch and verify a completed predecessor's published graph ref."""
+        raw_refs = (graph_execution or {}).get("upstream_artifacts") or []
+        if isinstance(raw_refs, dict):
+            raw_refs = [raw_refs]
+        if not isinstance(raw_refs, list):
+            raise WorktreeError("graph upstream delivery refs must be a list")
+        resolved: list[str] = []
+        for raw in raw_refs:
+            if not isinstance(raw, dict):
+                raise WorktreeError("graph upstream delivery ref is malformed")
+            branch = raw.get("branch_name") or raw.get("published_branch")
+            expected = raw.get("commit_sha")
+            if not isinstance(branch, str) or not branch or not isinstance(expected, str) or not expected:
+                raise WorktreeError("graph upstream delivery ref is missing branch_name or commit_sha")
+            rc, _, err = await self._git(
+                repo_path, "check-ref-format", "--branch", branch, check=False,
+            )
+            if rc != 0:
+                raise WorktreeError(f"graph upstream delivery branch is invalid: {branch!r}")
+            if not await self._has_origin(repo_path):
+                raise WorktreeError(
+                    f"cannot prepare graph Node: upstream delivery {branch!r} is unavailable (no origin remote)"
+                )
+            remote_ref = f"refs/remotes/origin/{branch}"
+            rc, out, err = await self._git(
+                repo_path, "fetch", "--no-tags", "origin",
+                f"refs/heads/{branch}:{remote_ref}", check=False,
+            )
+            if rc != 0:
+                raise WorktreeError(
+                    f"cannot fetch graph upstream delivery {branch!r} ({rc}): {err or out}"
+                )
+            _, actual, _ = await self._git(
+                repo_path, "rev-parse", "--verify", f"{remote_ref}^{{commit}}",
+            )
+            if actual != expected:
+                raise WorktreeError(
+                    f"graph upstream delivery {branch!r} is at {actual}, expected {expected}"
+                )
+            resolved.append(actual)
+        if not resolved:
+            return None
+        if len(set(resolved)) != 1:
+            raise WorktreeError(
+                "graph Node has multiple predecessor delivery refs with different commits"
+            )
+        return resolved[0]
+
     async def _auto_commit_warnings(
         self, handle: WorktreeHandle, status: str, base_ref: str
     ) -> list[str]:
@@ -294,10 +345,13 @@ class WorktreeManager:
         task_branch = graph_scope is None and readonly and (
             policy.workspace_ref == "task_branch" if policy else stage == "review"
         )
+        graph_upstream_ref = await self._resolve_graph_upstream_ref(
+            repo_path, graph_execution,
+        ) if graph_scope is not None else None
         if task_branch:
             target_ref = await self._published_task_ref(repo_path, task, branch_name)
         elif readonly:
-            target_ref = await self._resolve_base_ref(repo_path, base_branch)
+            target_ref = graph_upstream_ref or await self._resolve_base_ref(repo_path, base_branch)
 
         if readonly:
             workdir = self.worktree_root / repo_name / (
@@ -371,7 +425,7 @@ class WorktreeManager:
                 repo_path, "worktree", "add", str(workdir), branch_name
             )
         else:
-            base_ref = await self._resolve_base_ref(repo_path, base_branch)
+            base_ref = graph_upstream_ref or await self._resolve_base_ref(repo_path, base_branch)
             await self._git(
                 repo_path,
                 "worktree",
