@@ -315,6 +315,9 @@ def test_orchestrator_mcp_graph_plan_revision_and_human_gate_isolation(client):
     })
     assert edited["revision"] == 1
     assert edited["graph"]["nodes"][0]["kind"] == "approval"
+    reachability = client.app.state.engine.dry_run_requirement_graph_reachability(task_id)
+    assert reachability["ok"] is True
+    assert reachability["nodes"][0]["availability"] == "human_gate"
 
     removal = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
         "name": "edit_requirement_graph_draft",

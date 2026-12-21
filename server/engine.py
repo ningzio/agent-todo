@@ -1334,7 +1334,9 @@ class TaskEngine(MergeQueueMixin):
                     graph_conn, task["id"], 0, actor=actor,
                 )
         except EngineError as exc:
-            if exc.code not in {"graph_default_not_safe", "invalid_graph"}:
+            if exc.code not in {
+                "graph_default_not_safe", "graph_reachability_conflict", "invalid_graph",
+            }:
                 raise
             self.db.add_event(
                 task["id"], "system", "requirement_graph_default_route_fallback",
@@ -2575,6 +2577,21 @@ class TaskEngine(MergeQueueMixin):
         if expected_plan_sha256 != self._graph_plan_sha256(task):
             raise EngineError("the frozen task plan changed after graph draft creation",
                               code="state_conflict")
+        reachability = self._requirement_graph_reachability_locked(
+            conn, task, graph, now=now_iso(),
+        )
+        if reachability["conflicts"]:
+            conflict_keys = ", ".join(
+                item["node_key"] for item in reachability["conflicts"]
+            )
+            raise EngineError(
+                f"Requirement graph has unreachable Node declarations: {conflict_keys}",
+                code="graph_reachability_conflict",
+                context={
+                    "reachability": reachability,
+                    "unreachable_nodes": reachability["unreachable_nodes"],
+                },
+            )
         sealed_at = now_iso()
         next_revision = requirement.revision + 1
         cursor = conn.execute(
@@ -2592,7 +2609,8 @@ class TaskEngine(MergeQueueMixin):
             task_id, actor, "requirement_graph_sealed",
             "Requirement graph sealed and activated",
             {"root_requirement_id": requirement.requirement_id,
-             "revision": next_revision, "plan_sha256": expected_plan_sha256},
+             "revision": next_revision, "plan_sha256": expected_plan_sha256,
+             "reachability": reachability},
         )
         self.activate_requirement_graph(
             task_id, requirement.requirement_id,
@@ -2907,6 +2925,265 @@ class TaskEngine(MergeQueueMixin):
         ):
             return False
         return True
+
+    @staticmethod
+    def _graph_static_identity_candidates(
+        task: dict[str, Any], node: dict[str, Any], executor: str,
+        registry: dict[str, Any],
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Find identities that could satisfy a Node contract independent of liveness.
+
+        A seal dry-run must distinguish a bad declaration from an agent that is
+        temporarily offline.  The live matcher below intentionally requires a
+        heartbeat, so this pass checks the durable Agent, instance, and project
+        grant records without treating a missing heartbeat as a contract error.
+        """
+        if not registry.get("agents") and not registry.get("instances"):
+            return [], ["agent_registry_disabled"]
+        routing = TaskEngine._graph_node_routing(task, node)
+        if routing["executor"] not in {None, "auto", executor}:
+            return [], ["executor_route_mismatch"]
+        required_permissions = set(node.get("required_permissions") or [])
+        session_ceiling = set(node.get("session_permissions_max") or [])
+        if not required_permissions <= session_ceiling:
+            return [], ["required_permissions_not_in_session_ceiling"]
+        if required_permissions & HUMAN_ONLY_PERMISSION_ATOMS:
+            return [], ["human_only_permission_requires_gate"]
+        if node.get("permission_mode") == "readonly" and required_permissions & {
+            "code.write", "code.push",
+        }:
+            return [], ["readonly_write_permission"]
+        if (node.get("permission_mode") == "workspace-write"
+                and "code.write" not in required_permissions):
+            return [], ["workspace_write_requires_code_write"]
+
+        required_capabilities = set(routing["required_capabilities"] or []) | {executor}
+        project_id = task.get("repo") or "_none"
+        agents = {item["id"]: item for item in registry.get("agents", [])}
+        static: list[dict[str, Any]] = []
+        reasons: set[str] = set()
+        for instance in registry.get("instances", []):
+            if (instance.get("status") != "active"
+                    or instance.get("executor") not in {executor, "*"}):
+                continue
+            agent = agents.get(instance.get("agent_id"))
+            if agent is None or agent.get("status") != "active":
+                reasons.add("agent_inactive")
+                continue
+            grant = next((item for item in registry.get("grants", []) if (
+                item.get("project_id") == project_id
+                and item.get("agent_id") == agent.get("id")
+                and item.get("workspace_id") == instance.get("workspace_id")
+                and item.get("enabled")
+            )), None)
+            if grant is None:
+                reasons.add("missing_project_grant")
+                continue
+            pinned_agent_id = routing.get("pinned_agent_id")
+            if pinned_agent_id and pinned_agent_id != agent.get("id"):
+                reasons.add("pinned_agent_unavailable")
+                continue
+            if not required_permissions <= set(agent.get("permissions") or []):
+                reasons.add("missing_agent_permissions")
+                continue
+            if not required_permissions <= set(grant.get("permissions") or []):
+                reasons.add("missing_project_permissions")
+                continue
+            missing_capabilities = required_capabilities - set(agent.get("capabilities") or [])
+            if missing_capabilities:
+                reasons.add("missing_agent_capabilities")
+                continue
+            static.append({
+                "worker_id": instance.get("worker_id"),
+                "executor": executor,
+                "agent_id": agent["id"],
+                "agent_instance_id": instance["id"],
+                "required_capabilities": sorted(required_capabilities),
+                "required_permissions": sorted(required_permissions),
+            })
+        if not static and not reasons:
+            reasons.add("no_active_instance")
+        return static, sorted(reasons)
+
+    def _requirement_graph_reachability_locked(
+        self, conn, task: dict[str, Any], graph: RequirementGraph, *, now: str,
+    ) -> dict[str, Any]:
+        """Dry-run every Node's claim path before a draft is sealed.
+
+        This method is deliberately side-effect free.  It returns a detailed
+        report for audit/error responses and only marks a Node as a hard
+        conflict when its frozen contract has no authorized execution identity.
+        A known identity with no current heartbeat remains a transient
+        ``temporarily_unavailable`` result.
+        """
+        workers = self.db.list_workers(self.settings.lease_seconds, as_of=now)
+        registry = self.db.agent_registry.snapshot() if self.settings.agent_registry_enabled else {
+            "agents": [], "instances": [], "grants": [],
+        }
+        nodes: list[dict[str, Any]] = []
+        conflicts: list[dict[str, Any]] = []
+        transient: list[dict[str, Any]] = []
+        for node in graph.nodes:
+            routing = self._graph_node_routing(task, node.model_dump(mode="json"))
+            configured_executor = routing["executor"]
+            contract = {
+                "executor": configured_executor,
+                "required_capabilities": sorted(set(routing["required_capabilities"] or [])),
+                "required_permissions": sorted(set(node.required_permissions)),
+                "session_permissions_max": sorted(set(node.session_permissions_max)),
+                "required_gate": bool(node.required_gate),
+            }
+            base = {
+                "node_id": node.node_id,
+                "node_key": node.node_key,
+                "kind": node.kind,
+                "execution_mode": node.execution_mode,
+                **contract,
+            }
+            if node.kind == "approval" or node.required_gate or node.execution_mode == "interactive":
+                nodes.append({
+                    **base,
+                    "reachable": True,
+                    "availability": "human_gate",
+                    "gate": True,
+                    "candidates": [],
+                    "rejections": [],
+                })
+                continue
+
+            executors = (
+                ["codex", "antigravity"]
+                if configured_executor in {None, "auto"}
+                else [configured_executor]
+            )
+            static_candidates: list[dict[str, Any]] = []
+            static_reasons: set[str] = set()
+            online_candidates: list[dict[str, Any]] = []
+            online_contract_rejections: list[dict[str, Any]] = []
+            for executor in executors:
+                static, reasons = self._graph_static_identity_candidates(
+                    task, node.model_dump(mode="json"), executor, registry,
+                )
+                static_candidates.extend(static)
+                static_reasons.update(reasons)
+                # Dot's graph push path is intentionally separate from the
+                # pull-worker claim API on this branch.  Do not call a Node
+                # reachable merely because a Dot registry seed exists.
+                if executor == "dot":
+                    static_reasons.add("executor_route_unavailable")
+                    continue
+                for static_candidate in static:
+                    worker = next(
+                        (item for item in workers
+                         if item["id"] == static_candidate["worker_id"]), None,
+                    )
+                    if worker is None or not worker["online"]:
+                        continue
+                    missing_capabilities = sorted(
+                        set(static_candidate["required_capabilities"])
+                        - set(worker.get("capabilities") or [])
+                    )
+                    if missing_capabilities:
+                        online_contract_rejections.append({
+                            "reason": "missing_capabilities",
+                            "worker_id": worker["id"],
+                            "missing_capabilities": missing_capabilities,
+                        })
+                for worker in workers:
+                    match = self._graph_identity_candidate(
+                        task, node.model_dump(mode="json"), worker["id"], executor,
+                        now=now, workers=workers, registry=registry,
+                    )
+                    if match and self._graph_capacity_available(conn, match, now=now):
+                        online_candidates.append({
+                            "worker_id": worker["id"],
+                            "executor": executor,
+                            "agent_id": match["agent"]["id"],
+                            "agent_instance_id": match["instance"]["id"],
+                            "permissions": match["permissions_snapshot"],
+                            "capabilities": match["capabilities_snapshot"],
+                        })
+
+            if online_candidates:
+                node_report = {
+                    **base,
+                    "reachable": True,
+                    "availability": "online",
+                    "gate": False,
+                    "candidates": online_candidates,
+                    "rejections": [],
+                }
+            elif online_contract_rejections:
+                node_report = {
+                    **base,
+                    "reachable": False,
+                    "availability": "unreachable",
+                    "gate": False,
+                    "candidates": static_candidates,
+                    "rejections": online_contract_rejections,
+                }
+                conflicts.append(node_report)
+            elif static_candidates and not (static_reasons & {"executor_route_unavailable"}):
+                node_report = {
+                    **base,
+                    "reachable": False,
+                    "availability": "temporarily_unavailable",
+                    "gate": False,
+                    "candidates": static_candidates,
+                    "rejections": [{"reason": "no_online_candidate"}],
+                }
+                transient.append(node_report)
+            else:
+                reasons = sorted(static_reasons or {"no_authorized_agent"})
+                node_report = {
+                    **base,
+                    "reachable": False,
+                    "availability": "unreachable",
+                    "gate": False,
+                    "candidates": static_candidates,
+                    "rejections": [{"reason": reason} for reason in reasons],
+                }
+                conflicts.append(node_report)
+            nodes.append(node_report)
+
+        report = {
+            "task_id": task["id"],
+            "root_requirement_id": next(
+                (item.requirement_id for item in graph.requirements if item.depth == 0), None,
+            ),
+            "revision": next(
+                (item.revision for item in graph.requirements if item.depth == 0), None,
+            ),
+            "checked_at": now,
+            # ``reachable`` is the strict live-worker result.  ``ok`` is the
+            # sealability result, which stays true for a valid contract whose
+            # only issue is a transiently missing heartbeat.
+            "reachable": not conflicts and not transient,
+            "ok": not conflicts,
+            "nodes": nodes,
+            "conflicts": conflicts,
+            "unreachable_nodes": conflicts,
+            "temporarily_unavailable_nodes": transient,
+        }
+        return report
+
+    def dry_run_requirement_graph_reachability(self, task_id: str) -> dict[str, Any]:
+        """Return a side-effect-free pre-seal claimability report for every Node."""
+        with self.db.read_snapshot():
+            task = self._get(task_id)
+            graph = self._load_requirement_graph(self.db._conn, task_id)
+            root = next((item for item in graph.requirements if item.depth == 0), None)
+            if root is None:
+                raise EngineError("task has no Requirement graph draft", code="graph_not_found")
+            if root.status != "draft":
+                raise EngineError("Requirement graph is already sealed", code="state_conflict")
+            return self._requirement_graph_reachability_locked(
+                self.db._conn, task, graph, now=now_iso(),
+            )
+
+    # Keep the noun-first spelling available to callers that use the graph
+    # terminology from the MCP/API documentation.
+    requirement_graph_reachability_dry_run = dry_run_requirement_graph_reachability
 
     def graph_authorized_candidates(
         self, task_id: str, node_id: str, *, executor: str | None = None,

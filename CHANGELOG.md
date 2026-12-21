@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add a side-effect-free Requirement Graph seal reachability dry-run that records each Node's executor, capabilities, permissions, and human-gate contract, distinguishes transient worker liveness from impossible declarations, and rejects unreachable agent routes with node-level evidence before activation.
 - Route new or approved standalone one-stage Osaka Codex workspace-write `simple` execute tasks through an atomically activated Requirement Graph by default, with a legacy kill switch and Osaka-only graph claims. Keep multi-stage workflows and unsupported task shapes on legacy dispatch, and make the legacy batch cumulative cap admission-only so awaiting acceptance does not block graph rework.
 - Restore `approve_proposal` on the Wally/Muse MCP endpoint so draft tasks can be released to the queue, while keeping it off the read-only Dot endpoint and preserving engine batch-gate guards.
 - Add a persistent fail-closed Requirement graph batch gate for up to three explicitly allowlisted, read-only research tasks on the Osaka worker, with a one-task concurrency cap, automatic rollback triggers, and an admin status view; retain the isolated single-task canary path.
