@@ -1218,14 +1218,17 @@ def test_graph_completion_with_empty_or_unconfirmed_acceptance_is_held(stack, su
 
     stack.engine.answer_clarification(task["id"], "Continue and provide evidence for each acceptance item.")
     retry = stack.engine.claim_requirement_graph_node(task["id"], node_id, "osaka-a1-01")
-    stack.engine.upload_requirement_graph_node_evidence(
-        task["id"], node_id, retry["attempt_id"], retry["fence"], "osaka-a1-01",
+    uploaded = stack.engine.upload_attachment(
+        task["id"],
         AttachmentUpload(
             filename="acceptance-report.md",
             content_base64=base64.b64encode(b"Cited scope and findings").decode("ascii"),
             media_type="text/markdown",
         ),
+        attempt_id=retry["attempt_id"],
     )
+    assert uploaded["node_id"] == node_id
+    assert uploaded["attempt_id"] == retry["attempt_id"]
     completed = stack.engine.finish_requirement_graph_node(
         task["id"], node_id, retry["attempt_id"], retry["fence"], "osaka-a1-01",
         "Reviewed the documented rollout path and cited each relevant file and line.\n"

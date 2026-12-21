@@ -3957,7 +3957,7 @@ class TaskEngine(MergeQueueMixin):
             return "acceptance_unconfirmed"
         acceptance_text = node.get("acceptance", "")
         evidence_requested = bool(re.search(
-            r"(?:evidence|report|log|artifact|attachment|证据|报告|日志|附件)",
+            r"(?:\b(?:evidence|reports?|logs?|artifacts?|attachments?)\b|证据|报告|日志|附件)",
             acceptance_text,
             re.IGNORECASE,
         ))
@@ -6802,6 +6802,29 @@ class TaskEngine(MergeQueueMixin):
         actor: str = "executor",
         attempt_id: str | None = None,
     ) -> dict[str, Any]:
+        if self._has_requirement_graph(task_id):
+            if not attempt_id:
+                raise EngineError(
+                    "Requirement graph evidence uploads require the live attempt_id",
+                    code="invalid_arguments",
+                )
+            with self.db.read_snapshot():
+                attempt = self.db._conn.execute(
+                    "SELECT node_id,ordinal FROM attempt_history "
+                    "WHERE task_id=? AND attempt_id=?",
+                    (task_id, attempt_id),
+                ).fetchone()
+            if attempt is None:
+                raise EngineError("unknown graph Node attempt", code="not_found")
+            return self.upload_requirement_graph_node_evidence(
+                task_id,
+                attempt["node_id"],
+                attempt_id,
+                int(attempt["ordinal"]),
+                None,
+                upload,
+                actor=actor,
+            )
         with self.db.transaction():
             task = self._get(task_id)
             self._require_status(task, TaskStatus.RUNNING)
