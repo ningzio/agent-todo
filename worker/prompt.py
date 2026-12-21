@@ -231,6 +231,11 @@ def build_graph_prompt(
             lines.extend(["Previous attempt outcome reason", str(previous_reason)])
     if node.get("depends_on"):
         lines.extend(["", "Completed prerequisite Nodes", ", ".join(node["depends_on"])])
+    for delivery in (task.get("_graph_execution") or {}).get("upstream_artifacts", []):
+        lines.append(
+            f"Frozen input {delivery['repo']} commit {delivery['commit_sha']} from "
+            f"{delivery['node_id']} attempt {delivery['attempt_id']} (fence {delivery['fence']})."
+        )
     server_ops = (
         permission == "workspace-write"
         and (task.get("_graph_execution") or {}).get("server_ops") is True

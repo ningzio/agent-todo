@@ -12,7 +12,7 @@ from server.engine import EngineError, TaskEngine
 from server.notifier.console import ConsoleEmailProvider
 from server.notifier.dispatcher import NotificationDispatcher
 from shared.models import TaskCreate, WorkerFinalizeRequest, WorkerHeartbeatRequest
-from shared.requirement_graph import canonical_json, manifest_digest
+from shared.requirement_graph import canonical_json, graph_attempt_branch, manifest_digest
 
 
 _PERMISSIONS = ["code.read", "task.claim", "task.submit"]
@@ -56,6 +56,8 @@ def _insert_node(
     dependencies: tuple[str, ...] = (), can_expand: bool = False,
     require_verdict: bool = False, on_reject: str | None = None,
     max_reject_rounds: int = 2, permission_mode: str = "readonly",
+    workspace_policy: str = "auto", code_input: str | dict = "auto",
+    kind: str = "agent", execution_mode: str = "auto", required_gate: bool | None = None,
     require_code_delivery: bool = False,
     permissions: list[str] | None = None,
     capabilities: list[str] | None = None,
@@ -78,15 +80,19 @@ def _insert_node(
             "can_expand,permission_mode,required_permissions_json,required_capabilities_json,"
             "session_permissions_max_json,require_code_delivery,require_verdict,required_gate,on_reject,"
             "max_reject_rounds,legacy_stage_config_json) "
-            "VALUES (?,?,?,?, 'agent','auto','pending',?,?,?,?,?,?,?,?,?,?,'{}')",
-            (node_id, task_id, requirement_id, key, int(can_expand), permission_mode,
+            "VALUES (?,?,?,?,?,?,'pending',?,?,?,?,?,?,?,?,?,?,'{}')",
+            (node_id, task_id, requirement_id, key, kind, execution_mode,
+             int(can_expand), permission_mode,
              canonical_json(permissions), canonical_json(capabilities), canonical_json(session_permissions),
-             int(require_code_delivery), int(require_verdict), int(require_verdict),
+             int(require_code_delivery), int(require_verdict),
+             int(require_verdict if required_gate is None else required_gate),
              on_reject, max_reject_rounds),
         )
         conn.execute(
-            "UPDATE nodes SET instruction=?,acceptance=?,legacy_stage_config_json=? WHERE node_id=?",
-            (instruction, acceptance, canonical_json(legacy_stage_config or {}), node_id),
+            "UPDATE nodes SET instruction=?,acceptance=?,workspace_policy=?,code_input_json=?,"
+            "legacy_stage_config_json=? WHERE node_id=?",
+            (instruction, acceptance, workspace_policy, canonical_json(code_input),
+             canonical_json(legacy_stage_config or {}), node_id),
         )
         for dependency in dependencies:
             conn.execute(
@@ -120,9 +126,16 @@ def _root_graph(stack, *, max_retries: int = 2, nodes: list[dict] | None = None)
             can_expand=spec.get("can_expand", False),
             require_verdict=spec.get("require_verdict", False),
             require_code_delivery=spec.get("require_code_delivery", False),
-            on_reject=spec.get("on_reject") or (node_id if spec.get("on_reject") == "" else None),
+            on_reject=(f"node:{task['id']}:{spec['on_reject'][1:]}"
+                       if (spec.get("on_reject") or "").startswith("@")
+                       else spec.get("on_reject") or (node_id if spec.get("on_reject") == "" else None)),
             max_reject_rounds=spec.get("max_reject_rounds", 2),
             permission_mode=spec.get("permission_mode", "readonly"),
+            workspace_policy=spec.get("workspace_policy", "auto"),
+            code_input=spec.get("code_input", "auto"),
+            kind=spec.get("kind", "agent"),
+            execution_mode=spec.get("execution_mode", "auto"),
+            required_gate=spec.get("required_gate"),
             permissions=spec.get("permissions"),
             capabilities=spec.get("capabilities"),
         )
@@ -434,6 +447,216 @@ def test_graph_node_input_digest_tracks_feedback_text():
     )
 
     assert changed_digest != first_digest
+
+
+def _finish_graph_writer(stack, task_id, key, sha, *, missing_branch=False):
+    node_id = f"node:{task_id}:{key}"
+    claim = stack.engine.claim_requirement_graph_node(task_id, node_id, "osaka-a1-01")
+    branch = graph_attempt_branch(task_id, node_id, claim["attempt_id"])
+    stack.engine.finish_requirement_graph_node(
+        task_id, node_id, claim["attempt_id"], claim["fence"], "osaka-a1-01", "writer finished",
+        session_ref={"commit_sha": sha, "published_branch": None if missing_branch else branch,
+                     "observed_head": next((item["commit_sha"] for item in claim["upstream_artifacts"]), None)},
+    )
+    return {
+        "repo": "agent-todo", "node_id": node_id, "attempt_id": claim["attempt_id"],
+        "fence": claim["fence"], "branch_name": branch, "commit_sha": sha,
+    }
+
+
+def test_graph_freezes_writer_identity_through_readonly_and_approval(stack):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "dev", "permission_mode": "workspace-write"},
+        {"key": "test", "dependencies": ("@dev",)},
+        {"key": "human", "dependencies": ("@test",), "kind": "approval",
+         "execution_mode": "interactive", "required_gate": True, "workspace_policy": "none"},
+        {"key": "deploy", "dependencies": ("@human",), "permission_mode": "workspace-write",
+         "workspace_policy": "isolated_checkout", "code_input": {"from_node": "dev"}},
+    ])
+    tid = task["id"]
+    expected = _finish_graph_writer(stack, tid, "dev", "a" * 40)
+    test_id, human_id, deploy_id = [f"node:{tid}:{key}" for key in ("test", "human", "deploy")]
+    test = stack.engine.claim_requirement_graph_node(tid, test_id, "osaka-a1-01")
+    assert test["upstream_artifacts"] == [expected]
+    stack.engine.finish_requirement_graph_node(
+        tid, test_id, test["attempt_id"], test["fence"], "osaka-a1-01", "tests passed",
+        session_ref={"commit_sha": "c" * 40, "published_branch": "fake",
+                     "upstream_artifacts": [], "observed_head": expected["commit_sha"]},
+    )
+    assert stack.engine.list_ready_requirement_nodes(tid) == []
+    with pytest.raises(EngineError):
+        stack.engine.decide_requirement_graph_approval(tid, human_id, approved=True, actor="muse")
+    decision = stack.engine.decide_requirement_graph_approval(tid, human_id, approved=True)
+    assert decision["verdict"] == "approved"
+    deploy = stack.engine.claim_next_requirement_graph_node("osaka-a1-01", available_executors=["codex"])
+    assert deploy["node_id"] == deploy_id
+    assert deploy["upstream_artifacts"] == [expected]
+    view = stack.engine.get_my_requirement_graph_node(
+        tid, deploy_id, deploy["attempt_id"], deploy["fence"],
+    )
+    assert view["upstream_artifacts"] == [expected]
+    assert view["node"]["depends_on"] == [human_id]
+    assert view["attempt"]["input_digest"] == deploy["input_digest"]
+
+    graph = stack.engine.get_requirement_graph_state(tid)["graph"]
+    manifest_sha = graph["requirements"][0]["manifest_sha256"]
+    nodes = {node["node_id"]: node for node in graph["nodes"]}
+    for attempt in graph["attempt_history"]:
+        if attempt["node_id"] == expected["node_id"]:
+            continue
+        assert attempt["session_ref"]["upstream_artifacts"] == [expected]
+        node = nodes[attempt["node_id"]]
+        assert attempt["input_digest"] == TaskEngine._graph_node_input_digest(
+            manifest_sha, node, upstream_artifacts=[expected],
+        )
+        assert attempt["input_digest"] != TaskEngine._graph_node_input_digest(
+            manifest_sha, node, upstream_artifacts=[{**expected, "commit_sha": "b" * 40}],
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="only permits lease renewal"):
+        with stack.db.transaction() as conn:
+            conn.execute(
+                "UPDATE attempt_history SET session_ref_json='{}' WHERE attempt_id=?",
+                (deploy["attempt_id"],),
+            )
+
+
+@pytest.mark.parametrize(("sha", "missing_branch"), [(None, False), ("bad", False), ("a" * 40, True)])
+def test_graph_missing_delivery_cannot_be_hidden_by_another_writer(stack, sha, missing_branch):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "one", "permission_mode": "workspace-write"},
+        {"key": "two", "permission_mode": "workspace-write", "dependencies": ("@one",)},
+        {"key": "test", "dependencies": ("@two",)},
+    ])
+    tid = task["id"]
+    _finish_graph_writer(stack, tid, "one", "b" * 40)
+    _finish_graph_writer(stack, tid, "two", sha, missing_branch=missing_branch)
+    assert stack.engine.claim_next_requirement_graph_node(
+        "osaka-a1-01", available_executors=["codex"],
+    ) is None
+    blocked = stack.db.get_task(tid)
+    assert blocked["status"] == "blocked" and blocked["needs_human"]
+    assert "delivery SHA for two" in blocked["blocking_question"]
+    assert not stack.db.query_one("SELECT 1 FROM attempt_history WHERE node_id=?", (f"node:{tid}:test",))
+
+
+def test_graph_approval_blocks_missing_delivery_through_non_code_relay(stack):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "dev", "permission_mode": "workspace-write"},
+        {"key": "report", "dependencies": ("@dev",), "code_input": "none", "workspace_policy": "none"},
+        {"key": "human", "dependencies": ("@report",), "kind": "approval",
+         "execution_mode": "interactive", "required_gate": True},
+        {"key": "deploy", "dependencies": ("@human",), "code_input": "inherit"},
+    ])
+    tid = task["id"]
+    _finish_graph_writer(stack, tid, "dev", None)
+    report = stack.engine.claim_requirement_graph_node(tid, f"node:{tid}:report", "osaka-a1-01")
+    assert report["upstream_artifacts"] == []
+    stack.engine.finish_requirement_graph_node(
+        tid, report["node_id"], report["attempt_id"], report["fence"], "osaka-a1-01", "report",
+    )
+    result = stack.engine.decide_requirement_graph_approval(tid, f"node:{tid}:human", approved=True)
+    assert result["verdict"] == "blocked" and result["reason"] == "missing_code_input"
+    assert result["task_status"] == "blocked"
+    assert stack.engine.list_ready_requirement_nodes(tid) == []
+    assert not stack.db.query_one(
+        "SELECT 1 FROM attempt_history WHERE node_id IN (?,?)", (f"node:{tid}:human", f"node:{tid}:deploy"),
+    )
+
+
+def test_graph_multiple_code_inputs_require_integration(stack):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "one", "permission_mode": "workspace-write"},
+        {"key": "two", "permission_mode": "workspace-write"},
+        {"key": "test", "dependencies": ("@one", "@two")},
+    ])
+    tid = task["id"]
+    _finish_graph_writer(stack, tid, "one", "a" * 40)
+    _finish_graph_writer(stack, tid, "two", "b" * 40)
+    with pytest.raises(EngineError, match="different commits") as error:
+        stack.engine.claim_requirement_graph_node(tid, f"node:{tid}:test", "osaka-a1-01")
+    assert error.value.code == "ambiguous_code_input"
+    assert stack.db.get_task(tid)["status"] == "blocked"
+
+
+def test_graph_approval_cannot_reuse_tests_after_writer_rework(stack):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "dev", "permission_mode": "workspace-write"},
+        {"key": "test", "dependencies": ("@dev",)},
+        {"key": "human", "dependencies": ("@test",), "kind": "approval",
+         "execution_mode": "interactive", "require_verdict": True, "on_reject": "@dev"},
+        {"key": "deploy", "dependencies": ("@human",), "permission_mode": "workspace-write"},
+    ])
+    tid = task["id"]
+    first = _finish_graph_writer(stack, tid, "dev", "a" * 40)
+    test = stack.engine.claim_requirement_graph_node(tid, f"node:{tid}:test", "osaka-a1-01")
+    stack.engine.finish_requirement_graph_node(
+        tid, test["node_id"], test["attempt_id"], test["fence"], "osaka-a1-01", "tests passed",
+        session_ref={"observed_head": first["commit_sha"]},
+    )
+    human = f"node:{tid}:human"
+    decision = stack.engine.decide_requirement_graph_approval(tid, human, approved=False, note="fix it")
+    assert decision["verdict"] == "changes_requested"
+    second = _finish_graph_writer(stack, tid, "dev", "b" * 40)
+    assert second["fence"] > first["fence"]
+    decision = stack.engine.decide_requirement_graph_approval(tid, human, approved=True)
+    assert decision["verdict"] == "blocked" and decision["reason"] == "stale_code_input"
+    assert stack.engine.list_ready_requirement_nodes(tid) == []
+
+
+@pytest.mark.parametrize("observed", [None, "b" * 40])
+def test_graph_blocks_unverified_checkout_and_replays_the_same_result(stack, observed):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "dev", "permission_mode": "workspace-write"},
+        {"key": "test", "dependencies": ("@dev",)},
+    ])
+    tid = task["id"]
+    _finish_graph_writer(stack, tid, "dev", "a" * 40)
+    test = stack.engine.claim_requirement_graph_node(tid, f"node:{tid}:test", "osaka-a1-01")
+
+    def report():
+        return stack.engine.report_requirement_graph_node_result(
+            tid, test["node_id"], test["attempt_id"], test["fence"], "osaka-a1-01",
+            exit_code=0, summary="claimed success", session_ref={"observed_head": observed},
+        )
+
+    assert report()["completion_reason"] == "invalid_code_checkout"
+    assert report()["idempotent_replay"] is True
+    assert stack.db.get_task(tid)["status"] == "blocked"
+    assert "verify checkout HEAD" in stack.db.get_task(tid)["blocking_question"]
+
+
+def test_pre_upgrade_graph_infers_writer_across_non_code_nodes_without_rewriting_attempts(stack):
+    from server.requirement_graph_schema import initialize_requirement_graph_schema
+
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "dev", "permission_mode": "workspace-write"},
+        {"key": "notes", "dependencies": ("@dev",), "code_input": "none"},
+        {"key": "deploy", "dependencies": ("@notes",), "permission_mode": "workspace-write"},
+    ])
+    tid = task["id"]
+    delivery = _finish_graph_writer(stack, tid, "dev", "f" * 40)
+    notes = stack.engine.claim_requirement_graph_node(tid, f"node:{tid}:notes", "osaka-a1-01")
+    stack.engine.finish_requirement_graph_node(
+        tid, notes["node_id"], notes["attempt_id"], notes["fence"], "osaka-a1-01", "notes only",
+    )
+    with stack.db.transaction() as conn:
+        before = conn.execute("SELECT * FROM attempt_history ORDER BY node_id").fetchall()
+        conn.execute("ALTER TABLE nodes DROP COLUMN workspace_policy")
+        conn.execute("ALTER TABLE nodes DROP COLUMN code_input_json")
+        initialize_requirement_graph_schema(conn)
+        initialize_requirement_graph_schema(conn)
+        assert conn.execute("SELECT * FROM attempt_history ORDER BY node_id").fetchall() == before
+    deploy = stack.engine.claim_requirement_graph_node(tid, f"node:{tid}:deploy", "osaka-a1-01")
+    assert deploy["upstream_artifacts"] == [delivery]
+
+
+def test_graph_code_input_cannot_name_an_unrelated_writer(stack):
+    with pytest.raises(EngineError, match="must name an upstream code producer"):
+        _root_graph(stack, nodes=[
+            {"key": "dev", "permission_mode": "workspace-write"},
+            {"key": "other", "permission_mode": "workspace-write"},
+            {"key": "test", "dependencies": ("@dev",), "code_input": {"from_node": "other"}},
+        ])
 
 
 def test_request_rework_rejects_running_or_leased_agent_node(stack):

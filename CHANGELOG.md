@@ -24,6 +24,7 @@
 
 ### 优化
 
+- Requirement Graph 的 `workspace_policy` 和 `code_input` 支持独立检出、无工作区和指定上游写节点。测试与人工审批会把开发交付的仓库、节点、attempt、fence、分支和提交 SHA 固定到输入摘要。下游 worker 在启动前核对远端分支和工作树 HEAD，缺少交付、版本漂移或多个提交冲突时阻塞并记录原因。
 - Requirement Graph acceptance prompts repeat the verbatim Node criteria beside a clear final-line marker contract, while keeping acceptance holds enforced.
 - 总控 MCP 的详情事件参数在完整和摘要视图中统一提示范围与出错字段，便于修正调用。
 - 总控建单工具直接列出 UI 复现分流依据的合法字段，拼写错误在参数校验时拒绝。

@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from shared.models import PushCheckpoint
+from shared.requirement_graph import GraphCodeDelivery, graph_attempt_branch, graph_node_slug
 from shared.workflows import development_task_stage, task_stage
 
 
@@ -238,17 +237,16 @@ class WorktreeManager:
     async def prepare(self, task: dict[str, Any]) -> WorktreeHandle:
         tid = task["id"]
         graph_execution = task.get("_graph_execution")
+        workspace_policy = (graph_execution or {}).get("workspace_policy", "auto")
+        code_input = (graph_execution or {}).get("code_input")
         graph_node = str((graph_execution or {}).get("node_id") or "")
         graph_attempt = str((graph_execution or {}).get("attempt_id") or "")
         graph_scope = None
         graph_worktree_name = None
-        graph_node_slug = None
         if graph_execution:
             if not graph_node or not graph_attempt:
                 raise WorktreeError("graph worktree requires both node_id and attempt_id")
-            node_slug = re.sub(r"[^A-Za-z0-9_-]+", "-", graph_node).strip("-")[:40] or "node"
-            node_slug += "-" + hashlib.sha256(graph_node.encode("utf-8")).hexdigest()[:8]
-            graph_node_slug = node_slug
+            node_slug = graph_node_slug(graph_node)
             graph_scope = Path("nodes") / node_slug / graph_attempt
             graph_worktree_name = f"{tid}-node-{node_slug}-{graph_attempt}"
         try:
@@ -259,6 +257,19 @@ class WorktreeManager:
             policy = None
         stage_output = bool(graph_execution) or task.get("workflow_type") == "design_first" or bool(policy and policy.output_scope == "stage")
         repo_name = task.get("repo")
+        if repo_name and repo_name not in self.repos:
+            raise WorktreeError(f"repo {repo_name!r} is not in worker allowlist")
+        refs = (graph_execution or {}).get("upstream_artifacts", [])
+        if graph_execution:
+            if (not isinstance(refs, list)
+                    or ((code_input == "inherit" or isinstance(code_input, dict)) and not refs)):
+                raise WorktreeError("missing frozen upstream code delivery")
+            if (refs or workspace_policy == "isolated_checkout") and not repo_name:
+                raise WorktreeError("code input requires a repository")
+            if refs and code_input in ("none", "task_base"):
+                raise WorktreeError("frozen code delivery conflicts with the Node's input policy")
+            if workspace_policy == "none" or code_input == "none":
+                repo_name = None
         if not repo_name:
             workdir = self.scratch_root / tid
             if graph_scope is not None:
@@ -275,29 +286,31 @@ class WorktreeManager:
                 output_dir=workdir,
             )
 
-        if repo_name not in self.repos:
-            raise WorktreeError(f"repo {repo_name!r} is not in worker allowlist")
-
         repo_path = self.repos[repo_name]
         if not repo_path.exists():
             raise WorktreeError(f"repo path does not exist: {repo_path}")
 
         branch_name = (
-            f"agent/{tid}/nodes/{graph_node_slug}/{graph_attempt}" if graph_scope is not None
+            graph_attempt_branch(tid, graph_node, graph_attempt) if graph_scope is not None
             else f"agent/{tid}"
         )
         stage = task.get("current_stage") or "execute"
         readonly = task.get("permission_mode") == "readonly"
         base_branch = task.get("base_branch")
 
-        has_origin = await self._fetch_origin(repo_path)
+        graph_upstream_ref = None
+        if refs:
+            graph_upstream_ref = await self._fetch_graph_delivery(repo_path, tid, repo_name, refs)
+            has_origin = True
+        else:
+            has_origin = await self._fetch_origin(repo_path)
         task_branch = graph_scope is None and readonly and (
             policy.workspace_ref == "task_branch" if policy else stage == "review"
         )
         if task_branch:
             target_ref = await self._published_task_ref(repo_path, task, branch_name)
         elif readonly:
-            target_ref = await self._resolve_base_ref(repo_path, base_branch)
+            target_ref = graph_upstream_ref or await self._resolve_base_ref(repo_path, base_branch)
 
         if readonly:
             workdir = self.worktree_root / repo_name / (
@@ -371,7 +384,7 @@ class WorktreeManager:
                 repo_path, "worktree", "add", str(workdir), branch_name
             )
         else:
-            base_ref = await self._resolve_base_ref(repo_path, base_branch)
+            base_ref = graph_upstream_ref or await self._resolve_base_ref(repo_path, base_branch)
             await self._git(
                 repo_path,
                 "worktree",
@@ -389,6 +402,46 @@ class WorktreeManager:
             is_git=True,
             output_dir=output_dir,
         )
+
+    async def _fetch_graph_delivery(
+        self, repo_path: Path, task_id: str, repo: str, refs: list[dict[str, Any]],
+    ) -> str:
+        """Resolve only verified origin branches, even on a restricted or warm clone."""
+        try:
+            deliveries = [GraphCodeDelivery.model_validate(ref) for ref in refs]
+            for item in deliveries:
+                item.check_owner(task_id, repo)
+        except ValueError as exc:
+            raise WorktreeError("invalid upstream repository or delivery identity") from exc
+        if len({item.commit_sha for item in deliveries}) != 1:
+            raise WorktreeError("upstream code deliveries must identify one commit")
+        if not await self._has_origin(repo_path):
+            raise WorktreeError("cannot verify graph delivery without the configured origin remote")
+        for item in deliveries:
+            branch = item.branch_name
+            await self._git(repo_path, "check-ref-format", f"refs/heads/{branch}")
+            remote_ref = f"refs/remotes/origin/{branch}"
+            await self._git(
+                repo_path, "fetch", "--no-tags", "origin", f"refs/heads/{branch}:{remote_ref}",
+            )
+            _, actual, _ = await self._git(repo_path, "rev-parse", "--verify", f"{remote_ref}^{{commit}}")
+            if actual != item.commit_sha:
+                raise WorktreeError(
+                    f"upstream branch {branch} is at {actual}, expected delivery SHA {item.commit_sha}"
+                )
+        return deliveries[0].commit_sha
+
+    async def verify_code_input_head(self, handle: WorktreeHandle, expected_sha: str) -> str:
+        """Check the actual checkout, including reused attempt directories, before launch."""
+        if not handle.is_git or handle.repo_path is None:
+            raise WorktreeError("code input requires a Git worktree")
+        _, actual, _ = await self._git(handle.workdir, "rev-parse", "--verify", "HEAD")
+        if actual != expected_sha:
+            raise WorktreeError(f"workspace HEAD {actual} does not match delivery SHA {expected_sha}")
+        _, dirty, _ = await self._git(handle.workdir, "status", "--porcelain", "--untracked-files=all")
+        if dirty:
+            raise WorktreeError("checkout for the upstream code delivery is not clean")
+        return actual
 
     async def publish(
         self, handle: WorktreeHandle, task: dict[str, Any], *, require_remote: bool = False

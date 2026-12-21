@@ -29,7 +29,7 @@ from .lifecycle_cleanup import TerminalArtifactCleaner, disk_report
 from .merger import MergeCoordinator
 from .progress import ProgressReporter
 from .prompt import build_graph_prompt, build_prompt
-from .worktree import FinalizePushError, WorktreeHandle, WorktreeManager
+from .worktree import FinalizePushError, WorktreeError, WorktreeHandle, WorktreeManager
 
 log = logging.getLogger("agent_todo.worker")
 GRAPH_RESULT_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0)
@@ -589,10 +589,13 @@ class WorkerDaemon:
                     "stage_executor": graph_claim["executor"],
                     "permission_mode": graph_claim["permission_mode"],
                     "_graph_execution": {
+                        "workspace_policy": node.get("workspace_policy", "auto"),
+                        "code_input": node.get("code_input", "auto"),
                         "node_id": graph_claim["node_id"],
                         "attempt_id": attempt_id,
                         "fence": graph_claim["fence"],
                         "worker_id": graph_claim["worker_id"],
+                        "upstream_artifacts": graph_claim.get("upstream_artifacts", []),
                     },
                 })
                 for field in ("model", "effort", "timeout_sec", "max_turns"):
@@ -707,7 +710,20 @@ class WorkerDaemon:
         try:
             task["_graph_execution"]["server_ops"] = _graph_server_ops_allowed(claim, self.config)
             adapter = self._pick_adapter(claim["executor"])
-            handle = await self.worktrees.prepare(task)
+            upstream = claim.get("upstream_artifacts")
+            observed_head = None
+            try:
+                if (node.get("depends_on") and task.get("repo")
+                        and (upstream is None or not claim.get("input_digest"))):
+                    raise WorktreeError("Hub did not provide a frozen graph input contract")
+                handle = await self.worktrees.prepare(task)
+                if upstream and node.get("workspace_policy") != "none":
+                    observed_head = await self.worktrees.verify_code_input_head(
+                        handle, upstream[0]["commit_sha"],
+                    )
+            except WorktreeError:
+                session_ref["code_input_error"] = True
+                raise
             self.graph_journal.put(attempt_id, {
                 "task_id": task_id,
                 "node_id": node_id,
@@ -734,6 +750,11 @@ class WorkerDaemon:
             exit_code = result.exit_code
             summary = result.summary
             session_ref = dict(result.session_ref)
+            # Only the worker can attest a checkout or a published delivery.
+            for key in ("published_branch", "commit_sha", "observed_head", "code_input_error"):
+                session_ref.pop(key, None)
+            if observed_head:
+                session_ref["observed_head"] = observed_head
             verdict = result.verdict if node.get("require_verdict") else None
             if (
                 exit_code == 0

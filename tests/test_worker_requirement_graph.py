@@ -873,3 +873,155 @@ async def test_worker_fails_closed_when_required_node_verdict_is_missing(tmp_pat
             node = app.state.db.query_one("SELECT status FROM nodes WHERE node_id=?", (node_ids[0],))
             assert attempt["outcome"] == "failed"
             assert node["status"] == "ready"
+
+
+def _create_code_handoff_chain(engine, db):
+    task = engine.create_task(TaskCreate(title="immutable handoff", repo="agent-todo"))
+    tid = task["id"]
+    root = f"req:{tid}"
+    read = ["code.read", "task.claim", "task.submit"]
+    write = [*read, "code.write"]
+    specs = [
+        {"node_key": "dev", "permission_mode": "workspace-write", "required_permissions": write,
+         "workspace_policy": "isolated_checkout", "code_input": "task_base"},
+        {"node_key": "test", "depends_on": ["dev"], "required_permissions": read,
+         "workspace_policy": "isolated_checkout", "code_input": "inherit"},
+        {"node_key": "human", "depends_on": ["test"], "kind": "approval",
+         "execution_mode": "interactive", "required_gate": True, "workspace_policy": "none"},
+        {"node_key": "deploy", "depends_on": ["human"], "permission_mode": "workspace-write",
+         "required_permissions": write, "code_input": {"from_node": "dev"}},
+    ]
+    manifest = {"nodes": specs}
+    nodes, edges = engine._compile_requirement_node_specs(tid, root, specs)
+    with db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO requirements(requirement_id,task_id,depth,manifest_json,manifest_sha256,"
+            "status,created_at) VALUES (?,?,0,?,?,'sealed',?)",
+            (root, tid, canonical_json(manifest), manifest_digest(manifest), task["created_at"]),
+        )
+        for node in nodes:
+            engine._insert_graph_node_locked(conn, node)
+        engine._insert_graph_dependencies_locked(conn, edges)
+    engine.activate_requirement_graph(
+        tid, root, expected_status_revision=task["status_revision"],
+        expected_plan_sha256=engine._graph_plan_sha256(task),
+    )
+    return tid, {node.node_key: node.node_id for node in nodes}
+
+
+@pytest.mark.parametrize("fault", [None, "removed", "advanced", "wrong_head", "dirty", "missing_input"])
+async def test_worker_handoff_through_readonly_test_and_human_gate(tmp_path, settings, monkeypatch, fault):
+    """Real publication, restricted second clone and separate attempt checkouts. No deployment."""
+    app = create_app(settings)
+    repo = _make_repo(tmp_path)
+    consumer = tmp_path / "consumer"
+    origin = tmp_path / "origin.git"
+    _git(tmp_path, "clone", "--single-branch", "--branch", "main", str(origin), str(consumer))
+
+    def head(path, ref="HEAD"):
+        return subprocess.check_output(["git", "rev-parse", ref], cwd=path, text=True).strip()
+
+    base = head(consumer)
+    observed = {}
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://hub.test") as client:
+            hub = HubClient("http://hub.test", settings.worker_token, client=client)
+            tid, ids = _create_code_handoff_chain(app.state.engine, app.state.db)
+
+            class Adapter:
+                name = "codex"
+
+                async def run(self, task, handle, prompt, **kwargs):
+                    stage = task["current_stage"]
+                    observed[stage] = (head(handle.workdir), handle.workdir)
+                    if stage == "dev":
+                        (handle.workdir / "candidate").write_text("S1")
+                    else:
+                        assert (handle.workdir / "candidate").read_text() == "S1"
+                        assert head(handle.workdir) in prompt
+                    return ExecutionResult(exit_code=0, summary=f"{stage} passed")
+
+            config = WorkerConfig(
+                worker_id="osaka-a1-01", hub_url="http://hub.test",
+                worker_token=settings.worker_token, agent_mcp_token=settings.agent_mcp_token,
+                capabilities=["codex", "linux", "server-ops"], scratch_root=str(tmp_path / "scratch"),
+                worktree_root=str(tmp_path / "worktrees"), repos={"agent-todo": str(repo)},
+                drain_marker_path=str(tmp_path / "worker.drain"),
+            )
+            daemon = WorkerDaemon(
+                config, hub, WorktreeManager(config.repos, config.worktree_root, config.scratch_root),
+                {"codex": Adapter()},
+            )
+
+            async def run_one():
+                assert await daemon.poll_once()
+                await asyncio.gather(*list(daemon._running.values()))
+
+            await daemon.heartbeat_once()
+            await run_one()
+            writer = app.state.db.query_one(
+                "SELECT session_ref_json FROM attempt_history WHERE node_id=?", (ids["dev"],),
+            )
+            published = json.loads(writer["session_ref_json"])["execution_session_ref"]
+            branch, sha = published["published_branch"], published["commit_sha"]
+            assert sha == head(origin, branch) != base
+            assert not (consumer / "candidate").exists()
+            manager = WorktreeManager({"agent-todo": str(consumer)}, tmp_path / "second", config.scratch_root)
+            daemon.worktrees = manager
+            await run_one()
+            assert observed["test"][0] == sha
+            assert not await daemon.poll_once()  # The required human gate is still closed.
+            decision = app.state.engine.decide_requirement_graph_approval(tid, ids["human"], approved=True)
+            assert decision["verdict"] == "approved"
+            if fault == "advanced":
+                workdir = observed["dev"][1]
+                _git(workdir, "commit", "--allow-empty", "-m", "branch moved after approval")
+                _git(workdir, "push", "origin", branch)
+            elif fault == "removed":
+                _git(origin, "update-ref", "-d", f"refs/heads/{branch}")
+            elif fault in {"wrong_head", "dirty"}:
+                prepare = manager.prepare
+
+                async def switch_checkout(task):
+                    handle = await prepare(task)
+                    if fault == "wrong_head":
+                        _git(handle.workdir, "checkout", "--detach", base)
+                    else:
+                        (handle.workdir / "candidate").write_text("different bytes")
+                    return handle
+
+                monkeypatch.setattr(manager, "prepare", switch_checkout)
+            elif fault == "missing_input":
+                claim_next = hub.claim_requirement_graph_node
+
+                async def drop_inputs(*args, **kwargs):
+                    claim = await claim_next(*args, **kwargs)
+                    claim["upstream_artifacts"] = []
+                    return claim
+
+                monkeypatch.setattr(hub, "claim_requirement_graph_node", drop_inputs)
+
+            await run_one()
+            state = app.state.engine.get_requirement_graph_state(tid)
+            attempts = {a["node_id"]: a for a in state["graph"]["attempt_history"]}
+            for key in ("test", "human", "deploy"):
+                delivery, = attempts[ids[key]]["session_ref"]["upstream_artifacts"]
+                assert delivery["commit_sha"] == sha and delivery["node_id"] == ids["dev"]
+                assert delivery["attempt_id"] == attempts[ids["dev"]]["attempt_id"]
+            if fault:
+                assert "deploy" not in observed
+                assert state["task_status"] == "blocked"
+                reason = app.state.db.get_task(tid)["blocking_question"]
+                assert {"removed": "fetch", "advanced": "expected delivery SHA",
+                        "wrong_head": "workspace HEAD", "dirty": "not clean",
+                        "missing_input": "missing frozen upstream"}[fault] in reason
+            else:
+                assert state["root_status"] == "awaiting_acceptance"
+                assert observed["deploy"][0] == sha
+                assert len({path for _, path in observed.values()}) == 3
+                for key in ("test", "deploy"):
+                    ref = attempts[ids[key]]["session_ref"]["execution_session_ref"]
+                    assert ref["observed_head"] == sha
+            assert head(origin, "main") == base
+            assert not daemon.graph_journal.load()

@@ -31,6 +31,7 @@ from shared.requirement_graph import (
     AttemptHistory as GraphAttemptHistory,
     Deliverable as GraphDeliverable,
     DependencyEdge as GraphDependencyEdge,
+    GraphCodeDelivery,
     Node as GraphNode,
     Requirement as GraphRequirement,
     RequirementNodeSpec,
@@ -276,16 +277,7 @@ class TaskEngine(MergeQueueMixin):
             "SELECT * FROM nodes WHERE task_id=? ORDER BY requirement_id,node_key,node_id",
             (task_id,),
         ).fetchall():
-            row = dict(raw)
-            row["depends_on"] = sorted(dependencies_by_node.get(row["node_id"], []))
-            row["required_permissions"] = json.loads(row.pop("required_permissions_json") or "[]")
-            row["required_capabilities"] = json.loads(row.pop("required_capabilities_json") or "[]")
-            row["session_permissions_max"] = json.loads(row.pop("session_permissions_max_json") or "[]")
-            row["legacy_stage_config"] = json.loads(row.pop("legacy_stage_config_json") or "{}")
-            for key in (
-                "can_expand", "require_code_delivery", "require_verdict", "required_gate",
-            ):
-                row[key] = bool(row[key])
+            row = self._decode_graph_node(raw, sorted(dependencies_by_node.get(raw["node_id"], [])))
             nodes.append(GraphNode.model_validate(row))
 
         attempts = []
@@ -2121,13 +2113,14 @@ class TaskEngine(MergeQueueMixin):
     def _insert_graph_node_locked(conn, node: GraphNode) -> None:
         conn.execute(
             "INSERT INTO nodes(node_id,task_id,requirement_id,node_key,instruction,acceptance,"
-            "kind,execution_mode,status,can_expand,permission_mode,required_permissions_json,"
-            "required_capabilities_json,session_permissions_max_json,require_code_delivery,"
+            "kind,execution_mode,status,can_expand,permission_mode,workspace_policy,code_input_json,"
+            "required_permissions_json,required_capabilities_json,session_permissions_max_json,require_code_delivery,"
             "require_verdict,required_gate,on_reject,max_reject_rounds,legacy_stage_config_json) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (node.node_id, node.task_id, node.requirement_id, node.node_key,
              node.instruction, node.acceptance, node.kind, node.execution_mode,
              node.status, int(node.can_expand), node.permission_mode,
+             node.workspace_policy, canonical_json(node.model_dump(mode="json")["code_input"]),
              canonical_json(node.required_permissions),
              canonical_json(node.required_capabilities),
              canonical_json(node.session_permissions_max), int(node.require_code_delivery),
@@ -2199,6 +2192,7 @@ class TaskEngine(MergeQueueMixin):
                 status="pending",
                 depends_on=[ids_by_key[key] for key in spec.depends_on],
                 can_expand=spec.can_expand, permission_mode=spec.permission_mode,
+                workspace_policy=spec.workspace_policy, code_input=spec.code_input,
                 required_permissions=spec.required_permissions,
                 required_capabilities=spec.required_capabilities,
                 session_permissions_max=spec.session_permissions_max or [],
@@ -2686,6 +2680,7 @@ class TaskEngine(MergeQueueMixin):
     def _decode_graph_node(row, dependencies: list[str] | None = None) -> dict[str, Any]:
         node = dict(row)
         node["depends_on"] = dependencies or []
+        node["code_input"] = json.loads(node.pop("code_input_json"))
         node["required_permissions"] = json.loads(node.pop("required_permissions_json") or "[]")
         node["required_capabilities"] = json.loads(node.pop("required_capabilities_json") or "[]")
         node["session_permissions_max"] = json.loads(node.pop("session_permissions_max_json") or "[]")
@@ -2693,6 +2688,13 @@ class TaskEngine(MergeQueueMixin):
         for key in ("can_expand", "require_code_delivery", "require_verdict", "required_gate"):
             node[key] = bool(node[key])
         return node
+
+    def _graph_node_with_dependencies(self, conn, row) -> dict[str, Any]:
+        edges = conn.execute(
+            "SELECT depends_on_node_id FROM node_dependencies WHERE requirement_id=? AND node_id=? "
+            "ORDER BY depends_on_node_id", (row["requirement_id"], row["node_id"]),
+        )
+        return self._decode_graph_node(row, [edge[0] for edge in edges])
 
     def _graph_nodes(self, conn, task_id: str, requirement_id: str | None = None) -> list[dict[str, Any]]:
         sql = "SELECT * FROM nodes WHERE task_id=?"
@@ -2702,14 +2704,7 @@ class TaskEngine(MergeQueueMixin):
             args = (task_id, requirement_id)
         sql += " ORDER BY requirement_id,node_key,node_id"
         rows = conn.execute(sql, args).fetchall()
-        result = []
-        for row in rows:
-            edges = conn.execute(
-                "SELECT depends_on_node_id FROM node_dependencies WHERE requirement_id=? AND node_id=? "
-                "ORDER BY depends_on_node_id", (row["requirement_id"], row["node_id"]),
-            ).fetchall()
-            result.append(self._decode_graph_node(row, [edge[0] for edge in edges]))
-        return result
+        return [self._graph_node_with_dependencies(conn, row) for row in rows]
 
     def _graph_ready_nodes_locked(self, conn, task_id: str, root_requirement_id: str) -> list[dict[str, Any]]:
         nodes = self._graph_nodes(conn, task_id)
@@ -3292,7 +3287,7 @@ class TaskEngine(MergeQueueMixin):
         ).fetchone()
         if node_row is None or attempt_row is None:
             raise EngineError("unknown graph Node attempt", code="not_found")
-        node = self._decode_graph_node(node_row)
+        node = self._graph_node_with_dependencies(conn, node_row)
         attempt = dict(attempt_row)
         ref = json.loads(attempt.pop("session_ref_json") or "{}")
         if (attempt["outcome"] != "running" or node["status"] != "running"
@@ -3354,17 +3349,106 @@ class TaskEngine(MergeQueueMixin):
             "previous_reason": previous_reason,
         }
 
+    def _resolve_graph_deliveries_locked(
+        self, conn, task: dict[str, Any], node: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Freeze the current, successful writer attempts, never a task's mutable refs."""
+        source = node["code_input"]
+        if source == "none" and node["kind"] != "approval":
+            return []
+        requires_delivery = source == "inherit" or isinstance(source, dict)
+        if not task.get("repo"):
+            if requires_delivery or source == "task_base" or node["workspace_policy"] == "isolated_checkout":
+                raise EngineError("code input requires a repository", code="missing_code_input")
+            return []
+        if not node["depends_on"]:
+            if requires_delivery:
+                raise EngineError("no upstream code producer", code="missing_code_input")
+            return []
+
+        siblings = {
+            item["node_id"]: GraphNode.model_validate(item)
+            for item in self._graph_nodes(conn, task["id"], node["requirement_id"])
+        }
+        deliveries: list[dict[str, Any]] = []
+        consumed: list[dict[str, Any]] = []
+        producers = set()
+        for ancestor in siblings[node["node_id"]].code_ancestors(siblings):
+            if ancestor.status == "skipped" and not ancestor.publishes_code:
+                continue
+            attempt = conn.execute(
+                "SELECT attempt_id,ordinal,outcome,verdict,session_ref_json FROM attempt_history "
+                "WHERE task_id=? AND requirement_id=? AND node_id=? ORDER BY ordinal DESC LIMIT 1",
+                (task["id"], node["requirement_id"], ancestor.node_id),
+            ).fetchone()
+            if (ancestor.status != "succeeded" or not attempt or attempt["outcome"] != "completed"
+                    or (ancestor.kind == "approval" and attempt["verdict"] != "approved")):
+                raise EngineError(f"no current successful attempt for {ancestor.node_key}",
+                                  code="missing_code_input")
+            try:
+                ref = json.loads(attempt["session_ref_json"])
+                if not isinstance(ref, dict):
+                    raise ValueError
+                if not ancestor.publishes_code:
+                    # A test or human decision may bind a commit, never replace it
+                    # with an adapter-provided SHA. Pre-upgrade rows have no snapshot.
+                    prior = ref.get("upstream_artifacts", [])
+                    if not isinstance(prior, list):
+                        raise ValueError
+                    consumed.extend(prior)
+                    continue
+                execution = ref.get("execution_session_ref")
+                if not isinstance(execution, dict) or ref.get("fence") != attempt["ordinal"]:
+                    raise ValueError
+                delivery = GraphCodeDelivery(
+                    repo=ref.get("repo", task["repo"]), node_id=ancestor.node_id,
+                    attempt_id=attempt["attempt_id"], fence=attempt["ordinal"],
+                    branch_name=execution.get("published_branch"), commit_sha=execution.get("commit_sha"),
+                )
+                delivery.check_owner(task["id"], task["repo"])
+            except (TypeError, ValueError) as exc:
+                raise EngineError(
+                    f"missing or invalid published branch or delivery SHA for {ancestor.node_key} "
+                    f"(attempt {attempt['attempt_id']})", code="missing_code_input",
+                ) from exc
+            producers.add(ancestor.node_key)
+            deliveries.append(delivery.model_dump())
+
+        if source == "task_base" and deliveries:
+            raise EngineError("task_base cannot replace an upstream code delivery", code="invalid_code_input")
+        if (requires_delivery and not deliveries
+                or isinstance(source, dict) and source["from_node"] not in producers):
+            raise EngineError("required upstream code delivery is missing", code="missing_code_input")
+        if len({item["commit_sha"] for item in deliveries}) > 1:
+            raise EngineError("upstream writers delivered different commits, integrate them first",
+                              code="ambiguous_code_input")
+        if any(item not in deliveries for item in consumed):
+            raise EngineError("upstream review or approval refers to a superseded delivery",
+                              code="stale_code_input")
+        return sorted(deliveries, key=lambda item: item["node_id"])
+
+    def _block_graph_code_input_locked(self, conn, node: dict[str, Any], error: EngineError) -> None:
+        question = f"Node {node['node_key']} cannot use its code input. {error}"
+        conn.execute("UPDATE nodes SET status='blocked' WHERE node_id=?", (node["node_id"],))
+        self.db.update_task(node["task_id"], blocking_question=question, needs_human=True)
+        self.db.add_event(
+            node["task_id"], "system", "requirement_graph_code_input_blocked", question,
+            {"node_id": node["node_id"], "reason": error.code, "code_input": node["code_input"]},
+        )
+
     @staticmethod
     def _graph_node_input_digest(
         manifest_sha256: str,
         node: dict[str, Any],
         rework_feedback: dict[str, Any] | None = None,
+        upstream_artifacts: list[dict[str, Any]] | None = None,
     ) -> str:
         contract = {
             key: node.get(key)
             for key in (
                 "node_id", "node_key", "instruction", "acceptance", "kind",
                 "execution_mode", "depends_on", "can_expand", "permission_mode",
+                "workspace_policy", "code_input",
                 "required_permissions", "required_capabilities", "session_permissions_max",
                 "require_code_delivery", "require_verdict", "required_gate", "on_reject",
                 "max_reject_rounds", "legacy_stage_config",
@@ -3376,6 +3460,8 @@ class TaskEngine(MergeQueueMixin):
         }
         if rework_feedback is not None:
             digest_material["orchestrator_rework"] = rework_feedback
+        if upstream_artifacts:
+            digest_material["upstream_artifacts"] = upstream_artifacts
         digest_payload = canonical_json(digest_material)
         return hashlib.sha256(digest_payload.encode("utf-8")).hexdigest()
 
@@ -3477,6 +3563,7 @@ class TaskEngine(MergeQueueMixin):
     ) -> dict[str, Any]:
         """Claim one ready graph Node with a 90-second lease and monotonic fence."""
         denied: str | None = None
+        denied_code: str | None = None
         claim: dict[str, Any] | None = None
         at = now_dt()
         now = iso(at)
@@ -3532,12 +3619,7 @@ class TaskEngine(MergeQueueMixin):
             if denied is None and row is None:
                 denied = f"Node {node_id} not found"
             if denied is None:
-                dependencies = conn.execute(
-                    "SELECT depends_on_node_id FROM node_dependencies WHERE requirement_id=? "
-                    "AND node_id=? ORDER BY depends_on_node_id",
-                    (row["requirement_id"], node_id),
-                ).fetchall()
-                node = self._decode_graph_node(row, [edge[0] for edge in dependencies])
+                node = self._graph_node_with_dependencies(conn, row)
                 ready_ids = {item["node_id"] for item in self._graph_ready_nodes_locked(
                     conn, task_id, runtime["root_requirement_id"],
                 )}
@@ -3582,6 +3664,13 @@ class TaskEngine(MergeQueueMixin):
                         if candidate is None:
                             denied = "worker is not an authorized, available candidate for this Node"
             if denied is None:
+                try:
+                    upstream = self._resolve_graph_deliveries_locked(conn, task, node)
+                except EngineError as exc:
+                    self._block_graph_code_input_locked(conn, node, exc)
+                    self._rollup_requirement_graph_locked(conn, task, runtime["root_requirement_id"])
+                    denied, denied_code = str(exc), exc.code
+            if denied is None:
                 prior = conn.execute(
                     "SELECT attempt_id,ordinal FROM attempt_history WHERE node_id=? "
                     "ORDER BY ordinal DESC LIMIT 1", (node_id,),
@@ -3597,7 +3686,7 @@ class TaskEngine(MergeQueueMixin):
                     conn, task_id, node_id,
                 )
                 input_digest = self._graph_node_input_digest(
-                    requirement["manifest_sha256"], node, rework_feedback,
+                    requirement["manifest_sha256"], node, rework_feedback, upstream,
                 )
                 session_ref = {
                     "worker_id": worker_id,
@@ -3607,6 +3696,10 @@ class TaskEngine(MergeQueueMixin):
                     "fence": ordinal,
                     "permission_mode": node["permission_mode"],
                 }
+                if task.get("repo"):
+                    session_ref["repo"] = task["repo"]
+                if upstream:
+                    session_ref["upstream_artifacts"] = upstream
                 conn.execute(
                     "INSERT INTO attempt_history(attempt_id,task_id,requirement_id,node_id,ordinal,"
                     "owner_kind,owner_id,executor,started_at,lease_expires_at,outcome,"
@@ -3657,14 +3750,16 @@ class TaskEngine(MergeQueueMixin):
                     "rework_feedback": rework_feedback,
                 }
         if denied:
-            code = (
+            code = denied_code or (
                 "not_ready" if "not ready" in denied or "deadlocked" in denied
                 else "repo_write_locked" if "repo_write_locked" in denied
                 else "forbidden"
             )
             raise EngineError(denied, code=code)
         assert claim is not None
-        return claim
+        # Return the same immutable inputs recorded for this specific fence.
+        return {**claim, "input_digest": input_digest,
+                "upstream_artifacts": session_ref.get("upstream_artifacts", [])}
 
     def claim_next_requirement_graph_node(
         self, worker_id: str, *, available_executors: list[str],
@@ -3719,7 +3814,8 @@ class TaskEngine(MergeQueueMixin):
             except EngineError as exc:
                 if exc.code in {
                     "not_ready", "forbidden", "repo_write_locked", "graph_rollout_tripped",
-                    "graph_rollout_disabled",
+                    "graph_rollout_disabled", "missing_code_input", "ambiguous_code_input",
+                    "stale_code_input", "invalid_code_input",
                 }:
                     continue
                 raise
@@ -3728,12 +3824,7 @@ class TaskEngine(MergeQueueMixin):
                 row = self.db.query_one(
                     "SELECT * FROM nodes WHERE task_id=? AND node_id=?", (task_id, node_id),
                 )
-                dependencies = self.db._conn.execute(
-                    "SELECT depends_on_node_id FROM node_dependencies "
-                    "WHERE requirement_id=? AND node_id=? ORDER BY depends_on_node_id",
-                    (row["requirement_id"], node_id),
-                ).fetchall()
-                node = self._decode_graph_node(row, [edge[0] for edge in dependencies])
+                node = self._graph_node_with_dependencies(self.db._conn, row)
             rework_feedback = claim.pop("rework_feedback", None)
             if rework_feedback is not None:
                 node["rework_feedback"] = rework_feedback
@@ -3856,6 +3947,7 @@ class TaskEngine(MergeQueueMixin):
                 "task_id": task_id,
                 "root_requirement_id": runtime["root_requirement_id"],
                 "root_revision": root["revision"],
+                "upstream_artifacts": attempt["session_ref"].get("upstream_artifacts", []),
                 "requirement": {
                     "requirement_id": requirement["requirement_id"],
                     "parent_requirement_id": requirement["parent_requirement_id"],
@@ -3920,6 +4012,23 @@ class TaskEngine(MergeQueueMixin):
             return {"ok": False, "reason": "authorization_revoked", "attempt_id": attempt_id}
         assert result is not None
         return {"ok": True, **result}
+
+    @staticmethod
+    def _graph_checkout_error(
+        node: dict[str, Any], claim_ref: dict[str, Any], outcome: str,
+        session_ref: dict[str, Any] | None, summary: str,
+    ) -> str | None:
+        """Apply the same checkout proof rule to first reports and journal replays."""
+        upstream = claim_ref.get("upstream_artifacts")
+        if not upstream or node["workspace_policy"] == "none":
+            return None
+        execution = session_ref or {}
+        if outcome == "failed":
+            return summary if execution.get("code_input_error") else None
+        expected = upstream[0]["commit_sha"]
+        if execution.get("observed_head") != expected:
+            return f"worker did not verify checkout HEAD against delivery SHA {expected}"
+        return None
 
     @staticmethod
     def _graph_completion_hold_reason(node: dict[str, Any], summary: str) -> str | None:
@@ -3995,22 +4104,17 @@ class TaskEngine(MergeQueueMixin):
                     "SELECT * FROM nodes WHERE task_id=? AND node_id=?",
                     (task_id, node_id),
                 ).fetchone()
-                if (expected_outcome == "completed" and settled_node_row is not None
-                        and verdict != ReviewVerdict.CHANGES_REQUESTED.value):
-                    settled_node = self._decode_graph_node(settled_node_row)
-                    if self._graph_completion_hold_reason(settled_node, summary):
-                        expected_outcome = "blocked"
-                current_node_status = conn.execute(
-                    "SELECT status FROM nodes WHERE task_id=? AND node_id=?",
-                    (task_id, node_id),
-                ).fetchone()
-                if (current_node_status is not None
-                        and current_node_status["status"] in {"pending", "ready"}):
+                if settled_node_row is None or settled_node_row["status"] in {"pending", "ready"}:
                     raise EngineError(
                         "stale Requirement graph attempt fence",
                         code="stale_attempt",
                     )
+                settled_node = self._decode_graph_node(settled_node_row)
                 stored_ref = json.loads(settled["session_ref_json"] or "{}")
+                if (self._graph_checkout_error(settled_node, stored_ref, outcome, session_ref, summary)
+                        or (expected_outcome == "completed"
+                            and self._graph_completion_hold_reason(settled_node, summary))):
+                    expected_outcome = "blocked"
                 stored_result = conn.execute(
                     "SELECT outcome,verdict,summary FROM result_summaries "
                     "WHERE source_attempt_id=? ORDER BY created_at DESC LIMIT 1",
@@ -4038,10 +4142,6 @@ class TaskEngine(MergeQueueMixin):
                     self._trip_requirement_graph_batch_locked(
                         conn, rollout_id, "duplicate_result", [task_id],
                     )
-                node_status = conn.execute(
-                    "SELECT status FROM nodes WHERE task_id=? AND node_id=?",
-                    (task_id, node_id),
-                ).fetchone()
                 root = conn.execute(
                     "SELECT status FROM requirements WHERE requirement_id=?",
                     (runtime["root_requirement_id"],),
@@ -4049,7 +4149,7 @@ class TaskEngine(MergeQueueMixin):
                 return {
                     "ok": True,
                     "attempt_id": attempt_id,
-                    "node_status": node_status["status"],
+                    "node_status": settled_node["status"],
                     "root_status": root["status"],
                     "task_status": task["status"],
                     "changed": False,
@@ -4095,8 +4195,13 @@ class TaskEngine(MergeQueueMixin):
                     "rejected" if outcome == "completed"
                     and verdict == ReviewVerdict.CHANGES_REQUESTED.value else outcome
                 )
+                checkout_error = self._graph_checkout_error(
+                    node, attempt["session_ref"], outcome, session_ref, summary,
+                )
                 completion_hold_reason = None
-                if settled_outcome == "completed":
+                if checkout_error:
+                    settled_outcome = "blocked"
+                elif settled_outcome == "completed":
                     completion_hold_reason = self._graph_completion_hold_reason(node, summary)
                     if completion_hold_reason:
                         settled_outcome = "blocked"
@@ -4105,7 +4210,11 @@ class TaskEngine(MergeQueueMixin):
                     summary=summary, verdict=verdict, finished_at=now,
                     session_ref_json=finished_session_ref_json,
                 )
-                if outcome == "failed":
+                if checkout_error:
+                    self._block_graph_code_input_locked(
+                        conn, node, EngineError(checkout_error, code="invalid_code_checkout"),
+                    )
+                elif outcome == "failed":
                     failures = conn.execute(
                         "SELECT COUNT(*) FROM attempt_history WHERE node_id=? "
                         "AND outcome IN ('failed','lease_expired')", (node_id,),
@@ -4189,9 +4298,9 @@ class TaskEngine(MergeQueueMixin):
                           "node_status": conn.execute(
                               "SELECT status FROM nodes WHERE node_id=?", (node_id,)
                           ).fetchone()["status"], **refreshed, **rolled}
-                if completion_hold_reason:
+                if completion_hold_reason or checkout_error:
                     result["completion_status"] = "needs_human_guidance"
-                    result["completion_reason"] = completion_hold_reason
+                    result["completion_reason"] = completion_hold_reason or "invalid_code_checkout"
         assert result is not None
         return result
 
@@ -4607,13 +4716,20 @@ class TaskEngine(MergeQueueMixin):
             ).fetchone()
             if row is None:
                 raise EngineError(f"Node {node_id} not found", code="not_found")
-            node = self._decode_graph_node(row)
+            node = self._graph_node_with_dependencies(conn, row)
             if node["kind"] != "approval" or not node["required_gate"]:
                 raise EngineError("human verdicts are only allowed for required approval Nodes",
                                   code="forbidden")
             if node["status"] != "in_review":
                 raise EngineError("approval Node is not waiting for a human verdict",
                                   code="state_conflict")
+            try:
+                upstream = self._resolve_graph_deliveries_locked(conn, task, node)
+            except EngineError as exc:
+                self._block_graph_code_input_locked(conn, node, exc)
+                rolled = self._rollup_requirement_graph_locked(conn, task, runtime["root_requirement_id"])
+                return {"task": self._get(task_id), "node_id": node_id,
+                        "verdict": "blocked", "reason": exc.code, **rolled}
             previous = conn.execute(
                 "SELECT attempt_id,ordinal FROM attempt_history WHERE node_id=? "
                 "ORDER BY ordinal DESC LIMIT 1", (node_id,),
@@ -4627,10 +4743,14 @@ class TaskEngine(MergeQueueMixin):
             attempt = {
                 "attempt_id": attempt_id,
                 "ordinal": ordinal,
-                "input_digest": self._graph_node_input_digest(requirement["manifest_sha256"], node),
+                "input_digest": self._graph_node_input_digest(
+                    requirement["manifest_sha256"], node, upstream_artifacts=upstream,
+                ),
                 "session_ref": {"actor": actor,
                                 "human_principal_source": "authenticated_dashboard_session"},
             }
+            if upstream:
+                attempt["session_ref"]["upstream_artifacts"] = upstream
             conn.execute(
                 "INSERT INTO attempt_history(attempt_id,task_id,requirement_id,node_id,ordinal,"
                 "owner_kind,owner_id,executor,started_at,lease_expires_at,outcome,verdict,"
@@ -4675,6 +4795,7 @@ class TaskEngine(MergeQueueMixin):
             self.db.add_event(
                 task_id, actor, event_type, note or "approval Node accepted",
                 {"node_id": node_id, "attempt_id": attempt_id, "verdict": verdict,
+                 "upstream_artifacts": upstream, "input_digest": attempt["input_digest"],
                  "rejection_round": None if approved else rejections,
                  "on_reject": None if approved else node.get("on_reject")},
             )
