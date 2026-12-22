@@ -19,6 +19,7 @@ from server.config import Settings
 from server.db import Database, iso, now_dt
 from server.engine import EngineError
 from server.main import create_app
+from server.dot.dispatcher import MAX_ATTEMPTS
 from server.dot.store import DotStore, init_schema as init_dot_schema
 from server.dot.webhook import DotWebhookClient, WebhookError, WebhookResponse
 from shared.models import AttachmentUpload, TaskCreate, WorkerFinalizeRequest, WorkerHeartbeatRequest
@@ -462,7 +463,7 @@ async def test_graph_assignment_webhook_after_writer(dot_app, assignment_webhook
 
 
 @pytest.mark.parametrize("reason", [
-    "claimed", "blocked", "pending", "grant", "project", "expired", "unsubscribed", "unrelated-skip",
+    "claimed", "blocked", "pending", "root-human", "grant", "project", "expired", "unsubscribed", "unrelated-skip",
 ])
 async def test_graph_assignment_webhook_stays_skipped(dot_app, assignment_webhook, reason):
     engine, dispatcher = dot_app.state.engine, dot_app.state.dot_dispatcher
@@ -480,7 +481,11 @@ async def test_graph_assignment_webhook_stays_skipped(dot_app, assignment_webhoo
         dispatcher._skip(row, "subscription_superseded")
     else:
         with engine.db.transaction() as conn:
-            if reason in {"blocked", "pending"}:
+            if reason == "root-human":
+                # Preserve a root human hold even when a Node still looks ready.
+                conn.execute("UPDATE tasks SET status='blocked',needs_human=1 WHERE id=?", (tid,))
+                conn.execute("UPDATE requirements SET status='needs_review' WHERE task_id=?", (tid,))
+            elif reason in {"blocked", "pending"}:
                 conn.execute("UPDATE nodes SET status=? WHERE node_id=?", (reason, node_id))
             elif reason == "grant":
                 conn.execute("UPDATE project_agent_grants SET enabled=0 "
@@ -494,6 +499,9 @@ async def test_graph_assignment_webhook_stays_skipped(dot_app, assignment_webhoo
     skipped, = engine.dot.rows("SELECT * FROM dot_event_outbox WHERE task_id=?", (tid,))
     assert skipped["status"] == "skipped" and skipped["attempt_count"] == 0
     assert sum(e["event_type"] == "dot_delivery_skipped" for e in engine.db.list_events(tid)) == 1
+    if reason == "root-human":
+        assert engine.db.get_task(tid)["status"] == "blocked"
+        assert engine.db.get_task(tid)["needs_human"]
 
 
 async def test_graph_assignment_webhook_recovery_respects_backoff(dot_app, assignment_webhook):
@@ -510,6 +518,46 @@ async def test_graph_assignment_webhook_recovery_respects_backoff(dot_app, assig
         conn.execute("UPDATE dot_event_outbox SET next_attempt_at=NULL WHERE id=?", (row["id"],))
     assert await dispatcher.tick() == 1
     assert [e["eventId"] for _, e, _ in assignment_webhook.requests] == [row["event_id"]] * 2
+
+
+async def test_graph_assignment_webhook_recovery_stops_at_retry_limit(dot_app, assignment_webhook):
+    engine, dispatcher = dot_app.state.engine, dot_app.state.dot_dispatcher
+    row = _assign_graph_review(engine, after_writer=True)
+    before = engine.get_requirement_graph_state(row["task_id"])["graph"]
+    dispatcher._skip(row, "subscription_or_event_stale")
+    for attempt in range(MAX_ATTEMPTS):
+        assignment_webhook.fail_next_event = True
+        assert await dispatcher.tick() == 0
+        retry, = engine.dot.rows("SELECT * FROM dot_event_outbox")
+        assert retry["attempt_count"] == attempt + 1
+        assert retry["status"] == ("failed" if attempt + 1 == MAX_ATTEMPTS else "pending")
+        with engine.db.transaction() as conn:
+            conn.execute("UPDATE dot_event_outbox SET next_attempt_at=NULL WHERE id=?", (row["id"],))
+    for _ in range(5):
+        assert await dispatcher.tick() == 0
+    assert len(assignment_webhook.requests) == MAX_ATTEMPTS
+    assert {event["eventId"] for _, event, _ in assignment_webhook.requests} == {row["event_id"]}
+    assert engine.get_requirement_graph_state(row["task_id"])["graph"] == before
+    dispatch, = engine.dot.rows("SELECT * FROM dot_dispatches")
+    assert dispatch["dispatch_id"] == row["dispatch_id"] and dispatch["status"] == "assigned"
+
+
+async def test_graph_assignment_webhook_completion_still_needs_human(dot_app, assignment_webhook):
+    engine, dispatcher = dot_app.state.engine, dot_app.state.dot_dispatcher
+    row = _assign_graph_review(engine, after_writer=True)
+    tid, did = row["task_id"], row["dispatch_id"]
+    dispatcher._skip(row, "subscription_or_event_stale")
+    assert await dispatcher.tick() == 1
+    engine.claim_for_push_node(tid, did, "dot")
+    result = engine.submit_dot_result(tid, did, "dot", "Reviewed marker", verdict="approved")
+    assert result["node_status"] == "succeeded"
+    state = engine.get_requirement_graph_state(tid)
+    assert state["task_status"] == "in_review"
+    assert state["root_acceptance"]["awaiting_human_acceptance"]
+    with pytest.raises(EngineError):
+        engine.accept_requirement_graph(tid, actor="dot:dot")
+    assert engine.db.get_task(tid)["status"] == "in_review"
+    assert engine.db.get_task(tid)["needs_human"]
 
 
 @pytest.mark.parametrize("stale", [False, True], ids=["queued", "stage-changed"])
