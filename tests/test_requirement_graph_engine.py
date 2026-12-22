@@ -890,6 +890,67 @@ def test_require_code_delivery_success_waits_for_delivery_proof(stack):
     assert attempt["outcome"] == "completed"
 
 
+@pytest.mark.parametrize("invalid", ["short_sha", "null_sha", "foreign_branch", "missing_evidence"])
+def test_required_delivery_cannot_release_invalid_or_held_attempt(stack, invalid):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "writer", "permission_mode": "workspace-write", "require_code_delivery": True},
+        {"key": "review", "dependencies": ("@writer",), "code_input": "none"},
+    ])
+    tid = task["id"]
+    node_id = f"node:{tid}:writer"
+    if invalid == "missing_evidence":
+        with stack.db.transaction() as conn:
+            conn.execute("UPDATE nodes SET acceptance='Attach evidence.' WHERE node_id=?", (node_id,))
+    claim = stack.engine.claim_requirement_graph_node(tid, node_id, "osaka-a1-01")
+    attempt_id = claim["attempt_id"]
+    ref = {"published_branch": graph_attempt_branch(tid, node_id, attempt_id), "commit_sha": "a" * 40}
+    if invalid == "foreign_branch":
+        ref["published_branch"] = graph_attempt_branch(tid, node_id, "other-attempt")
+    elif invalid == "short_sha":
+        ref["commit_sha"] = "abc1234"
+    elif invalid == "null_sha":
+        ref["commit_sha"] = "0" * 40
+    result = stack.engine.finish_requirement_graph_node(
+        tid, node_id, attempt_id, claim["fence"], "osaka-a1-01",
+        "Published.\nAgentTodo acceptance: satisfied", session_ref=ref,
+    )
+    assert result["node_status"] == "in_review"
+    if invalid == "missing_evidence":
+        assert result["completion_reason"] == "evidence_missing"
+    with pytest.raises(EngineError) as error:
+        stack.engine.recover_requirement_graph_delivery(tid, node_id, attempt_id)
+    assert error.value.code == ("state_conflict" if invalid == "missing_evidence" else "missing_code_input")
+    assert stack.engine.get_requirement_graph_state(tid)["graph"]["deliverables"] == []
+    assert stack.engine.list_ready_requirement_nodes(tid) == []
+
+
+def test_required_code_delivery_rework_preserves_each_attempt_and_approval(stack):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "writer", "permission_mode": "workspace-write", "require_code_delivery": True},
+        {"key": "gate", "kind": "approval", "execution_mode": "interactive", "required_gate": True,
+         "dependencies": ("@writer",), "require_verdict": True, "on_reject": "@writer"},
+    ])
+    tid = task["id"]
+    first = _finish_graph_writer(stack, tid, "writer", "a" * 40)
+    gate = f"node:{tid}:gate"
+    with pytest.raises(EngineError):
+        stack.engine.decide_requirement_graph_approval(tid, gate, approved=True, actor="muse")
+    stack.engine.decide_requirement_graph_approval(tid, gate, approved=False, note="Revise the patch")
+    second = _finish_graph_writer(stack, tid, "writer", "b" * 40)
+    with pytest.raises(EngineError) as stale:
+        stack.engine.recover_requirement_graph_delivery(tid, first["node_id"], first["attempt_id"])
+    assert stale.value.code == "stale_attempt"
+    state = stack.engine.get_requirement_graph_state(tid)
+    assert not state["root_acceptance"]["awaiting_human_acceptance"]
+    assert sorted((d["code_delivery"] for d in state["graph"]["deliverables"]),
+                  key=lambda d: d["fence"]) == [first, second]
+    stack.engine.decide_requirement_graph_approval(tid, gate, approved=True)
+    state = stack.engine.get_requirement_graph_state(tid)
+    assert state["root_acceptance"]["awaiting_human_acceptance"]
+    approval = next(a for a in state["graph"]["attempt_history"] if a["verdict"] == "approved")
+    assert approval["session_ref"]["upstream_artifacts"] == [second]
+
+
 def test_result_stores_adapter_session_ref_only_with_fenced_completion(stack):
     task, _ = _root_graph(stack)
     node_id = f"node:{task['id']}:only"

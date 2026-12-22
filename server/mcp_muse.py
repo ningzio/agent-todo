@@ -403,6 +403,14 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         return engine.get_requirement_graph_state(task_id)
 
     @mcp.tool()
+    def recover_requirement_graph_delivery(task_id: str, node_id: str, attempt_id: str) -> dict[str, Any]:
+        """Release a running graph's pre-upgrade code delivery hold using the latest completed
+        writer attempt's stored proof. Read IDs from get_requirement_graph_state first.
+        This cannot supply a replacement commit, decide an approval, or accept the root.
+        """
+        return engine.recover_requirement_graph_delivery(task_id, node_id, attempt_id)
+
+    @mcp.tool()
     def create_requirement_graph_draft(task_id: str) -> dict[str, Any]:
         """Start a custom graph draft for a fresh standalone non-research proposal.
 

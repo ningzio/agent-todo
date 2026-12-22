@@ -294,12 +294,24 @@ class TaskEngine(MergeQueueMixin):
         summaries = [GraphResultSummary.model_validate(dict(row)) for row in conn.execute(
             "SELECT * FROM result_summaries WHERE task_id=? ORDER BY created_at,summary_id", (task_id,)
         ).fetchall()]
+        attempts_by_id = {attempt.attempt_id: attempt for attempt in attempts}
         deliverables = []
         for raw in conn.execute(
-            "SELECT * FROM deliverables WHERE task_id=? ORDER BY deliverable_id", (task_id,)
+            "SELECT d.*,t.repo FROM deliverables d JOIN tasks t ON t.id=d.task_id "
+            "WHERE d.task_id=? ORDER BY d.deliverable_id", (task_id,)
         ).fetchall():
             row = dict(raw)
             row["required"] = bool(row["required"])
+            repo = row.pop("repo")
+            code_attempt_id = row.pop("code_attempt_id")
+            if code_attempt_id is not None:
+                attempt = attempts_by_id.get(code_attempt_id)
+                if (not attempt or attempt.node_id != row["node_id"]
+                        or attempt.outcome != "completed"):
+                    raise ValueError("code delivery must reference its Node's completed attempt")
+                row["code_delivery"] = GraphCodeDelivery.from_attempt(
+                    task_id, repo, attempt.node_id, code_attempt_id, attempt.ordinal, attempt.session_ref,
+                )
             deliverables.append(GraphDeliverable.model_validate(row))
         artifacts = []
         for raw in conn.execute(
@@ -3768,6 +3780,13 @@ class TaskEngine(MergeQueueMixin):
                     or (ancestor.kind == "approval" and attempt["verdict"] != "approved")):
                 raise EngineError(f"no current successful attempt for {ancestor.node_key}",
                                   code="missing_code_input")
+            if ancestor.publishes_code and ancestor.require_code_delivery and not conn.execute(
+                "SELECT 1 FROM deliverables WHERE task_id=? AND node_id=? "
+                "AND code_attempt_id=? AND status='satisfied'",
+                (task["id"], ancestor.node_id, attempt["attempt_id"]),
+            ).fetchone():
+                raise EngineError(f"no registered delivery for {ancestor.node_key}",
+                                  code="missing_code_input")
             try:
                 ref = json.loads(attempt["session_ref_json"])
                 if not isinstance(ref, dict):
@@ -3780,15 +3799,10 @@ class TaskEngine(MergeQueueMixin):
                         raise ValueError
                     consumed.extend(prior)
                     continue
-                execution = ref.get("execution_session_ref")
-                if not isinstance(execution, dict) or ref.get("fence") != attempt["ordinal"]:
-                    raise ValueError
-                delivery = GraphCodeDelivery(
-                    repo=ref.get("repo", task["repo"]), node_id=ancestor.node_id,
-                    attempt_id=attempt["attempt_id"], fence=attempt["ordinal"],
-                    branch_name=execution.get("published_branch"), commit_sha=execution.get("commit_sha"),
+                delivery = GraphCodeDelivery.from_attempt(
+                    task["id"], task["repo"], ancestor.node_id,
+                    attempt["attempt_id"], attempt["ordinal"], ref,
                 )
-                delivery.check_owner(task["id"], task["repo"])
             except (TypeError, ValueError) as exc:
                 raise EngineError(
                     f"missing or invalid published branch or delivery SHA for {ancestor.node_key} "
@@ -4564,6 +4578,84 @@ class TaskEngine(MergeQueueMixin):
         self.db.update_task(task_id, result_summary=summary or None)
         return summary
 
+    def _register_graph_delivery_locked(
+        self, conn, task: dict[str, Any], node: GraphNode, attempt_id: str,
+        fence: int, ref: dict[str, Any], *, actor: str,
+    ) -> GraphCodeDelivery | None:
+        """Link one satisfied deliverable to its append-only publication proof."""
+        if not node.require_code_delivery or not node.publishes_code:
+            return None
+        try:
+            delivery = GraphCodeDelivery.from_attempt(
+                task["id"], task["repo"], node.node_id, attempt_id, fence, ref,
+            )
+        except ValueError:
+            return None
+        key = f"code:{attempt_id}"
+        conn.execute(
+            "INSERT INTO deliverables(deliverable_id,task_id,requirement_id,node_id,code_attempt_id,"
+            "deliverable_key,description,required,status,created_at) VALUES (?,?,?,?,?,?,?,1,'satisfied',?)",
+            (key, task["id"], node.requirement_id, node.node_id, attempt_id, key,
+             f"{delivery.repo} @ {delivery.commit_sha}", now_iso()),
+        )
+        self.db.add_event(
+            task["id"], actor, "requirement_graph_delivery_registered",
+            f"Node {node.node_key} published {delivery.commit_sha}",
+            {"deliverable_id": key, **delivery.model_dump()},
+        )
+        return delivery
+
+    def recover_requirement_graph_delivery(
+        self, task_id: str, node_id: str, attempt_id: str,
+    ) -> dict[str, Any]:
+        """Reconcile a pre-upgrade writer hold from stored proof, without a new attempt."""
+        with self.db.transaction() as conn:
+            task, runtime = self._require_graph_runtime(conn, task_id)
+            graph = self._load_requirement_graph(conn, task_id)
+            node = next((n for n in graph.nodes if n.node_id == node_id), None)
+            attempt = max((a for a in graph.attempt_history if a.node_id == node_id),
+                          key=lambda a: a.ordinal, default=None)
+            if not node or not attempt or attempt.attempt_id != attempt_id:
+                raise EngineError("expected the current Node attempt", code="stale_attempt")
+            if node.status == "succeeded" and any(
+                item.code_delivery and item.code_delivery.attempt_id == attempt_id
+                for item in graph.deliverables
+            ):
+                return {"node_status": node.status, "attempt_id": attempt_id, "idempotent_replay": True}
+            expected_verdict = ReviewVerdict.APPROVED.value if node.require_verdict else None
+            if (task["status"] != TaskStatus.RUNNING.value or task.get("blocking_question")
+                    or node.status != "in_review" or not node.require_code_delivery
+                    or not node.publishes_code or node.execution_mode != "auto"
+                    or attempt.owner_kind != "agent" or attempt.outcome != "completed"
+                    or attempt.verdict != expected_verdict):
+                raise EngineError("Node is not held for a completed code delivery", code="state_conflict")
+
+            result = next((r for r in graph.result_summaries if r.source_attempt_id == attempt_id), None)
+            if (not result or result.outcome != "completed" or result.verdict != expected_verdict
+                    or result.input_version != attempt.input_digest):
+                raise EngineError("missing or inconsistent stored result", code="state_conflict")
+            contract = node.model_dump(mode="json")
+            ref = attempt.session_ref
+            evidence = self._graph_attempt_evidence_ids_locked(conn, attempt_id)
+            hold = self._graph_completion_hold_reason(
+                contract, result.summary, has_structured_evidence=bool(evidence),
+            )
+            upstream = self._resolve_graph_deliveries_locked(conn, task, contract)
+            if hold or ref.get("upstream_artifacts", []) != upstream or self._graph_checkout_error(
+                contract, ref, attempt.outcome, ref.get("execution_session_ref"), result.summary,
+            ):
+                raise EngineError("stored result does not satisfy the Node contract", code="state_conflict")
+            delivery = self._register_graph_delivery_locked(
+                conn, task, node, attempt_id, attempt.ordinal, ref, actor="muse",
+            )
+            if not delivery:
+                raise EngineError("missing or invalid stored code delivery", code="missing_code_input")
+            conn.execute("UPDATE nodes SET status='succeeded' WHERE node_id=?", (node_id,))
+            refreshed = self._refresh_requirement_graph_locked(conn, task_id, runtime["root_requirement_id"])
+            rolled = self._rollup_requirement_graph_locked(conn, task, runtime["root_requirement_id"])
+            return {"node_status": "succeeded", "attempt_id": attempt_id,
+                    "code_delivery": delivery.model_dump(), **refreshed, **rolled}
+
     def finish_requirement_graph_node(
         self,
         task_id: str,
@@ -4787,10 +4879,12 @@ class TaskEngine(MergeQueueMixin):
                          "evidence_artifact_ids": evidence_ids},
                     )
                 elif node["require_code_delivery"]:
-                    # The delivery contract is implemented by the separate
-                    # Results + Delivery unit. Keep this Node held for proof so
-                    # a successful process exit cannot satisfy that gate.
-                    conn.execute("UPDATE nodes SET status='in_review' WHERE node_id=?", (node_id,))
+                    delivery = self._register_graph_delivery_locked(
+                        conn, task, GraphNode.model_validate(node), attempt_id, fence,
+                        attempt["session_ref"], actor=f"worker:{worker_id}",
+                    )
+                    conn.execute("UPDATE nodes SET status=? WHERE node_id=?",
+                                 ("succeeded" if delivery else "in_review", node_id))
                 else:
                     conn.execute("UPDATE nodes SET status='succeeded' WHERE node_id=?", (node_id,))
 
