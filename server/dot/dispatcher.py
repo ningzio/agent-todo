@@ -51,7 +51,9 @@ class DotEventDispatcher:
             and subscription["expires_at"] > now_iso()
             and (task["repo"] or "_none") in self.store.projects(subscription["principal_id"])
         )
-        if dispatch:
+        if dispatch and dispatch.get("node_id"):
+            valid = valid and self.engine.dot_graph_wake_ready(task, dispatch)
+        elif dispatch:
             valid = (valid and task["status"] == "queued"
                      and task["current_stage"] == dispatch["stage"]
                      and dispatch["status"] in {"assigned", "wake_accepted"})

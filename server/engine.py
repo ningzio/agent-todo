@@ -5897,16 +5897,71 @@ class TaskEngine(MergeQueueMixin):
             plan=task["plan"], stage_routes=task["stage_routes"],
         ) <= {"dot", "adviser", "readonly"}
 
+    def dot_graph_wake_ready(self, task: dict, dispatch: dict) -> bool:
+        """Check the assigned Node and its current authorization without claiming it."""
+        if (task["id"] != dispatch["task_id"] or task["status"] not in {"queued", "running"}
+                or dispatch["status"] not in {"assigned", "wake_accepted"} or dispatch["attempt_id"]
+                or dispatch["worker_id"] != self.settings.dot_worker_id
+                or dispatch["principal_id"] != self.settings.dot_principal_id):
+            return False
+        with self.db.transaction() as c:
+            # The scheduler can also derive readiness for pending Nodes. A wake
+            # must still refer to the actual ready, unclaimed Node we assigned.
+            runtime = c.execute(
+                "SELECT r.root_requirement_id FROM requirement_graph_runtime r "
+                "JOIN nodes n ON n.task_id=r.task_id WHERE r.task_id=? AND n.node_id=? "
+                "AND n.status='ready' AND NOT EXISTS (SELECT 1 FROM attempt_history a "
+                "WHERE a.node_id=n.node_id AND a.outcome='running')",
+                (task["id"], dispatch["node_id"]),
+            ).fetchone()
+            if not runtime:
+                return False
+            ready = self._graph_ready_nodes_locked(c, task["id"], runtime["root_requirement_id"])
+            return any(
+                node["node_id"] == dispatch["node_id"]
+                and self._graph_node_routing(task, node)["executor"] == "dot"
+                and self._graph_identity_candidate(
+                    task, node, dispatch["worker_id"], "dot", now=now_iso(), allow_push_node=True,
+                ) is not None
+                for node in ready
+            )
+
+    def _recover_skipped_dot_graph_wake_locked(self, c, dispatch) -> None:
+        # The old queued-only check skipped running graphs before the callback.
+        # Keep the original dispatch, webhook ID and retry budget across restarts.
+        row = c.execute(
+            "SELECT o.id,s.project_key FROM dot_event_outbox o JOIN dot_subscriptions s ON s.id=o.subscription_id "
+            "WHERE o.dedup_key=? AND o.dispatch_id=? AND o.task_id=? AND s.id=? "
+            "AND o.status='skipped' AND o.last_error='subscription_or_event_stale' "
+            "AND o.event_name='task.assigned' AND s.event_name=o.event_name "
+            "AND s.status='active' AND s.expires_at>? AND s.principal_id=? AND s.worker_id=?",
+            (f"task.assigned:{dispatch['dispatch_id']}:{dispatch['subscription_id']}",
+             dispatch["dispatch_id"], dispatch["task_id"], dispatch["subscription_id"],
+             now_iso(), dispatch["principal_id"], dispatch["worker_id"]),
+        ).fetchone()
+        if not row:
+            return
+        task = self._get(dispatch["task_id"])
+        if (row["project_key"] == (task["repo"] or "_none")
+                and row["project_key"] in self.dot.projects(dispatch["principal_id"])
+                and self.dot_graph_wake_ready(task, dispatch)):
+            c.execute(
+                "UPDATE dot_event_outbox SET status='pending',last_error=NULL,finished_at=NULL "
+                "WHERE id=? AND status='skipped'", (row["id"],),
+            )
+
     def prepare_dot_dispatches(self) -> int:
-        """Assign one eligible readonly stage, leaving task status queued until fetch."""
+        """Assign one eligible readonly stage or Node, leaving the claim to Dot fetch."""
         if not self.settings.dot_enabled:
             return 0
         worker, principal = self.settings.dot_worker_id, self.settings.dot_principal_id
         with self.db.transaction() as c:
             self.dot.expire_subscriptions()
-            busy = c.execute("SELECT 1 FROM dot_dispatches WHERE worker_id=? "
+            busy = c.execute("SELECT * FROM dot_dispatches WHERE worker_id=? "
                              "AND status IN ('assigned','wake_accepted','claimed')", (worker,)).fetchone()
             if busy:
+                if busy["node_id"] and busy["status"] == "assigned":
+                    self._recover_skipped_dot_graph_wake_locked(c, busy)
                 return 0
             for row in c.execute("SELECT id FROM tasks WHERE status='queued' AND stage_executor='dot' "
                                  "ORDER BY CASE priority WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END,created_at,id").fetchall():
