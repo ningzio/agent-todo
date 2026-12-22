@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add a side-effect-free Requirement Graph seal reachability dry-run that records each Node's executor, capabilities, permissions, and human-gate contract, distinguishes transient worker liveness from impossible declarations, and rejects unreachable agent routes with node-level evidence before activation.
 - Allow live Requirement graph Node attempts to upload fenced report/log evidence as task attachments and Node-owned Artifacts, show Node and attempt ownership in Hub attachment details, sync Node results into the task summary, and hold satisfied acceptance markers when structured evidence is missing.
 - Build downstream Requirement graph Node worktrees from completed predecessor delivery refs and verify their commit SHA before checkout, preserving serial writer and test handoff.
 - Route explicit readonly custom graph Nodes through Cue pull-worker claims and Dot's existing fenced push dispatch path without widening the default Osaka-only graph route or research legacy dispatch.

@@ -364,7 +364,7 @@ def test_custom_graph_routes_cue_and_dot_readonly_nodes(settings):
         def custom_task(
             title: str, executor: str, *, permission_mode: str = "readonly",
             node_permissions: list[str] | None = None,
-            acceptance: str = "The QC report is complete.",
+            acceptance: str = "The QC report is complete.", seal: bool = True,
         ):
             task = app.state.engine.create_task(TaskCreate(
                 title=title,
@@ -391,7 +391,8 @@ def test_custom_graph_routes_cue_and_dot_readonly_nodes(settings):
                 )],
             )
             app.state.engine.approve_proposal(task["id"])
-            app.state.engine.seal_requirement_graph(task["id"], 1)
+            if seal:
+                app.state.engine.seal_requirement_graph(task["id"], 1)
             return task, edited["graph"]["nodes"][0]
 
         cue_task, cue_node = custom_task("Cue graph QC", "cue")
@@ -433,14 +434,24 @@ def test_custom_graph_routes_cue_and_dot_readonly_nodes(settings):
         assert cue_after["needs_human"] is True
 
         dot_task, dot_node = custom_task(
-            "Dot graph review", "dot", acceptance="The readonly QC review is complete.",
+            "Dot graph review", "dot", acceptance="The readonly QC review is complete.", seal=False,
         )
         app.state.engine.register_dot_node()
+        dry_run = app.state.engine.dry_run_requirement_graph_reachability
+        assert dry_run(dot_task["id"])["ok"] is False
         app.state.engine.grant_dot_project("agent-todo")
+        offline = dry_run(dot_task["id"])
+        assert offline["ok"] is True
+        assert offline["temporarily_unavailable_nodes"][0]["node_id"] == dot_node["node_id"]
         app.state.engine.dot.subscribe(
             "dot", "dot", "agent-todo", "task.assigned",
             iso(now_dt() + timedelta(hours=1)),
         )
+        online = dry_run(dot_task["id"])
+        assert online["reachable"] is True
+        assert online["nodes"][0]["candidates"][0]["worker_id"] == settings.dot_worker_id
+        assert app.state.engine.dot.latest_dispatch(dot_task["id"]) is None
+        app.state.engine.seal_requirement_graph(dot_task["id"], 1)
         assert app.state.engine.prepare_dot_dispatches() == 1
         dispatch = app.state.engine.dot.latest_dispatch(dot_task["id"])
         assert dispatch["node_id"] == dot_node["node_id"]
@@ -498,8 +509,12 @@ def test_custom_graph_routes_cue_and_dot_readonly_nodes(settings):
 
         blocked_write_task, _ = custom_task(
             "Dot cannot claim a graph writer", "dot",
-            permission_mode="workspace-write", node_permissions=write_permissions,
+            permission_mode="workspace-write", node_permissions=write_permissions, seal=False,
         )
+        with pytest.raises(EngineError) as blocked_write:
+            app.state.engine.seal_requirement_graph(blocked_write_task["id"], 1)
+        assert blocked_write.value.code == "graph_reachability_conflict"
+        assert not app.state.engine.get_requirement_graph_state(blocked_write_task["id"])["active"]
         assert app.state.engine.prepare_dot_dispatches() == 0
         assert app.state.engine.dot.latest_dispatch(blocked_write_task["id"]) is None
 

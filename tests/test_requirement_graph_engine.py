@@ -1115,6 +1115,105 @@ def test_stage_routes_constrain_graph_authorized_candidates(stack, route):
     ) == []
 
 
+def _draft_reachability_graph(stack, *, key: str, executor: str, capabilities: list[str],
+                              permissions: list[str] | None = None,
+                              permission_mode: str = "readonly"):
+    task = _new_task(stack)
+    root = f"req:{task['id']}"
+    node_id = f"node:{task['id']}:{key}"
+    permissions = list(permissions or _PERMISSIONS)
+    _insert_requirement(
+        stack.db, task["id"], root, status="draft",
+        manifest_fields={
+            "source": "direct_v2_test",
+            "plan": task["plan"],
+            "stage_routes": task["stage_routes"],
+        },
+    )
+    _insert_node(
+        stack.db, task["id"], root, node_id, key=key,
+        permission_mode=permission_mode, permissions=permissions,
+        capabilities=capabilities,
+        session_permissions=permissions,
+        legacy_stage_config={"default_executor": executor},
+    )
+    return task, root, node_id
+
+
+def test_seal_reachability_dry_run_accepts_online_cue_and_reports_contract(stack):
+    task, _root, node_id = _draft_reachability_graph(
+        stack, key="cue-qc", executor="cue", capabilities=["cue"],
+    )
+    stack.engine.heartbeat(WorkerHeartbeatRequest(
+        worker_id="mac-local", name="Cue browser QC",
+        capabilities=["cue", "macos", "local-dev"], max_concurrency=1,
+    ))
+
+    report = stack.engine.dry_run_requirement_graph_reachability(task["id"])
+    assert report["ok"] is True
+    assert report["reachable"] is True
+    node = next(item for item in report["nodes"] if item["node_id"] == node_id)
+    assert node["executor"] == "cue"
+    assert node["required_capabilities"] == ["cue"]
+    assert node["required_permissions"] == sorted(_PERMISSIONS)
+    assert node["required_gate"] is False
+    assert node["availability"] == "online"
+    assert node["candidates"][0]["worker_id"] == "mac-local"
+
+    sealed = stack.engine.seal_requirement_graph(task["id"], expected_revision=0)
+    assert sealed["active"] is True
+    assert sealed["graph"]["nodes"][0]["node_id"] == node_id
+
+
+def test_seal_reachability_dry_run_distinguishes_offline_from_bad_declaration(stack):
+    task, _root, _node_id = _draft_reachability_graph(
+        stack, key="cue-offline", executor="cue", capabilities=["cue"],
+    )
+    report = stack.engine.requirement_graph_reachability_dry_run(task["id"])
+    assert report["ok"] is True
+    assert report["temporarily_unavailable_nodes"][0]["availability"] == "temporarily_unavailable"
+    # A known Cue identity with no current heartbeat is a liveness condition,
+    # so sealing remains possible and the scheduler can wait for the worker.
+    assert stack.engine.seal_requirement_graph(task["id"], expected_revision=0)["active"] is True
+
+
+def test_seal_reachability_rejects_dot_route_that_has_no_graph_claim_path(stack):
+    task, _root, node_id = _draft_reachability_graph(
+        stack, key="dot-review", executor="dot", capabilities=["dot"],
+    )
+    report = stack.engine.dry_run_requirement_graph_reachability(task["id"])
+    assert report["ok"] is False
+    node = next(item for item in report["unreachable_nodes"] if item["node_id"] == node_id)
+    assert node["executor"] == "dot"
+    assert {item["reason"] for item in node["rejections"]} == {"executor_route_unavailable"}
+    with pytest.raises(EngineError) as exc_info:
+        stack.engine.seal_requirement_graph(task["id"], expected_revision=0)
+    assert exc_info.value.code == "graph_reachability_conflict"
+    assert exc_info.value.context["unreachable_nodes"][0]["node_key"] == "dot-review"
+    assert stack.db.query_one(
+        "SELECT status FROM requirements WHERE requirement_id=?", (_root,),
+    )["status"] == "draft"
+
+
+def test_seal_reachability_rejects_online_worker_capability_conflict(stack):
+    task, _root, node_id = _draft_reachability_graph(
+        stack, key="cue-capability", executor="cue", capabilities=["cue", "macos"],
+    )
+    stack.engine.heartbeat(WorkerHeartbeatRequest(
+        worker_id="mac-local", name="Cue without browser capability",
+        capabilities=["cue"], max_concurrency=1,
+    ))
+    report = stack.engine.dry_run_requirement_graph_reachability(task["id"])
+    node = next(item for item in report["unreachable_nodes"] if item["node_id"] == node_id)
+    assert node["rejections"] == [{
+        "reason": "missing_capabilities",
+        "worker_id": "mac-local",
+        "missing_capabilities": ["macos"],
+    }]
+    with pytest.raises(EngineError, match="cue-capability"):
+        stack.engine.seal_requirement_graph(task["id"], expected_revision=0)
+
+
 def test_null_route_capabilities_preserve_node_capability_requirements(stack):
     task = _new_task(stack)
     task = stack.db.update_task(
