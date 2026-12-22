@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -27,6 +28,7 @@ from shared.models import (
     WorkflowType,
 )
 from shared.workflows import DEFAULT_CONFIG, StageDef, task_stage
+from shared.requirement_graph import RequirementNodeSpec
 from worker.adapters.base import ExecutionResult
 from worker.adapters.cue_webhook import (
     MAX_WEBHOOK_BODY_BYTES,
@@ -601,6 +603,364 @@ def test_graph_cue_large_prompt_keeps_fenced_instruction_lookup(stack):
     assert payload["data"]["node_id"] == graph["node_id"]
     assert payload["data"]["attempt_id"] == graph["attempt_id"]
     assert payload["data"]["fence"] == graph["fence"]
+
+
+@pytest.mark.asyncio
+async def test_graph_cue_monitor_does_not_settle_on_root_stage(stack, tmp_path):
+    task = _graph_cue_task(stack)
+    graph = task["_graph_execution"]
+    hub = AsyncMock()
+    hub.get_task_state.return_value = {
+        "status": "running", "current_stage": "execute",
+    }
+    hub.get_requirement_graph_attempt_state.return_value = {
+        "task_id": task["id"], **{k: graph[k] for k in ("node_id", "attempt_id", "fence", "worker_id")},
+        "outcome": "running", "node_status": "running", "is_current": True,
+    }
+    daemon, adapter, _ = _make_cue_daemon(tmp_path, hub, "https://cue.test/hook")
+    adapter.worker_id = graph["worker_id"]
+    adapter._dispatch_webhook = AsyncMock(return_value=("accepted", 202, "HTTP 202"))
+    runner = asyncio.create_task(adapter.run(task, None, "QC instruction", is_resume=False, session_ref={}))
+    try:
+        await asyncio.sleep(0.1)
+        assert not runner.done(), "root execute + running must not settle cue_qc"
+        adapter.notify_settled(task["id"], {"status": "done"})
+        adapter.notify_settled(f"graph:{graph['attempt_id']}", {"status": "done"})
+        await asyncio.sleep(0.06)
+        assert not runner.done(), "a heartbeat wake must still read the fenced Node"
+        hub.get_task_state.assert_not_awaited()
+        assert hub.get_requirement_graph_attempt_state.await_count >= 1
+    finally:
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
+        await adapter.close()
+
+
+async def _live_cue_graph(app, hub, settings, tmp_path, *, human_gate=False):
+    daemon, adapter, config = _make_cue_daemon(
+        tmp_path, hub, "https://cue.test/hook", worker_id="mac-local", webhook_token=None,
+    )
+    config.capabilities.append("macos")
+    config.drain_marker_path = str(tmp_path / "worker.drain")
+    daemon.worktrees.repos["agent-todo"] = tmp_path
+    adapter._dispatch_webhook = AsyncMock(return_value=("accepted", 202, "HTTP 202"))
+    await daemon.heartbeat_once()
+    engine = app.state.engine
+    task = engine.create_task(TaskCreate(title="Live Cue graph", repo="agent-todo", draft=True))
+    assert [s["name"] for s in task["plan"]["stages"]] == ["execute"]
+    engine.create_requirement_graph_draft(task["id"])
+    permissions = ["task.claim", "task.submit", "code.read"]
+    nodes = [RequirementNodeSpec(
+        node_key="cue_qc", instruction="Inspect the delivered page.",
+        acceptance="Upload report evidence.", workspace_policy="none", code_input="none",
+        required_capabilities=["cue", "macos"], required_permissions=permissions,
+        require_verdict=True,
+        legacy_stage_config={"name": "cue_qc", "role": "qc", "default_executor": "cue"},
+    )]
+    if human_gate:
+        nodes.append(RequirementNodeSpec(
+            node_key="human", kind="approval", execution_mode="interactive",
+            required_gate=True, required_permissions=["task.review"], depends_on=["cue_qc"],
+            legacy_stage_config={"human_gate": True},
+        ))
+    engine.edit_requirement_graph_draft(task["id"], 0, nodes)
+    engine.approve_proposal(task["id"])
+    engine.seal_requirement_graph(task["id"], 1)
+    return task, daemon, adapter, config
+
+
+async def _graph_cue_identity(daemon):
+    assert await daemon.poll_once()
+    for _ in range(100):
+        entries = daemon.adapters["cue"].journal.load()
+        if entries:
+            return next(iter(entries.values()))["graph_execution"]
+        await asyncio.sleep(0.01)
+    pytest.fail("Cue dispatch did not reach the monitor")
+
+
+async def _submit_cue_mcp(client, settings, task_id, graph, *, verdict="approved", evidence=True):
+    identity = {"task_id": task_id, **graph}
+    ack = await _mcp_call(client, settings.agent_mcp_token, "report_requirement_graph_progress",
+                          {**identity, "message": "Cue is inspecting the page."})
+    assert not ack.get("isError"), ack
+    if evidence:
+        uploaded = await _mcp_call(
+            client, settings.agent_mcp_token, "upload_requirement_graph_node_evidence",
+            {**identity, "filename": "cue-report.txt", "media_type": "text/plain",
+             "content_base64": base64.b64encode(b"Synthetic Cue test evidence.\n").decode()},
+        )
+        assert not uploaded.get("isError"), uploaded
+    summary = "Cue inspection completed.\nAgentTodo acceptance: satisfied"
+    result = await _mcp_call(
+        client, settings.agent_mcp_token, "submit_requirement_graph_node_result",
+        {**identity, "summary": summary, "verdict": verdict},
+    )
+    assert not result.get("isError"), result
+    return summary
+
+
+@pytest.mark.parametrize("verdict,evidence,expected", [
+    ("approved", True, "completed"),
+    ("changes_requested", True, "rejected"),
+    ("approved", False, "blocked"),
+])
+async def test_graph_cue_mcp_result_preserves_verdict_evidence_and_human_gate(
+    tmp_path, settings, verdict, evidence, expected,
+):
+    async with open_hub(settings) as (app, hub, client):
+        task, daemon, adapter, _ = await _live_cue_graph(app, hub, settings, tmp_path, human_gate=True)
+        hub.report_requirement_graph_node_result = AsyncMock(wraps=hub.report_requirement_graph_node_result)
+        hub.finalize_requirement_graph_node = AsyncMock(wraps=hub.finalize_requirement_graph_node)
+        hub.finalize = AsyncMock(wraps=hub.finalize)
+        hub.get_task_state = AsyncMock(side_effect=AssertionError("graph must not read root state"))
+        graph = await _graph_cue_identity(daemon)
+        runners = list(daemon._running.values())
+        try:
+            await asyncio.sleep(0.08)
+            assert all(not runner.done() for runner in runners)
+            root = app.state.db.get_task(task["id"])
+            assert (root["current_stage"], root["status"]) == ("execute", "running")
+            summary = await _submit_cue_mcp(client, settings, task["id"], graph, verdict=verdict, evidence=evidence)
+            await asyncio.wait_for(asyncio.gather(*runners), timeout=3)
+            state = await hub.get_requirement_graph_attempt_state(task["id"], graph["node_id"],
+                worker_id=graph["worker_id"], attempt_id=graph["attempt_id"], fence=graph["fence"])
+            assert state["outcome"] == expected
+            assert state["verdict"] == verdict
+            assert state["summary"] == summary
+            assert bool(state["evidence_artifact_ids"]) == evidence
+            assert hub.report_requirement_graph_node_result.await_count == 1
+            assert hub.report_requirement_graph_node_result.await_args.kwargs["verdict"] == verdict
+            assert hub.finalize_requirement_graph_node.await_count == 1
+            hub.finalize.assert_not_awaited()
+            hub.get_task_state.assert_not_awaited()
+            summaries = app.state.db.query_all("SELECT * FROM result_summaries WHERE source_attempt_id=?", (graph["attempt_id"],))
+            assert len(summaries) == 1
+            artifacts = app.state.db.query_all("SELECT * FROM artifacts WHERE attempt_id=?", (graph["attempt_id"],))
+            assert [item["artifact_id"] for item in artifacts] == state["evidence_artifact_ids"]
+            assert all(item["node_id"] == graph["node_id"] for item in artifacts)
+            gate = next(n for n in app.state.engine.get_requirement_graph_state(task["id"])["graph"]["nodes"] if n["node_key"] == "human")
+            assert gate["status"] != "succeeded"
+            assert app.state.db.get_task(task["id"])["status"] != "done"
+            assert not adapter.journal.load()
+            assert not daemon.graph_journal.load()
+        finally:
+            for runner in runners:
+                runner.cancel()
+            await asyncio.gather(*runners, return_exceptions=True)
+            await adapter.close()
+
+
+@pytest.mark.parametrize("changed", [
+    {"outcome": "cancelled"}, {"outcome": "revoked"}, {"outcome": "lease_expired"},
+    {"is_current": False}, {"worker_id": "other-worker"}, {"fence": 4},
+    {"node_status": "cancelled"}, {"lease_expires_at": "2000-01-01T00:00:00Z"},
+])
+async def test_graph_cue_monitor_fails_closed_on_abort_or_takeover(stack, tmp_path, changed):
+    task = _graph_cue_task(stack)
+    graph = task["_graph_execution"]
+    identity = {k: graph[k] for k in ("node_id", "attempt_id", "fence", "worker_id")}
+    hub = AsyncMock()
+    hub.get_requirement_graph_attempt_state.return_value = {
+        **identity, "outcome": "running", "node_status": "running", "is_current": True, **changed,
+    }
+    _, adapter, _ = _make_cue_daemon(tmp_path, hub, "https://cue.test/hook")
+    result = await adapter.monitor_recovered({
+        "task_id": task["id"], "stage": "cue_qc", "claim_id": graph["attempt_id"],
+        "dispatch_id": "fenced-dispatch", "graph_execution": identity,
+    })
+    assert result.exit_code == 1
+    assert result.skip_finalize
+    assert not result.settled_remotely
+    hub.get_task_state.assert_not_awaited()
+    await adapter.close()
+
+
+@pytest.mark.parametrize("outcome,verdict", [("completed", "approved"), ("blocked", None)])
+async def test_graph_cue_does_not_resubmit_a_remotely_committed_result(
+    tmp_path, settings, outcome, verdict,
+):
+    async with open_hub(settings) as (app, hub, client):
+        task, daemon, adapter, _ = await _live_cue_graph(app, hub, settings, tmp_path)
+        observed = []
+        monitor = adapter._monitor_until_settled
+
+        async def capture_result(**kwargs):
+            result = await monitor(**kwargs)
+            observed.append(result)
+            return result
+
+        adapter._monitor_until_settled = capture_result
+        hub.report_requirement_graph_node_result = AsyncMock(wraps=hub.report_requirement_graph_node_result)
+        hub.finalize_requirement_graph_node = AsyncMock(wraps=hub.finalize_requirement_graph_node)
+        graph = await _graph_cue_identity(daemon)
+        runners = list(daemon._running.values())
+        try:
+            if outcome == "completed":
+                uploaded = await _mcp_call(client, settings.agent_mcp_token, "upload_requirement_graph_node_evidence", {
+                    "task_id": task["id"], **graph, "filename": "qc.txt",
+                    "content_base64": base64.b64encode(b"Synthetic finalized result evidence.").decode(),
+                })
+                assert not uploaded.get("isError"), uploaded
+                app.state.engine.finish_requirement_graph_node(
+                    task["id"], graph["node_id"], graph["attempt_id"], graph["fence"],
+                    graph["worker_id"], "Already committed QC.\nAgentTodo acceptance: satisfied", verdict=verdict,
+                )
+            else:
+                app.state.engine.request_requirement_graph_clarification(
+                    task["id"], graph["node_id"], graph["attempt_id"], graph["fence"], "Human input needed.",
+                )
+            # Losing the lease after a remote submit must wake, not cancel, Cue.
+            await daemon.heartbeat_once()
+            await asyncio.wait_for(asyncio.gather(*runners), timeout=3)
+            assert len(observed) == 1
+            assert observed[0].settled_remotely
+            assert observed[0].verdict == verdict
+            assert bool(observed[0].artifacts["evidence_artifact_ids"]) == (outcome == "completed")
+            hub.report_requirement_graph_node_result.assert_not_awaited()
+            hub.finalize_requirement_graph_node.assert_not_awaited()
+            state = await hub.get_requirement_graph_attempt_state(task["id"], graph["node_id"],
+                worker_id=graph["worker_id"], attempt_id=graph["attempt_id"], fence=graph["fence"])
+            assert state["outcome"] == outcome
+            assert not daemon.graph_journal.load()
+        finally:
+            for runner in runners:
+                runner.cancel()
+            await asyncio.gather(*runners, return_exceptions=True)
+            await adapter.close()
+
+
+@pytest.mark.parametrize("journal_source", ["graph_and_cue", "cue_only", "legacy"])
+async def test_graph_cue_restart_reattaches_fenced_monitor_without_retrigger(
+    tmp_path, settings, journal_source,
+):
+    async with open_hub(settings) as (app, hub, client):
+        task, first, adapter1, config = await _live_cue_graph(app, hub, settings, tmp_path)
+        graph = await _graph_cue_identity(first)
+        first._shutting_down = True
+        runners = list(first._running.values())
+        for runner in runners:
+            runner.cancel()
+        await asyncio.gather(*runners)
+        assert first.graph_journal.load()[graph["attempt_id"]].get("exit_code") is None
+        entry = adapter1.journal.load()[f"graph:{graph['attempt_id']}"]
+        assert entry["graph_execution"] == graph
+        assert entry["require_verdict"] is True
+        # Checkout proof is local worker state and survives monitor recovery.
+        entry["observed_head"] = "a" * 40
+        adapter1.journal.upsert(f"graph:{graph['attempt_id']}", entry)
+        if journal_source == "cue_only":
+            first.graph_journal.remove(graph["attempt_id"])
+        elif journal_source == "legacy":
+            old_graph = first.graph_journal.load()[graph["attempt_id"]]
+            old_graph.pop("graph_execution", None)
+            old_graph.pop("require_verdict", None)
+            first.graph_journal.put(graph["attempt_id"], old_graph)
+            old_cue = adapter1.journal.load().pop(f"graph:{graph['attempt_id']}")
+            old_cue.pop("graph_execution", None)
+            old_cue.pop("require_verdict", None)
+            adapter1.journal.remove(f"graph:{graph['attempt_id']}")
+            adapter1.journal.upsert(task["id"], old_cue)
+        second, adapter2, cfg = _make_cue_daemon(
+            tmp_path, hub, "https://cue.test/hook", worker_id=config.worker_id, webhook_token=None,
+        )
+        cfg.capabilities.append("macos")
+        cfg.drain_marker_path = config.drain_marker_path
+        adapter2._dispatch_webhook = AsyncMock(side_effect=AssertionError("must not retrigger Cue"))
+        second.worktrees.prepare = AsyncMock(side_effect=AssertionError("must not recreate checkout"))
+        hub.report_requirement_graph_node_result = AsyncMock(wraps=hub.report_requirement_graph_node_result)
+        hub.finalize = AsyncMock(wraps=hub.finalize)
+        hub.get_task_state = AsyncMock(side_effect=AssertionError("must not read legacy task state"))
+        try:
+            recovered = await second.recover_graph_attempts()
+            recovered += await second.recover_inflight_tasks()
+            assert recovered
+            resumed = list(second._running.values())
+            await asyncio.sleep(0.08)
+            assert all(not runner.done() for runner in resumed)
+            await second.heartbeat_once()
+            await _submit_cue_mcp(client, settings, task["id"], graph)
+            await asyncio.wait_for(asyncio.gather(*resumed), timeout=3)
+            result = hub.report_requirement_graph_node_result.await_args.kwargs
+            assert result["verdict"] == "approved"
+            assert result["session_ref"]["observed_head"] == "a" * 40
+            assert hub.report_requirement_graph_node_result.await_count == 1
+            assert adapter1._dispatch_webhook.await_count == 1
+            adapter2._dispatch_webhook.assert_not_awaited()
+            second.worktrees.prepare.assert_not_awaited()
+            hub.finalize.assert_not_awaited()
+            hub.get_task_state.assert_not_awaited()
+            assert not second.graph_journal.load()
+            assert not adapter2.journal.load()
+        finally:
+            for runner in second._running.values():
+                runner.cancel()
+            await asyncio.gather(*second._running.values(), return_exceptions=True)
+            await adapter1.close()
+            await adapter2.close()
+
+
+async def test_graph_cue_result_and_activity_are_fenced_and_cannot_replace_first_submission(tmp_path, settings):
+    async with open_hub(settings) as (app, hub, client):
+        task, _, adapter, config = await _live_cue_graph(app, hub, settings, tmp_path, human_gate=True)
+        claim = await hub.claim_requirement_graph_node(config.worker_id, available_executors=["cue"])
+        graph = {key: claim[key] for key in ("node_id", "attempt_id", "fence", "worker_id")}
+        args = {"task_id": task["id"], **graph}
+        state_args = {key: graph[key] for key in ("worker_id", "attempt_id", "fence")}
+        app.state.db.update_task(task["id"], last_agent_activity_at="2099-01-01T00:00:00Z")
+        state = await hub.get_requirement_graph_attempt_state(task["id"], graph["node_id"], **state_args)
+        assert state["last_agent_activity_at"] is None, "root activity cannot acknowledge this Node"
+        assert state["pending_result"] is None
+        for wrong in ({"worker_id": "other"}, {"fence": graph["fence"] + 1}):
+            with pytest.raises(httpx.HTTPStatusError) as denied:
+                await hub.get_requirement_graph_attempt_state(task["id"], graph["node_id"], **{**state_args, **wrong})
+            assert denied.value.response.status_code == 400
+            assert denied.value.response.json()["error"]["code"] == "forbidden"
+        for wrong in ({"worker_id": "other"}, {"fence": graph["fence"] + 1}, {"node_id": "unknown-node"}):
+            for tool, content in (
+                ("report_requirement_graph_progress", {"message": "Wrong owner"}),
+                ("submit_requirement_graph_node_result", {"summary": "Wrong owner", "verdict": "approved"}),
+            ):
+                rejected = await _mcp_call(client, settings.agent_mcp_token, tool, {**args, **content, **wrong})
+                assert rejected.get("isError"), rejected
+        engine = app.state.engine
+        with pytest.raises(EngineError) as denied_actor:
+            engine.submit_requirement_graph_node_result(
+                task["id"], graph["node_id"], graph["attempt_id"], graph["fence"], config.worker_id,
+                "Forged actor", verdict="approved", actor="executor:codex-osaka",
+            )
+        assert denied_actor.value.code == "forbidden"
+        no_verdict = await _mcp_call(client, settings.agent_mcp_token, "submit_requirement_graph_node_result",
+                                    {**args, "summary": "Missing verdict"})
+        assert no_verdict.get("isError")
+        forged_proof = await _mcp_call(client, settings.agent_mcp_token, "submit_requirement_graph_node_result",
+            {**args, "summary": "Forged proof", "verdict": "approved", "session_ref": {"observed_head": "a" * 40}})
+        assert forged_proof.get("isError")
+        await _submit_cue_mcp(client, settings, task["id"], graph)
+        summary = "Cue inspection completed.\nAgentTodo acceptance: satisfied"
+        replay = engine.submit_requirement_graph_node_result(
+            task["id"], graph["node_id"], graph["attempt_id"], graph["fence"], config.worker_id,
+            summary, verdict="approved", actor="executor:cue",
+        )
+        assert replay["idempotent_replay"] is True
+        with pytest.raises(EngineError) as conflict:
+            engine.submit_requirement_graph_node_result(
+                task["id"], graph["node_id"], graph["attempt_id"], graph["fence"], config.worker_id,
+                "Replacement", verdict="changes_requested", actor="executor:cue",
+            )
+        assert conflict.value.code == "result_conflict"
+        state = await hub.get_requirement_graph_attempt_state(task["id"], graph["node_id"], **state_args)
+        assert state["last_agent_activity_at"]
+        assert state["pending_result"] == {"summary": summary, "verdict": "approved", "exit_code": 0}
+        assert state["outcome"] == "running", "only the worker can add checkout proof and commit"
+        # Revocation still blocks both progress and result submission.
+        with app.state.db.transaction() as conn:
+            conn.execute("UPDATE project_agent_grants SET enabled=0 WHERE project_id=? AND agent_id=?",
+                         ("agent-todo", "cue"))
+        revoked = await _mcp_call(client, settings.agent_mcp_token, "submit_requirement_graph_node_result",
+                                  {**args, "summary": summary, "verdict": "approved"})
+        assert revoked.get("isError")
+        await adapter.close()
 
 
 # =============================================================================

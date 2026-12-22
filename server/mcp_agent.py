@@ -225,6 +225,43 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         )
 
     @mcp.tool()
+    def report_requirement_graph_progress(
+        task_id: str, node_id: str, attempt_id: str,
+        fence: Annotated[int, Field(gt=0)], message: str,
+        worker_id: str | None = None,
+    ) -> str:
+        """Acknowledge and report activity on your live fenced graph Node."""
+        with db.transaction():
+            context = engine.get_my_requirement_graph_node(
+                task_id, node_id, attempt_id, fence, worker_id,
+                actor=current_agent_actor.get(),
+            )
+            engine.report_requirement_graph_progress(
+                task_id, node_id, attempt_id, fence,
+                context["attempt"]["session_ref"]["worker_id"], message,
+                actor=current_agent_actor.get(),
+            )
+        return "ok"
+
+    @mcp.tool()
+    def submit_requirement_graph_node_result(
+        task_id: str, node_id: str, attempt_id: str,
+        fence: Annotated[int, Field(gt=0)], summary: str,
+        verdict: str | None = None, exit_code: int = 0,
+        worker_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Submit Cue's Node summary/verdict after uploading fenced evidence, then stop.
+
+        The result is durable and awaits worker confirmation. The worker preserves
+        its checkout proof and commits through the normal fenced Engine result
+        path. This cannot accept a root task or approve a human gate.
+        """
+        return engine.submit_requirement_graph_node_result(
+            task_id, node_id, attempt_id, fence, worker_id, summary,
+            exit_code=exit_code, verdict=verdict, actor=current_agent_actor.get(),
+        )
+
+    @mcp.tool()
     def expand_requirement_graph(
         task_id: str,
         node_id: str,

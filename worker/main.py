@@ -354,8 +354,36 @@ class WorkerDaemon:
                             claim["task_id"], claim["node_id"], claim["attempt_id"],
                         )
                         continue
+                    adapter = self.adapters.get(self._executor_name(claim.get("executor") or "auto"))
+                    if getattr(adapter, "external_execution", False):
+                        # Cue may have submitted or been revoked between polls.
+                        # Let its fenced monitor read the durable outcome rather
+                        # than cancelling before it can observe the verdict.
+                        adapter.notify_settled(execution_id)
+                        continue
                     self._remotely_aborted.add(execution_id)
                     task.cancel()
+
+    def _resume_external_graph_monitor(self, adapter: Any, entry: dict[str, Any]) -> bool:
+        graph = entry["graph_execution"]
+        attempt_id = graph["attempt_id"]
+        execution_id = f"graph:{attempt_id}"
+        if graph["worker_id"] != self.config.worker_id or execution_id in self._running:
+            return False
+        claim = {
+            **graph, "task_id": entry["task_id"], "execution_id": execution_id,
+            "executor": adapter.name,
+            "node": {"require_verdict": entry.get("require_verdict", False)},
+        }
+        self._graph_claims[execution_id] = claim
+        self._running_executors[execution_id] = adapter.name
+        task = {"id": entry["task_id"], "timeout_sec": entry.get("timeout_sec"),
+                "_graph_execution": graph}
+        self._running[execution_id] = asyncio.create_task(
+            self._execute_graph_node(claim, task, recovered_entry=entry),
+            name=f"graph-attempt-{attempt_id}",
+        )
+        return True
 
     async def recover_graph_attempts(self) -> list[str]:
         """Reconcile locally journaled graph attempts before accepting new work."""
@@ -383,6 +411,33 @@ class WorkerDaemon:
                 "fence": int(entry["fence"]),
             }
             task_id, node_id = str(entry["task_id"]), str(entry["node_id"])
+            adapter = self.adapters.get(self._executor_name(str(entry.get("executor") or "auto")))
+            cue_entry = None
+            if getattr(adapter, "external_execution", False) and hasattr(adapter, "journal"):
+                cue_entries = adapter.journal.load()
+                cue_entry = cue_entries.get(f"graph:{attempt_id}")
+                if cue_entry is None:
+                    # Before graph-aware Cue journaling, graph attempts were
+                    # keyed by root task id. Rehydrate node identity from the
+                    # worker journal and keep the same fenced monitor.
+                    legacy_entry = cue_entries.get(task_id)
+                    if legacy_entry and legacy_entry.get("claim_id") == attempt_id:
+                        cue_entry = dict(legacy_entry)
+                        cue_entry["graph_execution"] = {
+                            "node_id": node_id,
+                            "attempt_id": attempt_id,
+                            "fence": args["fence"],
+                            "worker_id": self.config.worker_id,
+                        }
+                        cue_entry["_legacy_graph_journal"] = True
+                        adapter.journal.upsert(f"graph:{attempt_id}", cue_entry)
+                        adapter.journal.remove(task_id)
+                identity = (cue_entry or {}).get("graph_execution") or {}
+                if (identity.get("attempt_id") != attempt_id or identity.get("node_id") != node_id
+                        or identity.get("fence") != args["fence"]
+                        or identity.get("worker_id") != self.config.worker_id
+                        or (cue_entry or {}).get("task_id") != task_id):
+                    cue_entry = None
             try:
                 state = await self.hub.get_requirement_graph_attempt_state(
                     task_id, node_id, **args,
@@ -401,6 +456,16 @@ class WorkerDaemon:
                         task_id, node_id, attempt_id,
                         sanitize_text(str(exc), self._secrets()),
                     )
+                continue
+
+            if cue_entry is not None and cue_entry.get("graph_execution"):
+                if cue_entry.pop("_legacy_graph_journal", False):
+                    cue_entry["require_verdict"] = bool(state.get("require_verdict", False))
+                else:
+                    cue_entry.setdefault("require_verdict", bool(state.get("require_verdict", False)))
+            if cue_entry is not None and "exit_code" not in entry:
+                if self._resume_external_graph_monitor(adapter, cue_entry):
+                    recovered.append(attempt_id)
                 continue
 
             if state.get("outcome") == "running":
@@ -486,6 +551,8 @@ class WorkerDaemon:
                 if not finalized.get("ok") and finalized.get("reason") != "stale_attempt":
                     continue
             self.graph_journal.remove(attempt_id)
+            if getattr(adapter, "external_execution", False):
+                adapter.clear_inflight(f"graph:{attempt_id}")
             execution_id = f"graph:{attempt_id}"
             self._graph_claims.pop(execution_id, None)
             self._running_executors.pop(execution_id, None)
@@ -502,6 +569,13 @@ class WorkerDaemon:
                 continue
             entries = journal.load()
             for tid, entry in entries.items():
+                if entry.get("graph_execution"):
+                    graph = entry["graph_execution"]
+                    saved = self.graph_journal.load().get(graph["attempt_id"], {})
+                    # A saved worker result has priority over monitor recovery.
+                    if "exit_code" not in saved and self._resume_external_graph_monitor(adapter, entry):
+                        recovered.append(tid)
+                    continue
                 if tid in self._running:
                     continue
                 stage = entry.get("stage") or "execute"
@@ -596,6 +670,7 @@ class WorkerDaemon:
                         "fence": graph_claim["fence"],
                         "worker_id": graph_claim["worker_id"],
                         "legacy_stage_config": stage_config,
+                        "require_verdict": node.get("require_verdict", False),
                         "upstream_artifacts": graph_claim.get("upstream_artifacts", []),
                     },
                 })
@@ -614,6 +689,15 @@ class WorkerDaemon:
                         "fence": graph_claim["fence"],
                         "executor": graph_claim["executor"],
                         "session_ref": {},
+                        "attempt_id": attempt_id,
+                        "worker_id": self.config.worker_id,
+                        "graph_execution": {
+                            "node_id": graph_claim["node_id"],
+                            "attempt_id": attempt_id,
+                            "fence": graph_claim["fence"],
+                            "worker_id": self.config.worker_id,
+                        },
+                        "require_verdict": bool(node.get("require_verdict")),
                     })
                 except OSError as exc:
                     self._graph_claims.pop(execution_id, None)
@@ -690,8 +774,50 @@ class WorkerDaemon:
             stop_event.set()
             return True
 
+    async def _run_graph_adapter(
+        self, claim: dict[str, Any], task: dict[str, Any],
+        adapter: ExecutorAdapter, session_ref: dict[str, Any],
+    ) -> tuple[ExecutionResult, WorktreeHandle, str | None]:
+        task["_graph_execution"]["server_ops"] = _graph_server_ops_allowed(claim, self.config)
+        upstream = claim.get("upstream_artifacts")
+        node = claim["node"]
+        observed_head = None
+        try:
+            if (node.get("depends_on") and task.get("repo")
+                    and (upstream is None or not claim.get("input_digest"))):
+                raise WorktreeError("Hub did not provide a frozen graph input contract")
+            handle = await self.worktrees.prepare(task)
+            if upstream and node.get("workspace_policy") != "none":
+                observed_head = await self.worktrees.verify_code_input_head(handle, upstream[0]["commit_sha"])
+        except WorktreeError:
+            session_ref["code_input_error"] = True
+            raise
+        task["_graph_execution"]["observed_head"] = observed_head
+        self.graph_journal.put(claim["attempt_id"], {
+            "task_id": claim["task_id"], "node_id": claim["node_id"],
+            "fence": claim["fence"], "executor": claim["executor"],
+            "session_ref": session_ref, "workdir": str(handle.workdir),
+            "output_dir": str(handle.output_dir) if handle.output_dir else None,
+            "attempt_id": claim["attempt_id"], "worker_id": claim["worker_id"],
+            "graph_execution": {
+                "node_id": claim["node_id"], "attempt_id": claim["attempt_id"],
+                "fence": claim["fence"], "worker_id": claim["worker_id"],
+            },
+            "require_verdict": bool(node.get("require_verdict")),
+        })
+        prompt = build_graph_prompt(
+            task, node, handle, attempt_id=claim["attempt_id"], fence=claim["fence"],
+            worker_id=claim["worker_id"],
+        )
+        result = await asyncio.wait_for(
+            adapter.run(task, handle, prompt, is_resume=False, session_ref={}, on_progress=None),
+            timeout=float(task.get("timeout_sec") or 3600),
+        )
+        return result, handle, observed_head
+
     async def _execute_graph_node(
         self, claim: dict[str, Any], task: dict[str, Any],
+        *, recovered_entry: dict[str, Any] | None = None,
     ) -> None:
         execution_id = claim["execution_id"]
         attempt_id = claim["attempt_id"]
@@ -707,47 +833,20 @@ class WorkerDaemon:
         adapter: ExecutorAdapter | None = None
         skip_result = False
         result_pending = False
+        preserve_inflight = False
 
         try:
-            task["_graph_execution"]["server_ops"] = _graph_server_ops_allowed(claim, self.config)
             adapter = self._pick_adapter(claim["executor"])
-            upstream = claim.get("upstream_artifacts")
-            observed_head = None
-            try:
-                if (node.get("depends_on") and task.get("repo")
-                        and (upstream is None or not claim.get("input_digest"))):
-                    raise WorktreeError("Hub did not provide a frozen graph input contract")
-                handle = await self.worktrees.prepare(task)
-                if upstream and node.get("workspace_policy") != "none":
-                    observed_head = await self.worktrees.verify_code_input_head(
-                        handle, upstream[0]["commit_sha"],
-                    )
-            except WorktreeError:
-                session_ref["code_input_error"] = True
-                raise
-            self.graph_journal.put(attempt_id, {
-                "task_id": task_id,
-                "node_id": node_id,
-                "fence": fence,
-                "executor": claim["executor"],
-                "session_ref": session_ref,
-                "workdir": str(handle.workdir),
-                "output_dir": str(handle.output_dir) if handle.output_dir else None,
-            })
-            prompt = build_graph_prompt(
-                task, node, handle, attempt_id=attempt_id, fence=fence,
-                worker_id=claim["worker_id"],
-            )
-            timeout_sec = float(task.get("timeout_sec") or 3600)
-            result = await asyncio.wait_for(
-                adapter.run(
-                    task, handle, prompt,
-                    is_resume=False,
-                    session_ref={},
-                    on_progress=None,
-                ),
-                timeout=timeout_sec,
-            )
+            if recovered_entry is not None:
+                observed_head = recovered_entry.get("observed_head")
+                dispatched_dt = _parse_iso_utc(recovered_entry.get("dispatched_at"))
+                elapsed = max(0.0, (datetime.now(timezone.utc) - dispatched_dt).total_seconds()) if dispatched_dt else 0.0
+                result = await asyncio.wait_for(
+                    adapter.monitor_recovered(recovered_entry),
+                    timeout=max(0.01, float(task.get("timeout_sec") or 3600) - elapsed),
+                )
+            else:
+                result, handle, observed_head = await self._run_graph_adapter(claim, task, adapter, session_ref)
             exit_code = result.exit_code
             summary = result.summary
             session_ref = dict(result.session_ref)
@@ -757,8 +856,12 @@ class WorkerDaemon:
             if observed_head:
                 session_ref["observed_head"] = observed_head
             verdict = result.verdict if node.get("require_verdict") else None
+            external = getattr(adapter, "external_execution", False)
+            if external and result.skip_finalize:
+                skip_result = True
             if (
                 exit_code == 0
+                and not skip_result
                 and node.get("require_verdict")
                 and verdict not in {"approved", "changes_requested"}
             ):
@@ -768,7 +871,7 @@ class WorkerDaemon:
                     if summary else
                     "Node requires an explicit approved or changes_requested verdict."
                 )
-            if result.skip_finalize:
+            if result.skip_finalize and not external:
                 exit_code = 1
                 summary = summary or "Graph Nodes must finalize through the worker attempt fence."
             if exit_code == 0 and handle is not None and not getattr(adapter, "external_execution", False):
@@ -796,6 +899,9 @@ class WorkerDaemon:
         except asyncio.CancelledError:
             if execution_id in self._remotely_aborted:
                 skip_result = True
+            elif self._shutting_down and getattr(adapter, "external_execution", False):
+                skip_result = True
+                preserve_inflight = True
             else:
                 exit_code = 1
                 summary = "worker stopped before the graph Node completed"
@@ -816,6 +922,13 @@ class WorkerDaemon:
                         "fence": fence,
                         "executor": claim["executor"],
                         "session_ref": session_ref,
+                        "attempt_id": attempt_id,
+                        "worker_id": self.config.worker_id,
+                        "graph_execution": {
+                            "node_id": node_id, "attempt_id": attempt_id,
+                            "fence": fence, "worker_id": self.config.worker_id,
+                        },
+                        "require_verdict": bool(node.get("require_verdict")),
                         "exit_code": exit_code,
                         "summary": summary,
                         "verdict": verdict if exit_code == 0 else None,
@@ -891,10 +1004,14 @@ class WorkerDaemon:
                 finally:
                     self._finalizing.discard(execution_id)
             else:
-                try:
-                    self.graph_journal.remove(attempt_id)
-                except OSError:
-                    log.exception("could not remove stale graph journal entry %s", attempt_id)
+                if not preserve_inflight:
+                    try:
+                        self.graph_journal.remove(attempt_id)
+                    except OSError:
+                        log.exception("could not remove stale graph journal entry %s", attempt_id)
+            if (not preserve_inflight and not result_pending
+                    and getattr(adapter, "external_execution", False)):
+                adapter.clear_inflight(execution_id)
             self._running.pop(execution_id, None)
             self._running_executors.pop(execution_id, None)
             if not result_pending:
