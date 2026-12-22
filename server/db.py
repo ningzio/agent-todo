@@ -686,9 +686,20 @@ class Database:
 
     def list_attachments(self, task_id: str) -> list[dict[str, Any]]:
         with self._lock:
-            return [dict(r) for r in self._conn.execute(
-                "SELECT * FROM task_attachments WHERE task_id=? ORDER BY created_at, id", (task_id,)
+            records = [dict(r) for r in self._conn.execute(
+                "SELECT attachment.*,artifact.node_id,artifact.attempt_id,node.node_key "
+                "FROM task_attachments AS attachment "
+                "LEFT JOIN artifacts AS artifact ON artifact.artifact_id=attachment.id "
+                "LEFT JOIN nodes AS node ON node.node_id=artifact.node_id "
+                "WHERE attachment.task_id=? ORDER BY attachment.created_at,attachment.id",
+                (task_id,),
             ).fetchall()]
+            for record in records:
+                if record.get("node_id") is None and record.get("attempt_id") is None:
+                    record.pop("node_id", None)
+                    record.pop("attempt_id", None)
+                    record.pop("node_key", None)
+            return records
 
     def get_attachment(self, task_id: str, attachment_id: str) -> dict[str, Any] | None:
         with self._lock:

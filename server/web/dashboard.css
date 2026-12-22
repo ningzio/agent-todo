@@ -898,7 +898,7 @@ html[data-theme="dark"] .task-detail { --stage-green: #7dcc9e; --stage-green-bg:
 .detail-primary .attachment-list li { display: flex; flex-direction: column; align-items: stretch; border: 1px solid var(--hub-line); border-radius: 4px; }
 .detail-primary .attachment-link, .detail-primary .attachment-preview { min-height: 56px; padding: 6px; gap: 8px; font-size: 11px; }
 .detail-primary .attachment-preview img, .detail-primary .thumbnail-error, .detail-primary .attachment-type-icon { width: 58px; height: 46px; }
-.detail-primary .attachment-meta { font-size: 10px; }
+.detail-primary .attachment-meta { font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .detail-primary #attachments-more { min-height: 30px; margin-top: 8px; font-size: 11px; }
 .detail-primary .detail-section .detail-section { margin-top: 10px; padding-top: 10px; }
 .detail-primary .related { padding: 4px 0; font-size: 11px; }

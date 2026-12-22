@@ -286,7 +286,7 @@ def choose_space(page, space_id):
 
 
 def check_overview_and_spaces(page, fixture, width, output):
-    expect(page.locator('.primary-nav [data-view]')).to_have_count(3)
+    expect(page.locator('.primary-nav [data-view]')).to_have_count(4)
     expect(page.locator(".sidebar-worker")).to_have_count(3)
     expect(page.locator(".overview-status-row")).to_have_count(8)
     expect(page.locator(".overview-distribution")).to_contain_text("314 个任务")
@@ -585,13 +585,15 @@ def check_attachments_and_safety(page, fixture, width, output):
 
     long_name = f"{LONG}.html"
     fixture.attachments["T-8"] = [
-        dict(id="mixed-image", name="混合附件.png", size_bytes=2048, media_type="image/png"),
+        dict(id="mixed-image", name="混合附件.png", size_bytes=2048, media_type="image/png",
+             node_key="research", attempt_id="attempt-research-12345678"),
         dict(id="mixed-html", name=long_name, size_bytes=4096, media_type="text/html"),
     ]
     open_task(page, "T-8")
     page.locator('[data-detail-tab="attachments"]').click()
     expect(page.locator(".attachment-list > li")).to_have_count(2)
     expect(page.locator('[data-detail-tab="attachments"]')).to_contain_text("2")
+    expect(page.locator(".attachment-list > li:first-child")).to_contain_text("节点证据 · research · attempt-")
     geometry = page.locator(".attachment-list").evaluate("""list => {
       const cards = [...list.children];
       const image = cards[0].querySelector("img").getBoundingClientRect();

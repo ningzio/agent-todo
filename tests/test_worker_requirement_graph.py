@@ -192,8 +192,12 @@ Path(args[args.index("-o") + 1]).write_text("Probes completed.\\nAgentTodo accep
             assert await daemon.poll_once()
             await asyncio.gather(*list(daemon._running.values()))
             state = app.state.engine.get_requirement_graph_state(task["id"])
-            assert state["root_status"] == "awaiting_acceptance", state
+            assert state["root_status"] == "needs_review", state
             assert state["task_status"] == "in_review"
+            assert app.state.db.get_task(task["id"])["result_summary"].startswith(
+                "Node execute (blocked)"
+            )
+            assert "structured evidence attachment" in app.state.db.get_task(task["id"])["blocking_question"]
             assert state["graph"]["nodes"][0]["permission_mode"] == "workspace-write"
             assert "server-ops" in state["graph"]["nodes"][0]["required_capabilities"]
             assert not daemon.graph_journal.load()

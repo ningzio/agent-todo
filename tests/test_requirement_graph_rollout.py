@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 from contextlib import contextmanager
 from datetime import timedelta
 
@@ -11,7 +12,7 @@ from server.db import iso, now_dt
 from server.engine import EngineError
 from server.main import create_app
 from shared.requirement_graph import RequirementNodeSpec
-from shared.models import TaskCreate, WorkerHeartbeatRequest
+from shared.models import AttachmentUpload, TaskCreate, WorkerHeartbeatRequest
 
 
 ADMIN = {"Authorization": "Bearer adm"}
@@ -363,11 +364,12 @@ def test_custom_graph_routes_cue_and_dot_readonly_nodes(settings):
         def custom_task(
             title: str, executor: str, *, permission_mode: str = "readonly",
             node_permissions: list[str] | None = None,
+            acceptance: str = "The QC report is complete.",
         ):
             task = app.state.engine.create_task(TaskCreate(
                 title=title,
                 description="Run the readonly QC step.",
-                acceptance_criteria="The QC report is complete.",
+                acceptance_criteria=acceptance,
                 workflow_type="simple",
                 repo="agent-todo",
                 required_capabilities=["server-ops"],
@@ -380,7 +382,7 @@ def test_custom_graph_routes_cue_and_dot_readonly_nodes(settings):
                 [RequirementNodeSpec(
                     node_key="qc",
                     instruction="Run the readonly QC step.",
-                    acceptance="The QC report is complete.",
+                    acceptance=acceptance,
                     permission_mode=permission_mode,
                     required_permissions=node_permissions or permissions,
                     required_capabilities=[executor],
@@ -410,6 +412,16 @@ def test_custom_graph_routes_cue_and_dot_readonly_nodes(settings):
         )
         assert cue_claim["task_id"] == cue_task["id"]
         assert cue_claim["node_id"] == cue_node["node_id"]
+        proof = app.state.engine.upload_attachment(
+            cue_task["id"],
+            AttachmentUpload(
+                filename="qc.txt", media_type="text/plain",
+                content_base64=base64.b64encode(b"Cue checked the rendered page.").decode(),
+            ),
+            attempt_id=cue_claim["attempt_id"],
+        )
+        assert proof["node_id"] == cue_node["node_id"]
+        assert proof["attempt_id"] == cue_claim["attempt_id"]
         app.state.engine.finish_requirement_graph_node(
             cue_task["id"], cue_node["node_id"], cue_claim["attempt_id"],
             cue_claim["fence"], "mac-local",
@@ -420,7 +432,9 @@ def test_custom_graph_routes_cue_and_dot_readonly_nodes(settings):
         assert cue_after["status"] == "in_review"
         assert cue_after["needs_human"] is True
 
-        dot_task, dot_node = custom_task("Dot graph review", "dot")
+        dot_task, dot_node = custom_task(
+            "Dot graph review", "dot", acceptance="The readonly QC review is complete.",
+        )
         app.state.engine.register_dot_node()
         app.state.engine.grant_dot_project("agent-todo")
         app.state.engine.dot.subscribe(
@@ -453,6 +467,18 @@ def test_custom_graph_routes_cue_and_dot_readonly_nodes(settings):
         dot_after = app.state.db.get_task(dot_task["id"])
         assert dot_after["status"] == "in_review"
         assert dot_after["needs_human"] is True
+
+        # A text-only reply cannot satisfy an explicit attachment requirement.
+        report_task, _ = custom_task("Dot QC report", "dot")
+        assert app.state.engine.prepare_dot_dispatches() == 1
+        report_dispatch = app.state.engine.dot.latest_dispatch(report_task["id"])
+        report_args = (report_task["id"], report_dispatch["dispatch_id"], "dot")
+        app.state.engine.claim_for_push_node(*report_args)
+        held = app.state.engine.submit_dot_result(
+            *report_args, "QC complete.\nAgentTodo acceptance: satisfied",
+        )
+        assert held["node_status"] == "in_review"
+        assert not app.state.engine.list_attachments(report_task["id"])
 
         clarify_task, clarify_node = custom_task("Dot graph clarification", "dot")
         assert app.state.engine.prepare_dot_dispatches() == 1

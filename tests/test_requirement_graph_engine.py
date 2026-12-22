@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
@@ -11,7 +12,7 @@ from server.db import Database, iso, now_iso
 from server.engine import EngineError, TaskEngine
 from server.notifier.console import ConsoleEmailProvider
 from server.notifier.dispatcher import NotificationDispatcher
-from shared.models import TaskCreate, WorkerFinalizeRequest, WorkerHeartbeatRequest
+from shared.models import AttachmentUpload, TaskCreate, WorkerFinalizeRequest, WorkerHeartbeatRequest
 from shared.requirement_graph import canonical_json, graph_attempt_branch, manifest_digest
 
 
@@ -1440,6 +1441,17 @@ def test_graph_completion_with_empty_or_unconfirmed_acceptance_is_held(stack, su
 
     stack.engine.answer_clarification(task["id"], "Continue and provide evidence for each acceptance item.")
     retry = stack.engine.claim_requirement_graph_node(task["id"], node_id, "osaka-a1-01")
+    uploaded = stack.engine.upload_attachment(
+        task["id"],
+        AttachmentUpload(
+            filename="acceptance-report.md",
+            content_base64=base64.b64encode(b"Cited scope and findings").decode("ascii"),
+            media_type="text/markdown",
+        ),
+        attempt_id=retry["attempt_id"],
+    )
+    assert uploaded["node_id"] == node_id
+    assert uploaded["attempt_id"] == retry["attempt_id"]
     completed = stack.engine.finish_requirement_graph_node(
         task["id"], node_id, retry["attempt_id"], retry["fence"], "osaka-a1-01",
         "Reviewed the documented rollout path and cited each relevant file and line.\n"
@@ -1447,3 +1459,63 @@ def test_graph_completion_with_empty_or_unconfirmed_acceptance_is_held(stack, su
     )
     assert completed["node_status"] == "succeeded"
     assert completed["root_status"] == "awaiting_acceptance"
+
+
+def test_graph_acceptance_requires_fenced_structured_evidence_and_syncs_task_result(stack):
+    task, _ = _root_graph(stack)
+    node_id = f"node:{task['id']}:only"
+    with stack.db.transaction() as conn:
+        conn.execute(
+            "UPDATE nodes SET acceptance=? WHERE node_id=?",
+            ("Provide report evidence for the findings.", node_id),
+        )
+    claim = stack.engine.claim_requirement_graph_node(task["id"], node_id, "osaka-a1-01")
+    summary = "Report includes findings and scope.\nAgentTodo acceptance: satisfied"
+
+    held = stack.engine.finish_requirement_graph_node(
+        task["id"], node_id, claim["attempt_id"], claim["fence"], "osaka-a1-01", summary,
+    )
+
+    assert held["completion_status"] == "needs_human_guidance"
+    assert held["completion_reason"] == "evidence_missing"
+    assert held["node_status"] == "in_review"
+    assert "Node only (blocked)" in stack.db.get_task(task["id"])["result_summary"]
+    assert stack.engine.list_attachments(task["id"]) == []
+
+    stack.engine.answer_clarification(task["id"], "Attach the report before marking the criterion satisfied.")
+    retry = stack.engine.claim_requirement_graph_node(task["id"], node_id, "osaka-a1-01")
+    upload = AttachmentUpload(
+        filename="findings.md",
+        content_base64=base64.b64encode(b"Finding A: source file and line cited.").decode("ascii"),
+        media_type="text/markdown",
+    )
+    artifact = stack.engine.upload_requirement_graph_node_evidence(
+        task["id"], node_id, retry["attempt_id"], retry["fence"], "osaka-a1-01", upload,
+    )
+    assert artifact["node_id"] == node_id
+    assert artifact["attempt_id"] == retry["attempt_id"]
+    assert artifact["uri"].endswith(f"/attachments/{artifact['id']}")
+
+    completed = stack.engine.finish_requirement_graph_node(
+        task["id"], node_id, retry["attempt_id"], retry["fence"], "osaka-a1-01", summary,
+    )
+
+    assert completed["node_status"] == "succeeded"
+    assert completed["evidence_artifact_ids"] == [artifact["id"]]
+    task_after = stack.db.get_task(task["id"])
+    assert "Node only (completed)" in task_after["result_summary"]
+    assert "AgentTodo acceptance: satisfied" in task_after["result_summary"]
+    attachment = stack.engine.list_attachments(task["id"])[0]
+    assert attachment["id"] == artifact["id"]
+    assert attachment["node_key"] == "only"
+    assert attachment["attempt_id"] == retry["attempt_id"]
+    graph_artifact = stack.engine.get_requirement_graph_state(task["id"])["graph"]["artifacts"][0]
+    assert graph_artifact["artifact_id"] == artifact["id"]
+    assert graph_artifact["sha256"] == artifact["sha256"]
+    assert graph_artifact["uri"] == artifact["uri"]
+
+    with pytest.raises(EngineError) as stale_upload:
+        stack.engine.upload_requirement_graph_node_evidence(
+            task["id"], node_id, retry["attempt_id"], retry["fence"], "osaka-a1-01", upload,
+        )
+    assert stale_upload.value.code == "stale_attempt"

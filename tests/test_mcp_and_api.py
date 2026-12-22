@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 
 import pytest
@@ -33,7 +34,8 @@ AGENT_TOOLS = {
     "submit_stage_result", "propose_followup_task", "create_subtask", "upload_attachment",
     "get_attachment",
     "get_task_detail", "get_task_event", "search_tasks",
-    "get_my_requirement_graph_node", "expand_requirement_graph",
+    "get_my_requirement_graph_node", "upload_requirement_graph_node_evidence",
+    "expand_requirement_graph",
 }
 
 
@@ -463,6 +465,29 @@ def test_agent_mcp_expansion_checks_revision_and_permission_ceiling(client):
     assert refreshed_attempt["attempt"]["attempt_id"] == claim["attempt_id"]
     assert refreshed_attempt["attempt"]["ordinal"] == claim["fence"]
     assert refreshed_attempt["attempt"]["session_ref"]["worker_id"] == claim["worker_id"]
+    uploaded = call(client, "/mcp/agent", "agent-tok", "upload_requirement_graph_node_evidence", {
+        "task_id": task_id,
+        "node_id": parent["node_id"],
+        "attempt_id": claim["attempt_id"],
+        "fence": claim["fence"],
+        "filename": "node-report.md",
+        "content_base64": base64.b64encode(b"reviewable node report").decode("ascii"),
+        "media_type": "text/markdown",
+    })
+    assert uploaded["node_id"] == parent["node_id"]
+    assert uploaded["node_key"] == "expandable-parent"
+    assert uploaded["attempt_id"] == claim["attempt_id"]
+    muse_detail = call(client, "/mcp/muse", "muse-tok", "get_task_detail", {
+        "task_id": task_id,
+    })
+    attachment = muse_detail["attachments"][0]
+    assert attachment["id"] == uploaded["id"]
+    assert attachment["node_key"] == "expandable-parent"
+    assert attachment["attempt_id"] == claim["attempt_id"]
+    graph = call(client, "/mcp/muse", "muse-tok", "get_requirement_graph_state", {
+        "task_id": task_id,
+    })["graph"]
+    assert graph["artifacts"][0]["artifact_id"] == uploaded["id"]
     stale_read = rpc(client, "/mcp/agent", "agent-tok", "tools/call", {
         "name": "get_my_requirement_graph_node",
         "arguments": {

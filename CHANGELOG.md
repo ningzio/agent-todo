@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Allow live Requirement graph Node attempts to upload fenced report/log evidence as task attachments and Node-owned Artifacts, show Node and attempt ownership in Hub attachment details, sync Node results into the task summary, and hold satisfied acceptance markers when structured evidence is missing.
 - Build downstream Requirement graph Node worktrees from completed predecessor delivery refs and verify their commit SHA before checkout, preserving serial writer and test handoff.
 - Route explicit readonly custom graph Nodes through Cue pull-worker claims and Dot's existing fenced push dispatch path without widening the default Osaka-only graph route or research legacy dispatch.
 - Let Muse plan and edit a custom Requirement DAG for a fresh non-research draft before approval, and keep that graph unsealed until Muse explicitly activates it. Preserve read-only research legacy dispatch, guarded canary and batch rollouts, and the default route for unplanned tasks.
