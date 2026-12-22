@@ -40,6 +40,17 @@ ABORTED_TASK_STATUSES = frozenset({"cancelled", "failed"})
 _TRUNCATION_SUFFIX = (
     "\n\n[Truncated for webhook size limit; call get_my_task(task_id) for full specification]"
 )
+_GRAPH_INSTRUCTIONS = (
+    "First call get_my_requirement_graph_node with task_id, node_id, attempt_id, fence, "
+    "and worker_id from this payload. Read node.instruction, node.acceptance and "
+    "upstream_artifacts; get_my_task supplies only root task context. "
+    "Respect the Node's permissions and all human gates. "
+    "Do not call the legacy task-level submit_stage_result or transition the root task."
+)
+_GRAPH_TRUNCATION_SUFFIX = (
+    "\n\n[Truncated for webhook size limit; call get_my_requirement_graph_node with "
+    "task_id, node_id, attempt_id, fence, and worker_id from this payload for the full Node contract]"
+)
 _BEARER_RE = re.compile(r"(Bearer\s+)[^\s\"',;]+", re.IGNORECASE)
 
 
@@ -79,7 +90,8 @@ def _encode_json(payload: dict[str, Any]) -> bytes:
 
 
 def _truncate_field_to_fit(
-    payload: dict[str, Any], field_name: str, max_bytes: int
+    payload: dict[str, Any], field_name: str, max_bytes: int,
+    *, suffix: str = _TRUNCATION_SUFFIX,
 ) -> bytes:
     data = payload["data"]
     original = data.get(field_name) or ""
@@ -94,7 +106,7 @@ def _truncate_field_to_fit(
     best: bytes | None = None
     while lo <= hi:
         mid = (lo + hi) // 2
-        candidate = (original[:mid].rstrip() + _TRUNCATION_SUFFIX) if mid > 0 else _TRUNCATION_SUFFIX.strip()
+        candidate = (original[:mid].rstrip() + suffix) if mid > 0 else suffix.strip()
         data[field_name] = candidate
         cand_bytes = _encode_json(payload)
         if len(cand_bytes) <= max_bytes:
@@ -115,6 +127,7 @@ def build_cloudevents_payload(
     claim_id: str,
     dispatch_id: str,
     handle: WorktreeHandle | None = None,
+    prompt: str = "",
     max_bytes: int = MAX_WEBHOOK_BODY_BYTES,
 ) -> tuple[dict[str, Any], bytes]:
     """Construct a bounded CloudEvents 1.0 JSON payload with no secrets."""
@@ -141,7 +154,23 @@ def build_cloudevents_payload(
             "output_dir": str(handle.output_dir) if (handle and handle.output_dir) else None,
         },
     }
-    if task.get("plan"):
+    graph = task.get("_graph_execution")
+    if graph:
+        # A graph Node's name need not exist in the frozen legacy task plan.
+        # Use only the contract and identity carried by the fenced Node claim.
+        stage_config = graph.get("legacy_stage_config") or {}
+        payload["data"].update(
+            role=stage_config.get("role"),
+            stage_config=stage_config,
+            node_id=graph["node_id"],
+            attempt_id=graph["attempt_id"],
+            attempt=graph["fence"],
+            fence=graph["fence"],
+            worker_id=graph["worker_id"],
+            instructions=_GRAPH_INSTRUCTIONS + (f"\n\n{prompt}" if prompt else ""),
+            upstream_artifacts=graph.get("upstream_artifacts", []),
+        )
+    elif task.get("plan"):
         policy = task_stage(task)
         payload["data"].update(
             role=policy.role,
@@ -154,6 +183,10 @@ def build_cloudevents_payload(
         encoded = _truncate_field_to_fit(payload, "description", max_bytes)
     if len(encoded) > max_bytes:
         encoded = _truncate_field_to_fit(payload, "acceptance_criteria", max_bytes)
+    if graph and len(encoded) > max_bytes:
+        encoded = _truncate_field_to_fit(
+            payload, "instructions", max_bytes, suffix=_GRAPH_TRUNCATION_SUFFIX,
+        )
     return payload, encoded
 
 
@@ -384,11 +417,12 @@ class CueWebhookAdapter:
         session_ref: dict[str, Any],
         on_progress: ProgressCallback | None = None,
     ) -> ExecutionResult:
-        del prompt, is_resume
+        del is_resume
         task_id = task["id"]
         stage = task.get("current_stage") or "execute"
         claim_id = (
-            session_ref.get("claim_id")
+            (task.get("_graph_execution") or {}).get("attempt_id")
+            or session_ref.get("claim_id")
             or (task.get("session_refs") or {}).get(stage, {}).get("claim_id")
             or uuid4().hex
         )
@@ -402,6 +436,7 @@ class CueWebhookAdapter:
             claim_id=claim_id,
             dispatch_id=dispatch_id,
             handle=handle,
+            prompt=prompt,
         )
 
         dispatched_at = _utc_now_iso_z()

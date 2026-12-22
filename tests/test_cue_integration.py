@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -25,6 +26,8 @@ from shared.models import (
     WorkerHeartbeatRequest,
     WorkflowType,
 )
+from shared.workflows import DEFAULT_CONFIG, StageDef, task_stage
+from worker.adapters.base import ExecutionResult
 from worker.adapters.cue_webhook import (
     MAX_WEBHOOK_BODY_BYTES,
     CueWebhookAdapter,
@@ -393,6 +396,211 @@ def test_cloudevents_payload_enforces_size_limit_and_omits_secrets():
     assert payload["data"]["task_id"] == "T-500"
     assert payload["data"]["attempt"] == 1
     assert "get_my_task" in payload["data"]["description"]
+
+
+def _quick_fix_task(stack, **fields):
+    # quick_fix is a deployment-defined preset, not part of the shipped catalog.
+    config = Path(stack.settings.workflow_config_path)
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(DEFAULT_CONFIG.read_text() + (
+        '\n[[workflows.quick_fix.stages]]\nname = "execute"\nrole = "dev"\n'
+    ))
+    return stack.engine.create_task(TaskCreate(workflow_type="quick_fix", **fields))
+
+
+def _graph_cue_task(stack):
+    task = _quick_fix_task(
+        stack, title="Cue graph dispatch",
+        description="Root task context, not the QC instruction.",
+        acceptance_criteria="Root acceptance.",
+    )
+    assert [stage["name"] for stage in task["plan"]["stages"]] == ["execute"]
+    policy = StageDef(
+        name="cue_qc", role="qc", default_executor="cue",
+        default_permission="readonly", requires_verdict=True,
+        allow_fallback_advance=False, required_capabilities=["cue", "macos"],
+        required_permissions=["task.claim", "task.submit", "code.read"],
+        session_permissions_max=["task.claim", "task.submit", "code.read"],
+        prompt_contract="Verify the delivered commit and attach screenshots.",
+    ).model_dump()
+    task.update(
+        current_stage="cue_qc", stage_executor="cue", permission_mode="readonly",
+        _graph_execution={
+            "node_id": f"node:{task['id']}:cue_qc", "attempt_id": "graph-attempt-3",
+            "fence": 3, "worker_id": "cue-mac-01", "legacy_stage_config": policy,
+            "upstream_artifacts": [{"commit_sha": "a" * 40, "node_id": "writer"}],
+        },
+    )
+    return task
+
+
+@pytest.mark.parametrize("include_plan", [True, False])
+def test_graph_cue_payload_uses_node_contract_instead_of_root_plan(stack, include_plan):
+    task = _graph_cue_task(stack)
+    if not include_plan:
+        task.pop("plan")
+    graph = task["_graph_execution"]
+    payload, raw = build_cloudevents_payload(
+        task, stage="cue_qc", claim_id=graph["attempt_id"],
+        dispatch_id=f"agenttodo:{task['id']}:cue_qc:{graph['attempt_id']}",
+    )
+    data = payload["data"]
+    assert json.loads(raw) == payload
+    assert data["stage"] == "cue_qc"
+    assert data["role"] == "qc"
+    assert data["stage_config"] == graph["legacy_stage_config"]
+    assert data["permission_mode"] == "readonly"
+    assert data["attempt"] == 3
+    for field in ("node_id", "attempt_id", "fence", "worker_id", "upstream_artifacts"):
+        assert data[field] == graph[field]
+    assert "get_my_requirement_graph_node" in data["instructions"]
+    assert "node.instruction" in data["instructions"]
+    assert "node.acceptance" in data["instructions"]
+    assert "Do not call the legacy task-level submit_stage_result" in data["instructions"]
+
+
+def test_legacy_cue_payload_preserves_routed_stage_contract(stack):
+    task = _quick_fix_task(
+        stack, title="Legacy Cue", stage_executor="cue",
+        description="Legacy instructions.", acceptance_criteria="Legacy acceptance.",
+    )
+    policy = task_stage(task)
+    payload, raw = build_cloudevents_payload(
+        task, stage="execute", claim_id="legacy-claim",
+        dispatch_id=f"agenttodo:{task['id']}:execute:legacy-claim",
+        prompt="Legacy launch prompt remains unused by the webhook protocol.",
+    )
+    data = payload["data"]
+    assert json.loads(raw) == payload
+    assert data["stage"] == "execute"
+    assert data["role"] == policy.role
+    assert data["stage_config"] == policy.model_dump()
+    assert data["description"] == "Legacy instructions."
+    assert data["acceptance_criteria"] == "Legacy acceptance."
+    assert data["attempt_id"] == "legacy-claim"
+    assert data["instructions"] == (
+        "First call get_my_task; read stage_history and artifacts for upstream reports and evidence. "
+        "Follow the stage contract and submit an explicit verdict when required."
+    )
+    assert data["upstream_artifacts"] == {
+        "branch_name": None, "commit_sha": None, "pr_url": None, "pushed": None,
+    }
+    assert "node_id" not in data
+    assert "fence" not in data
+
+
+@pytest.mark.asyncio
+async def test_graph_cue_dispatch_forwards_prompt_and_fenced_identity(stack, tmp_path, monkeypatch):
+    task = _graph_cue_task(stack)
+    graph = task["_graph_execution"]
+    requests = []
+    monitors = []
+
+    def receive(request):
+        requests.append(request)
+        return httpx.Response(202)
+
+    async def monitor(**kwargs):
+        monitors.append(kwargs)
+        return ExecutionResult(exit_code=0, summary="Monitor stub: dispatch test only.")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as client:
+        adapter = CueWebhookAdapter(
+            hub=stack, worker_id=graph["worker_id"], webhook_url="https://cue.test/hook",
+            inflight_state_path=tmp_path / "cue-inflight.json", http_client=client,
+        )
+        monkeypatch.setattr(adapter, "_monitor_until_settled", monitor)
+        prompt = "Node instruction\nInspect the frozen commit and upload a Cue screenshot."
+        result = await adapter.run(
+            task, None, prompt, is_resume=False, session_ref={"claim_id": "stale-legacy-claim"},
+        )
+    assert result.exit_code == 0
+    assert len(requests) == 1
+    data = json.loads(requests[0].content)["data"]
+    assert prompt in data["instructions"]
+    assert data["attempt_id"] == graph["attempt_id"]
+    assert data["fence"] == graph["fence"]
+    assert requests[0].headers["x-idempotency-key"] == (
+        f"agenttodo:{task['id']}:cue_qc:{graph['attempt_id']}"
+    )
+    assert monitors[0]["claim_id"] == graph["attempt_id"]
+
+
+@pytest.mark.asyncio
+async def test_worker_graph_claim_reaches_cue_webhook_with_node_contract(stack, tmp_path, monkeypatch):
+    task = _graph_cue_task(stack)
+    graph = task.pop("_graph_execution")
+    graph["upstream_artifacts"] = []  # This dispatch-only claim has no repository.
+    task.update(current_stage="execute", permission_mode="workspace-write")
+    instruction = "Check the delivered commit in Cue and attach a screenshot."
+    node = {
+        "node_id": graph["node_id"], "node_key": "cue_qc", "task_id": task["id"],
+        "instruction": instruction, "acceptance": "A Cue screenshot is attached.",
+        "permission_mode": "readonly", "required_capabilities": ["cue", "macos"],
+        "legacy_stage_config": graph["legacy_stage_config"],
+        "workspace_policy": "none", "require_verdict": True,
+    }
+    claim = {
+        **{key: graph[key] for key in ("node_id", "attempt_id", "fence", "worker_id", "upstream_artifacts")},
+        "task_id": task["id"], "task": task, "node": node, "executor": "cue",
+        "permission_mode": "readonly", "capabilities": ["cue", "macos"],
+    }
+    hub = AsyncMock()
+    hub.claim_requirement_graph_node.return_value = claim
+    hub.report_requirement_graph_node_result.return_value = {"ok": True}
+    hub.finalize_requirement_graph_node.return_value = {"ok": True}
+    requests = []
+
+    def receive(request):
+        requests.append(request)
+        return httpx.Response(202)
+
+    async def monitor(**kwargs):
+        # This regression covers claim -> dispatch, not external Cue completion.
+        return ExecutionResult(exit_code=124, summary="Dispatch-only monitor stub.", allow_fallback_advance=False)
+
+    daemon, adapter, cfg = _make_cue_daemon(
+        tmp_path, hub, "https://cue.test/hook", worker_id=graph["worker_id"],
+        webhook_token=None,
+    )
+    cfg.capabilities.append("macos")
+    cfg.drain_marker_path = str(tmp_path / "worker.drain")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as client:
+        adapter._client = client
+        monkeypatch.setattr(adapter, "_monitor_until_settled", monitor)
+        assert await daemon.poll_once()
+        await asyncio.wait_for(asyncio.gather(*list(daemon._running.values())), timeout=3)
+
+    assert len(requests) == 1
+    data = json.loads(requests[0].content)["data"]
+    assert data["stage"] == "cue_qc"
+    assert data["role"] == "qc"
+    assert data["stage_config"] == node["legacy_stage_config"]
+    assert data["permission_mode"] == "readonly"
+    assert instruction in data["instructions"]
+    assert node["acceptance"] in data["instructions"]
+    for field in ("node_id", "attempt_id", "fence", "worker_id", "upstream_artifacts"):
+        assert data[field] == graph[field]
+    assert requests[0].headers["x-idempotency-key"].endswith(f":cue_qc:{graph['attempt_id']}")
+    assert hub.report_requirement_graph_node_result.await_args.kwargs["exit_code"] == 124
+    hub.finalize.assert_not_awaited()
+    hub.claim.assert_not_awaited()
+
+
+def test_graph_cue_large_prompt_keeps_fenced_instruction_lookup(stack):
+    task = _graph_cue_task(stack)
+    graph = task["_graph_execution"]
+    payload, raw = build_cloudevents_payload(
+        task, stage="cue_qc", claim_id=graph["attempt_id"], dispatch_id="graph-large",
+        prompt="Node instruction\n" + "检查截图" * MAX_WEBHOOK_BODY_BYTES,
+    )
+    assert len(raw) <= MAX_WEBHOOK_BODY_BYTES
+    assert json.loads(raw) == payload
+    assert "Truncated" in payload["data"]["instructions"]
+    assert "get_my_requirement_graph_node" in payload["data"]["instructions"]
+    assert payload["data"]["node_id"] == graph["node_id"]
+    assert payload["data"]["attempt_id"] == graph["attempt_id"]
+    assert payload["data"]["fence"] == graph["fence"]
 
 
 # =============================================================================
@@ -1586,6 +1794,8 @@ worker_id = "cue-vm-auth"
 hub_url = "http://hub.test"
 worker_token = "${{TEST_WT_AUTH}}"
 capabilities = ["cue"]
+worktree_root = "{tmp_path / 'worktrees'}"
+scratch_root = "{tmp_path / 'scratch'}"
 cue_webhook_url = "{fake_cue.url}"
 cue_webhook_token = "${{TEST_CUE_HOOK_AUTH}}"
 cue_ack_timeout_sec = 5.0

@@ -133,4 +133,12 @@ Worker 发送的请求格式遵循 CloudEvents 1.0 JSON 风格，请求体硬上
 }
 ```
 
-Cue 侧收到派发后，推荐在调用 `/mcp/agent` 的 `report_progress` / `request_clarification` / `upload_attachment` / `submit_stage_result` 时透传 `attempt_id`（即 `data.attempt_id`），以获得同尝试幂等保护与过期尝试防串扰校验。
+Legacy Cue 任务收到派发后，推荐在调用 `/mcp/agent` 的 `report_progress` / `request_clarification` / `upload_attachment` / `submit_stage_result` 时透传 `attempt_id`（即 `data.attempt_id`），以获得同尝试幂等保护与过期尝试防串扰校验。
+
+### Requirement Graph 节点派发
+
+图节点的 `data.stage` 是节点阶段名（例如 `cue_qc`），`role` / `stage_config` 来自认领的节点快照，不从任务 preset 查找。`data.instructions` 包含 Worker 生成的图节点执行提示（节点指令、验收条件与权限边界）；超长提示仍受 `1 MiB` 请求体上限约束。
+
+图派发还携带 `node_id`、真实 `attempt_id`、`fence`、`worker_id` 及该 attempt 冻结的 `upstream_artifacts`。Cue 应先以这些字段调用 `get_my_requirement_graph_node`，读取返回的 `node.instruction`、`node.acceptance` 和上游证据。`get_my_task` 仅提供根任务上下文；不能替代节点指令。图节点不得调用 legacy 任务级 `submit_stage_result` 或推进根任务，须遵循节点执行提示与既有权限、人工闸门。
+
+本节为 Worker 侧派发协议；合并后须同步更新并重启 Cue 所在 Worker 才会生效。

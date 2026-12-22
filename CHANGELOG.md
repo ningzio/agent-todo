@@ -76,6 +76,7 @@
 
 ### 修复
 
+- Cue 派发需求图节点时使用认领的节点配置，避免自定义节点名不在任务 preset 中而触发 unknown stage；Webhook 同步传递节点执行提示、真实 attempt/fence 与节点指令读取路径，legacy Cue 派发保持兼容。此修复需更新并重启 Cue Worker 后生效。
 - 修复需求图运行中 Dot 收不到后续评审节点通知的问题。已被误跳过的通知会在节点仍可认领时自动补发，沿用原派单，无需重跑已完成的步骤。
 - 默认 Requirement Graph 路由仅覆盖独立的 Codex workspace-write `simple` execute 阶段；只读 research（包括明确路由给 Codex 的 research）在创建和 proposal approval 后均走 legacy 派发。显式 batch/canary 准入保持不变，普通只读 DAG Node 仍受 worker 启动前隔离检查约束。
 - 只有显式要求 `server-ops` 且由具备该能力的 Worker 认领的可写 DAG 节点，才能沿用主机 Docker、Git、公网与命令提权配置。普通 Codex 可写节点保留工作区沙箱。因现有适配器无法保证文件隔离，Codex 只读节点和 Antigravity 普通节点会在启动前被拒绝并报告原因。Hub 授权、人工验收、租约校验和凭据禁读要求保持不变。
