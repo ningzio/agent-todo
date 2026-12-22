@@ -11,7 +11,7 @@ from server.config import Settings
 from server.db import iso, now_dt
 from server.engine import EngineError
 from server.main import create_app
-from shared.requirement_graph import RequirementNodeSpec
+from shared.requirement_graph import RequirementNodeSpec, graph_attempt_branch
 from shared.models import AttachmentUpload, TaskCreate, WorkerHeartbeatRequest
 
 
@@ -348,6 +348,129 @@ def test_muse_can_plan_custom_graph_before_approval_and_unlock_dependencies(sett
         assert default_state["active"] is True
         assert len(default_state["graph"]["nodes"]) == 1
         assert default_state["graph"]["nodes"][0]["node_key"] == "execute"
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["new-completion", "recover-held-attempt"])
+def test_required_delivery_reaches_checkout_across_dot_verdict(settings, legacy, monkeypatch):
+    settings.dot_enabled = True
+    with _client(settings) as (app, client):
+        engine = app.state.engine
+        engine.register_dot_node()
+        engine.grant_dot_project("agent-todo")
+        engine.dot.subscribe("dot", "dot", "agent-todo", "task.assigned",
+                             iso(now_dt() + timedelta(hours=1)))
+        for worker, capabilities in [
+            ("osaka-a1-01", ["codex", "linux", "server-ops"]), ("mac-local", ["cue", "macos"]),
+        ]:
+            engine.heartbeat(WorkerHeartbeatRequest(
+                worker_id=worker, name=worker, capabilities=capabilities, max_concurrency=1,
+            ))
+        tid = engine.create_task(TaskCreate(
+            title="Serial delivery with readonly review", repo="agent-todo", draft=True,
+        ))["id"]
+        engine.create_requirement_graph_draft(tid)
+        read = ["task.claim", "task.submit", "code.read", "project.view"]
+        write = [*read, "code.write"]
+        plan = engine.edit_requirement_graph_draft(tid, 0, [
+            dict(node_key="write_marker", permission_mode="workspace-write",
+                 required_permissions=write, required_capabilities=["server-ops"],
+                 require_code_delivery=True, acceptance="Attach evidence of the change."),
+            dict(node_key="dot_review", depends_on=["write_marker"], require_verdict=True,
+                 required_permissions=read, required_capabilities=["dot"],
+                 legacy_stage_config={"default_executor": "dot"}, workspace_policy="none",
+                 code_input="none"),
+            dict(node_key="codex_test", depends_on=["dot_review"], permission_mode="workspace-write",
+                 required_permissions=write, required_capabilities=["server-ops"],
+                 workspace_policy="isolated_checkout", code_input={"from_node": "write_marker"}),
+            dict(node_key="cue_qc", depends_on=["codex_test"], required_permissions=read,
+                 required_capabilities=["cue"], legacy_stage_config={"default_executor": "cue"},
+                 workspace_policy="none", code_input="none"),
+        ])
+        ids = {n["node_key"]: n["node_id"] for n in plan["graph"]["nodes"]}
+        engine.approve_proposal(tid)
+        engine.seal_requirement_graph(tid, 1)
+        writer = engine.claim_next_requirement_graph_node("osaka-a1-01", available_executors=["codex"])
+        assert writer["node_id"] == ids["write_marker"]
+        args = (tid, writer["node_id"], writer["attempt_id"], writer["fence"], "osaka-a1-01")
+        engine.upload_requirement_graph_node_evidence(*args, AttachmentUpload(
+            filename="change.txt", content_base64=base64.b64encode(b"marker added").decode(),
+        ))
+        sha = "a" * 40
+        branch = graph_attempt_branch(*args[:3])
+        report = dict(exit_code=0, summary="Published the marker.\nAgentTodo acceptance: satisfied",
+                      session_ref={"published_branch": branch, "commit_sha": sha, "changed_files": ["marker"]})
+        with monkeypatch.context() as patch:
+            if legacy:
+                # Before the upgrade, completion saved the attempt but never registered proof.
+                patch.setattr(engine, "_register_graph_delivery_locked", lambda *a, **kw: None)
+            result = engine.report_requirement_graph_node_result(*args, **report)
+        if legacy:
+            from server.requirement_graph_schema import initialize_requirement_graph_schema
+
+            assert result["node_status"] == "in_review"
+            before = engine.get_requirement_graph_state(tid)["graph"]
+            assert before["deliverables"] == []
+            with app.state.db.transaction() as conn:
+                conn.execute("ALTER TABLE deliverables DROP COLUMN code_attempt_id")
+                initialize_requirement_graph_schema(conn)
+                initialize_requirement_graph_schema(conn)
+            assert engine.prepare_dot_dispatches() == 0
+            recover = "recover_requirement_graph_delivery"
+            target = dict(task_id=tid, node_id=writer["node_id"], attempt_id=writer["attempt_id"])
+            stale = _muse_call(client, recover, {**target, "attempt_id": "superseded"})
+            assert stale["structuredContent"]["error"]["code"] == "stale_attempt"
+            assert _muse_call(client, recover, {**target, "commit_sha": sha})["isError"]
+            assert engine.get_requirement_graph_state(tid)["graph"] == before
+            response = _muse_call(client, recover, target)
+            assert not response["isError"], response
+            result = response["structuredContent"]
+            assert _muse_call(client, recover, target)["structuredContent"]["idempotent_replay"]
+            after = engine.get_requirement_graph_state(tid)["graph"]
+            for key in ("attempt_history", "artifacts", "result_summaries"):
+                assert after[key] == before[key]
+
+        assert result["node_status"] == "succeeded"
+        assert result["unlocked_nodes"] == 1
+        assert engine.report_requirement_graph_node_result(*args, **report)["idempotent_replay"]
+        state = engine.get_requirement_graph_state(tid)
+        assert state["root_status"] == state["task_status"] == "running"
+        assert [n["node_key"] for n in engine.list_ready_requirement_nodes(tid)] == ["dot_review"]
+        delivery, = state["graph"]["deliverables"]
+        assert delivery["status"] == "satisfied" and delivery["required"]
+        assert delivery["node_id"] == writer["node_id"]
+        assert delivery["code_delivery"] == {
+            "repo": "agent-todo", "node_id": writer["node_id"], "attempt_id": writer["attempt_id"],
+            "fence": writer["fence"], "branch_name": branch, "commit_sha": sha,
+        }
+        with pytest.raises(EngineError):
+            engine.accept_requirement_graph(tid, actor="admin")
+        assert engine.prepare_dot_dispatches() == 1
+        dispatch = engine.dot.latest_dispatch(tid)["dispatch_id"]
+        fetched = engine.claim_for_push_node(tid, dispatch, "dot")
+        assert fetched["graph_node_id"] == ids["dot_review"]
+        assert engine.claim_next_requirement_graph_node("osaka-a1-01", available_executors=["codex"]) is None
+        review = engine.submit_dot_result(tid, dispatch, "dot", "Reviewed.", verdict="approved")
+        assert review["node_status"] == "succeeded"
+        check = engine.claim_next_requirement_graph_node("osaka-a1-01", available_executors=["codex"])
+        assert check["node_id"] == ids["codex_test"]
+        assert check["upstream_artifacts"] == [delivery["code_delivery"]]
+        engine.finish_requirement_graph_node(
+            tid, check["node_id"], check["attempt_id"], check["fence"], "osaka-a1-01",
+            "Checked the marker.", session_ref={"observed_head": sha},
+        )
+        cue = engine.claim_next_requirement_graph_node("mac-local", available_executors=["cue"])
+        assert cue["node_id"] == ids["cue_qc"]
+        engine.finish_requirement_graph_node(
+            tid, cue["node_id"], cue["attempt_id"], cue["fence"], "mac-local", "QC passed.",
+        )
+        state = engine.get_requirement_graph_state(tid)
+        stored = next(a for a in state["graph"]["attempt_history"] if a["attempt_id"] == check["attempt_id"])
+        assert stored["session_ref"]["upstream_artifacts"] == [delivery["code_delivery"]]
+        assert state["root_acceptance"]["awaiting_human_acceptance"]
+        assert state["task_status"] == "in_review"
+        assert app.state.db.get_task(tid)["pr_state"] == "none"
+        with pytest.raises(EngineError):
+            engine.complete_task(tid, actor="muse")
 
 
 def test_custom_graph_routes_cue_and_dot_readonly_nodes(settings):

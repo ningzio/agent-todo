@@ -27,7 +27,7 @@ MUSE_TOOLS = {
     "complete_task", "request_rework",
     "list_merge_jobs", "enqueue_merge", "retry_merge",
     "get_requirement_graph_state", "create_requirement_graph_draft",
-    "edit_requirement_graph_draft", "seal_requirement_graph",
+    "edit_requirement_graph_draft", "seal_requirement_graph", "recover_requirement_graph_delivery",
 }
 AGENT_TOOLS = {
     "get_my_task", "report_progress", "request_clarification",
@@ -178,7 +178,7 @@ def test_tools_lists_are_role_separated(client):
             "approve_proposal",
             "request_rework",
             "create_requirement_graph_draft", "edit_requirement_graph_draft",
-            "seal_requirement_graph", "get_requirement_graph_state",
+            "seal_requirement_graph", "get_requirement_graph_state", "recover_requirement_graph_delivery",
         )
     ]
     for path, token, name in denied_calls:

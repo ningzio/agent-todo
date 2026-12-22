@@ -73,6 +73,24 @@ class GraphCodeDelivery(BaseModel):
     branch_name: str = Field(min_length=1)
     commit_sha: str = Field(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
+    @classmethod
+    def from_attempt(
+        cls, task_id: str, repo: str | None, node_id: str, attempt_id: str,
+        ordinal: int, ref: dict[str, Any],
+    ) -> "GraphCodeDelivery":
+        """Bind worker publication proof to the Hub's immutable claim identity."""
+        execution = ref.get("execution_session_ref")
+        if not isinstance(execution, dict) or ref.get("fence") != ordinal:
+            raise ValueError("missing publication proof or mismatched attempt fence")
+        delivery = cls(
+            repo=ref.get("repo", repo), node_id=node_id, attempt_id=attempt_id, fence=ordinal,
+            branch_name=execution.get("published_branch"), commit_sha=execution.get("commit_sha"),
+        )
+        delivery.check_owner(task_id, repo)
+        if not delivery.commit_sha.strip("0"):
+            raise ValueError("a null Git object ID cannot identify a delivery")
+        return delivery
+
     def check_owner(self, task_id: str, repo: str | None) -> None:
         if self.repo != repo or self.branch_name != graph_attempt_branch(
             task_id, self.node_id, self.attempt_id,
@@ -331,6 +349,7 @@ class Deliverable(BaseModel):
     node_id: str | None = None
     deliverable_key: str = Field(min_length=1)
     description: str = ""
+    code_delivery: GraphCodeDelivery | None = None
     required: bool = True
     status: Literal["pending", "satisfied", "waived", "blocked"] = "pending"
     created_at: str
