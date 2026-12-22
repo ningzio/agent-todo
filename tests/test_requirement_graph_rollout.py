@@ -180,6 +180,7 @@ def test_muse_can_plan_custom_graph_before_approval_and_unlock_dependencies(sett
             {
                 "node_key": "design",
                 "instruction": "Prepare the implementation design.",
+                "code_input": "none",
                 "acceptance": "The design is ready for human review.",
                 "kind": "agent",
                 "permission_mode": "workspace-write",
