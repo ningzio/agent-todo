@@ -4610,7 +4610,9 @@ class TaskEngine(MergeQueueMixin):
                     raise EngineError("agent MCP identity does not own this Node attempt",
                                       code="forbidden")
 
-            with self.attachments.add_many(task_id, [upload]) as records:
+            with self.attachments.add_many(
+                task_id, [upload], node_id=node_id, attempt_id=attempt_id,
+            ) as records:
                 record = records[0]
                 uri = f"/api/ui/tasks/{task_id}/attachments/{record['id']}"
                 conn.execute(
@@ -6750,7 +6752,9 @@ class TaskEngine(MergeQueueMixin):
                 # Executors may describe a branch, but only the worker's
                 # verified push checkpoint can mark it as published.
                 submitted_artifacts.pop("pushed", None)
-            with self.attachments.add_many(task_id, attachments or []) as records:
+            with self.attachments.add_many(
+                task_id, attachments or [], attempt_id=attempt_id or current_claim_id,
+            ) as records:
                 self._attachment_events(task_id, records, actor)
                 if (task["workflow_type"] == WorkflowType.DESIGN_FIRST.value
                         and stage == "design"):
@@ -7807,7 +7811,9 @@ class TaskEngine(MergeQueueMixin):
                 raise EngineError(
                     f"stale attempt_id {attempt_id!r} for task {task_id}"
                 )
-            with self.attachments.add_many(task_id, [upload]) as records:
+            with self.attachments.add_many(
+                task_id, [upload], attempt_id=attempt_id or expected,
+            ) as records:
                 self._attachment_events(task_id, records, actor)
                 ts = now_iso()
                 self.db.update_task(
