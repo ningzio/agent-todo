@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -32,6 +33,51 @@ def _validate_permission_mode(permission_mode: str, required_permissions: list[s
         raise ValueError("readonly Nodes cannot require code.write or code.push")
     if permission_mode == "workspace-write" and "code.write" not in permissions:
         raise ValueError("workspace-write Nodes must require code.write")
+
+
+class FromNode(BaseModel):
+    """Name the code producer by sibling key, even across intervening gates."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    from_node: str = Field(min_length=1)
+
+
+WorkspacePolicy = Literal["auto", "isolated_checkout", "none"]
+CodeInput = Literal["auto", "task_base", "none", "inherit"] | FromNode
+
+
+def _validate_workspace_contract(kind: str, policy: WorkspacePolicy, source: CodeInput) -> None:
+    if policy == "isolated_checkout" and (kind == "approval" or source == "none"):
+        raise ValueError("isolated_checkout requires an agent with a code input")
+    if policy == "none" and source == "task_base":
+        raise ValueError("task_base requires a checkout")
+
+
+def graph_node_slug(node_id: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "-", node_id).strip("-")[:40] or "node"
+    return slug + "-" + hashlib.sha256(node_id.encode("utf-8")).hexdigest()[:8]
+
+
+def graph_attempt_branch(task_id: str, node_id: str, attempt_id: str) -> str:
+    return f"agent/{task_id}/nodes/{graph_node_slug(node_id)}/{attempt_id}"
+
+
+class GraphCodeDelivery(BaseModel):
+    """Git identity frozen by the Hub and verified against origin by the worker."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    repo: str = Field(min_length=1)
+    node_id: str = Field(min_length=1)
+    attempt_id: str = Field(min_length=1)
+    fence: int = Field(gt=0)
+    branch_name: str = Field(min_length=1)
+    commit_sha: str = Field(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+
+    def check_owner(self, task_id: str, repo: str | None) -> None:
+        if self.repo != repo or self.branch_name != graph_attempt_branch(
+            task_id, self.node_id, self.attempt_id,
+        ):
+            raise ValueError("delivery does not belong to this repository and producer attempt")
 
 
 RequirementState = Literal[
@@ -91,6 +137,8 @@ class Node(BaseModel):
     depends_on: list[str] = Field(default_factory=list)
     can_expand: bool = False
     permission_mode: Literal["readonly", "workspace-write"] = "readonly"
+    workspace_policy: WorkspacePolicy = "auto"
+    code_input: CodeInput = "auto"
     required_permissions: list[str] = Field(default_factory=list)
     required_capabilities: list[str] = Field(default_factory=list)
     session_permissions_max: list[str] = Field(default_factory=list)
@@ -102,6 +150,23 @@ class Node(BaseModel):
     max_reject_rounds: int = Field(default=2, ge=0, le=2)
     legacy_stage_config: dict[str, Any] = Field(default_factory=dict)
 
+    @property
+    def publishes_code(self) -> bool:
+        return (self.kind == "agent" and self.permission_mode == "workspace-write"
+                and self.workspace_policy != "none" and self.code_input != "none")
+
+    def code_ancestors(self, siblings: dict[str, "Node"]) -> list["Node"]:
+        """Walk through relays once, stopping at the first writer on each path."""
+        pending = list(self.depends_on)
+        visited: dict[str, Node] = {}
+        while pending:
+            predecessor = siblings[pending.pop()]
+            if predecessor.node_id not in visited:
+                visited[predecessor.node_id] = predecessor
+                if not predecessor.publishes_code:
+                    pending.extend(predecessor.depends_on)
+        return list(visited.values())
+
     @model_validator(mode="after")
     def validate_node_contract(self) -> "Node":
         validate_permissions(self.required_permissions)
@@ -109,6 +174,7 @@ class Node(BaseModel):
         if not set(self.required_permissions) <= set(self.session_permissions_max):
             raise ValueError("required_permissions must be included in session_permissions_max")
         _validate_permission_mode(self.permission_mode, self.required_permissions)
+        _validate_workspace_contract(self.kind, self.workspace_policy, self.code_input)
         if len(self.depends_on) != len(set(self.depends_on)):
             raise ValueError("depends_on cannot contain duplicate Node IDs")
         if self.node_id in self.depends_on:
@@ -134,7 +200,10 @@ class RequirementNodeSpec(BaseModel):
 
     Dependencies and rejection targets use sibling ``node_key`` values at the
     tool boundary. The engine resolves them to stable Node IDs in one write
-    transaction.
+    transaction. Auto inputs inherit the nearest published writer(s) through
+    non-code steps, using the task base only when there is no code producer.
+    Use "inherit" to require a delivery or {"from_node": "<key>"} to name it.
+    "none" skips checkout. Approval Nodes never create a workspace.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -147,6 +216,8 @@ class RequirementNodeSpec(BaseModel):
     depends_on: list[str] = Field(default_factory=list)
     can_expand: bool = False
     permission_mode: Literal["readonly", "workspace-write"] = "readonly"
+    workspace_policy: WorkspacePolicy = "auto"
+    code_input: CodeInput = "auto"
     required_permissions: list[str] = Field(default_factory=list)
     required_capabilities: list[str] = Field(default_factory=list)
     session_permissions_max: list[str] | None = None
@@ -172,6 +243,7 @@ class RequirementNodeSpec(BaseModel):
         if not set(self.required_permissions) <= set(self.session_permissions_max or []):
             raise ValueError("required_permissions must be included in session_permissions_max")
         _validate_permission_mode(self.permission_mode, self.required_permissions)
+        _validate_workspace_contract(self.kind, self.workspace_policy, self.code_input)
         if len(self.depends_on) != len(set(self.depends_on)):
             raise ValueError("depends_on cannot contain duplicate Node keys")
         if self.node_key in self.depends_on:
@@ -418,6 +490,13 @@ class RequirementGraph(BaseModel):
                         ready.append(child_id)
             if visited != len(scoped_nodes):
                 raise ValueError(f"dependency cycle detected in Requirement {requirement_id!r}")
+
+        for node in self.nodes:
+            if not isinstance(node.code_input, FromNode):
+                continue
+            if not any(ancestor.publishes_code and ancestor.node_key == node.code_input.from_node
+                       for ancestor in node.code_ancestors(nodes_by_id)):
+                raise ValueError("code_input.from_node must name an upstream code producer")
 
         self._validate_owned_records(task_id, requirements, nodes_by_id)
         return self

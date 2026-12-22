@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add a side-effect-free Requirement Graph seal reachability dry-run that records each Node's executor, capabilities, permissions, and human-gate contract, distinguishes transient worker liveness from impossible declarations, and rejects unreachable agent routes with node-level evidence before activation.
+- Allow live Requirement graph Node attempts to upload fenced report/log evidence as task attachments and Node-owned Artifacts, show Node and attempt ownership in Hub attachment details, sync Node results into the task summary, and hold satisfied acceptance markers when structured evidence is missing.
+- Build downstream Requirement graph Node worktrees from completed predecessor delivery refs and verify their commit SHA before checkout, preserving serial writer and test handoff.
+- Route explicit readonly custom graph Nodes through Cue pull-worker claims and Dot's existing fenced push dispatch path without widening the default Osaka-only graph route or research legacy dispatch.
+- Let Muse plan and edit a custom Requirement DAG for a fresh non-research draft before approval, and keep that graph unsealed until Muse explicitly activates it. Preserve read-only research legacy dispatch, guarded canary and batch rollouts, and the default route for unplanned tasks.
 - Route new or approved standalone one-stage Osaka Codex workspace-write `simple` execute tasks through an atomically activated Requirement Graph by default, with a legacy kill switch and Osaka-only graph claims. Keep multi-stage workflows and unsupported task shapes on legacy dispatch, and make the legacy batch cumulative cap admission-only so awaiting acceptance does not block graph rework.
 - Restore `approve_proposal` on the Wally/Muse MCP endpoint so draft tasks can be released to the queue, while keeping it off the read-only Dot endpoint and preserving engine batch-gate guards.
 - Add a persistent fail-closed Requirement graph batch gate for up to three explicitly allowlisted, read-only research tasks on the Osaka worker, with a one-task concurrency cap, automatic rollback triggers, and an admin status view; retain the isolated single-task canary path.
@@ -24,6 +29,7 @@
 
 ### 优化
 
+- Requirement Graph 的 `workspace_policy` 和 `code_input` 支持独立检出、无工作区和指定上游写节点。测试与人工审批会把开发交付的仓库、节点、attempt、fence、分支和提交 SHA 固定到输入摘要。下游 worker 在启动前核对远端分支和工作树 HEAD，缺少交付、版本漂移或多个提交冲突时阻塞并记录原因。
 - Requirement Graph acceptance prompts repeat the verbatim Node criteria beside a clear final-line marker contract, while keeping acceptance holds enforced.
 - 总控 MCP 的详情事件参数在完整和摘要视图中统一提示范围与出错字段，便于修正调用。
 - 总控建单工具直接列出 UI 复现分流依据的合法字段，拼写错误在参数校验时拒绝。

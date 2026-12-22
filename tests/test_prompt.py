@@ -116,6 +116,8 @@ def test_graph_prompt_prioritizes_rework_feedback_and_acceptance_marker(tmp_path
     assert feedback in prompt
     assert "MANDATORY NODE ACCEPTANCE CHECK" in prompt
     assert f"Node acceptance criteria (verbatim)\n{acceptance}" in prompt
+    assert "upload_requirement_graph_node_evidence" in prompt
+    assert "structured evidence attachment is present" in prompt
     assert "end with exactly `AgentTodo acceptance: satisfied`" in prompt
     assert "ending with exactly `AgentTodo acceptance: incomplete`" in prompt
     assert prompt.rstrip().endswith(

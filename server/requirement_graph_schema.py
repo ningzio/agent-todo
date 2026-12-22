@@ -466,3 +466,12 @@ def initialize_requirement_graph_schema(conn: sqlite3.Connection) -> None:
     """Install additive v2 graph tables without reading or rewriting task rows."""
     for statement in _STATEMENTS:
         conn.execute(statement)
+    # Old sealed graphs retain their manifests and attempt history. Auto infers
+    # the input from the dependency graph for future claims, including old rows.
+    node_columns = {row[1] for row in conn.execute("PRAGMA table_info(nodes)")}
+    if "workspace_policy" not in node_columns:
+        conn.execute("ALTER TABLE nodes ADD COLUMN workspace_policy TEXT NOT NULL DEFAULT 'auto' "
+                     "CHECK(workspace_policy IN ('auto','isolated_checkout','none'))")
+    if "code_input_json" not in node_columns:
+        conn.execute("""ALTER TABLE nodes ADD COLUMN code_input_json TEXT NOT NULL DEFAULT '"auto"'
+                     CHECK(json_valid(code_input_json))""")
