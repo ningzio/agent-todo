@@ -302,7 +302,7 @@ class WorkerGraphAttemptRequest(BaseModel):
 class WorkerGraphResultRequest(WorkerGraphAttemptRequest):
     exit_code: int = 0
     summary: str = Field(default="", max_length=50_000)
-    verdict: Literal["approved", "changes_requested"] | None = None
+    verdict: Literal["approved", "changes_requested", "blocked"] | None = None
     session_ref: dict[str, Any] = Field(default_factory=dict)
 
 

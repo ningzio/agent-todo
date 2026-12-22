@@ -560,6 +560,35 @@ async def test_graph_assignment_webhook_completion_still_needs_human(dot_app, as
     assert engine.db.get_task(tid)["needs_human"]
 
 
+@pytest.mark.parametrize("verdict", ["blocked", None], ids=["structured", "legacy-summary"])
+async def test_graph_dot_explicit_blocker_waits_for_clarification(dot_app, assignment_webhook, verdict):
+    engine, db = dot_app.state.engine, dot_app.state.db
+    row = _assign_graph_review(engine)
+    tid, did = row["task_id"], row["dispatch_id"]
+    reason = "Cannot review because the referenced document is unavailable."
+    summary = ("Verdict: blocked. " if verdict is None else "") + reason
+    async with connected(dot_app) as client:
+        await call(client, "fetch_assigned_task", {"task_id": tid, "dispatch_id": did})
+        dispatch = engine.dot.dispatch(did)
+        result = await call(client, "submit_stage_result", {
+            "task_id": tid, "attempt_id": did, "summary": summary, "verdict": verdict,
+        })
+        assert result["node_status"] == "in_review" and result["status"] == "in_review"
+        assert (await call(client, "submit_stage_result", {
+            "task_id": tid, "attempt_id": did, "summary": summary, "verdict": verdict,
+        }))["idempotent_replay"]
+    for _ in range(2):
+        engine.refresh_requirement_graph(tid)
+        assert engine.prepare_dot_dispatches() == 0
+    held = db.get_task(tid)
+    assert held["needs_human"] and reason in held["blocking_question"]
+    assert f"Node dot_review (blocked)\n{summary}" in held["result_summary"]
+    assert db.query_one("SELECT outcome FROM attempt_history WHERE attempt_id=?", (dispatch["attempt_id"],))["outcome"] == "blocked"
+    resumed = engine.answer_clarification(tid, "The document is now available.")
+    assert resumed["status"] == "running" and not resumed["blocking_question"]
+    assert engine.prepare_dot_dispatches() == 1
+
+
 @pytest.mark.parametrize("stale", [False, True], ids=["queued", "stage-changed"])
 async def test_legacy_assignment_webhook_requires_current_stage(dot_app, assignment_webhook, stale):
     engine, dispatcher = dot_app.state.engine, dot_app.state.dot_dispatcher

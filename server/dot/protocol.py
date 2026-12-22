@@ -121,7 +121,7 @@ class ClarifyArgs(AttemptArgs):
 
 class SubmitArgs(AttemptArgs):
     summary: str = Field(min_length=1)
-    verdict: Literal["approved", "changes_requested"] | None = None
+    verdict: Literal["approved", "changes_requested", "blocked"] | None = None
 
 
 class ProjectArgs(Arguments):

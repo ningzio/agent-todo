@@ -88,6 +88,16 @@ BATCH_ROLLOUT_PERMISSIONS = frozenset({
 log = logging.getLogger(__name__)
 
 
+def _has_explicit_blocked_verdict(summary: str) -> bool:
+    """Recognize the explicit blocker marker emitted by early external clients."""
+    first_line = (summary or "").splitlines()[0] if summary else ""
+    return bool(re.match(
+        r"\s*(?:AgentTodo\s+)?verdict\s*:\s*blocked(?:\b|[.!。])",
+        first_line,
+        re.IGNORECASE,
+    ))
+
+
 class EngineError(ValueError):
     """Raised for invalid transitions / guardrail violations."""
 
@@ -4307,6 +4317,10 @@ class TaskEngine(MergeQueueMixin):
         remains the only source of checkout attestations; the ordinary Engine
         result path still enforces verdict, evidence and human acceptance holds.
         """
+        if verdict is None and _has_explicit_blocked_verdict(summary):
+            # T-695 Cue emitted this explicit marker before its MCP request
+            # carried a structured verdict field.
+            verdict = "blocked"
         with self.db.transaction() as conn:
             context = self.get_my_requirement_graph_node(
                 task_id, node_id, attempt_id, fence, worker_id, actor=actor,
@@ -4316,9 +4330,11 @@ class TaskEngine(MergeQueueMixin):
                                   code="forbidden")
             if not summary.strip():
                 raise EngineError("summary must contain non-whitespace characters", code="invalid_arguments")
-            if ((exit_code != 0 or not context["node"]["require_verdict"]) and verdict is not None):
+            if ((exit_code != 0 or not context["node"]["require_verdict"])
+                    and verdict not in {None, "blocked"}):
                 raise EngineError("verdict requires a successful require_verdict Node", code="invalid_arguments")
-            if exit_code == 0 and context["node"]["require_verdict"] and verdict not in {"approved", "changes_requested"}:
+            if (exit_code == 0 and context["node"]["require_verdict"]
+                    and verdict not in {"approved", "changes_requested", "blocked"}):
                 raise EngineError("an explicit approved or changes_requested verdict is required",
                                   code="verdict_required")
             submitted = conn.execute(
@@ -4752,6 +4768,8 @@ class TaskEngine(MergeQueueMixin):
         """Finish or retry a Node attempt without allowing stale owners to write."""
         if outcome not in {"completed", "failed"}:
             raise EngineError("outcome must be completed or failed", code="invalid_arguments")
+        if verdict is None and _has_explicit_blocked_verdict(summary):
+            verdict = "blocked"
         now = now_iso()
         result: dict[str, Any] | None = None
         with self.db.transaction() as conn:
@@ -4769,6 +4787,7 @@ class TaskEngine(MergeQueueMixin):
                 if latest is not None and latest > fence:
                     raise EngineError("stale Requirement graph attempt fence", code="stale_attempt")
                 expected_outcome = (
+                    "blocked" if verdict == "blocked" else
                     "rejected" if outcome == "completed"
                     and verdict == ReviewVerdict.CHANGES_REQUESTED.value else outcome
                 )
@@ -4858,16 +4877,19 @@ class TaskEngine(MergeQueueMixin):
                     attempt["session_ref"]["execution_session_ref"] = session_ref
                     finished_session_ref_json = canonical_json(attempt["session_ref"])
                 if outcome == "completed" and node["require_verdict"]:
-                    if verdict not in {ReviewVerdict.APPROVED.value, ReviewVerdict.CHANGES_REQUESTED.value}:
+                    if verdict not in {
+                        ReviewVerdict.APPROVED.value, ReviewVerdict.CHANGES_REQUESTED.value, "blocked",
+                    }:
                         raise EngineError(
-                            "an explicit approved or changes_requested verdict is required",
+                            "an explicit approved, changes_requested, or blocked verdict is required",
                             code="verdict_required",
                         )
-                elif verdict is not None:
+                elif verdict not in {None, "blocked"}:
                     raise EngineError("verdict is only accepted on a require_verdict Node",
                                       code="invalid_arguments")
 
                 settled_outcome = (
+                    "blocked" if verdict == "blocked" else
                     "rejected" if outcome == "completed"
                     and verdict == ReviewVerdict.CHANGES_REQUESTED.value else outcome
                 )
@@ -4896,7 +4918,7 @@ class TaskEngine(MergeQueueMixin):
                     self._block_graph_code_input_locked(
                         conn, node, EngineError(checkout_error, code="invalid_code_checkout"),
                     )
-                elif outcome == "failed":
+                elif outcome == "failed" and settled_outcome != "blocked":
                     failures = conn.execute(
                         "SELECT COUNT(*) FROM attempt_history WHERE node_id=? "
                         "AND outcome IN ('failed','lease_expired')", (node_id,),
@@ -4948,13 +4970,18 @@ class TaskEngine(MergeQueueMixin):
                         "acceptance_incomplete": f"Node {node_id} reported that its acceptance criteria are incomplete. Please provide guidance before it retries.",
                         "acceptance_unconfirmed": f"Node {node_id} did not confirm its acceptance criteria. Please inspect the result and provide guidance before it retries.",
                         "evidence_missing": f"Node {node_id} reported satisfied acceptance without a structured evidence attachment. Please inspect the result and provide evidence before it retries.",
-                    }[completion_hold_reason or "acceptance_unconfirmed"]
+                    }.get(completion_hold_reason)
+                    if not question:
+                        blocker = summary.strip() or "External executor reported a blocker."
+                        question = f"Node {node_id} is blocked: {blocker}"
                     self.db.update_task(task_id, blocking_question=question, needs_human=True)
                     self.db.add_event(
-                        task_id, "system", "requirement_graph_node_incomplete",
+                        task_id, "system",
+                        "requirement_graph_node_incomplete" if completion_hold_reason else "requirement_graph_node_blocked",
                         question,
                         {"node_id": node_id, "attempt_id": attempt_id, "fence": fence,
-                         "reason": completion_hold_reason or "acceptance_unconfirmed",
+                         "reason": completion_hold_reason or "external_blocked_verdict",
+                         "verdict": verdict,
                          "evidence_artifact_ids": evidence_ids},
                     )
                 elif node["require_code_delivery"]:
@@ -5008,7 +5035,7 @@ class TaskEngine(MergeQueueMixin):
         session_ref: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Persist a worker result and finalize its Node in one fenced transaction."""
-        if exit_code != 0 and verdict is not None:
+        if exit_code != 0 and verdict not in {None, "blocked"}:
             raise EngineError("failed Node results cannot include a verdict", code="invalid_arguments")
         try:
             return self.finish_requirement_graph_node(

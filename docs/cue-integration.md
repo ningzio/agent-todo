@@ -24,7 +24,7 @@
 | `cue_webhook_verify_tls` | `bool` | `true` | 是否校验 Webhook HTTPS 证书。默认开启；仅当环回 HTTPS 确无 CA 证书且已确认本机安全时才可显式设为 `false`。 |
 | `cue_dispatch_timeout_sec` | `float` | `15.0` | 单次 `POST` 派发请求的 HTTP 超时时间（秒，必须 `> 0`）。 |
 | `cue_dispatch_max_retries` | `int` | `2` | 派发失败时的最大重试次数（`>= 0`）。仅对连接错误（`ConnectError` / `ConnectTimeout` / `PoolTimeout`）与 HTTP `429`/`502`/`503`/`504` 指数退避重试，并**保持同一 CloudEvents `id` 与 `X-Idempotency-Key`**；对 `400`/`401`/`403`/`404` 不重试；对 `ReadTimeout` 不盲目重发，转入短观测窗口等待 Hub MCP 活动。 |
-| `cue_ack_timeout_sec` | `float` | `120.0` | 触发后等待 Cue 首次经 Agent MCP 触达 Hub（`get_my_task` / `report_progress` / `upload_attachment` 或状态变更）的超时窗口（秒，`0` 表示关闭）。超时仍无任何 MCP 活动时上报 `exit_code=124` 且 `allow_fallback_advance=false` 回收任务，防止误配握手模式或启动失败长期占锁。 |
+| `cue_ack_timeout_sec` | `float` | `300.0` | 触发后等待 Cue 首次经 Agent MCP 触达 Hub 的超时窗口（秒，`0` 表示关闭）。图节点只接受归属当前 node/attempt 的 progress、附件或结果事件；Webhook 2xx 和 worker lease 续租不算 ack。默认 300 秒吸收已观测到的 Cue 启动/首个 MCP 活动延迟；窗口仍有限，超时上报 `exit_code=124` 并允许调度器按重试策略回收任务。可按 worker 配置缩短或延长。 |
 | `cue_idle_timeout_sec` | `float` | `600.0` | Cue 启动后距最近一次 Agent MCP 活动的静默熔断阈值（秒，`0` 表示禁用，仅受任务 `timeout_sec` 约束）。超时后上报 `exit_code=124` 且 `allow_fallback_advance=false`。 |
 | `cue_state_poll_interval_sec` | `float` | `5.0` | Worker 轮询 `GET /api/workers/tasks/{task_id}/state` 感知 Cue 收敛与活性的间隔（秒，必须 `> 0`）。同时支持 Hub 心跳 `settled_task_ids` 即时唤醒。 |
 | `cue_worktree_mode` | `"disabled" \| "shared"` | `"disabled"` | 本地 git worktree 模式。`"disabled"`：完全跳过本地 `worktrees.prepare()` / `publish()`（适用于 `repo=None` 任务或 Cue 独立容器不共享文件系统）；`"shared"`：仅在实测确认 Worker 与 Cue 共享同机文件系统与权限后启用，用于提前准备 `workdir`/`branch_name`/`output_dir` 并写入 Webhook `data`（共享模式下 Cue 需在调用 `submit_stage_result` 前自行完成 `git commit` 与 `git push`，Worker 不执行 `publish` 以避免 git 锁冲突与跨阶段竞态）。 |
@@ -82,7 +82,7 @@ cue_webhook_url = "http://127.0.0.1:8787/hooks/agenttodo"
 cue_webhook_verify_tls = true
 cue_dispatch_timeout_sec = 15.0
 cue_dispatch_max_retries = 2
-cue_ack_timeout_sec = 120.0
+cue_ack_timeout_sec = 300.0
 cue_idle_timeout_sec = 600.0
 cue_state_poll_interval_sec = 5.0
 cue_worktree_mode = "disabled"
@@ -141,6 +141,6 @@ Legacy Cue 任务收到派发后，推荐在调用 `/mcp/agent` 的 `report_prog
 
 图派发还携带 `node_id`、真实 `attempt_id`、`fence`、`worker_id` 及该 attempt 冻结的 `upstream_artifacts`。Cue 应先以这些字段调用 `get_my_requirement_graph_node`，读取返回的 `node.instruction`、`node.acceptance` 和上游证据。`get_my_task` 仅提供根任务上下文；不能替代节点指令。图节点不得调用 legacy 任务级 `submit_stage_result` 或推进根任务，须遵循节点执行提示与既有权限、人工闸门。
 
-Cue 图节点应使用 `report_requirement_graph_progress` 保持同一 fenced attempt 的活性，上传证据后调用 `submit_requirement_graph_node_result` 提交摘要、`exit_code` 和（需要时）`approved` / `changes_requested` verdict。该调用只记录等待 worker 确认的结果；worker 会复用节点 checkout/权限证明并通过既有 fenced Engine 结果路径完成收尾。监控按节点 attempt 状态读取结果，根任务 `current_stage` 与节点名不一致不会使 Cue 提前成功；接管、撤销、过期 fence 会失败收敛。重启时 journal 保存图身份，恢复只重接监控，不重复 POST Webhook。
+Cue 图节点应使用 `report_requirement_graph_progress` 保持同一 fenced attempt 的活性，上传证据后调用 `submit_requirement_graph_node_result` 提交摘要、`exit_code` 和（需要时）`approved` / `changes_requested` / `blocked` verdict。显式 `blocked` 会保存为 Node 的 blocked attempt，停在 `in_review` / `needs_review` 等待澄清答复或 `request_rework`，不会当普通失败自动重试；兼容旧客户端摘要首行的 `Verdict: blocked` 标记。该调用只记录等待 worker 确认的结果；worker 会复用节点 checkout/权限证明并通过既有 fenced Engine 结果路径完成收尾。监控按节点 attempt 状态读取结果，根任务 `current_stage` 与节点名不一致不会使 Cue 提前成功；接管、撤销、过期 fence 会失败收敛。重启时 journal 保存图身份，恢复只重接监控，不重复 POST Webhook。
 
 本节为 Worker 侧派发协议；合并后须同步更新并重启 Cue 所在 Worker 才会生效。

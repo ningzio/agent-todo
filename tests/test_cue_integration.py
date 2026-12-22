@@ -269,7 +269,7 @@ cue_webhook_token = "${TEST_CUE_HOOK_TOK}"
     assert cfg.cue_webhook_verify_tls is True
     assert cfg.cue_dispatch_timeout_sec == 15.0
     assert cfg.cue_dispatch_max_retries == 2
-    assert cfg.cue_ack_timeout_sec == 120.0
+    assert cfg.cue_ack_timeout_sec == 300.0
     assert cfg.cue_idle_timeout_sec == 600.0
     assert cfg.cue_state_poll_interval_sec == 5.0
     assert cfg.cue_worktree_mode == "disabled"
@@ -279,6 +279,9 @@ cue_webhook_token = "${TEST_CUE_HOOK_TOK}"
 
     adapters = build_adapters(cfg)
     assert "cue" in adapters and isinstance(adapters["cue"], CueWebhookAdapter)
+    assert adapters["cue"].ack_timeout_sec == 300.0
+    toml_file.write_text(toml_file.read_text() + "\ncue_ack_timeout_sec = 450.0\n")
+    assert build_adapters(load_worker_config(toml_file))["cue"].ack_timeout_sec == 450.0
 
     # Invalid schemes, missing hosts, and embedded credentials are rejected.
     for bad_url in (
@@ -636,9 +639,13 @@ async def test_graph_cue_monitor_does_not_settle_on_root_stage(stack, tmp_path):
         await adapter.close()
 
 
-async def _live_cue_graph(app, hub, settings, tmp_path, *, human_gate=False):
+async def _live_cue_graph(
+    app, hub, settings, tmp_path, *, human_gate=False, require_verdict=True,
+    ack_timeout_sec=5.0, max_retries=2,
+):
     daemon, adapter, config = _make_cue_daemon(
         tmp_path, hub, "https://cue.test/hook", worker_id="mac-local", webhook_token=None,
+        ack_timeout_sec=ack_timeout_sec,
     )
     config.capabilities.append("macos")
     config.drain_marker_path = str(tmp_path / "worker.drain")
@@ -646,7 +653,9 @@ async def _live_cue_graph(app, hub, settings, tmp_path, *, human_gate=False):
     adapter._dispatch_webhook = AsyncMock(return_value=("accepted", 202, "HTTP 202"))
     await daemon.heartbeat_once()
     engine = app.state.engine
-    task = engine.create_task(TaskCreate(title="Live Cue graph", repo="agent-todo", draft=True))
+    task = engine.create_task(TaskCreate(
+        title="Live Cue graph", repo="agent-todo", draft=True, max_retries=max_retries,
+    ))
     assert [s["name"] for s in task["plan"]["stages"]] == ["execute"]
     engine.create_requirement_graph_draft(task["id"])
     permissions = ["task.claim", "task.submit", "code.read"]
@@ -654,7 +663,7 @@ async def _live_cue_graph(app, hub, settings, tmp_path, *, human_gate=False):
         node_key="cue_qc", instruction="Inspect the delivered page.",
         acceptance="Upload report evidence.", workspace_policy="none", code_input="none",
         required_capabilities=["cue", "macos"], required_permissions=permissions,
-        require_verdict=True,
+        require_verdict=require_verdict,
         legacy_stage_config={"name": "cue_qc", "role": "qc", "default_executor": "cue"},
     )]
     if human_gate:
@@ -748,6 +757,165 @@ async def test_graph_cue_mcp_result_preserves_verdict_evidence_and_human_gate(
             for runner in runners:
                 runner.cancel()
             await asyncio.gather(*runners, return_exceptions=True)
+            await adapter.close()
+
+
+@pytest.mark.parametrize("verdict,exit_code,require_verdict", [
+    (None, 1, True),  # T-695: blocked was only declared in the summary.
+    ("blocked", 0, True),
+    ("blocked", 1, True),
+    ("blocked", 1, False),
+])
+@pytest.mark.parametrize("resume", ["answer_clarification", "request_rework"])
+async def test_graph_cue_blocked_result_holds_without_retry_and_preserves_evidence(
+    tmp_path, settings, verdict, exit_code, require_verdict, resume,
+):
+    async with open_hub(settings) as (app, hub, client):
+        task, daemon, adapter, _ = await _live_cue_graph(
+            app, hub, settings, tmp_path, require_verdict=require_verdict,
+        )
+        hub.report_requirement_graph_node_result = AsyncMock(wraps=hub.report_requirement_graph_node_result)
+        graph = await _graph_cue_identity(daemon)
+        runners = list(daemon._running.values())
+        reason = "Browser cannot inspect the page because it is behind a login wall."
+        summary = ("Verdict: blocked。" if verdict is None else "") + reason + "\nAgentTodo acceptance: incomplete"
+        try:
+            uploaded = await _mcp_call(client, settings.agent_mcp_token, "upload_requirement_graph_node_evidence", {
+                "task_id": task["id"], **graph, "filename": "login-wall.txt",
+                "content_base64": base64.b64encode(b"Synthetic login-wall evidence.\n").decode(),
+            })
+            assert not uploaded.get("isError"), uploaded
+            submitted = await _mcp_call(client, settings.agent_mcp_token, "submit_requirement_graph_node_result", {
+                "task_id": task["id"], **graph, "summary": summary, "exit_code": exit_code, "verdict": verdict,
+            })
+            assert not submitted.get("isError"), submitted
+            await asyncio.wait_for(asyncio.gather(*runners), timeout=3)
+            state = await hub.get_requirement_graph_attempt_state(
+                task["id"], graph["node_id"],
+                **{key: graph[key] for key in ("worker_id", "attempt_id", "fence")},
+            )
+            assert (state["outcome"], state["node_status"], state["task_status"]) == ("blocked", "in_review", "in_review")
+            assert state["summary"] == summary
+            expected_verdict = verdict or "blocked"
+            assert state["verdict"] == expected_verdict
+            engine = app.state.engine
+            held = app.state.db.get_task(task["id"])
+            assert held["needs_human"] and reason in held["blocking_question"]
+            assert "Node cue_qc (blocked)" in held["result_summary"]
+            assert summary in held["result_summary"]
+            assert app.state.db.query_one(
+                "SELECT status FROM requirements WHERE task_id=? AND depth=0", (task["id"],)
+            )["status"] == "needs_review"
+            evidence, = engine.list_attachments(task["id"])
+            assert evidence["node_id"] == graph["node_id"]
+            assert evidence["attempt_id"] == graph["attempt_id"]
+            assert state["evidence_artifact_ids"] == [evidence["id"]]
+            result_kwargs = hub.report_requirement_graph_node_result.await_args.kwargs
+            assert result_kwargs["verdict"] == expected_verdict
+            replay = engine.report_requirement_graph_node_result(
+                task["id"], graph["node_id"], graph["attempt_id"], graph["fence"], graph["worker_id"],
+                exit_code=result_kwargs["exit_code"], summary=result_kwargs["summary"],
+                verdict=result_kwargs["verdict"], session_ref=result_kwargs["session_ref"],
+            )
+            assert replay["idempotent_replay"]
+            # Neither a scheduler refresh nor a late timeout may replace the blocker.
+            for _ in range(2):
+                engine.refresh_requirement_graph(task["id"])
+                assert not await daemon.poll_once()
+            with pytest.raises(EngineError) as late_timeout:
+                engine.report_requirement_graph_node_result(
+                    task["id"], graph["node_id"], graph["attempt_id"], graph["fence"], graph["worker_id"],
+                    exit_code=124, summary="cue did not acknowledge within ack_timeout (300s)",
+                )
+            assert late_timeout.value.code == "result_conflict"
+            assert app.state.db.get_task(task["id"])["result_summary"] == held["result_summary"]
+            assert app.state.db.query_one("SELECT COUNT(*) AS n FROM attempt_history WHERE node_id=?", (graph["node_id"],))["n"] == 1
+            assert adapter._dispatch_webhook.await_count == 1
+            assert not adapter.journal.load() and not daemon.graph_journal.load()
+
+            if resume == "request_rework":
+                engine.request_rework(task["id"], "Inspect a public page.", node_id=graph["node_id"])
+                engine.refresh_requirement_graph(task["id"])
+            else:
+                engine.answer_clarification(task["id"], "Inspect a public page.")
+            fresh = await hub.claim_requirement_graph_node(graph["worker_id"], available_executors=["cue"])
+            assert fresh["attempt_id"] != graph["attempt_id"] and fresh["fence"] == graph["fence"] + 1
+            assert app.state.db.query_one("SELECT outcome FROM attempt_history WHERE attempt_id=?", (graph["attempt_id"],))["outcome"] == "blocked"
+            assert engine.list_attachments(task["id"]) == [evidence]
+        finally:
+            for runner in runners:
+                runner.cancel()
+            await asyncio.gather(*runners, return_exceptions=True)
+            await adapter.close()
+
+
+@pytest.mark.parametrize("silent", [False, True])
+@pytest.mark.parametrize("read_timeout_mode", [False, True])
+async def test_graph_cue_default_ack_waits_for_attempt_activity_but_still_times_out(
+    tmp_path, silent, read_timeout_mode,
+):
+    graph = {"node_id": "qc", "attempt_id": "cue-attempt", "fence": 1, "worker_id": "cue-test"}
+    times = iter([0.0, 121.0, 299.0, 300.0] if silent else [0.0, 121.0, 180.0, 400.0])
+    observed = []
+    current = 0.0
+
+    async def state_at_time(*args, **kwargs):
+        nonlocal current
+        current = next(times)
+        observed.append(current)
+        state = {**graph, "outcome": "running", "node_status": "running", "is_current": True}
+        if not silent and current >= 180:
+            state["last_agent_activity_at"] = "2026-12-22T18:03:00Z"
+        if not silent and current == 400:
+            state["pending_result"] = {"exit_code": 0, "summary": "QC complete", "verdict": "approved"}
+        return state
+
+    hub = AsyncMock()
+    hub.get_requirement_graph_attempt_state.side_effect = state_at_time
+    adapter = CueWebhookAdapter(
+        hub=hub, worker_id=graph["worker_id"], webhook_url="https://cue.test/hook",
+        inflight_state_path=str(tmp_path / "ack.json"), state_poll_interval_sec=0.01,
+        clock=lambda: current,
+    )
+    try:
+        assert adapter.ack_timeout_sec == 300.0
+        result = await adapter._monitor_until_settled(
+            task_id="cue-task", stage="qc", claim_id=graph["attempt_id"], dispatch_id="dispatch",
+            elapsed_before_start=0, read_timeout_mode=read_timeout_mode, graph=graph,
+        )
+        assert len(observed) == 4  # No early failure at the old 120s threshold.
+        assert result.exit_code == (124 if silent else 0)
+        assert result.summary == ("cue did not acknowledge within ack_timeout (300s)" if silent else "QC complete")
+        assert not result.allow_fallback_advance
+        hub.get_task_state.assert_not_awaited()
+    finally:
+        await adapter.close()
+
+
+async def test_graph_cue_silent_ack_timeout_retries_then_fails_within_configured_window(tmp_path, settings):
+    async with open_hub(settings) as (app, hub, client):
+        task, daemon, adapter, _ = await _live_cue_graph(
+            app, hub, settings, tmp_path, ack_timeout_sec=0.12, max_retries=1,
+        )
+        try:
+            claims = []
+            for expected in ("ready", "failed"):
+                graph = await _graph_cue_identity(daemon)
+                claims.append(graph)
+                await daemon.heartbeat_once()  # Worker liveness is not a Cue ack.
+                await asyncio.wait_for(asyncio.gather(*list(daemon._running.values())), timeout=3)
+                state = await hub.get_requirement_graph_attempt_state(
+                    task["id"], graph["node_id"],
+                    **{key: graph[key] for key in ("worker_id", "attempt_id", "fence")},
+                )
+                assert state["outcome"] == "failed" and state["node_status"] == expected
+                assert "ack_timeout (0.12s)" in state["summary"]
+            assert claims[1]["fence"] == claims[0]["fence"] + 1
+            failed = app.state.db.get_task(task["id"])
+            assert failed["status"] == "failed" and failed["needs_human"]
+            assert adapter._dispatch_webhook.await_count == 2
+            assert not await daemon.poll_once()
+        finally:
             await adapter.close()
 
 
@@ -2158,7 +2326,7 @@ worktree_root = "{tmp_path / 'worktrees'}"
 scratch_root = "{tmp_path / 'scratch'}"
 cue_webhook_url = "{fake_cue.url}"
 cue_webhook_token = "${{TEST_CUE_HOOK_AUTH}}"
-cue_ack_timeout_sec = 5.0
+cue_ack_timeout_sec = 300.0
 cue_idle_timeout_sec = 5.0
 cue_state_poll_interval_sec = 0.05
 cue_inflight_state_path = "{tmp_path / 'auth-inflight.json'}"
