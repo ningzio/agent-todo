@@ -40,6 +40,21 @@ ABORTED_TASK_STATUSES = frozenset({"cancelled", "failed"})
 _TRUNCATION_SUFFIX = (
     "\n\n[Truncated for webhook size limit; call get_my_task(task_id) for full specification]"
 )
+_GRAPH_INSTRUCTIONS = (
+    "First call get_my_requirement_graph_node with task_id, node_id, attempt_id, fence, "
+    "and worker_id from this payload. Read node.instruction, node.acceptance and "
+    "upstream_artifacts; get_my_task supplies only root task context. "
+    "Acknowledge immediately and report ongoing activity with report_requirement_graph_progress "
+    "using the same fenced identity. Upload evidence with upload_requirement_graph_node_evidence, "
+    "then call submit_requirement_graph_node_result with your summary and explicit verdict when "
+    "required, and stop after it succeeds. The worker confirms the result. "
+    "Respect the Node's permissions and all human gates. "
+    "Do not call the legacy task-level submit_stage_result or transition the root task."
+)
+_GRAPH_TRUNCATION_SUFFIX = (
+    "\n\n[Truncated for webhook size limit; call get_my_requirement_graph_node with "
+    "task_id, node_id, attempt_id, fence, and worker_id from this payload for the full Node contract]"
+)
 _BEARER_RE = re.compile(r"(Bearer\s+)[^\s\"',;]+", re.IGNORECASE)
 
 
@@ -79,7 +94,8 @@ def _encode_json(payload: dict[str, Any]) -> bytes:
 
 
 def _truncate_field_to_fit(
-    payload: dict[str, Any], field_name: str, max_bytes: int
+    payload: dict[str, Any], field_name: str, max_bytes: int,
+    *, suffix: str = _TRUNCATION_SUFFIX,
 ) -> bytes:
     data = payload["data"]
     original = data.get(field_name) or ""
@@ -94,7 +110,7 @@ def _truncate_field_to_fit(
     best: bytes | None = None
     while lo <= hi:
         mid = (lo + hi) // 2
-        candidate = (original[:mid].rstrip() + _TRUNCATION_SUFFIX) if mid > 0 else _TRUNCATION_SUFFIX.strip()
+        candidate = (original[:mid].rstrip() + suffix) if mid > 0 else suffix.strip()
         data[field_name] = candidate
         cand_bytes = _encode_json(payload)
         if len(cand_bytes) <= max_bytes:
@@ -115,6 +131,7 @@ def build_cloudevents_payload(
     claim_id: str,
     dispatch_id: str,
     handle: WorktreeHandle | None = None,
+    prompt: str = "",
     max_bytes: int = MAX_WEBHOOK_BODY_BYTES,
 ) -> tuple[dict[str, Any], bytes]:
     """Construct a bounded CloudEvents 1.0 JSON payload with no secrets."""
@@ -141,7 +158,23 @@ def build_cloudevents_payload(
             "output_dir": str(handle.output_dir) if (handle and handle.output_dir) else None,
         },
     }
-    if task.get("plan"):
+    graph = task.get("_graph_execution")
+    if graph:
+        # A graph Node's name need not exist in the frozen legacy task plan.
+        # Use only the contract and identity carried by the fenced Node claim.
+        stage_config = graph.get("legacy_stage_config") or {}
+        payload["data"].update(
+            role=stage_config.get("role"),
+            stage_config=stage_config,
+            node_id=graph["node_id"],
+            attempt_id=graph["attempt_id"],
+            attempt=graph["fence"],
+            fence=graph["fence"],
+            worker_id=graph["worker_id"],
+            instructions=_GRAPH_INSTRUCTIONS + (f"\n\n{prompt}" if prompt else ""),
+            upstream_artifacts=graph.get("upstream_artifacts", []),
+        )
+    elif task.get("plan"):
         policy = task_stage(task)
         payload["data"].update(
             role=policy.role,
@@ -154,6 +187,10 @@ def build_cloudevents_payload(
         encoded = _truncate_field_to_fit(payload, "description", max_bytes)
     if len(encoded) > max_bytes:
         encoded = _truncate_field_to_fit(payload, "acceptance_criteria", max_bytes)
+    if graph and len(encoded) > max_bytes:
+        encoded = _truncate_field_to_fit(
+            payload, "instructions", max_bytes, suffix=_GRAPH_TRUNCATION_SUFFIX,
+        )
     return payload, encoded
 
 
@@ -384,11 +421,14 @@ class CueWebhookAdapter:
         session_ref: dict[str, Any],
         on_progress: ProgressCallback | None = None,
     ) -> ExecutionResult:
-        del prompt, is_resume
+        del is_resume
         task_id = task["id"]
+        graph = task.get("_graph_execution")
+        execution_id = f"graph:{graph['attempt_id']}" if graph else task_id
         stage = task.get("current_stage") or "execute"
         claim_id = (
-            session_ref.get("claim_id")
+            (task.get("_graph_execution") or {}).get("attempt_id")
+            or session_ref.get("claim_id")
             or (task.get("session_refs") or {}).get(stage, {}).get("claim_id")
             or uuid4().hex
         )
@@ -402,6 +442,7 @@ class CueWebhookAdapter:
             claim_id=claim_id,
             dispatch_id=dispatch_id,
             handle=handle,
+            prompt=prompt,
         )
 
         dispatched_at = _utc_now_iso_z()
@@ -417,13 +458,19 @@ class CueWebhookAdapter:
             "stage_executor": task.get("stage_executor") or "cue",
             "dispatched": False,
         }
-        self.journal.upsert(task_id, journal_entry)
+        if graph:
+            journal_entry["graph_execution"] = {
+                key: graph[key] for key in ("node_id", "attempt_id", "fence", "worker_id")
+            }
+            journal_entry["require_verdict"] = graph.get("require_verdict", False)
+            journal_entry["observed_head"] = graph.get("observed_head")
+        self.journal.upsert(execution_id, journal_entry)
 
         outcome, status_code, detail = await self._dispatch_webhook(
             payload_bytes, dispatch_id
         )
         if outcome == "config_error":
-            self.journal.remove(task_id)
+            self.journal.remove(execution_id)
             log.error("cue dispatch config error for %s: %s", task_id, detail)
             return ExecutionResult(
                 exit_code=2,
@@ -432,7 +479,7 @@ class CueWebhookAdapter:
                 allow_fallback_advance=False,
             )
         if outcome == "failed":
-            self.journal.remove(task_id)
+            self.journal.remove(execution_id)
             log.warning("cue dispatch failed for %s: %s", task_id, detail)
             return ExecutionResult(
                 exit_code=1,
@@ -442,7 +489,7 @@ class CueWebhookAdapter:
             )
 
         journal_entry["dispatched"] = True
-        self.journal.upsert(task_id, journal_entry)
+        self.journal.upsert(execution_id, journal_entry)
 
         read_timeout_mode = outcome == "read_timeout"
         if read_timeout_mode:
@@ -473,6 +520,7 @@ class CueWebhookAdapter:
             dispatch_id=dispatch_id,
             elapsed_before_start=0.0,
             read_timeout_mode=read_timeout_mode,
+            graph=journal_entry.get("graph_execution"),
         )
 
     async def monitor_recovered(
@@ -507,7 +555,49 @@ class CueWebhookAdapter:
             dispatch_id=dispatch_id,
             elapsed_before_start=elapsed,
             read_timeout_mode=False,
+            graph=entry.get("graph_execution"),
         )
+
+    def _graph_result(
+        self, state: dict[str, Any], graph: dict[str, Any], base_ref: dict[str, Any],
+    ) -> ExecutionResult | None:
+        """Interpret only the fenced attempt, never the root task's stage."""
+        outcome = state.get("outcome")
+        identity_matches = all(state.get(key) == graph[key] for key in (
+            "node_id", "attempt_id", "fence", "worker_id",
+        ))
+        base_ref = {**base_ref, **graph, "settled_status": outcome}
+        if not identity_matches or not state.get("is_current", True):
+            return ExecutionResult(
+                exit_code=1, summary="Cue graph attempt is no longer owned by this worker fence",
+                session_ref=base_ref, allow_fallback_advance=False, skip_finalize=True,
+            )
+        if outcome != "running":
+            return ExecutionResult(
+                exit_code=0 if outcome in {"completed", "rejected", "blocked", "yielded"} else 1,
+                summary=state.get("summary") or f"Cue graph attempt ended ({outcome})",
+                verdict=state.get("verdict"), session_ref=base_ref,
+                artifacts={"evidence_artifact_ids": state.get("evidence_artifact_ids", [])},
+                allow_fallback_advance=False, skip_finalize=True,
+                settled_remotely=outcome in {"completed", "rejected", "blocked", "failed", "yielded"},
+            )
+        deadline = _parse_iso_utc(state.get("lease_expires_at"))
+        if (state.get("node_status") != "running"
+                or state.get("task_status") in ABORTED_TASK_STATUSES
+                or (deadline is not None and deadline <= datetime.now(timezone.utc))):
+            return ExecutionResult(
+                exit_code=1, summary="Cue graph attempt was aborted or lost its lease",
+                session_ref=base_ref, allow_fallback_advance=False, skip_finalize=True,
+            )
+        pending = state.get("pending_result")
+        if pending is not None:
+            return ExecutionResult(
+                exit_code=pending["exit_code"], summary=pending["summary"],
+                verdict=pending.get("verdict"), session_ref=base_ref,
+                artifacts={"evidence_artifact_ids": state.get("evidence_artifact_ids", [])},
+                allow_fallback_advance=False,
+            )
+        return None
 
     async def _monitor_until_settled(
         self,
@@ -518,10 +608,12 @@ class CueWebhookAdapter:
         dispatch_id: str,
         elapsed_before_start: float,
         read_timeout_mode: bool,
+        graph: dict[str, Any] | None = None,
     ) -> ExecutionResult:
         base_ref = {"executor": "cue", "dispatch_id": dispatch_id}
+        execution_id = f"graph:{graph['attempt_id']}" if graph else task_id
         settled_event = asyncio.Event()
-        self._settled_events[task_id] = settled_event
+        self._settled_events[execution_id] = settled_event
 
         started_mono = self._clock() - max(0.0, elapsed_before_start)
         last_activity_mono: float | None = None
@@ -538,7 +630,12 @@ class CueWebhookAdapter:
 
         try:
             while True:
-                if settled_event.is_set():
+                if graph:
+                    # A heartbeat only wakes graph monitoring. Its root task
+                    # state cannot prove this Node's verdict or ownership.
+                    settled_event.clear()
+                    self._settled_states.pop(execution_id, None)
+                elif settled_event.is_set():
                     st = self._settled_states.pop(task_id, None) or {}
                     status_label = st.get("status", "settled")
                     self.journal.remove(task_id)
@@ -556,10 +653,23 @@ class CueWebhookAdapter:
 
                 state: dict[str, Any] | None = None
                 try:
-                    state = await self.hub.get_task_state(task_id)
+                    if graph:
+                        state = await self.hub.get_requirement_graph_attempt_state(
+                            task_id, graph["node_id"], worker_id=graph["worker_id"],
+                            attempt_id=graph["attempt_id"], fence=graph["fence"],
+                        )
+                    else:
+                        state = await self.hub.get_task_state(task_id)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001
+                    status_code = getattr(getattr(exc, "response", None), "status_code", None)
+                    if graph and status_code in {400, 403, 404}:
+                        self.journal.remove(execution_id)
+                        return ExecutionResult(
+                            exit_code=1, summary="Cue graph attempt identity is no longer readable",
+                            session_ref=base_ref, allow_fallback_advance=False, skip_finalize=True,
+                        )
                     log.warning(
                         "failed to poll state for cue task %s: %s",
                         task_id,
@@ -567,7 +677,19 @@ class CueWebhookAdapter:
                     )
 
                 now = self._clock()
-                if state is not None:
+                if state is not None and graph:
+                    result = self._graph_result(state, graph, base_ref)
+                    if result is not None:
+                        # Pending Cue submissions stay recoverable until the
+                        # worker has durably committed its result journal.
+                        if result.skip_finalize:
+                            self.journal.remove(execution_id)
+                        return result
+                    agent_ts = state.get("last_agent_activity_at")
+                    if agent_ts and agent_ts != last_seen_agent_ts:
+                        last_seen_agent_ts = agent_ts
+                        last_activity_mono = now
+                elif state is not None:
                     status = state.get("status")
                     cur_stage = state.get("current_stage")
                     owner = state.get("locked_by_worker_id")
@@ -576,7 +698,7 @@ class CueWebhookAdapter:
                     if status in SETTLED_TASK_STATUSES or (
                         cur_stage != stage and status in {"queued", "running"}
                     ):
-                        self.journal.remove(task_id)
+                        self.journal.remove(execution_id)
                         log.info(
                             "cue task %s settled remotely (status=%s, stage=%s)",
                             task_id,
@@ -602,7 +724,7 @@ class CueWebhookAdapter:
                             )
                         )
                     ):
-                        self.journal.remove(task_id)
+                        self.journal.remove(execution_id)
                         log.info(
                             "cue task %s no longer owned by %s (status=%s, owner=%s)",
                             task_id,
@@ -627,7 +749,7 @@ class CueWebhookAdapter:
 
                 if last_activity_mono is None and effective_ack_timeout > 0:
                     if now - started_mono >= effective_ack_timeout:
-                        self.journal.remove(task_id)
+                        self.journal.remove(execution_id)
                         reason = (
                             f"cue did not acknowledge within ack_timeout "
                             f"({effective_ack_timeout:g}s)"
@@ -642,7 +764,7 @@ class CueWebhookAdapter:
 
                 if last_activity_mono is not None and self.idle_timeout_sec > 0:
                     if now - last_activity_mono >= self.idle_timeout_sec:
-                        self.journal.remove(task_id)
+                        self.journal.remove(execution_id)
                         reason = (
                             f"cue timed out without MCP activity for "
                             f"{self.idle_timeout_sec:g}s (idle_timeout)"
@@ -671,8 +793,8 @@ class CueWebhookAdapter:
                 except asyncio.TimeoutError:
                     pass
         finally:
-            self._settled_events.pop(task_id, None)
-            self._settled_states.pop(task_id, None)
+            self._settled_events.pop(execution_id, None)
+            self._settled_states.pop(execution_id, None)
 
     async def close(self) -> None:
         if self._owns_client and self._client is not None:

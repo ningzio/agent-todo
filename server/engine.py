@@ -4237,7 +4237,8 @@ class TaskEngine(MergeQueueMixin):
         """Read the state of a worker-owned attempt for restart/finalize recovery."""
         with self.db.read_snapshot():
             row = self.db._conn.execute(
-                "SELECT attempt.*,node.status AS node_status FROM attempt_history AS attempt "
+                "SELECT attempt.*,node.status AS node_status,node.require_verdict AS node_require_verdict "
+                "FROM attempt_history AS attempt "
                 "JOIN nodes AS node ON node.node_id=attempt.node_id "
                 "WHERE attempt.task_id=? AND attempt.node_id=? AND attempt.attempt_id=?",
                 (task_id, node_id, attempt_id),
@@ -4248,6 +4249,33 @@ class TaskEngine(MergeQueueMixin):
             if row["ordinal"] != fence or session_ref.get("worker_id") != worker_id:
                 raise EngineError("graph attempt belongs to a different worker or fence", code="forbidden")
             task = self._get(task_id)
+            latest = self.db._conn.execute(
+                "SELECT attempt_id FROM attempt_history WHERE node_id=? ORDER BY ordinal DESC LIMIT 1",
+                (node_id,),
+            ).fetchone()
+            result = self.db._conn.execute(
+                "SELECT summary FROM result_summaries WHERE source_attempt_id=? "
+                "ORDER BY created_at DESC LIMIT 1", (attempt_id,),
+            ).fetchone()
+            activity = self.db._conn.execute(
+                "SELECT MAX(created_at) AS ts FROM task_events WHERE task_id=? "
+                "AND actor NOT LIKE 'worker:%' AND event_type IN (?,?,?) "
+                "AND json_extract(payload_json,'$.node_id')=? "
+                "AND json_extract(payload_json,'$.attempt_id')=?",
+                (task_id, EventType.PROGRESS.value, EventType.ATTACHMENT_ADDED.value,
+                 "requirement_graph_external_result_submitted", node_id, attempt_id),
+            ).fetchone()
+            submitted = self.db._conn.execute(
+                "SELECT content,payload_json FROM task_events WHERE task_id=? AND event_type=? "
+                "AND json_extract(payload_json,'$.node_id')=? "
+                "AND json_extract(payload_json,'$.attempt_id')=? ORDER BY id DESC LIMIT 1",
+                (task_id, "requirement_graph_external_result_submitted", node_id, attempt_id),
+            ).fetchone()
+            pending_result = None
+            if submitted is not None:
+                payload = json.loads(submitted["payload_json"])
+                pending_result = {"summary": submitted["content"], "exit_code": payload["exit_code"],
+                                  "verdict": payload.get("verdict")}
             return {
                 "task_id": task_id,
                 "node_id": node_id,
@@ -4257,9 +4285,60 @@ class TaskEngine(MergeQueueMixin):
                 "outcome": row["outcome"],
                 "lease_expires_at": row["lease_expires_at"],
                 "node_status": row["node_status"],
+                "require_verdict": bool(row["node_require_verdict"]),
                 "task_status": task["status"],
                 "session_ref": session_ref,
+                "is_current": latest["attempt_id"] == attempt_id,
+                "verdict": row["verdict"],
+                "summary": result["summary"] if result else "",
+                "evidence_artifact_ids": self._graph_attempt_evidence_ids_locked(self.db._conn, attempt_id),
+                "last_agent_activity_at": activity["ts"],
+                "pending_result": pending_result,
             }
+
+    def submit_requirement_graph_node_result(
+        self, task_id: str, node_id: str, attempt_id: str, fence: int,
+        worker_id: str | None, summary: str, *, exit_code: int = 0,
+        verdict: str | None = None, actor: str = "executor",
+    ) -> dict[str, Any]:
+        """Queue Cue's fenced result for its worker's checkout proof and final commit.
+
+        This is an external adapter handoff, not a second finalizer. The worker
+        remains the only source of checkout attestations; the ordinary Engine
+        result path still enforces verdict, evidence and human acceptance holds.
+        """
+        with self.db.transaction() as conn:
+            context = self.get_my_requirement_graph_node(
+                task_id, node_id, attempt_id, fence, worker_id, actor=actor,
+            )
+            if context["attempt"]["executor"] != "cue":
+                raise EngineError("only Cue external attempts submit through this handoff",
+                                  code="forbidden")
+            if not summary.strip():
+                raise EngineError("summary must contain non-whitespace characters", code="invalid_arguments")
+            if ((exit_code != 0 or not context["node"]["require_verdict"]) and verdict is not None):
+                raise EngineError("verdict requires a successful require_verdict Node", code="invalid_arguments")
+            if exit_code == 0 and context["node"]["require_verdict"] and verdict not in {"approved", "changes_requested"}:
+                raise EngineError("an explicit approved or changes_requested verdict is required",
+                                  code="verdict_required")
+            submitted = conn.execute(
+                "SELECT content,payload_json FROM task_events WHERE task_id=? AND event_type=? "
+                "AND json_extract(payload_json,'$.attempt_id')=? LIMIT 1",
+                (task_id, "requirement_graph_external_result_submitted", attempt_id),
+            ).fetchone()
+            if submitted:
+                old = json.loads(submitted["payload_json"])
+                if (submitted["content"] != summary or old["exit_code"] != exit_code
+                        or old.get("verdict") != verdict):
+                    raise EngineError("Cue attempt already submitted a different result", code="result_conflict")
+            else:
+                self.db.add_event(
+                    task_id, actor, "requirement_graph_external_result_submitted", summary,
+                    {"node_id": node_id, "attempt_id": attempt_id, "fence": fence,
+                     "exit_code": exit_code, "verdict": verdict},
+                )
+            return {"ok": True, "pending_worker_confirmation": True, "attempt_id": attempt_id,
+                    "node_id": node_id, "fence": fence, "idempotent_replay": submitted is not None}
 
     def finalize_requirement_graph_attempt(
         self, task_id: str, node_id: str, attempt_id: str, fence: int, worker_id: str,

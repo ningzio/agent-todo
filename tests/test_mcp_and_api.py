@@ -35,6 +35,7 @@ AGENT_TOOLS = {
     "get_attachment",
     "get_task_detail", "get_task_event", "search_tasks",
     "get_my_requirement_graph_node", "upload_requirement_graph_node_evidence",
+    "report_requirement_graph_progress", "submit_requirement_graph_node_result",
     "expand_requirement_graph",
 }
 
