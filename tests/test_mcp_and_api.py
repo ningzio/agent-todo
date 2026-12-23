@@ -28,6 +28,7 @@ MUSE_TOOLS = {
     "list_merge_jobs", "enqueue_merge", "retry_merge",
     "get_requirement_graph_state", "create_requirement_graph_draft",
     "edit_requirement_graph_draft", "seal_requirement_graph", "recover_requirement_graph_delivery",
+    "preflight_requirement_graph_code_inputs", "repair_requirement_graph_code_inputs",
 }
 AGENT_TOOLS = {
     "get_my_task", "report_progress", "request_clarification",
@@ -164,7 +165,8 @@ def test_tools_lists_are_role_separated(client):
     assert "approve_proposal" in muse_names and "approve_proposal" not in agent_names
     assert "complete_task" in muse_names and "complete_task" not in agent_names
     assert not {"create_requirement_graph_draft", "edit_requirement_graph_draft",
-                "seal_requirement_graph"} & agent_names
+                "seal_requirement_graph", "repair_requirement_graph_code_inputs",
+                "preflight_requirement_graph_code_inputs"} & agent_names
     assert "expand_requirement_graph" in agent_names and "expand_requirement_graph" not in muse_names
 
     denied_calls = [
@@ -180,6 +182,7 @@ def test_tools_lists_are_role_separated(client):
             "request_rework",
             "create_requirement_graph_draft", "edit_requirement_graph_draft",
             "seal_requirement_graph", "get_requirement_graph_state", "recover_requirement_graph_delivery",
+            "preflight_requirement_graph_code_inputs", "repair_requirement_graph_code_inputs",
         )
     ]
     for path, token, name in denied_calls:
@@ -188,6 +191,68 @@ def test_tools_lists_are_role_separated(client):
         }).json()["result"]
         assert denied["isError"] is True, (path, name, denied)
         assert denied["structuredContent"]["error"]["code"] == "unknown_tool"
+
+
+def test_orchestrator_code_input_preflight_and_repair_use_guarded_engine_path(client):
+    engine = client.app.state.engine
+    tid = engine.create_task(TaskCreate(title="Code-input repair contract", repo="agent-todo"))["id"]
+    insert_direct_graph_draft(client, tid, [
+        {"node_key": "writer", "permission_mode": "workspace-write",
+         "required_permissions": ["code.read", "code.write", "task.claim", "task.submit"]},
+        {"node_key": "consumer", "depends_on": ["writer"], "code_input": "task_base"},
+    ])
+    report = call(client, "/mcp/muse", "muse-tok", "preflight_requirement_graph_code_inputs", {"task_id": tid})
+    assert report["ok"] is False
+    assert "consumer" in report["conflicts"][0]["reason"] and "writer" in report["conflicts"][0]["reason"]
+    result = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "seal_requirement_graph", "arguments": {"task_id": tid, "expected_revision": 0},
+    }).json()["result"]
+    assert result["structuredContent"]["error"]["code"] == "invalid_code_input"
+    assert result["structuredContent"]["error"]["code_input_preflight"] == report
+    repair = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "repair_requirement_graph_code_inputs", "arguments": {
+            "task_id": tid, "expected_revision": 0,
+            "node_updates": [{"node_key": "consumer", "code_input": "task_base"}],
+            "non_code_succeeded_node_keys": [], "reason": "Audit reason.",
+        },
+    }).json()["result"]
+    assert repair["structuredContent"]["error"]["code"] == "graph_not_active"
+    unknown = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "repair_requirement_graph_code_inputs", "arguments": {
+            "task_id": tid, "expected_revision": 0, "node_updates": [],
+            "reason": "No unsupported delivery override.", "commit_sha": "f" * 40,
+        },
+    }).json()["result"]
+    assert unknown["isError"] is True and unknown["structuredContent"]["error"]["code"] == "invalid_arguments"
+
+    # Import the pre-upgrade sealed shape, finish its report, and exercise the
+    # actual orchestrator repair transaction through MCP.
+    with engine.db.transaction() as conn:
+        conn.execute("UPDATE requirements SET status='sealed' WHERE task_id=?", (tid,))
+    task = engine._get(tid)
+    engine.activate_requirement_graph(
+        tid, f"requirement:{tid}", expected_status_revision=task["status_revision"],
+        expected_plan_sha256=engine._graph_plan_sha256(task),
+    )
+    engine.heartbeat(WorkerHeartbeatRequest(
+        worker_id="osaka-a1-01", name="Test worker", capabilities=["codex", "linux", "server-ops"],
+        max_concurrency=1,
+    ))
+    state = engine.get_requirement_graph_state(tid)
+    ids = {node["node_key"]: node["node_id"] for node in state["graph"]["nodes"]}
+    claim = engine.claim_requirement_graph_node(tid, ids["writer"], "osaka-a1-01")
+    engine.finish_requirement_graph_node(
+        tid, ids["writer"], claim["attempt_id"], claim["fence"], "osaka-a1-01", "Report complete.",
+    )
+    with pytest.raises(ValueError, match="task_base cannot replace"):
+        engine.claim_requirement_graph_node(tid, ids["consumer"], "osaka-a1-01")
+    repaired = call(client, "/mcp/muse", "muse-tok", "repair_requirement_graph_code_inputs", {
+        "task_id": tid, "expected_revision": 0,
+        "node_updates": [{"node_key": "consumer", "code_input": "task_base"}],
+        "non_code_succeeded_node_keys": ["writer"], "reason": "The old writer produced only a report.",
+    })
+    assert repaired["task_status"] == "running" and repaired["code_input_preflight"]["ok"] is True
+    assert len(engine.get_requirement_graph_state(tid)["graph"]["attempt_history"]) == 1
 
 
 def test_orchestrator_mcp_and_dashboard_reopen_graph_through_same_engine(client):

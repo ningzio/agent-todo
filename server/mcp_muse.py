@@ -16,7 +16,7 @@ from pydantic import Field, ValidationError
 from shared.models import (
     BugUITriage, NotifyPolicy, Priority, StageCreateOverride, StageRouteOverride, TaskCreate, TaskStatus,
 )
-from shared.requirement_graph import RequirementNodeSpec
+from shared.requirement_graph import RequirementGraphNodeCodeInputUpdate, RequirementNodeSpec
 from shared.workflows import task_stage
 
 from .db import Database
@@ -31,7 +31,8 @@ READ_ONLY = ToolAnnotations(
 
 INSTRUCTIONS = (
     "AgentTodo orchestrator. Register tasks for local agents (Codex / Antigravity), "
-    "inspect task and Requirement graph state, and edit and seal Requirement plans. "
+    "inspect task and Requirement graph state, preflight code inputs, edit and seal Requirement plans, "
+    "and repair a code-input-blocked graph in place. "
     "For a custom multi-Node plan, create a fresh standalone non-research task with draft=true, "
     "create and edit its Requirement graph before approval, approve the proposal without plan "
     "overrides, then seal the queued graph. Approval leaves a planner-created graph unsealed. "
@@ -401,6 +402,34 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
     def get_requirement_graph_state(task_id: str) -> dict[str, Any]:
         """Read the Requirement graph, attempts, results, and root/task acceptance projection."""
         return engine.get_requirement_graph_state(task_id)
+
+    @mcp.tool(annotations=READ_ONLY)
+    def preflight_requirement_graph_code_inputs(task_id: str) -> dict[str, Any]:
+        """Report every Node's declared code input and upstream writer ancestors."""
+        return engine.preflight_requirement_graph_code_inputs(task_id)
+
+    @mcp.tool()
+    def repair_requirement_graph_code_inputs(
+        task_id: str,
+        expected_revision: Annotated[int, Field(ge=0)],
+        node_updates: list[RequirementGraphNodeCodeInputUpdate],
+        reason: Annotated[str, Field(min_length=1)],
+        non_code_succeeded_node_keys: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Repair a code-input-blocked active graph without rerunning completed Nodes.
+
+        Node updates may only target root Nodes with no attempt history. A succeeded
+        workspace writer listed in non_code_succeeded_node_keys is converted to a
+        non-code Node only when it never required delivery, has no delivery record,
+        and each stored publication is remotely verified to have no code contribution.
+        Attachments and results stay owned by the original completed attempts.
+        """
+        return engine.repair_requirement_graph_code_inputs(
+            task_id, expected_revision, node_updates,
+            reason=reason,
+            non_code_succeeded_node_keys=non_code_succeeded_node_keys,
+            actor="muse",
+        )
 
     @mcp.tool()
     def recover_requirement_graph_delivery(task_id: str, node_id: str, attempt_id: str) -> dict[str, Any]:
