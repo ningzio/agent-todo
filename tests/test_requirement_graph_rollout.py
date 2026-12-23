@@ -213,6 +213,7 @@ def test_muse_can_plan_custom_graph_before_approval_and_unlock_dependencies(sett
                 "required_permissions": write_permissions,
                 "session_permissions_max": write_permissions,
                 "required_capabilities": ["server-ops"],
+                "require_code_delivery": True,
             },
             {
                 "node_key": "verification",
@@ -313,6 +314,12 @@ def test_muse_can_plan_custom_graph_before_approval_and_unlock_dependencies(sett
             task["id"], development["node_id"], development_claim["attempt_id"],
             development_claim["fence"], "osaka-a1-01",
             "Implementation is complete.\nAgentTodo acceptance: satisfied",
+            session_ref={
+                "published_branch": graph_attempt_branch(
+                    task["id"], development["node_id"], development_claim["attempt_id"],
+                ),
+                "commit_sha": "a" * 40,
+            },
         )
         assert app.state.db.query_one(
             "SELECT status FROM nodes WHERE node_id=?", (by_key["verification"]["node_id"],),
