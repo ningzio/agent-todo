@@ -120,6 +120,19 @@ def _graph_parity_snapshot(graph: RequirementGraph) -> dict:
     }
 
 
+@pytest.mark.parametrize("model", [Node, RequirementNodeSpec])
+def test_non_code_output_cannot_promise_a_code_delivery(model):
+    fields = {
+        "node_key": "report", "permission_mode": "workspace-write",
+        "required_permissions": ["code.write"], "session_permissions_max": ["code.write"],
+        "code_output": "none", "require_code_delivery": True,
+    }
+    if model is Node:
+        fields.update(node_id="report", task_id="T-1", requirement_id="req:T-1")
+    with pytest.raises(ValidationError, match="code_output=none cannot require code delivery"):
+        model.model_validate(fields)
+
+
 @pytest.mark.parametrize("case_index", range(14))
 def test_frozen_legacy_workflow_status_and_artifact_parity(case_index: int) -> None:
     data = _fixture()

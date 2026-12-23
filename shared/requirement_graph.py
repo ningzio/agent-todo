@@ -44,6 +44,7 @@ class FromNode(BaseModel):
 
 WorkspacePolicy = Literal["auto", "isolated_checkout", "none"]
 CodeInput = Literal["auto", "task_base", "none", "inherit"] | FromNode
+CodeOutput = Literal["auto", "none"]
 
 
 def _validate_workspace_contract(kind: str, policy: WorkspacePolicy, source: CodeInput) -> None:
@@ -157,6 +158,7 @@ class Node(BaseModel):
     permission_mode: Literal["readonly", "workspace-write"] = "readonly"
     workspace_policy: WorkspacePolicy = "auto"
     code_input: CodeInput = "auto"
+    code_output: CodeOutput = "auto"
     required_permissions: list[str] = Field(default_factory=list)
     required_capabilities: list[str] = Field(default_factory=list)
     session_permissions_max: list[str] = Field(default_factory=list)
@@ -171,7 +173,8 @@ class Node(BaseModel):
     @property
     def publishes_code(self) -> bool:
         return (self.kind == "agent" and self.permission_mode == "workspace-write"
-                and self.workspace_policy != "none" and self.code_input != "none")
+                and self.workspace_policy != "none" and self.code_input != "none"
+                and self.code_output != "none")
 
     def code_ancestors(self, siblings: dict[str, "Node"]) -> list["Node"]:
         """Walk through relays once, stopping at the first writer on each path."""
@@ -193,6 +196,8 @@ class Node(BaseModel):
             raise ValueError("required_permissions must be included in session_permissions_max")
         _validate_permission_mode(self.permission_mode, self.required_permissions)
         _validate_workspace_contract(self.kind, self.workspace_policy, self.code_input)
+        if self.code_output == "none" and self.require_code_delivery:
+            raise ValueError("code_output=none cannot require code delivery")
         if len(self.depends_on) != len(set(self.depends_on)):
             raise ValueError("depends_on cannot contain duplicate Node IDs")
         if self.node_id in self.depends_on:
@@ -221,7 +226,9 @@ class RequirementNodeSpec(BaseModel):
     transaction. Auto inputs inherit the nearest published writer(s) through
     non-code steps, using the task base only when there is no code producer.
     Use "inherit" to require a delivery or {"from_node": "<key>"} to name it.
-    "none" skips checkout. Approval Nodes never create a workspace.
+    "none" skips checkout. ``code_output=none`` keeps report/test work transparent
+    to downstream code inputs; the worker must verify an unchanged checkout and
+    never publishes a code branch for such a Node. Approval Nodes never create a workspace.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -236,6 +243,7 @@ class RequirementNodeSpec(BaseModel):
     permission_mode: Literal["readonly", "workspace-write"] = "readonly"
     workspace_policy: WorkspacePolicy = "auto"
     code_input: CodeInput = "auto"
+    code_output: CodeOutput = "auto"
     required_permissions: list[str] = Field(default_factory=list)
     required_capabilities: list[str] = Field(default_factory=list)
     session_permissions_max: list[str] | None = None
@@ -262,6 +270,8 @@ class RequirementNodeSpec(BaseModel):
             raise ValueError("required_permissions must be included in session_permissions_max")
         _validate_permission_mode(self.permission_mode, self.required_permissions)
         _validate_workspace_contract(self.kind, self.workspace_policy, self.code_input)
+        if self.code_output == "none" and self.require_code_delivery:
+            raise ValueError("code_output=none cannot require code delivery")
         if len(self.depends_on) != len(set(self.depends_on)):
             raise ValueError("depends_on cannot contain duplicate Node keys")
         if self.node_key in self.depends_on:
@@ -279,6 +289,42 @@ class RequirementNodeSpec(BaseModel):
             raise ValueError("on_reject cannot be blank")
         if not self.require_verdict and self.max_reject_rounds != 2:
             raise ValueError("max_reject_rounds is only configurable for verdict Nodes")
+        return self
+
+
+class RequirementGraphNodeCodeInputUpdate(BaseModel):
+    """Small, revision-fenced change to an unstarted Node's code contract."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    node_key: str = Field(min_length=1)
+    code_input: CodeInput
+    code_output: CodeOutput | None = None
+    permission_mode: Literal["readonly", "workspace-write"] | None = None
+    workspace_policy: WorkspacePolicy | None = None
+    require_code_delivery: bool | None = None
+    required_permissions: list[str] | None = None
+    session_permissions_max: list[str] | None = None
+
+    @model_validator(mode="after")
+    def validate_permission_lists(self) -> "RequirementGraphNodeCodeInputUpdate":
+        if self.required_permissions is not None:
+            validate_permissions(self.required_permissions)
+        if self.session_permissions_max is not None:
+            validate_permissions(self.session_permissions_max)
+        if (self.required_permissions is not None and self.session_permissions_max is not None
+                and not set(self.required_permissions) <= set(self.session_permissions_max)):
+            raise ValueError("required_permissions must be included in session_permissions_max")
+        if self.permission_mode == "readonly" and self.required_permissions is not None:
+            if set(self.required_permissions) & {"code.write", "code.push"}:
+                raise ValueError("readonly Nodes cannot require code.write or code.push")
+        if self.permission_mode == "workspace-write" and self.required_permissions is not None:
+            if "code.write" not in self.required_permissions:
+                raise ValueError("workspace-write Nodes must require code.write")
+        if self.workspace_policy is not None:
+            _validate_workspace_contract(
+                "agent", self.workspace_policy, self.code_input,
+            )
         return self
 
 
@@ -591,6 +637,7 @@ class RequirementGraph(BaseModel):
 
 __all__ = [
     "Artifact", "AttemptHistory", "Deliverable", "DependencyEdge", "Node",
+    "RequirementGraphNodeCodeInputUpdate",
     "Requirement", "RequirementGraph", "ResultSummary", "canonical_json",
     "manifest_digest",
 ]

@@ -12,7 +12,7 @@ import pytest
 
 from server.main import create_app
 from shared.models import TaskCreate, WorkerHeartbeatRequest
-from shared.requirement_graph import canonical_json, manifest_digest
+from shared.requirement_graph import Requirement, canonical_json, graph_attempt_branch, manifest_digest
 from worker.adapters.base import ExecutionResult
 from worker.config import WorkerConfig
 from worker.graph_attempt_journal import GraphAttemptJournal
@@ -459,6 +459,96 @@ async def test_worker_graph_downstream_checkout_inherits_predecessor_delivery(
                 ["git", "rev-parse", delivery["published_branch"]],
                 cwd=tmp_path / "origin.git", text=True,
             ).strip() == delivery["commit_sha"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["clean", "dirty", "committed"])
+async def test_worker_non_code_nodes_never_publish_and_block_checkout_changes(tmp_path, settings, change):
+    app = create_app(settings)
+    repo = _make_repo(tmp_path)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://hub.test") as client:
+            hub = HubClient("http://hub.test", settings.worker_token, client=client)
+            engine = app.state.engine
+            task = engine.create_task(TaskCreate(title="Non-code graph output", repo="agent-todo"))
+            rid = f"req:{task['id']}"
+            manifest = {"task_id": task["id"]}
+            root = Requirement(
+                requirement_id=rid, task_id=task["id"], depth=0, status="sealed",
+                manifest=manifest, manifest_sha256=manifest_digest(manifest), created_at="2026-12-23T00:00:00Z",
+            )
+            nodes, edges = engine._compile_requirement_node_specs(task["id"], rid, [{
+                "node_key": "report", "permission_mode": "workspace-write", "code_input": "task_base",
+                "code_output": "none", "required_capabilities": ["server-ops"],
+                "required_permissions": ["code.read", "code.write", "task.claim", "task.submit"],
+            }])
+            with engine.db.transaction() as conn:
+                engine._insert_graph_requirement_locked(conn, root)
+                engine._insert_graph_node_locked(conn, nodes[0])
+                engine._insert_graph_dependencies_locked(conn, edges)
+            engine.activate_requirement_graph(
+                task["id"], rid, expected_status_revision=task["status_revision"],
+                expected_plan_sha256=engine._graph_plan_sha256(task),
+            )
+            await hub.heartbeat(
+                worker_id="osaka-a1-01", name="Non-code output worker",
+                capabilities=["codex", "linux", "server-ops"], max_concurrency=1, running_task_ids=[],
+            )
+
+            class ReportAdapter:
+                name = "codex"
+                external_execution = False
+
+                async def run(self, current_task, handle, prompt, **kwargs):
+                    assert "This Node produces no repository code" in prompt
+                    (handle.output_dir / "report.md").write_text("Report evidence.\n")
+                    if change != "clean":
+                        (handle.workdir / "changed-code.txt").write_text("forbidden repository change\n")
+                    if change == "committed":
+                        _git(handle.workdir, "add", "changed-code.txt")
+                        _git(handle.workdir, "commit", "-m", "Local code must not be published")
+                    return ExecutionResult(
+                        exit_code=0, summary="Report complete.",
+                        session_ref={"no_code_changes_verified": True, "published_branch": "forged",
+                                     "commit_sha": "f" * 40},
+                    )
+
+                async def close(self):
+                    return None
+
+            config = WorkerConfig(
+                worker_id="osaka-a1-01", hub_url="http://hub.test", worker_token=settings.worker_token,
+                agent_mcp_token=settings.agent_mcp_token, capabilities=["codex", "linux", "server-ops"],
+                concurrency_limit=1, scratch_root=str(tmp_path / "scratch"),
+                worktree_root=str(tmp_path / "worktrees"), drain_marker_path=str(tmp_path / "worker.drain"),
+                repos={"agent-todo": str(repo)},
+            )
+            daemon = WorkerDaemon(
+                config, hub, WorktreeManager(config.repos, config.worktree_root, config.scratch_root),
+                {"codex": ReportAdapter()},
+            )
+            assert await daemon.poll_once()
+            await asyncio.wait_for(asyncio.gather(*list(daemon._running.values())), timeout=15)
+            state = engine.get_requirement_graph_state(task["id"])
+            attempt, = state["graph"]["attempt_history"]
+            execution = attempt["session_ref"]["execution_session_ref"]
+            assert "published_branch" not in execution and "commit_sha" not in execution
+            branch = graph_attempt_branch(task["id"], nodes[0].node_id, attempt["attempt_id"])
+            assert subprocess.check_output(
+                ["git", "ls-remote", "origin", f"refs/heads/{branch}"], cwd=repo, text=True,
+            ).strip() == ""
+            assert state["graph"]["deliverables"] == []
+            if change == "clean":
+                assert state["graph"]["nodes"][0]["status"] == "succeeded"
+                assert execution["no_code_changes_verified"] is True
+            else:
+                assert state["task_status"] == "blocked" and attempt["outcome"] == "blocked"
+                assert execution["code_input_error"] is True
+                assert "no_code_changes_verified" not in execution
+                assert "checkout contract failed" in engine._get(task["id"])["blocking_question"]
+                assert not await daemon.poll_once()
+                assert len(engine.get_requirement_graph_state(task["id"])["graph"]["attempt_history"]) == 1
 
 
 @pytest.mark.asyncio

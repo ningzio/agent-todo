@@ -36,6 +36,7 @@ class WorktreeHandle:
     branch_name: str | None
     is_git: bool
     output_dir: Path | None = None
+    non_code_input_head: str | None = None
 
 
 def is_strictly_readonly(task: dict[str, Any], handle: WorktreeHandle) -> bool:
@@ -431,12 +432,12 @@ class WorktreeManager:
                 )
         return deliveries[0].commit_sha
 
-    async def verify_code_input_head(self, handle: WorktreeHandle, expected_sha: str) -> str:
+    async def verify_code_input_head(self, handle: WorktreeHandle, expected_sha: str | None) -> str:
         """Check the actual checkout, including reused attempt directories, before launch."""
         if not handle.is_git or handle.repo_path is None:
             raise WorktreeError("code input requires a Git worktree")
         _, actual, _ = await self._git(handle.workdir, "rev-parse", "--verify", "HEAD")
-        if actual != expected_sha:
+        if expected_sha is not None and actual != expected_sha:
             raise WorktreeError(f"workspace HEAD {actual} does not match delivery SHA {expected_sha}")
         _, dirty, _ = await self._git(handle.workdir, "status", "--porcelain", "--untracked-files=all")
         if dirty:
@@ -446,6 +447,18 @@ class WorktreeManager:
     async def publish(
         self, handle: WorktreeHandle, task: dict[str, Any], *, require_remote: bool = False
     ) -> dict[str, Any]:
+        if (task.get("_graph_execution") or {}).get("code_output") == "none":
+            if handle.is_git:
+                if not handle.non_code_input_head:
+                    raise WorktreeError("non-code Node has no frozen initial checkout HEAD")
+                await self.verify_code_input_head(handle, handle.non_code_input_head)
+            output_dir = handle.output_dir or (None if handle.is_git else handle.workdir)
+            artifacts: dict[str, Any] = {"no_code_changes_verified": True}
+            if output_dir is not None:
+                files = collect_output_files(output_dir)
+                if files:
+                    artifacts.update({"output_dir": str(output_dir.resolve()), "output_files": files})
+            return artifacts
         if not handle.is_git or handle.repo_path is None:
             output_dir = handle.output_dir or handle.workdir
             output_files = collect_output_files(output_dir)
