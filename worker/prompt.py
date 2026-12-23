@@ -201,6 +201,13 @@ def build_graph_prompt(
                 f"ended with outcome `{previous_outcome}` and Node status `{previous_status}`."
             ),
         ])
+        attempt_resolution = rework_feedback.get("previous_attempt_resolution")
+        if attempt_resolution and attempt_resolution != "verified":
+            resolution_reason = rework_feedback.get("previous_attempt_missing_reason") or "no verified attempt reference"
+            lines.append(
+                f"Previous target attempt resolution: {attempt_resolution} ({resolution_reason}); "
+                "do not attribute any artifact to an unverified attempt."
+            )
         if rework_feedback.get("source") == "on_reject":
             round_no = rework_feedback.get("rejection_round") or "unknown"
             max_rounds = rework_feedback.get("max_reject_rounds") or "unknown"
@@ -230,6 +237,32 @@ def build_graph_prompt(
                 "Rework reason and instructions",
                 rework_feedback.get("reason") or "No rework reason was recorded.",
             ])
+            artifacts = rework_feedback.get("rejected_artifacts") or []
+            if artifacts:
+                lines.append("Prior delivery attachment references (id / SHA-256):")
+                for artifact in artifacts:
+                    lines.append(
+                        f"- {artifact.get('name') or 'attachment'}: id={artifact.get('id')} "
+                        f"sha256={artifact.get('sha256')}"
+                    )
+            reset_reviews = rework_feedback.get("reset_reviews") or []
+            if reset_reviews:
+                lines.append(
+                    "Reset review history (manual override; automatic rejection limits remain unchanged):"
+                )
+                for review in reset_reviews:
+                    review_reason = review.get("reason") or "No review reason was recorded."
+                    round_no = review.get("rejection_round")
+                    max_rounds = review.get("max_reject_rounds")
+                    round_text = (
+                        f"; automatic rejection round {round_no} of {max_rounds}"
+                        if round_no is not None and max_rounds is not None else ""
+                    )
+                    lines.append(
+                        f"- Node {review.get('node_id')}, attempt "
+                        f"{review.get('previous_attempt_id') or 'unknown'} "
+                        f"({review.get('previous_outcome') or 'unknown'}{round_text}): {review_reason}"
+                    )
         lines.append("Address this feedback while still satisfying the Node acceptance criteria.")
         if previous_reason:
             lines.extend(["Previous attempt outcome reason", str(previous_reason)])

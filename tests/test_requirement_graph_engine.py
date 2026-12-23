@@ -5,6 +5,7 @@ import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from uuid import uuid4
 
 import pytest
 
@@ -344,12 +345,18 @@ def test_request_rework_reopens_t618_shape_without_admission_and_fences_old_atte
     )["input_digest"]
     assert second_input_digest != first_input_digest
     assert second["node"]["rework_feedback"] == {
+        "source": "manual_override",
         "reason": "请完成只读审计并提交证据。",
         "previous_status": "succeeded",
         "previous_attempt_id": first["attempt_id"],
         "previous_fence": first["fence"],
         "previous_outcome": "completed",
         "previous_reason": None,
+        "previous_attempt_resolution": "verified",
+        "rejection_round": None,
+        "max_reject_rounds": 2,
+        "rejected_artifacts": [],
+        "reset_reviews": [],
     }
     assert stack.db.query_one(
         "SELECT COUNT(*) AS n FROM requirement_graph_batch_tasks WHERE rollout_id=?",
@@ -415,12 +422,18 @@ def test_changed_rework_feedback_changes_the_next_attempt_digest(stack):
 
     assert third_digest != second_digest
     assert third["node"]["rework_feedback"] == {
+        "source": "manual_override",
         "reason": "Address exactly six findings and preserve the evidence references.",
         "previous_status": "in_review",
         "previous_attempt_id": second["attempt_id"],
         "previous_fence": second["fence"],
         "previous_outcome": "blocked",
         "previous_reason": "acceptance_unconfirmed",
+        "previous_attempt_resolution": "verified",
+        "rejection_round": None,
+        "max_reject_rounds": 2,
+        "rejected_artifacts": [],
+        "reset_reviews": [],
     }
     assert stack.db.query_one(
         "SELECT outcome FROM attempt_history WHERE attempt_id=?", (first["attempt_id"],),
@@ -544,6 +557,290 @@ def test_on_reject_freezes_full_feedback_and_rejected_attachment(stack, tmp_path
     assert third["node"]["rework_feedback"]["rejection_round"] == 2
     assert third["node"]["rework_feedback"]["reason"] == feedback + "\n追加：日期必须用本地日历日。"
     assert third["input_digest"] != second["input_digest"]
+
+
+@pytest.mark.parametrize("review_kind", ["agent", "approval"])
+def test_legacy_cross_node_rejection_resolves_target_attempt_and_artifacts(stack, review_kind):
+    specs = [
+        {"key": "design"},
+        {"key": "review", "dependencies": ("@design",), "require_verdict": True,
+         "on_reject": "@design", "kind": review_kind,
+         "execution_mode": "interactive" if review_kind == "approval" else "auto"},
+    ]
+    task, _ = _root_graph(stack, nodes=specs)
+    tid = task["id"]
+    design_id, review_id = f"node:{tid}:design", f"node:{tid}:review"
+    design = stack.engine.claim_requirement_graph_node(tid, design_id, "osaka-a1-01")
+    attachment = stack.engine.upload_requirement_graph_node_evidence(
+        tid, design_id, design["attempt_id"], design["fence"], "osaka-a1-01",
+        AttachmentUpload(filename="legacy-design.html", content_base64=base64.b64encode(b"old design").decode()),
+    )
+    stack.engine.finish_requirement_graph_node(
+        tid, design_id, design["attempt_id"], design["fence"], "osaka-a1-01", "design delivered",
+    )
+    if review_kind == "approval":
+        stack.engine.decide_requirement_graph_approval(
+            tid, review_id, approved=False, note="Add the omitted states.",
+        )
+    else:
+        review = stack.engine.claim_requirement_graph_node(tid, review_id, "osaka-a1-01")
+        stack.engine.finish_requirement_graph_node(
+            tid, review_id, review["attempt_id"], review["fence"], "osaka-a1-01",
+            "Add the omitted states.", verdict="changes_requested",
+        )
+    rejection = stack.db.query_one(
+        "SELECT id,payload_json FROM task_events WHERE task_id=? "
+        "AND event_type=? ORDER BY id DESC LIMIT 1",
+        (tid, "requirement_graph_approval_rejected" if review_kind == "approval"
+         else "requirement_graph_node_rejected"),
+    )
+    legacy_payload = json.loads(rejection["payload_json"])
+    review_attempt_id = legacy_payload["attempt_id"]
+    for key in (
+        "rework_target_node_id", "rework_target_previous_status", "rework_target_attempt_id",
+        "rework_target_fence", "rework_target_outcome", "rejected_artifacts",
+    ):
+        legacy_payload.pop(key, None)
+    with stack.db.transaction() as conn:
+        conn.execute(
+            "UPDATE task_events SET payload_json=? WHERE id=?",
+            (canonical_json(legacy_payload), rejection["id"]),
+        )
+
+    second = stack.engine.claim_requirement_graph_node(tid, design_id, "osaka-a1-01")
+    rework = stack.engine.get_my_requirement_graph_node(
+        tid, design_id, second["attempt_id"], second["fence"], "osaka-a1-01",
+    )["node"]["rework_feedback"]
+    assert review_attempt_id != design["attempt_id"]
+    assert rework["previous_attempt_id"] == design["attempt_id"]
+    assert rework["previous_fence"] == design["fence"]
+    assert rework["previous_outcome"] == "completed"
+    assert rework["previous_attempt_resolution"] == "verified"
+    assert rework["rejected_artifacts"] == [{
+        "id": attachment["id"], "sha256": attachment["sha256"], "name": "legacy-design.html",
+        "node_id": design_id, "attempt_id": design["attempt_id"],
+    }]
+
+
+def test_legacy_self_rejection_resolves_its_own_attempt(stack):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "review", "require_verdict": True, "on_reject": ""},
+    ])
+    tid = task["id"]
+    review_id = f"node:{tid}:review"
+    first = stack.engine.claim_requirement_graph_node(tid, review_id, "osaka-a1-01")
+    attachment = stack.engine.upload_requirement_graph_node_evidence(
+        tid, review_id, first["attempt_id"], first["fence"], "osaka-a1-01",
+        AttachmentUpload(filename="self-review.md", content_base64=base64.b64encode(b"initial review").decode()),
+    )
+    stack.engine.finish_requirement_graph_node(
+        tid, review_id, first["attempt_id"], first["fence"], "osaka-a1-01",
+        "Revise this review.", verdict="changes_requested",
+    )
+    rejection = stack.db.query_one(
+        "SELECT id,payload_json FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_node_rejected' ORDER BY id DESC LIMIT 1", (tid,),
+    )
+    legacy_payload = json.loads(rejection["payload_json"])
+    for key in (
+        "rework_target_node_id", "rework_target_previous_status", "rework_target_attempt_id",
+        "rework_target_fence", "rework_target_outcome", "rejected_artifacts",
+    ):
+        legacy_payload.pop(key, None)
+    with stack.db.transaction() as conn:
+        conn.execute(
+            "UPDATE task_events SET payload_json=? WHERE id=?",
+            (canonical_json(legacy_payload), rejection["id"]),
+        )
+
+    second = stack.engine.claim_requirement_graph_node(tid, review_id, "osaka-a1-01")
+    rework = stack.engine.get_my_requirement_graph_node(
+        tid, review_id, second["attempt_id"], second["fence"], "osaka-a1-01",
+    )["node"]["rework_feedback"]
+    assert rework["previous_attempt_id"] == first["attempt_id"]
+    assert rework["previous_fence"] == first["fence"]
+    assert rework["previous_outcome"] == "rejected"
+    assert rework["previous_attempt_resolution"] == "verified"
+    assert rework["rejected_artifacts"] == [{
+        "id": attachment["id"], "sha256": attachment["sha256"], "name": "self-review.md",
+        "node_id": review_id, "attempt_id": first["attempt_id"],
+    }]
+
+
+def test_legacy_cross_node_rejection_without_target_attempt_is_explicitly_missing(stack, tmp_path):
+    from worker.prompt import build_graph_prompt
+    from worker.worktree import WorktreeHandle
+
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "design"},
+        {"key": "review", "require_verdict": True, "on_reject": "@design"},
+    ])
+    tid = task["id"]
+    design_id, review_id = f"node:{tid}:design", f"node:{tid}:review"
+    review = stack.engine.claim_requirement_graph_node(tid, review_id, "osaka-a1-01")
+    stack.engine.finish_requirement_graph_node(
+        tid, review_id, review["attempt_id"], review["fence"], "osaka-a1-01",
+        "No design was submitted.", verdict="changes_requested",
+    )
+    rejection = stack.db.query_one(
+        "SELECT id,payload_json FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_node_rejected' ORDER BY id DESC LIMIT 1", (tid,),
+    )
+    legacy_payload = json.loads(rejection["payload_json"])
+    for key in (
+        "rework_target_node_id", "rework_target_previous_status", "rework_target_attempt_id",
+        "rework_target_fence", "rework_target_outcome", "rejected_artifacts",
+    ):
+        legacy_payload.pop(key, None)
+    with stack.db.transaction() as conn:
+        conn.execute(
+            "UPDATE task_events SET payload_json=? WHERE id=?",
+            (canonical_json(legacy_payload), rejection["id"]),
+        )
+
+    next_attempt = stack.engine.claim_requirement_graph_node(tid, design_id, "osaka-a1-01")
+    view = stack.engine.get_my_requirement_graph_node(
+        tid, design_id, next_attempt["attempt_id"], next_attempt["fence"], "osaka-a1-01",
+    )
+    rework = view["node"]["rework_feedback"]
+    assert rework["review_attempt_id"] == review["attempt_id"]
+    assert rework["previous_attempt_id"] is None
+    assert rework["previous_fence"] is None
+    assert rework["previous_outcome"] is None
+    assert rework["previous_attempt_resolution"] == "missing"
+    assert rework["previous_attempt_missing_reason"] == "no_target_attempt_before_rejection"
+    assert rework["rejected_artifacts"] == []
+    prompt = build_graph_prompt(
+        {"id": tid, "title": "legacy rejection", "description": ""}, view["node"],
+        WorktreeHandle(workdir=tmp_path, repo_path=None, is_git=False, branch_name=None),
+        attempt_id=next_attempt["attempt_id"], fence=next_attempt["fence"], worker_id="osaka-a1-01",
+    )
+    assert "Previous target attempt resolution: missing (no_target_attempt_before_rejection)" in prompt
+    assert "do not attribute any artifact to an unverified attempt" in prompt
+
+
+def _held_readonly_review(stack):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "design"},
+        {"key": "review", "dependencies": ("@design",), "require_verdict": True,
+         "on_reject": "@design", "permissions": [
+             "task.claim", "task.submit", "code.read", "project.view",
+         ]},
+    ])
+    tid = task["id"]
+    design_id, review_id = f"node:{tid}:design", f"node:{tid}:review"
+    design = stack.engine.claim_requirement_graph_node(tid, design_id, "osaka-a1-01")
+    stack.engine.finish_requirement_graph_node(
+        tid, design_id, design["attempt_id"], design["fence"], "osaka-a1-01", "design delivered",
+    )
+    review = stack.engine.claim_requirement_graph_node(tid, review_id, "osaka-a1-01")
+    stack.engine.finish_requirement_graph_node(
+        tid, review_id, review["attempt_id"], review["fence"], "osaka-a1-01",
+        "Please add a missing state.", verdict="blocked",
+    )
+    return tid, design_id, review_id, review
+
+
+def _append_historical_review_attempt(
+    stack, tid, review_id, previous_attempt_id, permissions_snapshot, *, executor="codex",
+):
+    node = next(item for item in stack.engine._graph_nodes(stack.db._conn, tid)
+                if item["node_id"] == review_id)
+    timestamp = now_iso()
+    with stack.db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO attempt_history(attempt_id,task_id,requirement_id,node_id,ordinal,"
+            "owner_kind,owner_id,executor,started_at,lease_expires_at,finished_at,outcome,verdict,"
+            "permissions_snapshot_json,capabilities_snapshot_json,input_digest,previous_attempt_id,"
+            "session_ref_json,created_at) VALUES (?,?,?,?,?,'agent',?,?,?,NULL,?,'blocked',"
+            "'blocked',?,'[]',?,?,?,?)",
+            (f"legacy-{uuid4().hex}", tid, node["requirement_id"], review_id, 2,
+             "legacy-agent", executor, timestamp, timestamp,
+             permissions_snapshot if isinstance(permissions_snapshot, str)
+             else canonical_json(permissions_snapshot), "a" * 64, previous_attempt_id,
+             "{}", timestamp),
+        )
+
+
+@pytest.mark.parametrize("permission", ["task.create", "task.cancel", "task.assign"])
+@pytest.mark.parametrize("source", ["required", "ceiling", "historical_effective"])
+def test_manual_reopen_rejects_review_with_any_non_allowlisted_permission(
+    stack, permission, source,
+):
+    tid, design_id, review_id, review = _held_readonly_review(stack)
+    node = stack.engine._graph_nodes(stack.db._conn, tid)
+    review_node = next(item for item in node if item["node_id"] == review_id)
+    required = set(review_node["required_permissions"])
+    ceiling = set(review_node["session_permissions_max"])
+    if source == "required":
+        required.add(permission)
+        ceiling.add(permission)
+    elif source == "ceiling":
+        ceiling.add(permission)
+
+    with stack.db.transaction() as conn:
+        if source == "historical_effective":
+            old_snapshot = json.loads(conn.execute(
+                "SELECT permissions_snapshot_json FROM attempt_history WHERE attempt_id=?",
+                (review["attempt_id"],),
+            ).fetchone()["permissions_snapshot_json"])
+            old_snapshot.append(permission)
+            _append_historical_review_attempt(
+                stack, tid, review_id, review["attempt_id"], old_snapshot,
+            )
+        else:
+            conn.execute(
+                "UPDATE nodes SET required_permissions_json=?,session_permissions_max_json=? "
+                "WHERE task_id=? AND node_id=?",
+                (canonical_json(sorted(required)), canonical_json(sorted(ceiling)), tid, review_id),
+            )
+
+    with pytest.raises(EngineError) as denied:
+        stack.engine.request_rework(tid, "revise after review", actor="muse", node_id=design_id)
+    assert denied.value.code == "state_conflict"
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (design_id,),
+    )["status"] == "succeeded"
+    assert stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_node_reopened'", (tid,),
+    )["n"] == 0
+
+
+def test_manual_reopen_fails_closed_when_review_permissions_history_is_unknown(stack):
+    tid, design_id, review_id, review = _held_readonly_review(stack)
+    with stack.db.transaction() as conn:
+        _append_historical_review_attempt(
+            stack, tid, review_id, review["attempt_id"], "not-json",
+        )
+    with pytest.raises(EngineError) as denied:
+        stack.engine.request_rework(tid, "revise after review", actor="muse", node_id=design_id)
+    assert denied.value.code == "state_conflict"
+
+
+def test_manual_reopen_fails_closed_when_dot_oauth_scope_history_is_not_frozen(stack):
+    tid, design_id, review_id, review = _held_readonly_review(stack)
+    permissions = json.loads(stack.db.query_one(
+        "SELECT permissions_snapshot_json FROM attempt_history WHERE attempt_id=?",
+        (review["attempt_id"],),
+    )["permissions_snapshot_json"])
+    _append_historical_review_attempt(
+        stack, tid, review_id, review["attempt_id"], permissions, executor="dot",
+    )
+    with pytest.raises(EngineError) as denied:
+        stack.engine.request_rework(tid, "revise after review", actor="muse", node_id=design_id)
+    assert denied.value.code == "state_conflict"
+
+
+def test_manual_reopen_allows_an_ordinary_readonly_verdict_review(stack):
+    tid, design_id, review_id, _ = _held_readonly_review(stack)
+    result = stack.engine.request_rework(
+        tid, "revise after review", actor="muse", node_id=design_id,
+    )
+    assert result["graph_rework"]["reset_review_node_ids"] == [review_id]
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (review_id,),
+    )["status"] == "pending"
 
 
 def _finish_graph_writer(stack, task_id, key, sha, *, missing_branch=False):
@@ -1067,7 +1364,10 @@ def test_request_rework_rejects_running_or_leased_agent_node(stack):
 
 
 @pytest.mark.parametrize("hold", ["clarification", "blocked_verdict", "rejected_limit"])
-def test_request_rework_resets_held_verdict_descendant_and_preserves_history(stack, hold):
+def test_request_rework_resets_held_verdict_descendant_and_preserves_history(stack, hold, tmp_path):
+    from worker.prompt import build_graph_prompt
+    from worker.worktree import WorktreeHandle
+
     specs = [
         {"key": "design"},
         {"key": "review", "dependencies": ("@design",), "require_verdict": True,
@@ -1083,12 +1383,15 @@ def test_request_rework_resets_held_verdict_descendant_and_preserves_history(sta
     tid = task["id"]
     design_id, review_id = (f"node:{tid}:{key}" for key in ("design", "review"))
     # T-704 shape: one rejection, a rerun which did not fix it, then a held review.
+    target_attachments = []
     for round_no in (1, 2):
         design = stack.engine.claim_requirement_graph_node(tid, design_id, "osaka-a1-01")
-        stack.engine.upload_requirement_graph_node_evidence(
+        attachment = stack.engine.upload_requirement_graph_node_evidence(
             tid, design_id, design["attempt_id"], design["fence"], "osaka-a1-01",
             AttachmentUpload(filename=f"design-{round_no}.html", content_base64="b2xkIGRlc2lnbg=="),
         )
+        if round_no == 2:
+            target_attachments.append(attachment)
         stack.engine.finish_requirement_graph_node(
             tid, design_id, design["attempt_id"], design["fence"], "osaka-a1-01", "design delivered",
         )
@@ -1128,6 +1431,15 @@ def test_request_rework_resets_held_verdict_descendant_and_preserves_history(sta
         "node_id": review_id, "previous_status": "blocked" if hold == "rejected_limit" else "in_review",
         "previous_attempt_id": review["attempt_id"], "previous_fence": review["fence"],
         "previous_outcome": "rejected" if hold == "rejected_limit" else "blocked",
+        "reason": (
+            "Node " + review_id + " is blocked: same problems twice; stop"
+            if hold == "blocked_verdict" else "same problems twice; stop"
+        ),
+        "verdict": "changes_requested" if hold == "rejected_limit" else (
+            "blocked" if hold == "blocked_verdict" else None
+        ),
+        "rejection_round": 2 if hold == "rejected_limit" else None,
+        "max_reject_rounds": 1 if hold == "rejected_limit" else None,
     }]
     with pytest.raises(EngineError) as stale:
         stack.engine.renew_requirement_graph_lease(tid, review_id, review["attempt_id"], review["fence"], "osaka-a1-01")
@@ -1135,6 +1447,24 @@ def test_request_rework_resets_held_verdict_descendant_and_preserves_history(sta
     resumed = stack.engine.claim_next_requirement_graph_node("osaka-a1-01", available_executors=["codex"])
     assert resumed["node_id"] == design_id and resumed["fence"] > design["fence"]
     assert resumed["node"]["rework_feedback"]["reason"] == "fix the three counterexamples"
+    assert resumed["node"]["rework_feedback"]["source"] == "manual_override"
+    assert resumed["node"]["rework_feedback"]["rejection_round"] is None
+    assert resumed["node"]["rework_feedback"]["max_reject_rounds"] == 2
+    assert resumed["node"]["rework_feedback"]["rejected_artifacts"] == [{
+        "id": target_attachments[0]["id"], "sha256": target_attachments[0]["sha256"],
+        "name": "design-2.html", "node_id": design_id, "attempt_id": design["attempt_id"],
+    }]
+    assert resumed["node"]["rework_feedback"]["reset_reviews"] == audit["reset_reviews"]
+    prompt = build_graph_prompt(
+        resumed["task"], resumed["node"],
+        WorktreeHandle(workdir=tmp_path, repo_path=None, is_git=False, branch_name=None),
+        attempt_id=resumed["attempt_id"], fence=resumed["fence"], worker_id="osaka-a1-01",
+    )
+    assert target_attachments[0]["id"] in prompt and target_attachments[0]["sha256"] in prompt
+    assert "Reset review history (manual override; automatic rejection limits remain unchanged)" in prompt
+    assert review["attempt_id"] in prompt
+    if hold == "rejected_limit":
+        assert "automatic rejection round 2 of 1" in prompt
     stack.engine.finish_requirement_graph_node(
         tid, design_id, resumed["attempt_id"], resumed["fence"], "osaka-a1-01", "fixed design",
     )

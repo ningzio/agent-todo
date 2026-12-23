@@ -78,6 +78,11 @@ from .notifier.dispatcher import NotificationDispatcher
 from .task_eligibility import eligibility_snapshot
 from .workflow_config import WorkflowConfig
 
+
+_VERDICT_REOPEN_SAFE_PERMISSIONS = frozenset({
+    "task.claim", "task.submit", "task.review", "code.read", "project.view",
+})
+
 MAX_SUBTASKS = 3
 OSAKA_GRAPH_WORKER_ID = "osaka-a1-01"
 BATCH_ROLLOUT_WORKER_ID = OSAKA_GRAPH_WORKER_ID
@@ -4182,33 +4187,120 @@ class TaskEngine(MergeQueueMixin):
             return None
         payload = json.loads(event["payload_json"] or "{}")
         if event["event_type"] != "requirement_graph_node_reopened":
-            previous_attempt_id = payload.get("rework_target_attempt_id")
-            previous_fence = payload.get("rework_target_fence")
-            previous_outcome = payload.get("rework_target_outcome")
-            previous_status = payload.get("rework_target_previous_status")
-            rejected_artifacts = payload.get("rejected_artifacts")
-            # Older rejection events did not freeze the reviewed attempt. Recover
-            # only attempts that existed when the verdict was recorded.
-            if not previous_attempt_id:
-                if payload.get("on_reject") == node_id:
-                    previous_attempt_id = payload.get("attempt_id")
-                else:
-                    prior = conn.execute(
-                        "SELECT attempt_id,ordinal,outcome FROM attempt_history "
-                        "WHERE task_id=? AND node_id=? AND created_at<=? "
-                        "ORDER BY ordinal DESC LIMIT 1",
-                        (task_id, node_id, event["created_at"]),
+            snapshot_fields_present = any(
+                key in payload for key in (
+                    "rework_target_node_id", "rework_target_attempt_id",
+                    "rework_target_fence", "rework_target_outcome",
+                )
+            )
+            previous_attempt = None
+            resolution_reason = None
+            if snapshot_fields_present:
+                target_node_matches = payload.get("rework_target_node_id", node_id) == node_id
+                previous_attempt_id = payload.get("rework_target_attempt_id")
+                if target_node_matches and previous_attempt_id:
+                    previous_attempt = conn.execute(
+                        "SELECT attempt_id,ordinal,outcome,created_at FROM attempt_history "
+                        "WHERE task_id=? AND node_id=? AND attempt_id=?",
+                        (task_id, node_id, previous_attempt_id),
                     ).fetchone()
-                    if prior is not None:
-                        previous_attempt_id = prior["attempt_id"]
-                        previous_fence = prior["ordinal"]
-                        previous_outcome = prior["outcome"]
+                    if previous_attempt is None or previous_attempt["created_at"] > event["created_at"]:
+                        previous_attempt = None
+                        resolution_reason = "snapshotted_target_attempt_not_found"
+                    elif (previous_attempt["outcome"] == "running"
+                          or ("rework_target_fence" in payload
+                              and payload.get("rework_target_fence") != previous_attempt["ordinal"])
+                          or ("rework_target_outcome" in payload
+                              and payload.get("rework_target_outcome") != previous_attempt["outcome"])):
+                        previous_attempt = None
+                        resolution_reason = "snapshotted_target_attempt_metadata_mismatch"
+                else:
+                    resolution_reason = (
+                        "snapshotted_target_node_mismatch" if not target_node_matches
+                        else "no_target_attempt_at_rejection"
+                    )
+            elif payload.get("node_id") == node_id:
+                # Legacy self-rejections identify the rejected Node attempt in
+                # node_id/attempt_id. on_reject always names the destination,
+                # so it cannot distinguish self from cross-Node rejection.
+                previous_attempt_id = payload.get("attempt_id")
+                if previous_attempt_id:
+                    previous_attempt = conn.execute(
+                        "SELECT attempt_id,ordinal,outcome,created_at FROM attempt_history "
+                        "WHERE task_id=? AND node_id=? AND attempt_id=?",
+                        (task_id, node_id, previous_attempt_id),
+                    ).fetchone()
+                    if previous_attempt is None or previous_attempt["created_at"] > event["created_at"]:
+                        previous_attempt = None
+                        resolution_reason = "self_rejected_attempt_not_found"
+                else:
+                    resolution_reason = "self_rejected_attempt_missing"
+            else:
+                # Pre-snapshot cross-Node events carry the reviewer attempt in
+                # attempt_id. Recover the latest settled target attempt that
+                # existed before the rejection, never the reviewer attempt.
+                previous_attempt = conn.execute(
+                    "SELECT attempt_id,ordinal,outcome,created_at FROM attempt_history "
+                    "WHERE task_id=? AND node_id=? AND created_at<=? "
+                    "ORDER BY created_at DESC,ordinal DESC LIMIT 1",
+                    (task_id, node_id, event["created_at"]),
+                ).fetchone()
+                if previous_attempt is None:
+                    resolution_reason = "no_target_attempt_before_rejection"
+                elif previous_attempt["outcome"] == "running":
+                    previous_attempt = None
+                    resolution_reason = "target_attempt_was_not_settled_at_rejection"
+
+            previous_attempt_id = previous_attempt["attempt_id"] if previous_attempt else None
+            previous_fence = previous_attempt["ordinal"] if previous_attempt else None
+            previous_outcome = previous_attempt["outcome"] if previous_attempt else None
+            previous_status = payload.get("rework_target_previous_status")
+            rejected_artifacts = []
+            if previous_attempt_id:
+                rejected_artifacts = TaskEngine._graph_attempt_artifact_refs_locked(
+                    conn, task_id, node_id, previous_attempt_id,
+                )
+                if snapshot_fields_present and "rejected_artifacts" in payload:
+                    frozen_refs = payload.get("rejected_artifacts")
+                    if not isinstance(frozen_refs, list) or any(
+                        not isinstance(ref, dict)
+                        or ref.get("node_id") != node_id
+                        or ref.get("attempt_id") != previous_attempt_id
+                        or not ref.get("id")
+                        or not ref.get("sha256")
+                        for ref in frozen_refs
+                    ):
+                        previous_attempt = None
+                        previous_attempt_id = None
+                        previous_fence = None
+                        previous_outcome = None
+                        rejected_artifacts = []
+                        resolution_reason = "snapshotted_artifact_reference_unverifiable"
+                    else:
+                        stored_by_id = {ref["id"]: ref for ref in rejected_artifacts}
+                        frozen_ids = [ref["id"] for ref in frozen_refs]
+                        verified_refs = [
+                            stored_by_id.get(ref["id"])
+                            for ref in frozen_refs
+                        ]
+                        if (
+                            len(frozen_ids) != len(set(frozen_ids))
+                            or set(frozen_ids) != set(stored_by_id)
+                            or any(
+                                stored is None or stored["sha256"] != ref["sha256"]
+                                for stored, ref in zip(verified_refs, frozen_refs)
+                            )
+                        ):
+                            previous_attempt = None
+                            previous_attempt_id = None
+                            previous_fence = None
+                            previous_outcome = None
+                            rejected_artifacts = []
+                            resolution_reason = "snapshotted_artifact_reference_unverifiable"
+                        else:
+                            rejected_artifacts = verified_refs
             if not previous_status:
                 previous_status = "succeeded" if previous_outcome == "completed" else "in_review"
-            if rejected_artifacts is None:
-                rejected_artifacts = TaskEngine._graph_attempt_artifact_refs_locked(
-                    conn, task_id, previous_attempt_id,
-                )
             return {
                 "source": "on_reject",
                 "reason": event["content"] or "",
@@ -4216,6 +4308,14 @@ class TaskEngine(MergeQueueMixin):
                 "previous_attempt_id": previous_attempt_id,
                 "previous_fence": previous_fence,
                 "previous_outcome": previous_outcome,
+                "previous_attempt_resolution": (
+                    "verified" if previous_attempt_id else
+                    "missing" if resolution_reason in {
+                        "no_target_attempt_before_rejection", "no_target_attempt_at_rejection",
+                        "self_rejected_attempt_missing",
+                    } else "unverified"
+                ),
+                "previous_attempt_missing_reason": resolution_reason if not previous_attempt_id else None,
                 "previous_reason": None,
                 "verdict": payload.get("verdict"),
                 "review_node_id": payload.get("node_id"),
@@ -4227,36 +4327,55 @@ class TaskEngine(MergeQueueMixin):
 
         previous_attempt_id = payload.get("previous_attempt_id")
         previous_reason = None
+        previous_attempt = None
         if previous_attempt_id:
-            reason_event = conn.execute(
-                "SELECT payload_json FROM task_events "
-                "WHERE task_id=? AND event_type='requirement_graph_node_incomplete' "
-                "AND json_extract(payload_json,'$.node_id')=? "
-                "AND json_extract(payload_json,'$.attempt_id')=? ORDER BY id DESC LIMIT 1",
+            previous_attempt = conn.execute(
+                "SELECT attempt_id,ordinal,outcome,created_at FROM attempt_history "
+                "WHERE task_id=? AND node_id=? AND attempt_id=?",
                 (task_id, node_id, previous_attempt_id),
             ).fetchone()
-            if reason_event is not None:
-                previous_reason = json.loads(reason_event["payload_json"] or "{}").get("reason")
+            if previous_attempt is not None:
+                reason_event = conn.execute(
+                    "SELECT payload_json FROM task_events "
+                    "WHERE task_id=? AND event_type='requirement_graph_node_incomplete' "
+                    "AND json_extract(payload_json,'$.node_id')=? "
+                    "AND json_extract(payload_json,'$.attempt_id')=? ORDER BY id DESC LIMIT 1",
+                    (task_id, node_id, previous_attempt_id),
+                ).fetchone()
+                if reason_event is not None:
+                    previous_reason = json.loads(reason_event["payload_json"] or "{}").get("reason")
+        previous_attempt_id = previous_attempt["attempt_id"] if previous_attempt else None
+        previous_fence = previous_attempt["ordinal"] if previous_attempt else None
+        previous_outcome = previous_attempt["outcome"] if previous_attempt else None
+        rejected_artifacts = TaskEngine._graph_attempt_artifact_refs_locked(
+            conn, task_id, node_id, previous_attempt_id,
+        )
         return {
+            "source": payload.get("source") or "manual_override",
             "reason": event["content"] or payload.get("reason") or "",
             "previous_status": payload.get("previous_status"),
             "previous_attempt_id": previous_attempt_id,
-            "previous_fence": payload.get("previous_fence"),
-            "previous_outcome": payload.get("previous_outcome"),
+            "previous_fence": previous_fence,
+            "previous_outcome": previous_outcome,
             "previous_reason": previous_reason,
+            "previous_attempt_resolution": "verified" if previous_attempt else "missing",
+            "rejection_round": payload.get("rejection_round"),
+            "max_reject_rounds": payload.get("max_reject_rounds"),
+            "rejected_artifacts": rejected_artifacts,
+            "reset_reviews": payload.get("reset_reviews") or [],
         }
 
     @staticmethod
     def _graph_attempt_artifact_refs_locked(
-        conn, task_id: str, attempt_id: str | None,
+        conn, task_id: str, node_id: str, attempt_id: str | None,
     ) -> list[dict[str, Any]]:
         if not attempt_id:
             return []
         rows = conn.execute(
             "SELECT artifact_id,name,sha256,node_id,attempt_id FROM artifacts "
-            "WHERE task_id=? AND attempt_id=? AND legacy=0 "
+            "WHERE task_id=? AND node_id=? AND attempt_id=? AND legacy=0 "
             "ORDER BY created_at,artifact_id",
-            (task_id, attempt_id),
+            (task_id, node_id, attempt_id),
         ).fetchall()
         return [
             {"id": row["artifact_id"], "sha256": row["sha256"], "name": row["name"],
@@ -4288,7 +4407,7 @@ class TaskEngine(MergeQueueMixin):
             "rework_target_fence": target_attempt["ordinal"] if target_attempt is not None else None,
             "rework_target_outcome": target_attempt["outcome"] if target_attempt is not None else None,
             "rejected_artifacts": TaskEngine._graph_attempt_artifact_refs_locked(
-                conn, task_id, attempt_id,
+                conn, task_id, target_node_id, attempt_id,
             ),
         }
 
@@ -4935,6 +5054,7 @@ class TaskEngine(MergeQueueMixin):
         worker_id: str | None = None,
         *,
         actor: str = "executor",
+        allow_push_node: bool = False,
     ) -> dict[str, Any]:
         """Read a live fenced Node attempt, deriving its worker from the stored claim when omitted."""
         now = now_iso()
@@ -4975,6 +5095,7 @@ class TaskEngine(MergeQueueMixin):
                 ) from exc
             identity = self._graph_identity_candidate(
                 task, node, worker_id, attempt["executor"], now=now,
+                allow_push_node=allow_push_node,
             )
             if not self._graph_attempt_identity_matches(identity, attempt):
                 raise EngineError("agent authorization for this Node attempt was revoked",
@@ -6850,18 +6971,40 @@ class TaskEngine(MergeQueueMixin):
                         before=task,
                     )
                     dispatch = self.dot.dispatch(dispatch_id)
-                context = self.my_task_context(task_id)
-                context.pop("branch", None)
-                context["graph_node_id"] = dispatch["node_id"]
-                context["graph_attempt_id"] = dispatch.get("attempt_id")
-                context["graph_fence"] = dispatch.get("fence")
-                context["execution_rules"] = [
-                    "Act as a readonly adviser. Submit only your own graph Node report.",
-                    "On stale_dispatch stop; never infer another assignment.",
-                ]
+                graph_view = self.get_my_requirement_graph_node(
+                    task_id, dispatch["node_id"], dispatch.get("attempt_id"),
+                    dispatch.get("fence"), self.settings.dot_worker_id,
+                    actor=f"executor:{principal}", allow_push_node=True,
+                )
+                graph_node = graph_view["node"]
+                graph_contract = {
+                    "task_id": task_id,
+                    "root_requirement_id": graph_view["root_requirement_id"],
+                    "root_revision": graph_view["root_revision"],
+                    "requirement": graph_view["requirement"],
+                    "node": graph_node,
+                    "rework_feedback": graph_node.get("rework_feedback"),
+                    "input_digest": graph_view["attempt"]["input_digest"],
+                    "upstream_artifacts": graph_view["upstream_artifacts"],
+                }
                 return {
-                    **context,
+                    "id": task_id,
+                    "task_id": task_id,
                     "dispatch_id": dispatch_id,
+                    "graph_node_id": dispatch["node_id"],
+                    "graph_attempt_id": dispatch.get("attempt_id"),
+                    "graph_fence": dispatch.get("fence"),
+                    "stage": graph_node["node_key"],
+                    "permission_mode": graph_node["permission_mode"],
+                    "node": graph_node,
+                    "rework_feedback": graph_node.get("rework_feedback"),
+                    "input_digest": graph_view["attempt"]["input_digest"],
+                    "upstream_artifacts": graph_view["upstream_artifacts"],
+                    "graph_contract": graph_contract,
+                    "execution_rules": [
+                        "Act as a readonly adviser. Submit only your own graph Node report.",
+                        "On stale_dispatch stop; never infer another assignment.",
+                    ],
                     "idempotent_replay": replay,
                     "already_claimed_at": dispatch.get("claimed_at"),
                 }
@@ -7927,6 +8070,55 @@ class TaskEngine(MergeQueueMixin):
             )
         return result
 
+    @staticmethod
+    def _graph_verdict_reopen_permissions_are_safe_locked(
+        conn, task_id: str, node: dict[str, Any],
+    ) -> bool:
+        """Prove a reopened review has only known read/verdict permissions.
+
+        Historical effective snapshots matter as much as the current Node
+        contract: a previously granted task mutation would already have had
+        its external effect, so reopening cannot safely pretend it was absent.
+        """
+        required = set(node.get("required_permissions") or [])
+        ceiling = set(node.get("session_permissions_max") or [])
+        if (not required <= _VERDICT_REOPEN_SAFE_PERMISSIONS
+                or not ceiling <= _VERDICT_REOPEN_SAFE_PERMISSIONS
+                or not required <= ceiling):
+            return False
+        if node.get("can_expand") or node.get("require_code_delivery"):
+            return False
+
+        attempts = conn.execute(
+            "SELECT owner_kind,executor,permissions_snapshot_json FROM attempt_history "
+            "WHERE task_id=? AND node_id=? ORDER BY ordinal",
+            (task_id, node["node_id"]),
+        ).fetchall()
+        if not attempts:
+            return False
+        for attempt in attempts:
+            if attempt["owner_kind"] != "agent" or attempt["executor"] in {None, "human"}:
+                return False
+            # Dot's create_task surface is separately controlled by OAuth
+            # scopes, which are not frozen in AttemptHistory. Without that
+            # historical scope snapshot, a Dot review cannot prove this
+            # verdict-only reset had no task side effects.
+            if attempt["executor"] == "dot":
+                return False
+            try:
+                snapshot = json.loads(attempt["permissions_snapshot_json"])
+            except (TypeError, json.JSONDecodeError):
+                return False
+            if (not isinstance(snapshot, list)
+                    or any(not isinstance(permission, str) for permission in snapshot)):
+                return False
+            effective = set(snapshot)
+            if (not required <= effective
+                    or not effective <= ceiling
+                    or not effective <= _VERDICT_REOPEN_SAFE_PERMISSIONS):
+                return False
+        return True
+
     def _request_requirement_graph_rework(
         self, task_id: str, feedback: str, *, actor: str, node_id: str | None,
     ) -> dict[str, Any]:
@@ -8064,13 +8256,15 @@ class TaskEngine(MergeQueueMixin):
                             "SELECT 1 FROM attempt_history WHERE node_id=? AND outcome='running' LIMIT 1",
                             (descendant_id,),
                         ).fetchone()
-                        permissions = set(descendant.get("required_permissions") or [])
+                        safe_verdict_permissions = self._graph_verdict_reopen_permissions_are_safe_locked(
+                            conn, task_id, descendant,
+                        )
                         verdict_only = (
                             descendant["requirement_id"] == selected["requirement_id"]
                             and descendant["kind"] == "agent"
                             and descendant["require_verdict"]
-                            and descendant["permission_mode"] != "workspace-write"
-                            and not permissions.intersection({"code.write", "deploy", "pr.merge", "agent.manage"})
+                            and descendant["permission_mode"] == "readonly"
+                            and safe_verdict_permissions
                             and descendant["status"] in {"blocked", "in_review", "pending"}
                             and review_attempt is not None
                             and review_attempt["outcome"] in {"blocked", "rejected"}
@@ -8083,12 +8277,29 @@ class TaskEngine(MergeQueueMixin):
                                 code="state_conflict",
                                 context={"node_id": selected["node_id"], "downstream_node_ids": downstream},
                             )
+                        review_rejection = conn.execute(
+                            "SELECT event_type,content,payload_json FROM task_events "
+                            "WHERE task_id=? AND event_type IN ("
+                            "'requirement_graph_node_rejected','requirement_graph_approval_rejected',"
+                            "'requirement_graph_node_blocked','requirement_graph_node_incomplete',"
+                            "'requirement_graph_clarification_requested') "
+                            "AND json_extract(payload_json,'$.node_id')=? "
+                            "AND json_extract(payload_json,'$.attempt_id')=? "
+                            "ORDER BY id DESC LIMIT 1",
+                            (task_id, descendant_id, review_attempt["attempt_id"]),
+                        ).fetchone()
+                        review_feedback = json.loads(review_rejection["payload_json"] or "{}") \
+                            if review_rejection is not None else {}
                         reset_reviews.append({
                             "node_id": descendant_id,
                             "previous_status": descendant["status"],
                             "previous_attempt_id": review_attempt["attempt_id"],
                             "previous_fence": review_attempt["ordinal"],
                             "previous_outcome": review_attempt["outcome"],
+                            "reason": review_rejection["content"] if review_rejection is not None else None,
+                            "verdict": review_feedback.get("verdict"),
+                            "rejection_round": review_feedback.get("rejection_round"),
+                            "max_reject_rounds": review_feedback.get("max_reject_rounds"),
                         })
 
             assert selected is not None and latest is not None
@@ -8174,12 +8385,18 @@ class TaskEngine(MergeQueueMixin):
 
             now = now_iso()
             audit = {
+                "source": "manual_override",
                 "node_id": selected["node_id"],
                 "reason": feedback,
                 "previous_status": selected["status"],
                 "previous_attempt_id": latest["attempt_id"],
                 "previous_fence": latest["ordinal"],
                 "previous_outcome": latest["outcome"],
+                "rejection_round": None,
+                "max_reject_rounds": selected["max_reject_rounds"],
+                "rejected_artifacts": self._graph_attempt_artifact_refs_locked(
+                    conn, task_id, selected["node_id"], latest["attempt_id"],
+                ),
                 "reset_reviews": reset_reviews,
                 "root_requirement_id": runtime["root_requirement_id"],
             }

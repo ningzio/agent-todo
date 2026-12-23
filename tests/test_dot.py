@@ -462,6 +462,114 @@ async def test_graph_assignment_webhook_after_writer(dot_app, assignment_webhook
         engine.accept_requirement_graph(tid, actor="admin")
 
 
+async def test_dot_mcp_graph_fetch_and_replay_preserve_sealed_rework_contract(dot_app):
+    engine, db = dot_app.state.engine, dot_app.state.db
+    engine.grant_dot_project("agent-todo")
+    task = engine.create_task(TaskCreate(
+        title="Sealed Dot review fixture", repo="agent-todo", draft=True,
+    ))
+    tid = task["id"]
+    engine.create_requirement_graph_draft(tid)
+    readonly_permissions = ["task.claim", "task.submit", "project.view"]
+    engine.edit_requirement_graph_draft(tid, 0, [{
+        "node_key": "dot_review",
+        "instruction": "Inspect the sealed review input and report only this Node.",
+        "acceptance": "Identify the required review findings and cite the supplied delivery.",
+        "kind": "agent",
+        "execution_mode": "auto",
+        "permission_mode": "readonly",
+        "workspace_policy": "none",
+        "code_input": "none",
+        "required_permissions": readonly_permissions,
+        "session_permissions_max": readonly_permissions,
+        "required_capabilities": ["dot"],
+        "require_verdict": True,
+        "on_reject": "dot_review",
+        "max_reject_rounds": 1,
+        "legacy_stage_config": {"default_executor": "dot"},
+    }])
+    engine.approve_proposal(tid)
+    engine.seal_requirement_graph(tid, 1)
+
+    async with connected(dot_app) as client:
+        assigned = (await call(client, "list_assigned_tasks"))["tasks"]
+        assert len(assigned) == 1 and assigned[0]["task_id"] == tid
+        old_dispatch_id = assigned[0]["dispatch_id"]
+        first = await call(client, "fetch_assigned_task", {
+            "task_id": tid, "dispatch_id": old_dispatch_id,
+        })
+        assert first["node"]["instruction"].startswith("Inspect the sealed review input")
+        assert first["node"]["acceptance"].startswith("Identify the required review findings")
+        assert first["rework_feedback"] is None
+        assert first["input_digest"] and first["graph_contract"]["input_digest"] == first["input_digest"]
+        assert first["permission_mode"] == "readonly"
+        assert not {"attachments", "stage_history", "merge_job", "pr_url", "artifacts"} & set(first)
+
+        # Seed one already-owned Node artifact to verify the ref contract. Dot's
+        # public MCP surface remains submit-only and does not gain an upload tool.
+        node_id = first["graph_node_id"]
+        artifact_id = "sealed-dot-review-artifact"
+        artifact_sha = "ab" * 32
+        created_at = iso(now_dt())
+        with db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO artifacts(artifact_id,task_id,requirement_id,node_id,attempt_id,"
+                "name,media_type,size_bytes,sha256,uri,legacy,created_at) "
+                "VALUES (?,?,?,?,?,'review-source.md','text/markdown',12,?,'/fixture',0,?)",
+                (artifact_id, tid, first["graph_contract"]["requirement"]["requirement_id"],
+                 node_id, first["graph_attempt_id"], artifact_sha, created_at),
+            )
+        rejected = await call(client, "submit_stage_result", {
+            "task_id": tid,
+            "attempt_id": old_dispatch_id,
+            "summary": "The review needs one more concrete example.",
+            "verdict": "changes_requested",
+        })
+        assert rejected["node_status"] == "ready"
+
+        await error(client, "fetch_assigned_task", {
+            "task_id": tid, "dispatch_id": old_dispatch_id,
+        }, "stale_dispatch")
+        assigned_again = (await call(client, "list_assigned_tasks"))["tasks"]
+        assert len(assigned_again) == 1 and assigned_again[0]["task_id"] == tid
+        new_dispatch_id = assigned_again[0]["dispatch_id"]
+        assert new_dispatch_id != old_dispatch_id
+        retried = await call(client, "fetch_assigned_task", {
+            "task_id": tid, "dispatch_id": new_dispatch_id,
+        })
+        replay = await call(client, "fetch_assigned_task", {
+            "task_id": tid, "dispatch_id": new_dispatch_id,
+        })
+
+    feedback = retried["node"]["rework_feedback"]
+    assert feedback["source"] == "on_reject"
+    assert feedback["reason"] == "The review needs one more concrete example."
+    assert feedback["previous_attempt_id"] == first["graph_attempt_id"]
+    assert feedback["previous_attempt_resolution"] == "verified"
+    assert feedback["rejected_artifacts"] == [{
+        "id": artifact_id, "sha256": artifact_sha, "name": "review-source.md",
+        "node_id": node_id, "attempt_id": first["graph_attempt_id"],
+    }]
+    assert retried["input_digest"] != first["input_digest"]
+    assert retried["rework_feedback"] == feedback
+    sealed_view = engine.get_my_requirement_graph_node(
+        tid, retried["graph_node_id"], retried["graph_attempt_id"],
+        retried["graph_fence"], "dot", actor="executor:dot", allow_push_node=True,
+    )
+    assert retried["node"] == sealed_view["node"]
+    assert retried["input_digest"] == sealed_view["attempt"]["input_digest"]
+    assert retried["upstream_artifacts"] == sealed_view["upstream_artifacts"]
+    assert retried["node"]["instruction"].startswith("Inspect the sealed review input")
+    assert retried["node"]["acceptance"].startswith("Identify the required review findings")
+    assert replay["idempotent_replay"] is True
+    assert replay["graph_attempt_id"] == retried["graph_attempt_id"]
+    assert replay["graph_fence"] == retried["graph_fence"]
+    assert replay["node"] == retried["node"]
+    assert replay["rework_feedback"] == retried["rework_feedback"]
+    assert replay["input_digest"] == retried["input_digest"]
+    assert replay["upstream_artifacts"] == retried["upstream_artifacts"]
+
+
 @pytest.mark.parametrize("reason", [
     "claimed", "blocked", "pending", "root-human", "grant", "project", "expired", "unsubscribed", "unrelated-skip",
 ])
