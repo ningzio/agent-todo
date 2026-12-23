@@ -199,7 +199,7 @@ class AttachmentStore:
         Quotas are checked before writing. On a failed transition, remove
         every newly written file as well as letting SQLite roll back metadata.
         """
-        decoded: list[tuple[str, str, bytes]] = []
+        decoded: list[tuple[str, str, bytes, str]] = []
         used = sum(a["size_bytes"] for a in self.db.list_attachments(task_id))
         for upload in uploads:
             limit = self.settings.attachment_max_file_bytes
@@ -224,6 +224,12 @@ class AttachmentStore:
                 raise ValueError(message) from None
             if len(data) > limit:
                 raise ValueError(f"attachment exceeds single-file limit ({limit} bytes)")
+            if upload.expected_size is not None and len(data) != upload.expected_size:
+                raise ValueError("attachment byte count does not match expected_size")
+            digest = hashlib.sha256(data).hexdigest()
+            if (upload.expected_sha256 is not None
+                    and digest != upload.expected_sha256.lower()):
+                raise ValueError("attachment SHA-256 does not match expected_sha256")
             used += len(data)
             if used > self.settings.attachment_max_task_bytes:
                 raise ValueError(
@@ -233,7 +239,7 @@ class AttachmentStore:
             mime = upload.media_type or mimetypes.guess_type(name)[0] or "application/octet-stream"
             if not re.fullmatch(r"[\w!#$&^_.+-]+/[\w!#$&^_.+-]+", mime, flags=re.ASCII):
                 raise ValueError("invalid attachment media type")
-            decoded.append((name, mime, data))
+            decoded.append((name, mime, data, digest))
 
         written: list[Path] = []
         records = []
@@ -241,11 +247,11 @@ class AttachmentStore:
             if decoded:
                 self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
                 self.task_dir(task_id).mkdir(parents=True, exist_ok=True, mode=0o700)
-            for name, mime, data in decoded:
+            for name, mime, data, digest in decoded:
                 record = {
                     "id": uuid4().hex, "task_id": task_id, "name": name,
                     "media_type": mime, "size_bytes": len(data),
-                    "sha256": hashlib.sha256(data).hexdigest(), "created_at": now_iso(),
+                    "sha256": digest, "created_at": now_iso(),
                 }
                 path = self.file_path(record)
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

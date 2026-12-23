@@ -87,7 +87,6 @@ def encoding_variant(encoded, variant):
         assert "+" in encoded and "/" in encoded
         return encoded.translate(str.maketrans("+/", "-_"))
     if variant == "unpadded":
-        assert encoded.endswith("=")
         return encoded.rstrip("=")
     if variant == "combined":
         return " \tdata:image/png;base64,\r\n" + encoding_variant(
@@ -108,6 +107,7 @@ def test_cue_png_encoding_roundtrip(cue_upload, png, variant, tool):
     }
     result = call(client, "/mcp/agent", "agent-tok", tool, {
         **args, "filename": "cue.png", "media_type": "image/png",
+        "expected_size": len(png), "expected_sha256": hashlib.sha256(png).hexdigest(),
         "content_base64": encoding_variant(base64.b64encode(png).decode("ascii"), variant),
     })
     assert result["size_bytes"] == len(png)
@@ -124,6 +124,86 @@ def test_cue_png_encoding_roundtrip(cue_upload, png, variant, tool):
     assert artifact["sha256"] == result["sha256"]
     assert artifact["node_id"] == identity["node_id"]
     assert artifact["attempt_id"] == identity["attempt_id"]
+
+
+@pytest.mark.parametrize("size", [3_072, 8_191, 8_192, 8_193, 12_003, 72_227])
+@pytest.mark.parametrize("variant", ["standard", "data-uri", "ascii-whitespace", "urlsafe", "unpadded", "combined"])
+def test_png_size_and_encoding_variants_roundtrip_through_storage_and_pages(stack, size, variant):
+    task_id = stack.engine.create_task(TaskCreate(title="Synthetic attachment byte integrity"))["id"]
+    stack.engine.claim("mac", ["codex"])
+    source = png_bytes(size)
+    digest = hashlib.sha256(source).hexdigest()
+    encoded = encoding_variant(base64.b64encode(source).decode("ascii"), variant)
+
+    record = stack.engine.upload_attachment(task_id, AttachmentUpload(
+        filename="synthetic.png", media_type="image/png", content_base64=encoded,
+        expected_size=size, expected_sha256=digest,
+    ))
+
+    assert record["size_bytes"] == size
+    assert record["sha256"] == digest
+    stored_record = stack.engine.list_attachments(task_id)[0]
+    assert stored_record["size_bytes"] == size
+    assert stored_record["sha256"] == digest
+    stored = stack.engine.attachments.file_path(record).read_bytes()
+    assert len(stored) == size
+    assert hashlib.sha256(stored).hexdigest() == digest
+    assert stored == source
+    assert stored.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82")
+
+    chunks = []
+    offset = 0
+    while True:
+        page = stack.engine.get_attachment(task_id, record["id"], offset=offset, length=8_192)
+        chunk = base64.b64decode(page["content_base64"], validate=True)
+        assert page["offset"] == offset
+        assert page["size_bytes"] == size
+        assert page["sha256"] == digest
+        chunks.append(chunk)
+        expected_next = offset + len(chunk)
+        assert page["next_offset"] == (expected_next if expected_next < size else None)
+        if page["next_offset"] is None:
+            break
+        assert page["next_offset"] > offset
+        offset = page["next_offset"]
+
+    reread = b"".join(chunks)
+    assert reread == source
+    assert len(reread) == size
+    assert hashlib.sha256(reread).hexdigest() == digest
+    assert reread.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82")
+
+
+def test_12003_byte_png_truncated_by_six_base64_chars_is_rejected(stack):
+    task_id = stack.engine.create_task(TaskCreate(title="Synthetic truncated PNG"))["id"]
+    stack.engine.claim("mac", ["codex"])
+    source = png_bytes(12_003)
+    encoded = base64.b64encode(source).decode("ascii")
+    truncated = encoded[:-6]
+    assert len(source) == 12_003
+    assert len(encoded) == 16_004 and len(truncated) == 15_998
+    assert len(truncated) % 4 == 2
+
+    with pytest.raises(ValueError, match="expected_size"):
+        stack.engine.upload_attachment(task_id, AttachmentUpload(
+            filename="synthetic.png", media_type="image/png", content_base64=truncated,
+            expected_size=12_003, expected_sha256=hashlib.sha256(source).hexdigest(),
+        ))
+    assert stack.engine.list_attachments(task_id) == []
+    assert not stack.engine.attachments.task_dir(task_id).exists()
+
+
+def test_expected_sha256_mismatch_is_rejected_before_storage(stack):
+    task_id = stack.engine.create_task(TaskCreate(title="Synthetic attachment digest mismatch"))["id"]
+    stack.engine.claim("mac", ["codex"])
+    source = png_bytes(3_072)
+    with pytest.raises(ValueError, match="expected_sha256"):
+        stack.engine.upload_attachment(task_id, AttachmentUpload(
+            filename="synthetic.png", content_base64=base64.b64encode(source).decode("ascii"),
+            expected_size=len(source), expected_sha256="0" * 64,
+        ))
+    assert stack.engine.list_attachments(task_id) == []
+    assert not stack.engine.attachments.task_dir(task_id).exists()
 
 
 INVALID_ENCODINGS = [

@@ -206,13 +206,16 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         filename: str,
         content_base64: str,
         media_type: str | None = None,
+        expected_size: Annotated[int | None, Field(ge=0)] = None,
+        expected_sha256: str | None = None,
         worker_id: str | None = None,
     ) -> dict[str, Any]:
         """Upload one report or log to a live fenced Node attempt.
 
         The Hub stores the bytes as a task attachment and a Node-owned Artifact,
-        making evidence visible to reviewers in the task detail. Upload evidence
-        before returning a satisfied Node acceptance marker.
+        making evidence visible to reviewers in the task detail. Optional expected_size
+        and expected_sha256 values reject incomplete or altered payloads before storage.
+        Upload evidence before returning a satisfied Node acceptance marker.
         """
         return engine.upload_requirement_graph_node_evidence(
             task_id, node_id, attempt_id, fence, worker_id,
@@ -220,6 +223,8 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
                 filename=filename,
                 content_base64=content_base64,
                 media_type=media_type,
+                expected_size=expected_size,
+                expected_sha256=expected_sha256,
             ),
             actor=current_agent_actor.get(),
         )
@@ -328,16 +333,21 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         content_base64: str,
         media_type: str | None = None,
         attempt_id: str | None = None,
+        expected_size: Annotated[int | None, Field(ge=0)] = None,
+        expected_sha256: str | None = None,
     ) -> dict[str, Any]:
         """Upload screenshot/report/log bytes to a running task (strict base64).
         Files stay on the Hub, outside git. Default limits: 10 MiB/file,
-        50 MiB/task; Hub settings may override these. Never pass local paths."""
+        50 MiB/task; Hub settings may override these. Optional expected_size and
+        expected_sha256 values reject incomplete or altered payloads. Never pass local paths."""
         return engine.upload_attachment(
             task_id,
             AttachmentUpload(
                 filename=filename,
                 content_base64=content_base64,
                 media_type=media_type,
+                expected_size=expected_size,
+                expected_sha256=expected_sha256,
             ),
             actor=current_agent_actor.get(),
             attempt_id=attempt_id,

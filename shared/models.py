@@ -130,6 +130,8 @@ class AttachmentUpload(BaseModel):
     filename: str = Field(min_length=1, max_length=1024)
     content_base64: str
     media_type: str | None = Field(default=None, max_length=128)
+    expected_size: int | None = Field(default=None, ge=0, strict=True)
+    expected_sha256: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
 
 
 class TaskPRUpdate(BaseModel):
