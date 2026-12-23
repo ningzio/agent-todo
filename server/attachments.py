@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import json
+import logging
 import mimetypes
 import os
 import re
@@ -19,6 +21,75 @@ from shared.storage import controlled_path, task_directory_name
 
 from .config import Settings
 from .db import Database, now_iso
+
+
+log = logging.getLogger("agent_todo.attachments")
+_ASCII_WHITESPACE = " \t\r\n\v\f"
+_REMOVE_ASCII_WHITESPACE = str.maketrans("", "", _ASCII_WHITESPACE)
+_STANDARD_BASE64 = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+_BASE64_DATA_URI_PREFIX = re.compile(r"\Adata:[^,\r\n]*;base64,", re.IGNORECASE | re.ASCII)
+
+
+def _normalize_base64(value: str) -> str:
+    """Only reversible transport variants; leave alphabet validation to b64decode."""
+    value = value.lstrip(_ASCII_WHITESPACE)
+    prefix = _BASE64_DATA_URI_PREFIX.match(value)
+    if prefix:
+        value = value[prefix.end():]
+    value = value.translate(_REMOVE_ASCII_WHITESPACE).translate(str.maketrans("-_", "+/"))
+    if len(value) % 4 in {2, 3}:
+        value += "=" * ((-len(value)) % 4)
+    return value
+
+
+def _base64_character_class(value: str) -> str:
+    if not value:
+        return "empty"
+    if value in _STANDARD_BASE64:
+        return "standard"
+    if value in "-_":
+        return "urlsafe"
+    if value == "=":
+        return "padding"
+    if value in _ASCII_WHITESPACE:
+        return "ascii_whitespace"
+    return "other_ascii" if value.isascii() else "non_ascii"
+
+
+def _base64_diagnostics(value: str) -> dict[str, Any]:
+    """Statistics describe the original input, never characters or excerpts."""
+    whitespace = standard = urlsafe = other = padding = 0
+    for char in value:
+        if char in _STANDARD_BASE64:
+            standard += 1
+        elif char in "-_":
+            urlsafe += 1
+        elif char == "=":
+            padding += 1
+        elif char in _ASCII_WHITESPACE:
+            whitespace += 1
+        else:
+            other += 1
+    compact = value.translate(_REMOVE_ASCII_WHITESPACE)
+    position = "none"
+    if padding:
+        if not compact.strip("="):
+            position = "only_padding"
+        elif "=" not in compact.rstrip("="):
+            position = "trailing"
+        elif "=" not in compact.lstrip("="):
+            position = "leading"
+        else:
+            position = "embedded"
+    return {
+        "content_base64_length": len(value), "length_mod_4": len(value) % 4,
+        "ascii_whitespace_count": whitespace, "standard_character_count": standard,
+        "urlsafe_character_count": urlsafe, "other_character_count": other,
+        "padding_count": padding, "padding_position": position,
+        "has_data_uri_prefix": value.lstrip(_ASCII_WHITESPACE)[:5].lower() == "data:",
+        "first_character_class": _base64_character_class(value[:1]),
+        "last_character_class": _base64_character_class(value[-1:]),
+    }
 
 
 # Do not trust uploader-provided MIME types for active content. Keep this
@@ -120,7 +191,8 @@ class AttachmentStore:
 
     @contextmanager
     def add_many(
-        self, task_id: str, uploads: list[AttachmentUpload]
+        self, task_id: str, uploads: list[AttachmentUpload],
+        *, node_id: str | None = None, attempt_id: str | None = None,
     ) -> Iterator[list[dict[str, Any]]]:
         """Caller holds the DB transaction, including any stage transition.
 
@@ -131,12 +203,25 @@ class AttachmentStore:
         used = sum(a["size_bytes"] for a in self.db.list_attachments(task_id))
         for upload in uploads:
             limit = self.settings.attachment_max_file_bytes
-            if len(upload.content_base64) > 4 * ((limit + 2) // 3):
+            encoded = _normalize_base64(upload.content_base64)
+            if len(encoded) > 4 * ((limit + 2) // 3):
                 raise ValueError(f"attachment exceeds single-file limit ({limit} bytes)")
             try:
-                data = base64.b64decode(upload.content_base64, validate=True)
-            except (ValueError, binascii.Error) as exc:
-                raise ValueError("attachment content must be valid base64") from exc
+                body = encoded.rstrip("=")
+                # validate=True alone accepts excess padding after full quartets.
+                if len(encoded) % 4 or "=" in body or len(encoded) - len(body) > 2:
+                    raise ValueError("invalid base64 length or padding")
+                data = base64.b64decode(encoded, validate=True)
+            except (ValueError, binascii.Error):
+                diagnostics = {
+                    **_base64_diagnostics(upload.content_base64),
+                    "task_id": task_id, "node_id": node_id, "attempt_id": attempt_id,
+                }
+                message = "attachment content must be valid base64; diagnostics=" + json.dumps(
+                    diagnostics, sort_keys=True,
+                )
+                log.warning("%s", message)
+                raise ValueError(message) from None
             if len(data) > limit:
                 raise ValueError(f"attachment exceeds single-file limit ({limit} bytes)")
             used += len(data)
