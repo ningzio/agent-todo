@@ -669,6 +669,7 @@ class WorkerDaemon:
                     "_graph_execution": {
                         "workspace_policy": node.get("workspace_policy", "auto"),
                         "code_input": node.get("code_input", "auto"),
+                        "code_output": node.get("code_output", "auto"),
                         "node_id": graph_claim["node_id"],
                         "attempt_id": attempt_id,
                         "fence": graph_claim["fence"],
@@ -793,6 +794,8 @@ class WorkerDaemon:
             handle = await self.worktrees.prepare(task)
             if upstream and node.get("workspace_policy") != "none":
                 observed_head = await self.worktrees.verify_code_input_head(handle, upstream[0]["commit_sha"])
+            if node.get("code_output") == "none" and handle.is_git:
+                handle.non_code_input_head = await self.worktrees.verify_code_input_head(handle, observed_head)
         except WorktreeError:
             session_ref["code_input_error"] = True
             raise
@@ -855,7 +858,8 @@ class WorkerDaemon:
             summary = result.summary
             session_ref = dict(result.session_ref)
             # Only the worker can attest a checkout or a published delivery.
-            for key in ("published_branch", "commit_sha", "observed_head", "code_input_error"):
+            for key in ("published_branch", "commit_sha", "observed_head", "code_input_error",
+                        "no_code_changes_verified"):
                 session_ref.pop(key, None)
             if observed_head:
                 session_ref["observed_head"] = observed_head
@@ -888,6 +892,8 @@ class WorkerDaemon:
                     self._remotely_aborted.add(execution_id)
                 else:
                     published = await self.worktrees.publish(handle, task, require_remote=True)
+                    if published.get("no_code_changes_verified") is True:
+                        session_ref["no_code_changes_verified"] = True
                     if published.get("commit_sha"):
                         session_ref["published_branch"] = published.get("branch_name")
                         session_ref["commit_sha"] = published["commit_sha"]
@@ -896,6 +902,11 @@ class WorkerDaemon:
             exit_code = 1
             summary = str(exc)
             log.warning("graph attempt %s could not publish: %s", attempt_id, summary)
+        except WorktreeError as exc:
+            exit_code = 1
+            session_ref["code_input_error"] = True
+            summary = f"graph Node checkout contract failed: {exc}"
+            log.warning("graph attempt %s cannot use its checkout: %s", attempt_id, summary)
         except asyncio.TimeoutError:
             exit_code = 124
             summary = f"graph Node timed out after {task.get('timeout_sec')}s"

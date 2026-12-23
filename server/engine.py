@@ -34,6 +34,7 @@ from shared.requirement_graph import (
     GraphCodeDelivery,
     Node as GraphNode,
     Requirement as GraphRequirement,
+    RequirementGraphNodeCodeInputUpdate,
     RequirementNodeSpec,
     RequirementGraph,
     ResultSummary as GraphResultSummary,
@@ -2202,14 +2203,15 @@ class TaskEngine(MergeQueueMixin):
     def _insert_graph_node_locked(conn, node: GraphNode) -> None:
         conn.execute(
             "INSERT INTO nodes(node_id,task_id,requirement_id,node_key,instruction,acceptance,"
-            "kind,execution_mode,status,can_expand,permission_mode,workspace_policy,code_input_json,"
+            "kind,execution_mode,status,can_expand,permission_mode,workspace_policy,code_input_json,code_output,"
             "required_permissions_json,required_capabilities_json,session_permissions_max_json,require_code_delivery,"
             "require_verdict,required_gate,on_reject,max_reject_rounds,legacy_stage_config_json) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (node.node_id, node.task_id, node.requirement_id, node.node_key,
              node.instruction, node.acceptance, node.kind, node.execution_mode,
              node.status, int(node.can_expand), node.permission_mode,
              node.workspace_policy, canonical_json(node.model_dump(mode="json")["code_input"]),
+             node.code_output,
              canonical_json(node.required_permissions),
              canonical_json(node.required_capabilities),
              canonical_json(node.session_permissions_max), int(node.require_code_delivery),
@@ -2282,6 +2284,7 @@ class TaskEngine(MergeQueueMixin):
                 depends_on=[ids_by_key[key] for key in spec.depends_on],
                 can_expand=spec.can_expand, permission_mode=spec.permission_mode,
                 workspace_policy=spec.workspace_policy, code_input=spec.code_input,
+                code_output=spec.code_output,
                 required_permissions=spec.required_permissions,
                 required_capabilities=spec.required_capabilities,
                 session_permissions_max=spec.session_permissions_max or [],
@@ -2301,6 +2304,445 @@ class TaskEngine(MergeQueueMixin):
                 for dependency_id in node.depends_on
             )
         return nodes, dependencies
+
+    @staticmethod
+    def _code_input_json(source: Any) -> Any:
+        return source.model_dump(mode="json") if hasattr(source, "model_dump") else source
+
+    def _graph_code_input_preflight(self, graph: RequirementGraph) -> dict[str, Any]:
+        """Check static code-input declarations before a graph can run.
+
+        ``_resolve_graph_deliveries_locked`` still verifies the live attempt and
+        publication proof.  This preflight only rejects shapes that are known to
+        be impossible or unsafe before any Node is claimed.
+        """
+        conflicts: list[dict[str, Any]] = []
+        checked: list[dict[str, Any]] = []
+        for requirement in sorted(graph.requirements, key=lambda item: item.requirement_id):
+            siblings = {
+                node.node_id: node for node in graph.nodes
+                if node.requirement_id == requirement.requirement_id
+            }
+            for node in sorted(siblings.values(), key=lambda item: item.node_key):
+                source = node.code_input
+                source_json = self._code_input_json(source)
+                if source == "none" and node.kind != "approval":
+                    checked.append({
+                        "node_id": node.node_id, "node_key": node.node_key,
+                        "code_input": source_json, "writer_ancestors": [], "ok": True,
+                    })
+                    continue
+                ancestors = node.code_ancestors(siblings)
+                writers = sorted(
+                    (ancestor for ancestor in ancestors if ancestor.publishes_code),
+                    key=lambda item: item.node_key,
+                )
+                writer_keys = [item.node_key for item in writers]
+                checked_item = {
+                    "node_id": node.node_id,
+                    "node_key": node.node_key,
+                    "code_input": source_json,
+                    "writer_ancestors": [
+                        {
+                            "node_id": item.node_id,
+                            "node_key": item.node_key,
+                            "require_code_delivery": item.require_code_delivery,
+                        }
+                        for item in writers
+                    ],
+                    "ok": True,
+                }
+                reason = None
+                if source == "task_base" and writers:
+                    reason = (
+                        f"Node {node.node_key} code_input=task_base cannot replace upstream "
+                        f"code delivery from writer(s): {', '.join(writer_keys)}"
+                    )
+                elif source == "inherit" and not writers:
+                    reason = (
+                        f"Node {node.node_key} code_input=inherit requires an upstream code producer"
+                    )
+                else:
+                    missing_delivery = [
+                        item.node_key for item in writers if not item.require_code_delivery
+                    ]
+                    if missing_delivery:
+                        reason = (
+                            f"Node {node.node_key} code input depends on writer(s) without "
+                            "required code delivery: " + ", ".join(missing_delivery)
+                        )
+                if reason:
+                    checked_item["ok"] = False
+                    checked_item["reason"] = reason
+                    conflicts.append({**checked_item, "reason": reason})
+                checked.append(checked_item)
+        return {"ok": not conflicts, "nodes": checked, "conflicts": conflicts}
+
+    def _require_graph_code_input_preflight(self, graph: RequirementGraph) -> dict[str, Any]:
+        report = self._graph_code_input_preflight(graph)
+        if report["conflicts"]:
+            first = report["conflicts"][0]
+            raise EngineError(
+                first["reason"],
+                code="invalid_code_input",
+                context={"code_input_preflight": report},
+            )
+        return report
+
+    def preflight_requirement_graph_code_inputs(self, task_id: str) -> dict[str, Any]:
+        """Return a read-only whole-graph code-input declaration report."""
+        with self.db.read_snapshot():
+            graph = self._load_requirement_graph(self.db._conn, task_id)
+            return self._graph_code_input_preflight(graph)
+
+    def repair_requirement_graph_code_inputs(
+        self,
+        task_id: str,
+        expected_revision: int,
+        node_updates: list[RequirementGraphNodeCodeInputUpdate],
+        *,
+        reason: str,
+        non_code_succeeded_node_keys: list[str] | None = None,
+        actor: str = "muse",
+    ) -> dict[str, Any]:
+        """Repair a code-input-blocked graph in place without replaying completed Nodes.
+
+        Unstarted root Nodes may receive a partial declaration update. Completed
+        workspace writers can be explicitly reclassified as non-code only when
+        the Node never required code delivery, has no delivery record, and every
+        published attempt is remotely verified to have no code contribution.
+        """
+        try:
+            updates = [item if isinstance(item, RequirementGraphNodeCodeInputUpdate)
+                       else RequirementGraphNodeCodeInputUpdate.model_validate(item)
+                       for item in node_updates]
+        except (TypeError, ValueError) as exc:
+            raise EngineError(f"invalid code-input repair: {exc}", code="invalid_graph") from exc
+        if not updates and not non_code_succeeded_node_keys:
+            raise EngineError("code-input repair must include at least one Node", code="invalid_arguments")
+        if not reason.strip():
+            raise EngineError("code-input repair requires an audit reason", code="invalid_arguments")
+
+        update_by_key = {item.node_key: item for item in updates}
+        non_code_keys = list(non_code_succeeded_node_keys or [])
+        if len(update_by_key) != len(updates) or len(non_code_keys) != len(set(non_code_keys)):
+            raise EngineError("repair Node keys must be unique", code="invalid_arguments")
+        if set(update_by_key) & set(non_code_keys):
+            raise EngineError("a Node cannot be updated and reclassified in one repair",
+                              code="invalid_arguments")
+
+        with self.db.transaction() as conn:
+            task, runtime = self._require_graph_runtime(conn, task_id)
+            root_row = conn.execute(
+                "SELECT * FROM requirements WHERE requirement_id=? AND depth=0",
+                (runtime["root_requirement_id"],),
+            ).fetchone()
+            if root_row is None:
+                raise EngineError("active Requirement graph has no root", code="graph_not_found")
+            root = dict(root_row)
+            root["manifest"] = json.loads(root.pop("manifest_json"))
+            root["permission_ceiling_snapshot"] = json.loads(
+                root.pop("permission_ceiling_snapshot_json") or "[]"
+            )
+            requirement = GraphRequirement.model_validate(root)
+            if expected_revision != requirement.revision:
+                raise self._graph_revision_conflict(expected_revision, requirement.revision)
+            has_code_input_block = conn.execute(
+                "SELECT content FROM task_events WHERE task_id=? "
+                "AND event_type='requirement_graph_code_input_blocked' ORDER BY id DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if (task["status"] != TaskStatus.BLOCKED.value
+                    or requirement.status != "needs_review" or not has_code_input_block
+                    or task.get("blocking_question") != has_code_input_block["content"]):
+                raise EngineError(
+                    "only a code-input-blocked active Requirement graph can be repaired",
+                    code="state_conflict",
+                )
+            if conn.execute(
+                "SELECT 1 FROM attempt_history WHERE task_id=? AND outcome='running' LIMIT 1",
+                (task_id,),
+            ).fetchone():
+                raise EngineError("running Node attempts must settle before code-input repair",
+                                  code="state_conflict")
+
+            graph = self._load_requirement_graph(conn, task_id)
+            if len(graph.requirements) != 1:
+                raise EngineError("code-input repair requires an unexpanded root graph",
+                                  code="state_conflict")
+            attempted_node_ids = {attempt.node_id for attempt in graph.attempt_history}
+            if any(
+                node.status != "succeeded" and (
+                    node.node_id in attempted_node_ids
+                    or node.status not in {"pending", "ready", "blocked"}
+                )
+                for node in graph.nodes
+            ):
+                raise EngineError(
+                    "code-input repair cannot reopen started or separately held Nodes",
+                    code="state_conflict",
+                )
+            root_nodes = {node.node_key: node for node in graph.nodes
+                          if node.requirement_id == requirement.requirement_id}
+            unknown = sorted((set(update_by_key) | set(non_code_keys)) - set(root_nodes))
+            if unknown:
+                raise EngineError(
+                    f"code-input repair references unknown root Node(s): {', '.join(unknown)}",
+                    code="invalid_arguments",
+                )
+            updated_nodes: dict[str, GraphNode] = {}
+            no_code_publications: list[dict[str, Any]] = []
+            for key, update in update_by_key.items():
+                node = root_nodes[key]
+                has_attempt = conn.execute(
+                    "SELECT 1 FROM attempt_history WHERE task_id=? AND node_id=? LIMIT 1",
+                    (task_id, node.node_id),
+                ).fetchone()
+                if has_attempt or node.status not in {"pending", "ready", "blocked"}:
+                    raise EngineError(
+                        f"Node {key} has started and its declaration cannot be repaired",
+                        code="state_conflict",
+                    )
+                values = update.model_dump(exclude_none=True)
+                values.pop("node_key")
+                if node.require_code_delivery and values.get("require_code_delivery") is False:
+                    raise EngineError(f"Node {key} cannot drop its code delivery requirement",
+                                      code="state_conflict")
+                if ("session_permissions_max" in values and not
+                        set(values["session_permissions_max"]) <= set(node.session_permissions_max)):
+                    raise EngineError(f"Node {key} repair cannot widen session permissions",
+                                      code="forbidden")
+                if values.get("permission_mode") == "readonly":
+                    if "required_permissions" not in values:
+                        values["required_permissions"] = [
+                            p for p in node.required_permissions if p not in {"code.write", "code.push"}
+                        ]
+                    if "session_permissions_max" not in values:
+                        values["session_permissions_max"] = [
+                            p for p in node.session_permissions_max if p not in {"code.write", "code.push"}
+                        ]
+                try:
+                    updated_nodes[key] = GraphNode.model_validate({
+                        **node.model_dump(mode="json"), **values,
+                    })
+                except (TypeError, ValueError) as exc:
+                    raise EngineError(f"invalid code-input repair for Node {key}: {exc}",
+                                      code="invalid_graph") from exc
+
+            for key in non_code_keys:
+                node = root_nodes[key]
+                if (node.status != "succeeded" or node.permission_mode != "workspace-write"
+                        or node.require_code_delivery or not node.publishes_code):
+                    raise EngineError(
+                        f"Node {key} is not a succeeded no-delivery writer eligible for non-code repair",
+                        code="state_conflict",
+                    )
+                publication_exists = conn.execute(
+                    "SELECT attempt_id,ordinal,outcome,session_ref_json FROM attempt_history "
+                    "WHERE task_id=? AND node_id=? ORDER BY ordinal",
+                    (task_id, node.node_id),
+                ).fetchall()
+                if not publication_exists or publication_exists[-1]["outcome"] != "completed":
+                    raise EngineError(
+                        f"Node {key} has no latest completed attempt to preserve",
+                        code="state_conflict",
+                    )
+                if not conn.execute(
+                    "SELECT 1 FROM result_summaries WHERE task_id=? AND node_id=? "
+                    "AND source_attempt_id=?",
+                    (task_id, node.node_id, publication_exists[-1]["attempt_id"]),
+                ).fetchone():
+                    raise EngineError(
+                        f"Node {key} has no stored result for its latest completed attempt",
+                        code="state_conflict",
+                    )
+                if conn.execute(
+                    "SELECT 1 FROM deliverables WHERE task_id=? AND node_id=? LIMIT 1",
+                    (task_id, node.node_id),
+                ).fetchone():
+                    raise EngineError(
+                        f"Node {key} has a code delivery and cannot be reclassified as non-code",
+                        code="invalid_code_input",
+                    )
+                for row in publication_exists:
+                    ref = json.loads(row["session_ref_json"] or "{}")
+                    publication = ref.get("execution_session_ref", {})
+                    if not isinstance(publication, dict) or any(
+                        ref.get(name) for name in ("published_branch", "commit_sha")
+                    ):
+                        raise EngineError(
+                            f"Node {key} has invalid stored publication proof",
+                            code="missing_code_input",
+                        )
+                    if not publication.get("published_branch") and not publication.get("commit_sha"):
+                        continue
+                    try:
+                        delivery = GraphCodeDelivery.from_attempt(
+                            task_id, task.get("repo"), node.node_id,
+                            row["attempt_id"], row["ordinal"], ref,
+                        )
+                        comparison = self.github.compare_branches(
+                            self.github.repository(delivery.repo), target_base(task),
+                            delivery.branch_name,
+                        )
+                    except (TypeError, ValueError) as exc:
+                        raise EngineError(
+                            f"Node {key} cannot verify its stored publication is non-code",
+                            code="missing_code_input",
+                        ) from exc
+                    if comparison.head_sha != delivery.commit_sha:
+                        raise EngineError(
+                            f"Node {key} stored publication no longer matches its remote branch",
+                            code="stale_code_input",
+                        )
+                    if comparison.has_diff:
+                        raise EngineError(
+                            f"Node {key} published code and cannot be reclassified as non-code",
+                            code="invalid_code_input",
+                        )
+                    no_code_publications.append({
+                        **delivery.model_dump(), "base_sha": comparison.base_sha,
+                        "has_diff": False,
+                    })
+                updated_nodes[key] = GraphNode.model_validate(node.model_copy(update={
+                    "code_output": "none",
+                }).model_dump(mode="json"))
+
+            replacements = [updated_nodes.get(node.node_key, node) for node in graph.nodes]
+            next_revision = requirement.revision + 1
+            repair_manifest = {
+                "revision": next_revision,
+                "updated_nodes": sorted(update_by_key),
+                "non_code_succeeded_nodes": sorted(non_code_keys),
+                "reason": reason.strip(),
+                "node_updates": [item.model_dump(mode="json", exclude_none=True) for item in updates],
+            }
+            manifest = {
+                **requirement.manifest,
+                "code_input_repairs": [
+                    *(requirement.manifest.get("code_input_repairs") or []), repair_manifest,
+                ],
+            }
+            updated_root = requirement.model_copy(update={
+                "manifest": manifest,
+                "manifest_sha256": manifest_digest(manifest),
+                "revision": next_revision,
+                "status": "running",
+            })
+            try:
+                repaired_graph = RequirementGraph.model_validate({
+                    "requirements": [updated_root if item.requirement_id == requirement.requirement_id
+                                     else item for item in graph.requirements],
+                    "nodes": replacements,
+                    "dependencies": graph.dependencies,
+                    "attempt_history": graph.attempt_history,
+                    "result_summaries": graph.result_summaries,
+                    "deliverables": graph.deliverables,
+                    "artifacts": graph.artifacts,
+                    "mapping_warnings": graph.mapping_warnings,
+                })
+            except (TypeError, ValueError) as exc:
+                raise EngineError(f"invalid repaired Requirement graph: {exc}",
+                                  code="invalid_graph") from exc
+            code_input_preflight = self._require_graph_code_input_preflight(repaired_graph)
+
+            for key, node in updated_nodes.items():
+                conn.execute(
+                    "UPDATE nodes SET permission_mode=?,workspace_policy=?,code_input_json=?,code_output=?,"
+                    "required_permissions_json=?,session_permissions_max_json=?,require_code_delivery=? "
+                    "WHERE node_id=?",
+                    (node.permission_mode, node.workspace_policy,
+                     canonical_json(self._code_input_json(node.code_input)),
+                     node.code_output,
+                     canonical_json(node.required_permissions),
+                     canonical_json(node.session_permissions_max),
+                     int(node.require_code_delivery), node.node_id),
+                )
+            cursor = conn.execute(
+                "UPDATE requirements SET manifest_json=?,manifest_sha256=?,revision=?,status='running' "
+                "WHERE requirement_id=? AND revision=? AND status='needs_review'",
+                (canonical_json(manifest), updated_root.manifest_sha256, next_revision,
+                 requirement.requirement_id, expected_revision),
+            )
+            if cursor.rowcount != 1:
+                current = conn.execute(
+                    "SELECT revision FROM requirements WHERE requirement_id=?",
+                    (requirement.requirement_id,),
+                ).fetchone()["revision"]
+                raise self._graph_revision_conflict(expected_revision, current)
+
+            reset_node_ids = []
+            for node in repaired_graph.nodes:
+                if node.status not in {"pending", "ready", "blocked"}:
+                    continue
+                if conn.execute(
+                    "SELECT 1 FROM attempt_history WHERE task_id=? AND node_id=? LIMIT 1",
+                    (task_id, node.node_id),
+                ).fetchone():
+                    continue
+                conn.execute("UPDATE nodes SET status='pending' WHERE node_id=?", (node.node_id,))
+                reset_node_ids.append(node.node_id)
+
+            prior_question = task.get("blocking_question")
+            self.db.update_task(
+                task_id, status=TaskStatus.RUNNING.value, blocking_question=None,
+                needs_human=False, finished_at=None,
+            )
+            self.db.add_event(
+                task_id, actor, "requirement_graph_code_input_repaired",
+                "Requirement graph code-input declarations repaired in place",
+                {
+                    "root_requirement_id": requirement.requirement_id,
+                    "expected_revision": expected_revision,
+                    "revision": next_revision,
+                    "updated_nodes": sorted(update_by_key),
+                    "non_code_succeeded_nodes": sorted(non_code_keys),
+                    "reset_unstarted_nodes": sorted(reset_node_ids),
+                    "prior_blocking_question": prior_question,
+                    "reason": reason.strip(),
+                    "no_code_publications": no_code_publications,
+                    "node_changes": {
+                        key: {
+                            "before": root_nodes[key].model_dump(mode="json"),
+                            "after": node.model_dump(mode="json"),
+                        }
+                        for key, node in updated_nodes.items()
+                    },
+                    "code_input_preflight": code_input_preflight,
+                },
+            )
+            refreshed = self._refresh_requirement_graph_locked(
+                conn, task_id, requirement.requirement_id,
+            )
+            runtime_inputs = []
+            for node in self._graph_nodes(conn, task_id):
+                if node["status"] not in {"ready", "in_review"}:
+                    continue
+                try:
+                    inputs = self._resolve_graph_deliveries_locked(conn, task, node)
+                    runtime_inputs.append({
+                        "node_key": node["node_key"], "ok": True, "upstream_artifacts": inputs,
+                    })
+                except EngineError as exc:
+                    self._block_graph_code_input_locked(conn, node, exc)
+                    runtime_inputs.append({
+                        "node_key": node["node_key"], "ok": False,
+                        "reason": exc.code, "message": str(exc),
+                    })
+            rolled = self._rollup_requirement_graph_locked(
+                conn, self._get(task_id), requirement.requirement_id,
+            )
+            return {
+                "task_id": task_id,
+                "revision": next_revision,
+                "updated_nodes": sorted(update_by_key),
+                "non_code_succeeded_nodes": sorted(non_code_keys),
+                "reset_unstarted_nodes": sorted(reset_node_ids),
+                "code_input_preflight": code_input_preflight,
+                "runtime_code_inputs": runtime_inputs,
+                **refreshed,
+                **rolled,
+            }
 
     def _create_requirement_graph_draft_locked(
         self, conn, task: dict[str, Any], *, actor: str, rollout_mode: str,
@@ -2583,6 +3025,7 @@ class TaskEngine(MergeQueueMixin):
                 })
                 if root.manifest.get("source") == "legacy_task_plan":
                     self._require_safe_requirement_graph_migration(task, replacement, conn)
+                self._require_graph_code_input_preflight(replacement)
             except (TypeError, ValueError) as exc:
                 if isinstance(exc, EngineError):
                     raise
@@ -2646,6 +3089,7 @@ class TaskEngine(MergeQueueMixin):
             graph = self._load_requirement_graph(conn, task_id)
         except ValueError as exc:
             raise EngineError(f"invalid Requirement graph: {exc}", code="invalid_graph") from exc
+        code_input_preflight = self._require_graph_code_input_preflight(graph)
         if requirement.manifest.get("source") == "legacy_task_plan":
             self._require_safe_requirement_graph_migration(task, graph, conn)
         if any(
@@ -2700,7 +3144,7 @@ class TaskEngine(MergeQueueMixin):
             "Requirement graph sealed and activated",
             {"root_requirement_id": requirement.requirement_id,
              "revision": next_revision, "plan_sha256": expected_plan_sha256,
-             "reachability": reachability},
+             "reachability": reachability, "code_input_preflight": code_input_preflight},
         )
         self.activate_requirement_graph(
             task_id, requirement.requirement_id,
@@ -3775,10 +4219,18 @@ class TaskEngine(MergeQueueMixin):
             item["node_id"]: GraphNode.model_validate(item)
             for item in self._graph_nodes(conn, task["id"], node["requirement_id"])
         }
+        ancestors = siblings[node["node_id"]].code_ancestors(siblings)
+        if source == "task_base":
+            writers = sorted(item.node_key for item in ancestors if item.publishes_code)
+            if writers:
+                raise EngineError(
+                    f"Node {node['node_key']} task_base cannot replace an upstream code delivery "
+                    f"from writer(s): {', '.join(writers)}", code="invalid_code_input",
+                )
         deliveries: list[dict[str, Any]] = []
         consumed: list[dict[str, Any]] = []
         producers = set()
-        for ancestor in siblings[node["node_id"]].code_ancestors(siblings):
+        for ancestor in ancestors:
             if ancestor.status == "skipped" and not ancestor.publishes_code:
                 continue
             attempt = conn.execute(
@@ -3807,7 +4259,12 @@ class TaskEngine(MergeQueueMixin):
                     prior = ref.get("upstream_artifacts", [])
                     if not isinstance(prior, list):
                         raise ValueError
-                    consumed.extend(prior)
+                    # A guarded no-code repair can retire an old no-op branch.
+                    # Keep real code snapshots (and unknown references) fenced.
+                    consumed.extend(item for item in prior if not (
+                        isinstance(item, dict) and item.get("node_id") in siblings
+                        and siblings[item["node_id"]].code_output == "none"
+                    ))
                     continue
                 delivery = GraphCodeDelivery.from_attempt(
                     task["id"], task["repo"], ancestor.node_id,
@@ -3821,8 +4278,6 @@ class TaskEngine(MergeQueueMixin):
             producers.add(ancestor.node_key)
             deliveries.append(delivery.model_dump())
 
-        if source == "task_base" and deliveries:
-            raise EngineError("task_base cannot replace an upstream code delivery", code="invalid_code_input")
         if (requires_delivery and not deliveries
                 or isinstance(source, dict) and source["from_node"] not in producers):
             raise EngineError("required upstream code delivery is missing", code="missing_code_input")
@@ -3861,6 +4316,8 @@ class TaskEngine(MergeQueueMixin):
                 "max_reject_rounds", "legacy_stage_config",
             )
         }
+        if node.get("code_output", "auto") != "auto":
+            contract["code_output"] = node["code_output"]
         digest_material = {
             "manifest_sha256": manifest_sha256,
             "node_contract": contract,
@@ -4108,6 +4565,8 @@ class TaskEngine(MergeQueueMixin):
                 }
                 if task.get("repo"):
                     session_ref["repo"] = task["repo"]
+                if node.get("code_output", "auto") != "auto":
+                    session_ref["code_output"] = node["code_output"]
                 if upstream:
                     session_ref["upstream_artifacts"] = upstream
                 conn.execute(
@@ -4517,11 +4976,14 @@ class TaskEngine(MergeQueueMixin):
     ) -> str | None:
         """Apply the same checkout proof rule to first reports and journal replays."""
         upstream = claim_ref.get("upstream_artifacts")
-        if not upstream or node["workspace_policy"] == "none":
-            return None
         execution = session_ref or {}
         if outcome == "failed":
             return summary if execution.get("code_input_error") else None
+        if (claim_ref.get("code_output") == "none" and node["permission_mode"] == "workspace-write"
+                and execution.get("no_code_changes_verified") is not True):
+            return "worker did not verify the non-code Node left its checkout unchanged"
+        if not upstream or node["workspace_policy"] == "none":
+            return None
         expected = upstream[0]["commit_sha"]
         if execution.get("observed_head") != expected:
             return f"worker did not verify checkout HEAD against delivery SHA {expected}"
@@ -5092,8 +5554,11 @@ class TaskEngine(MergeQueueMixin):
                     or child["parent_node_id"] != node_id or child["status"] != "draft"):
                 raise EngineError("child Requirement must be a draft owned by this Node", code="invalid_graph")
             try:
-                self._load_requirement_graph(conn, task_id)
+                child_graph = self._load_requirement_graph(conn, task_id)
+                self._require_graph_code_input_preflight(child_graph)
             except ValueError as exc:
+                if isinstance(exc, EngineError):
+                    raise
                 raise EngineError(f"invalid child Requirement: {exc}", code="invalid_graph") from exc
             identity = self._graph_identity_candidate(
                 task, node, worker_id, attempt["executor"], now=now,
@@ -5234,7 +5699,7 @@ class TaskEngine(MergeQueueMixin):
                     created_by=actor,
                     created_at=now,
                 )
-                RequirementGraph.model_validate({
+                expanded_graph = RequirementGraph.model_validate({
                     "requirements": [
                         *self._load_requirement_graph(conn, task_id).requirements,
                         child_requirement,
@@ -5249,7 +5714,10 @@ class TaskEngine(MergeQueueMixin):
                     "deliverables": self._load_requirement_graph(conn, task_id).deliverables,
                     "artifacts": self._load_requirement_graph(conn, task_id).artifacts,
                 })
+                self._require_graph_code_input_preflight(expanded_graph)
             except (TypeError, ValueError) as exc:
+                if isinstance(exc, EngineError):
+                    raise
                 raise EngineError(f"invalid child Requirement graph: {exc}",
                                   code="invalid_graph") from exc
             self._insert_graph_requirement_locked(conn, child_requirement)

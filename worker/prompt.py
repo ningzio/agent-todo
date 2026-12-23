@@ -236,6 +236,13 @@ def build_graph_prompt(
             f"Frozen input {delivery['repo']} commit {delivery['commit_sha']} from "
             f"{delivery['node_id']} attempt {delivery['attempt_id']} (fence {delivery['fence']})."
         )
+    if node.get("code_output") == "none":
+        lines.extend([
+            "",
+            "This Node produces no repository code. Keep checkout HEAD and repository files unchanged; "
+            "write reports, design previews, and test evidence only in the writable output directory. "
+            "Do not commit or publish a code branch. The worker verifies the unchanged checkout before completion.",
+        ])
     server_ops = (
         permission == "workspace-write"
         and (task.get("_graph_execution") or {}).get("server_ops") is True

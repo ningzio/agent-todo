@@ -476,6 +476,9 @@ def initialize_requirement_graph_schema(conn: sqlite3.Connection) -> None:
     if "code_input_json" not in node_columns:
         conn.execute("""ALTER TABLE nodes ADD COLUMN code_input_json TEXT NOT NULL DEFAULT '"auto"'
                      CHECK(json_valid(code_input_json))""")
+    if "code_output" not in node_columns:
+        conn.execute("ALTER TABLE nodes ADD COLUMN code_output TEXT NOT NULL DEFAULT 'auto' "
+                     "CHECK(code_output IN ('auto','none'))")
     if "code_attempt_id" not in {row[1] for row in conn.execute("PRAGMA table_info(deliverables)")}:
         conn.execute("ALTER TABLE deliverables ADD COLUMN code_attempt_id TEXT "
                      "REFERENCES attempt_history(attempt_id)")

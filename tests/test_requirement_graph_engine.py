@@ -10,6 +10,7 @@ import pytest
 
 from server.db import Database, iso, now_iso
 from server.engine import EngineError, TaskEngine
+from server.github import BranchComparison, GitHubError
 from server.notifier.console import ConsoleEmailProvider
 from server.notifier.dispatcher import NotificationDispatcher
 from shared.models import AttachmentUpload, TaskCreate, WorkerFinalizeRequest, WorkerHeartbeatRequest
@@ -644,9 +645,11 @@ def test_pre_upgrade_graph_infers_writer_across_non_code_nodes_without_rewriting
         before = conn.execute("SELECT * FROM attempt_history ORDER BY node_id").fetchall()
         conn.execute("ALTER TABLE nodes DROP COLUMN workspace_policy")
         conn.execute("ALTER TABLE nodes DROP COLUMN code_input_json")
+        conn.execute("ALTER TABLE nodes DROP COLUMN code_output")
         initialize_requirement_graph_schema(conn)
         initialize_requirement_graph_schema(conn)
         assert conn.execute("SELECT * FROM attempt_history ORDER BY node_id").fetchall() == before
+        assert {row["code_output"] for row in conn.execute("SELECT code_output FROM nodes")} == {"auto"}
     deploy = stack.engine.claim_requirement_graph_node(tid, f"node:{tid}:deploy", "osaka-a1-01")
     assert deploy["upstream_artifacts"] == [delivery]
 
@@ -658,6 +661,294 @@ def test_graph_code_input_cannot_name_an_unrelated_writer(stack):
             {"key": "other", "permission_mode": "workspace-write"},
             {"key": "test", "dependencies": ("@dev",), "code_input": {"from_node": "other"}},
         ])
+
+
+def _t704_specs():
+    """The old parallel reports, design, developer, test, and deployment shape."""
+    write = {
+        "permission_mode": "workspace-write", "required_permissions": [*_PERMISSIONS, "code.write"],
+        "required_capabilities": _CAPABILITIES,
+    }
+    return [
+        {**write, "node_key": "inventory"},
+        {**write, "node_key": "acceptance_criteria"},
+        {**write, "node_key": "design", "depends_on": ["inventory", "acceptance_criteria"],
+         "code_input": "task_base"},
+        {**write, "node_key": "develop", "depends_on": ["design"], "code_input": "task_base",
+         "require_code_delivery": True},
+        {**write, "node_key": "independent_test", "depends_on": ["develop"]},
+        {**write, "node_key": "deploy", "depends_on": ["independent_test"], "code_input": "inherit"},
+    ]
+
+
+def _draft_code_input_graph(stack, specs):
+    task = _new_task(stack)
+    root = f"req:{task['id']}"
+    _insert_requirement(
+        stack.db, task["id"], root, status="draft",
+        manifest_fields={"source": "direct_v2_test", "plan": task["plan"],
+                         "stage_routes": task["stage_routes"]},
+    )
+    nodes, edges = stack.engine._compile_requirement_node_specs(task["id"], root, specs)
+    with stack.db.transaction() as conn:
+        for node in nodes:
+            stack.engine._insert_graph_node_locked(conn, node)
+        stack.engine._insert_graph_dependencies_locked(conn, edges)
+    return task, root
+
+
+@pytest.mark.parametrize("action", ["edit", "seal"])
+def test_t704_code_input_shape_is_rejected_before_execution(stack, action):
+    task, root = _draft_code_input_graph(stack, _t704_specs())
+    before = stack.engine.get_requirement_graph_state(task["id"])
+    with pytest.raises(EngineError) as error:
+        if action == "seal":
+            stack.engine.seal_requirement_graph(task["id"], 0)
+        else:
+            stack.engine.edit_requirement_graph_draft(task["id"], 0, _t704_specs())
+    assert error.value.code == "invalid_code_input"
+    conflicts = error.value.context["code_input_preflight"]["conflicts"]
+    by_key = {item["node_key"]: item for item in conflicts}
+    assert {"design", "develop", "deploy"} <= set(by_key)
+    assert {item["node_key"] for item in by_key["design"]["writer_ancestors"]} == {
+        "inventory", "acceptance_criteria",
+    }
+    assert "design" in by_key["design"]["reason"] and "inventory" in by_key["design"]["reason"]
+    assert "independent_test" in by_key["deploy"]["reason"]
+    assert stack.engine.get_requirement_graph_state(task["id"]) == before
+    assert not stack.db.query_one("SELECT 1 FROM requirement_graph_runtime WHERE task_id=?", (task["id"],))
+
+
+@pytest.mark.parametrize("source", ["auto", "inherit", {"from_node": "writer"}, "task_base"])
+def test_code_input_preflight_names_writer_through_non_code_relays(stack, source):
+    specs = [
+        {"node_key": "writer", "permission_mode": "workspace-write",
+         "required_permissions": [*_PERMISSIONS, "code.write"]},
+        {"node_key": "report", "depends_on": ["writer"], "workspace_policy": "none", "code_input": "none"},
+        {"node_key": "consumer", "depends_on": ["report"], "code_input": source},
+    ]
+    task, _ = _draft_code_input_graph(stack, specs)
+    with pytest.raises(EngineError, match="consumer.*writer") as error:
+        stack.engine.seal_requirement_graph(task["id"], 0)
+    assert error.value.code == "invalid_code_input"
+
+
+def _blocked_t704_graph(stack, monkeypatch):
+    specs = []
+    for spec in _t704_specs():
+        specs.append({
+            "key": spec["node_key"], "permission_mode": spec["permission_mode"],
+            "dependencies": tuple("@" + item for item in spec.get("depends_on", [])),
+            "code_input": spec.get("code_input", "auto"),
+            "require_code_delivery": spec.get("require_code_delivery", False),
+        })
+    task, root = _root_graph(stack, nodes=specs)
+    # Old workers published even clean report checkouts. These have no registered
+    # delivery; the repair must independently verify the no-op remote branches.
+    for key in ("inventory", "acceptance_criteria"):
+        node_id = f"node:{task['id']}:{key}"
+        claim = stack.engine.claim_requirement_graph_node(task["id"], node_id, "osaka-a1-01")
+        stack.engine.upload_requirement_graph_node_evidence(
+            task["id"], node_id, claim["attempt_id"], claim["fence"], "osaka-a1-01",
+            AttachmentUpload(filename=f"{key}.md", media_type="text/markdown",
+                             content_base64=base64.b64encode(f"{key} report".encode()).decode()),
+        )
+        stack.engine.finish_requirement_graph_node(
+            task["id"], node_id, claim["attempt_id"], claim["fence"], "osaka-a1-01",
+            f"{key} report complete; no repository changes.",
+            session_ref={"published_branch": graph_attempt_branch(task["id"], node_id, claim["attempt_id"]),
+                         "commit_sha": "a" * 40, "changed_files": []},
+        )
+    with pytest.raises(EngineError) as error:
+        stack.engine.claim_requirement_graph_node(task["id"], f"node:{task['id']}:design", "osaka-a1-01")
+    assert error.value.code == "invalid_code_input"
+    monkeypatch.setattr(stack.engine.github, "compare_branches",
+                        lambda repo, base, head: BranchComparison(False, "a" * 40, "a" * 40))
+    return task, root
+
+
+def _t704_code_input_updates():
+    return [
+        {"node_key": "design", "code_input": "task_base", "code_output": "none"},
+        {"node_key": "develop", "code_input": "task_base", "require_code_delivery": True},
+        {"node_key": "independent_test", "code_input": {"from_node": "develop"}, "code_output": "none"},
+        {"node_key": "deploy", "code_input": "inherit"},
+    ]
+
+
+def test_code_input_preflight_accepts_explicit_non_code_writers_and_requires_inherit_source(stack):
+    specs = _t704_specs()
+    for spec in specs:
+        if spec["node_key"] in {"inventory", "acceptance_criteria", "design", "independent_test"}:
+            spec["code_output"] = "none"
+        if spec["node_key"] == "independent_test":
+            spec["code_input"] = {"from_node": "develop"}
+    task, _ = _draft_code_input_graph(stack, specs)
+    sealed = stack.engine.seal_requirement_graph(task["id"], 0)
+    assert sealed["active"] is True
+    assert stack.engine.preflight_requirement_graph_code_inputs(task["id"])["ok"] is True
+    empty_task, _ = _draft_code_input_graph(stack, [{"node_key": "consumer", "code_input": "inherit"}])
+    with pytest.raises(EngineError, match="consumer.*requires an upstream code producer"):
+        stack.engine.seal_requirement_graph(empty_task["id"], 0)
+
+
+def test_t704_repair_preserves_history_and_resolves_the_entire_code_pipeline(stack, monkeypatch):
+    task, _ = _blocked_t704_graph(stack, monkeypatch)
+    tid = task["id"]
+    before = stack.engine.get_requirement_graph_state(tid)
+    attachments = stack.engine.list_attachments(tid)
+    assert before["graph"]["deliverables"] == []
+    assert before["root_status"] == "needs_review" and before["task_status"] == "blocked"
+
+    repaired = stack.engine.repair_requirement_graph_code_inputs(
+        tid, before["revision"], _t704_code_input_updates(),
+        reason="Reports and design/test previews are non-code; develop is the first code producer.",
+        non_code_succeeded_node_keys=["inventory", "acceptance_criteria"],
+    )
+    assert repaired["task_status"] == "running" and repaired["revision"] == before["revision"] + 1
+    assert repaired["runtime_code_inputs"] == [{"node_key": "design", "ok": True, "upstream_artifacts": []}]
+    preflight = repaired["code_input_preflight"]
+    assert preflight["ok"] is True
+    ancestors = {item["node_key"]: [n["node_key"] for n in item["writer_ancestors"]]
+                 for item in preflight["nodes"]}
+    assert ancestors["design"] == ancestors["develop"] == []
+    assert ancestors["independent_test"] == ancestors["deploy"] == ["develop"]
+    assert stack.engine.preflight_requirement_graph_code_inputs(tid) == preflight
+
+    after = stack.engine.get_requirement_graph_state(tid)
+    for key in ("attempt_history", "result_summaries", "artifacts", "deliverables"):
+        assert after["graph"][key] == before["graph"][key]
+    assert stack.engine.list_attachments(tid) == attachments
+    for attempt in before["graph"]["attempt_history"]:
+        old_result = next(item for item in before["graph"]["result_summaries"]
+                          if item["source_attempt_id"] == attempt["attempt_id"])
+        replay = stack.engine.finish_requirement_graph_node(
+            tid, attempt["node_id"], attempt["attempt_id"], attempt["ordinal"], "osaka-a1-01",
+            old_result["summary"], session_ref=attempt["session_ref"]["execution_session_ref"],
+        )
+        assert replay["idempotent_replay"] is True and replay["node_status"] == "succeeded"
+    assert {node["node_key"] for node in stack.engine.list_ready_requirement_nodes(tid)} == {"design"}
+    for attachment in attachments:
+        data = stack.engine.get_attachment(tid, attachment["id"])
+        assert base64.b64decode(data["content_base64"]) == f"{attachment['node_key']} report".encode()
+
+    design = stack.engine.claim_requirement_graph_node(tid, f"node:{tid}:design", "osaka-a1-01")
+    assert design["upstream_artifacts"] == []
+    stack.engine.finish_requirement_graph_node(
+        tid, design["node_id"], design["attempt_id"], design["fence"], "osaka-a1-01", "Design preview complete.",
+        session_ref={"no_code_changes_verified": True},
+    )
+    delivery = _finish_graph_writer(stack, tid, "develop", "b" * 40)
+    test = stack.engine.claim_requirement_graph_node(tid, f"node:{tid}:independent_test", "osaka-a1-01")
+    assert test["upstream_artifacts"] == [delivery]
+    stack.engine.finish_requirement_graph_node(
+        tid, test["node_id"], test["attempt_id"], test["fence"], "osaka-a1-01", "Independent tests passed.",
+        session_ref={"observed_head": delivery["commit_sha"], "no_code_changes_verified": True},
+    )
+    deploy = stack.engine.claim_requirement_graph_node(tid, f"node:{tid}:deploy", "osaka-a1-01")
+    assert deploy["upstream_artifacts"] == [delivery]
+    final = stack.engine.get_requirement_graph_state(tid)
+    for key in ("inventory", "acceptance_criteria"):
+        old = [attempt for attempt in before["graph"]["attempt_history"] if attempt["node_id"] == f"node:{tid}:{key}"]
+        current = [attempt for attempt in final["graph"]["attempt_history"] if attempt["node_id"] == f"node:{tid}:{key}"]
+        assert current == old and len(current) == 1
+    event = stack.db.query_one(
+        "SELECT actor,payload_json FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_code_input_repaired'", (tid,),
+    )
+    payload = json.loads(event["payload_json"])
+    assert event["actor"] == "muse"
+    assert len(payload["no_code_publications"]) == 2
+    assert payload["node_changes"]["inventory"]["after"]["code_output"] == "none"
+
+
+@pytest.mark.parametrize("invalid", ["stale_revision", "partial_fix", "real_code", "remote_moved", "remote_unavailable"])
+def test_code_input_repair_fails_atomically_for_unsafe_or_incomplete_changes(stack, monkeypatch, invalid):
+    task, _ = _blocked_t704_graph(stack, monkeypatch)
+    tid = task["id"]
+    before = stack.engine.get_requirement_graph_state(tid)
+    question = stack.db.get_task(tid)["blocking_question"]
+    revision = before["revision"]
+    updates = _t704_code_input_updates()
+    if invalid == "stale_revision":
+        revision += 1
+    elif invalid == "partial_fix":
+        updates = updates[:1]
+    elif invalid == "real_code":
+        monkeypatch.setattr(stack.engine.github, "compare_branches",
+                            lambda repo, base, head: BranchComparison(True, "c" * 40, "a" * 40))
+    elif invalid == "remote_moved":
+        monkeypatch.setattr(stack.engine.github, "compare_branches",
+                            lambda repo, base, head: BranchComparison(False, "c" * 40, "c" * 40))
+    else:
+        def unavailable(*args):
+            raise GitHubError("remote evidence unavailable")
+        monkeypatch.setattr(stack.engine.github, "compare_branches", unavailable)
+    with pytest.raises(EngineError):
+        stack.engine.repair_requirement_graph_code_inputs(
+            tid, revision, updates, reason="Report-only intent verified.",
+            non_code_succeeded_node_keys=["inventory", "acceptance_criteria"],
+        )
+    assert stack.engine.get_requirement_graph_state(tid) == before
+    assert stack.db.get_task(tid)["blocking_question"] == question
+    assert not stack.db.query_one(
+        "SELECT 1 FROM task_events WHERE task_id=? AND event_type='requirement_graph_code_input_repaired'", (tid,),
+    )
+
+
+def test_task_base_repair_cannot_discard_a_registered_code_delivery(stack):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "writer", "permission_mode": "workspace-write", "require_code_delivery": True},
+        {"key": "consumer", "dependencies": ("@writer",), "code_input": "task_base"},
+    ])
+    tid = task["id"]
+    _finish_graph_writer(stack, tid, "writer", "b" * 40)
+    with pytest.raises(EngineError) as blocked:
+        stack.engine.claim_requirement_graph_node(tid, f"node:{tid}:consumer", "osaka-a1-01")
+    assert blocked.value.code == "invalid_code_input" and "writer" in str(blocked.value)
+    before = stack.engine.get_requirement_graph_state(tid)
+    with pytest.raises(EngineError, match="consumer.*writer"):
+        stack.engine.repair_requirement_graph_code_inputs(
+            tid, before["revision"], [{"node_key": "consumer", "code_input": "task_base"}],
+            reason="Attempt to keep task base.",
+        )
+    with pytest.raises(EngineError, match="writer"):
+        stack.engine.repair_requirement_graph_code_inputs(
+            tid, before["revision"], [{"node_key": "consumer", "code_input": "task_base"}],
+            reason="Attempt to hide a true delivery.", non_code_succeeded_node_keys=["writer"],
+        )
+    assert stack.engine.get_requirement_graph_state(tid) == before
+
+
+def test_missing_delivery_stays_blocked_when_repair_cannot_supply_it(stack):
+    task, root = _root_graph(stack, nodes=[
+        {"key": "writer", "permission_mode": "workspace-write", "require_code_delivery": True},
+        {"key": "consumer", "dependencies": ("@writer",), "code_input": "inherit"},
+    ])
+    tid = task["id"]
+    # Seed a pre-upgrade completed writer that never stored publication proof.
+    claim = stack.engine.claim_requirement_graph_node(tid, f"node:{tid}:writer", "osaka-a1-01")
+    stack.engine.finish_requirement_graph_node(
+        tid, claim["node_id"], claim["attempt_id"], claim["fence"], "osaka-a1-01", "Old writer result.",
+    )
+    with stack.db.transaction() as conn:
+        conn.execute("UPDATE nodes SET status='succeeded' WHERE node_id=?", (claim["node_id"],))
+        conn.execute("UPDATE requirements SET status='running' WHERE requirement_id=?", (root,))
+        stack.engine._refresh_requirement_graph_locked(conn, tid, root)
+    with pytest.raises(EngineError) as blocked:
+        stack.engine.claim_requirement_graph_node(tid, f"node:{tid}:consumer", "osaka-a1-01")
+    assert blocked.value.code == "missing_code_input"
+    before = stack.engine.get_requirement_graph_state(tid)
+    result = stack.engine.repair_requirement_graph_code_inputs(
+        tid, before["revision"], [{"node_key": "consumer", "code_input": "inherit"}],
+        reason="Revalidate a missing-delivery hold.",
+    )
+    assert result["task_status"] == "blocked"
+    assert result["runtime_code_inputs"][0]["reason"] == "missing_code_input"
+    assert stack.engine.get_requirement_graph_state(tid)["graph"]["deliverables"] == []
+    assert stack.engine.claim_next_requirement_graph_node("osaka-a1-01", available_executors=["codex"]) is None
+    assert "registered delivery for writer" in stack.db.get_task(tid)["blocking_question"]
+    assert not stack.db.query_one("SELECT 1 FROM attempt_history WHERE node_id=?", (f"node:{tid}:consumer",))
 
 
 def test_request_rework_rejects_running_or_leased_agent_node(stack):
