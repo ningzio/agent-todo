@@ -505,7 +505,11 @@ class WorkerDaemon:
                     fence=args["fence"],
                     exit_code=result_exit_code,
                     summary=result_summary,
-                    verdict=(entry.get("verdict") if result_exit_code == 0 else None),
+                    verdict=(
+                        entry.get("verdict")
+                        if result_exit_code == 0 or entry.get("verdict") == "blocked"
+                        else None
+                    ),
                     session_ref=entry.get("session_ref") or {},
                 )
                 if reported:
@@ -855,7 +859,7 @@ class WorkerDaemon:
                 session_ref.pop(key, None)
             if observed_head:
                 session_ref["observed_head"] = observed_head
-            verdict = result.verdict if node.get("require_verdict") else None
+            verdict = result.verdict if (node.get("require_verdict") or result.verdict == "blocked") else None
             external = getattr(adapter, "external_execution", False)
             if external and result.skip_finalize:
                 skip_result = True
@@ -863,7 +867,7 @@ class WorkerDaemon:
                 exit_code == 0
                 and not skip_result
                 and node.get("require_verdict")
-                and verdict not in {"approved", "changes_requested"}
+                and verdict not in {"approved", "changes_requested", "blocked"}
             ):
                 exit_code = 1
                 summary = (
@@ -931,7 +935,7 @@ class WorkerDaemon:
                         "require_verdict": bool(node.get("require_verdict")),
                         "exit_code": exit_code,
                         "summary": summary,
-                        "verdict": verdict if exit_code == 0 else None,
+                        "verdict": verdict if exit_code == 0 or verdict == "blocked" else None,
                     }
                     self.graph_journal.put(attempt_id, journal_entry)
                 except OSError:
@@ -944,7 +948,7 @@ class WorkerDaemon:
                         fence=fence,
                         exit_code=exit_code,
                         summary=summary,
-                        verdict=verdict if exit_code == 0 else None,
+                        verdict=verdict if exit_code == 0 or verdict == "blocked" else None,
                         session_ref=session_ref,
                     )
                     if reported:

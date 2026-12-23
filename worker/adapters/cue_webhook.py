@@ -264,7 +264,7 @@ class CueWebhookAdapter:
         verify_tls: bool = True,
         dispatch_timeout_sec: float = 15.0,
         dispatch_max_retries: int = 2,
-        ack_timeout_sec: float = 120.0,
+        ack_timeout_sec: float = 300.0,
         idle_timeout_sec: float = 600.0,
         state_poll_interval_sec: float = 5.0,
         inflight_state_path: str = "~/.agent-todo/cue-inflight.json",
@@ -619,7 +619,10 @@ class CueWebhookAdapter:
         last_activity_mono: float | None = None
         last_seen_agent_ts: str | None = None
 
-        if read_timeout_mode:
+        if read_timeout_mode and not graph:
+            # Legacy dispatch keeps its short uncertainty window. Graph attempts
+            # must allow the full Cue startup window even after an HTTP read
+            # timeout: Cue may have accepted the event before the response stalled.
             effective_ack_timeout = (
                 min(self.ack_timeout_sec, self.read_timeout_ack_window_sec)
                 if self.ack_timeout_sec > 0

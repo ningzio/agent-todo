@@ -91,7 +91,7 @@ class WorkerConfig(BaseModel):
     cue_webhook_verify_tls: bool = True
     cue_dispatch_timeout_sec: float = Field(default=15.0, gt=0)
     cue_dispatch_max_retries: int = Field(default=2, ge=0)
-    cue_ack_timeout_sec: float = Field(default=120.0, ge=0)
+    cue_ack_timeout_sec: float = Field(default=300.0, ge=0)
     cue_idle_timeout_sec: float = Field(default=600.0, ge=0)
     cue_state_poll_interval_sec: float = Field(default=5.0, gt=0)
     cue_worktree_mode: Literal["disabled", "shared"] = "disabled"
