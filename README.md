@@ -419,10 +419,13 @@ The dashboard provides **仅重试审查** for eligible tasks via the admin-prot
 stage, retained dev checkout, unchanged review round, and retry counter reset;
 it is visible in task detail, the dashboard timeline and executor history.
 For legacy tasks, `request_rework` keeps its existing meaning: restart the
-workflow from its first stage (dev for `dev_review`). For an in-review graph
-task, it reopens a terminal agent Node in place while retaining earlier attempt
-and result history. Running Nodes and Nodes with started downstream work cannot
-be reopened.
+workflow from its first stage (dev for `dev_review`). For a graph held for review,
+it reopens a terminal agent Node in place while retaining earlier attempt and
+result history. Started downstream work still blocks rework unless every started
+descendant is a held, readonly verdict-only agent review. In that case those
+review Nodes return to pending with their attempt and result history intact.
+Approval Nodes and Nodes with write or other side-effect permissions cannot be
+reset by this path.
 
 ## Artifact retention and cleanup
 

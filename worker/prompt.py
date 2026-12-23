@@ -184,6 +184,55 @@ def build_graph_prompt(
         f"Worker ID {worker_id}",
         f"Attempt {attempt_id} | Fence {fence}",
     ]
+    rework_feedback = node.get("rework_feedback")
+    if rework_feedback:
+        previous_attempt = rework_feedback.get("previous_attempt_id") or "unknown"
+        previous_fence = rework_feedback.get("previous_fence")
+        previous_outcome = rework_feedback.get("previous_outcome") or "unknown"
+        previous_status = rework_feedback.get("previous_status") or "unknown"
+        previous_reason = rework_feedback.get("previous_reason")
+        lines.extend([
+            "",
+            "REWORK REQUIRED",
+            "Orchestrator rework feedback",
+            (
+                f"This Node was reopened after previous attempt {previous_attempt} "
+                f"(fence {previous_fence if previous_fence is not None else 'unknown'}) "
+                f"ended with outcome `{previous_outcome}` and Node status `{previous_status}`."
+            ),
+        ])
+        if rework_feedback.get("source") == "on_reject":
+            round_no = rework_feedback.get("rejection_round") or "unknown"
+            max_rounds = rework_feedback.get("max_reject_rounds") or "unknown"
+            lines.extend([
+                f"Rework round {round_no} of {max_rounds}.",
+                "Do not resubmit or restore the previous delivery unchanged. Make substantive changes that address this verdict.",
+                "Rejected delivery attachment references (id / SHA-256):",
+            ])
+            artifacts = rework_feedback.get("rejected_artifacts") or []
+            if artifacts:
+                for artifact in artifacts:
+                    lines.append(
+                        f"- {artifact.get('name') or 'attachment'}: id={artifact.get('id')} "
+                        f"sha256={artifact.get('sha256')}"
+                    )
+            else:
+                lines.append("- No attachment was registered on the rejected attempt.")
+            if rework_feedback.get("review_node_id"):
+                lines.append(
+                    f"Verdict source Node {rework_feedback['review_node_id']} "
+                    f"attempt {rework_feedback.get('review_attempt_id') or 'unknown'} "
+                    f"({rework_feedback.get('verdict') or 'verdict not recorded'})."
+                )
+            lines.extend(["Full verdict feedback (verbatim)", rework_feedback.get("reason") or "No rework reason was recorded."])
+        else:
+            lines.extend([
+                "Rework reason and instructions",
+                rework_feedback.get("reason") or "No rework reason was recorded.",
+            ])
+        lines.append("Address this feedback while still satisfying the Node acceptance criteria.")
+        if previous_reason:
+            lines.extend(["Previous attempt outcome reason", str(previous_reason)])
     if handle.is_git and handle.branch_name:
         lines.append(
             f"Repo {task.get('repo')} | Attempt branch {handle.branch_name}"
@@ -208,27 +257,6 @@ def build_graph_prompt(
         "Node instruction",
         node.get("instruction") or "Complete the assigned work for this Node.",
     ])
-    rework_feedback = node.get("rework_feedback")
-    if rework_feedback:
-        previous_attempt = rework_feedback.get("previous_attempt_id") or "unknown"
-        previous_fence = rework_feedback.get("previous_fence")
-        previous_outcome = rework_feedback.get("previous_outcome") or "unknown"
-        previous_status = rework_feedback.get("previous_status") or "unknown"
-        previous_reason = rework_feedback.get("previous_reason")
-        lines.extend([
-            "",
-            "Orchestrator rework feedback",
-            (
-                f"This Node was reopened after previous attempt {previous_attempt} "
-                f"(fence {previous_fence if previous_fence is not None else 'unknown'}) "
-                f"ended with outcome `{previous_outcome}` and Node status `{previous_status}`."
-            ),
-            "Rework reason and instructions",
-            rework_feedback.get("reason") or "No rework reason was recorded.",
-            "Address this feedback while still satisfying the Node acceptance criteria.",
-        ])
-        if previous_reason:
-            lines.extend(["Previous attempt outcome reason", str(previous_reason)])
     if node.get("depends_on"):
         lines.extend(["", "Completed prerequisite Nodes", ", ".join(node["depends_on"])])
     for delivery in (task.get("_graph_execution") or {}).get("upstream_artifacts", []):

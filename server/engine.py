@@ -4169,14 +4169,62 @@ class TaskEngine(MergeQueueMixin):
         conn, task_id: str, node_id: str,
     ) -> dict[str, Any] | None:
         event = conn.execute(
-            "SELECT content,payload_json FROM task_events "
-            "WHERE task_id=? AND event_type='requirement_graph_node_reopened' "
-            "AND json_extract(payload_json,'$.node_id')=? ORDER BY id DESC LIMIT 1",
-            (task_id, node_id),
+            "SELECT id,event_type,content,payload_json,created_at FROM task_events "
+            "WHERE task_id=? AND ("
+            "(event_type='requirement_graph_node_reopened' "
+            "AND json_extract(payload_json,'$.node_id')=?) OR "
+            "(event_type IN ('requirement_graph_node_rejected','requirement_graph_approval_rejected') "
+            "AND json_extract(payload_json,'$.on_reject')=?)) "
+            "ORDER BY id DESC LIMIT 1",
+            (task_id, node_id, node_id),
         ).fetchone()
         if event is None:
             return None
         payload = json.loads(event["payload_json"] or "{}")
+        if event["event_type"] != "requirement_graph_node_reopened":
+            previous_attempt_id = payload.get("rework_target_attempt_id")
+            previous_fence = payload.get("rework_target_fence")
+            previous_outcome = payload.get("rework_target_outcome")
+            previous_status = payload.get("rework_target_previous_status")
+            rejected_artifacts = payload.get("rejected_artifacts")
+            # Older rejection events did not freeze the reviewed attempt. Recover
+            # only attempts that existed when the verdict was recorded.
+            if not previous_attempt_id:
+                if payload.get("on_reject") == node_id:
+                    previous_attempt_id = payload.get("attempt_id")
+                else:
+                    prior = conn.execute(
+                        "SELECT attempt_id,ordinal,outcome FROM attempt_history "
+                        "WHERE task_id=? AND node_id=? AND created_at<=? "
+                        "ORDER BY ordinal DESC LIMIT 1",
+                        (task_id, node_id, event["created_at"]),
+                    ).fetchone()
+                    if prior is not None:
+                        previous_attempt_id = prior["attempt_id"]
+                        previous_fence = prior["ordinal"]
+                        previous_outcome = prior["outcome"]
+            if not previous_status:
+                previous_status = "succeeded" if previous_outcome == "completed" else "in_review"
+            if rejected_artifacts is None:
+                rejected_artifacts = TaskEngine._graph_attempt_artifact_refs_locked(
+                    conn, task_id, previous_attempt_id,
+                )
+            return {
+                "source": "on_reject",
+                "reason": event["content"] or "",
+                "previous_status": previous_status,
+                "previous_attempt_id": previous_attempt_id,
+                "previous_fence": previous_fence,
+                "previous_outcome": previous_outcome,
+                "previous_reason": None,
+                "verdict": payload.get("verdict"),
+                "review_node_id": payload.get("node_id"),
+                "review_attempt_id": payload.get("attempt_id"),
+                "rejection_round": payload.get("rejection_round"),
+                "max_reject_rounds": payload.get("max_reject_rounds"),
+                "rejected_artifacts": rejected_artifacts,
+            }
+
         previous_attempt_id = payload.get("previous_attempt_id")
         previous_reason = None
         if previous_attempt_id:
@@ -4196,6 +4244,52 @@ class TaskEngine(MergeQueueMixin):
             "previous_fence": payload.get("previous_fence"),
             "previous_outcome": payload.get("previous_outcome"),
             "previous_reason": previous_reason,
+        }
+
+    @staticmethod
+    def _graph_attempt_artifact_refs_locked(
+        conn, task_id: str, attempt_id: str | None,
+    ) -> list[dict[str, Any]]:
+        if not attempt_id:
+            return []
+        rows = conn.execute(
+            "SELECT artifact_id,name,sha256,node_id,attempt_id FROM artifacts "
+            "WHERE task_id=? AND attempt_id=? AND legacy=0 "
+            "ORDER BY created_at,artifact_id",
+            (task_id, attempt_id),
+        ).fetchall()
+        return [
+            {"id": row["artifact_id"], "sha256": row["sha256"], "name": row["name"],
+             "node_id": row["node_id"], "attempt_id": row["attempt_id"]}
+            for row in rows
+        ]
+
+    @staticmethod
+    def _graph_rework_target_snapshot_locked(
+        conn, task_id: str, target_node_id: str, review_node_id: str,
+        review_attempt_id: str, previous_status: str,
+    ) -> dict[str, Any]:
+        target_attempt = None
+        if target_node_id == review_node_id:
+            target_attempt = conn.execute(
+                "SELECT attempt_id,ordinal,outcome FROM attempt_history WHERE task_id=? AND node_id=? "
+                "AND attempt_id=?", (task_id, target_node_id, review_attempt_id),
+            ).fetchone()
+        else:
+            target_attempt = conn.execute(
+                "SELECT attempt_id,ordinal,outcome FROM attempt_history WHERE task_id=? AND node_id=? "
+                "ORDER BY ordinal DESC LIMIT 1", (task_id, target_node_id),
+            ).fetchone()
+        attempt_id = target_attempt["attempt_id"] if target_attempt is not None else None
+        return {
+            "rework_target_node_id": target_node_id,
+            "rework_target_previous_status": previous_status,
+            "rework_target_attempt_id": attempt_id,
+            "rework_target_fence": target_attempt["ordinal"] if target_attempt is not None else None,
+            "rework_target_outcome": target_attempt["outcome"] if target_attempt is not None else None,
+            "rejected_artifacts": TaskEngine._graph_attempt_artifact_refs_locked(
+                conn, task_id, attempt_id,
+            ),
         }
 
     def _resolve_graph_deliveries_locked(
@@ -4563,6 +4657,10 @@ class TaskEngine(MergeQueueMixin):
                     "fence": ordinal,
                     "permission_mode": node["permission_mode"],
                 }
+                if rework_feedback is not None:
+                    # Keep the exact context paired with the digest so recovery
+                    # reads cannot silently substitute a later event or artifact.
+                    session_ref["rework_feedback"] = rework_feedback
                 if task.get("repo"):
                     session_ref["repo"] = task["repo"]
                 if node.get("code_output", "auto") != "auto":
@@ -4897,6 +4995,9 @@ class TaskEngine(MergeQueueMixin):
             capabilities_snapshot = json.loads(
                 attempt.pop("capabilities_snapshot_json") or "[]"
             )
+            rework_feedback = attempt["session_ref"].get("rework_feedback")
+            if rework_feedback is not None:
+                node["rework_feedback"] = rework_feedback
             return {
                 "task_id": task_id,
                 "root_requirement_id": runtime["root_requirement_id"],
@@ -5402,10 +5503,14 @@ class TaskEngine(MergeQueueMixin):
                         (node_id,),
                     ).fetchone()[0]
                     target_id = node.get("on_reject")
+                    rework_snapshot: dict[str, Any] = {}
                     if (not target_id or target_id == "needs_human"
                             or rejections > node["max_reject_rounds"]):
                         conn.execute("UPDATE nodes SET status='blocked' WHERE node_id=?", (node_id,))
                     elif target_id == node_id:
+                        rework_snapshot = self._graph_rework_target_snapshot_locked(
+                            conn, task_id, target_id, node_id, attempt_id, "running",
+                        )
                         conn.execute("UPDATE nodes SET status='pending' WHERE node_id=?", (node_id,))
                     else:
                         target = conn.execute(
@@ -5417,6 +5522,9 @@ class TaskEngine(MergeQueueMixin):
                         }:
                             conn.execute("UPDATE nodes SET status='blocked' WHERE node_id=?", (node_id,))
                         else:
+                            rework_snapshot = self._graph_rework_target_snapshot_locked(
+                                conn, task_id, target_id, node_id, attempt_id, target["status"],
+                            )
                             conn.execute("UPDATE nodes SET status='pending' WHERE node_id=?", (node_id,))
                             conn.execute("UPDATE nodes SET status='pending' WHERE node_id=?", (target_id,))
                     self.db.add_event(
@@ -5425,7 +5533,7 @@ class TaskEngine(MergeQueueMixin):
                         {"node_id": node_id, "attempt_id": attempt_id,
                          "verdict": verdict, "rejection_round": rejections,
                          "max_reject_rounds": node["max_reject_rounds"],
-                         "on_reject": target_id},
+                         "on_reject": target_id, **rework_snapshot},
                     )
                 elif settled_outcome == "blocked":
                     conn.execute("UPDATE nodes SET status='in_review' WHERE node_id=?", (node_id,))
@@ -5964,10 +6072,14 @@ class TaskEngine(MergeQueueMixin):
                     (node_id,),
                 ).fetchone()[0]
                 target_id = node.get("on_reject")
+                rework_snapshot: dict[str, Any] = {}
                 if (not target_id or target_id == "needs_human"
                         or rejections > node["max_reject_rounds"]):
                     conn.execute("UPDATE nodes SET status='blocked' WHERE node_id=?", (node_id,))
                 elif target_id == node_id:
+                    rework_snapshot = self._graph_rework_target_snapshot_locked(
+                        conn, task_id, target_id, node_id, attempt_id, "in_review",
+                    )
                     conn.execute("UPDATE nodes SET status='pending' WHERE node_id=?", (node_id,))
                 else:
                     target = conn.execute(
@@ -5979,6 +6091,9 @@ class TaskEngine(MergeQueueMixin):
                     }:
                         conn.execute("UPDATE nodes SET status='blocked' WHERE node_id=?", (node_id,))
                     else:
+                        rework_snapshot = self._graph_rework_target_snapshot_locked(
+                            conn, task_id, target_id, node_id, attempt_id, target["status"],
+                        )
                         conn.execute("UPDATE nodes SET status='pending' WHERE node_id=?", (node_id,))
                         conn.execute("UPDATE nodes SET status='pending' WHERE node_id=?", (target_id,))
                 event_type = "requirement_graph_approval_rejected"
@@ -5987,6 +6102,8 @@ class TaskEngine(MergeQueueMixin):
                 {"node_id": node_id, "attempt_id": attempt_id, "verdict": verdict,
                  "upstream_artifacts": upstream, "input_digest": attempt["input_digest"],
                  "rejection_round": None if approved else rejections,
+                 "max_reject_rounds": None if approved else node["max_reject_rounds"],
+                 **({} if approved else rework_snapshot),
                  "on_reject": None if approved else node.get("on_reject")},
             )
             self._refresh_requirement_graph_locked(conn, task_id, runtime["root_requirement_id"])
@@ -7874,9 +7991,9 @@ class TaskEngine(MergeQueueMixin):
                     code="state_conflict",
                 )
 
-            if task["status"] != TaskStatus.IN_REVIEW.value:
+            if task["status"] not in {TaskStatus.IN_REVIEW.value, TaskStatus.BLOCKED.value}:
                 raise EngineError(
-                    f"graph task is {task['status']}, not in_review",
+                    f"graph task is {task['status']}, not held for review",
                     code="state_conflict",
                 )
             root = conn.execute(
@@ -7898,6 +8015,7 @@ class TaskEngine(MergeQueueMixin):
             downstream_by_node = self._graph_started_downstream_nodes_locked(
                 conn, task_id, nodes,
             )
+            reset_reviews: list[dict[str, Any]] = []
             if selected is None:
                 candidates = []
                 for node in nodes:
@@ -7936,16 +8054,48 @@ class TaskEngine(MergeQueueMixin):
                 ).fetchone()
                 downstream = downstream_by_node[selected["node_id"]]
                 if downstream:
-                    raise EngineError(
-                        f"cannot reopen Node {selected['node_id']} because downstream Node(s) already started or succeeded: {', '.join(downstream)}",
-                        code="state_conflict",
-                        context={"node_id": selected["node_id"], "downstream_node_ids": downstream},
-                    )
+                    for descendant_id in downstream:
+                        descendant = nodes_by_id[descendant_id]
+                        review_attempt = conn.execute(
+                            "SELECT attempt_id,ordinal,outcome FROM attempt_history "
+                            "WHERE node_id=? ORDER BY ordinal DESC LIMIT 1", (descendant_id,),
+                        ).fetchone()
+                        active_review = conn.execute(
+                            "SELECT 1 FROM attempt_history WHERE node_id=? AND outcome='running' LIMIT 1",
+                            (descendant_id,),
+                        ).fetchone()
+                        permissions = set(descendant.get("required_permissions") or [])
+                        verdict_only = (
+                            descendant["requirement_id"] == selected["requirement_id"]
+                            and descendant["kind"] == "agent"
+                            and descendant["require_verdict"]
+                            and descendant["permission_mode"] != "workspace-write"
+                            and not permissions.intersection({"code.write", "deploy", "pr.merge", "agent.manage"})
+                            and descendant["status"] in {"blocked", "in_review", "pending"}
+                            and review_attempt is not None
+                            and review_attempt["outcome"] in {"blocked", "rejected"}
+                            and active_review is None
+                            and (descendant["status"] != "pending" or review_attempt["outcome"] == "rejected")
+                        )
+                        if not verdict_only:
+                            raise EngineError(
+                                f"cannot reopen Node {selected['node_id']} because downstream Node(s) already started or succeeded: {', '.join(downstream)}",
+                                code="state_conflict",
+                                context={"node_id": selected["node_id"], "downstream_node_ids": downstream},
+                            )
+                        reset_reviews.append({
+                            "node_id": descendant_id,
+                            "previous_status": descendant["status"],
+                            "previous_attempt_id": review_attempt["attempt_id"],
+                            "previous_fence": review_attempt["ordinal"],
+                            "previous_outcome": review_attempt["outcome"],
+                        })
 
             assert selected is not None and latest is not None
             other_held = [
                 node["node_id"] for node in nodes
                 if node["node_id"] != selected["node_id"]
+                and node["node_id"] not in {item["node_id"] for item in reset_reviews}
                 and node["status"] in {"running", "waiting_children", "in_review", "needs_review", "blocked"}
             ]
             if other_held:
@@ -7954,9 +8104,22 @@ class TaskEngine(MergeQueueMixin):
                     code="state_conflict",
                     context={"node_ids": other_held},
                 )
+            blocking_review_ids: set[str] = set()
+            if task.get("blocking_question"):
+                question_event = conn.execute(
+                    "SELECT payload_json FROM task_events WHERE task_id=? AND content=? "
+                    "AND event_type IN ('requirement_graph_clarification_requested', "
+                    "'requirement_graph_node_blocked','requirement_graph_node_incomplete') "
+                    "ORDER BY id DESC LIMIT 1",
+                    (task_id, task["blocking_question"]),
+                ).fetchone()
+                if question_event is not None:
+                    question_node_id = json.loads(question_event["payload_json"] or "{}").get("node_id")
+                    if question_node_id in {item["node_id"] for item in reset_reviews}:
+                        blocking_review_ids.add(question_node_id)
             if task.get("blocking_question") and selected["status"] not in {
                 "in_review", "needs_review",
-            }:
+            } and not blocking_review_ids:
                 raise EngineError(
                     "task is held by a different graph question; resolve it before reopening this Node",
                     code="state_conflict",
@@ -7994,6 +8157,12 @@ class TaskEngine(MergeQueueMixin):
                     "UPDATE requirements SET status='running' WHERE requirement_id=?",
                     (owner["requirement_id"],),
                 )
+            for review in reset_reviews:
+                conn.execute(
+                    "UPDATE nodes SET status='pending' WHERE task_id=? AND node_id=? "
+                    "AND status IN ('blocked','in_review','pending')",
+                    (task_id, review["node_id"]),
+                )
             conn.execute(
                 "UPDATE nodes SET status='pending' WHERE node_id=?",
                 (selected["node_id"],),
@@ -8011,6 +8180,7 @@ class TaskEngine(MergeQueueMixin):
                 "previous_attempt_id": latest["attempt_id"],
                 "previous_fence": latest["ordinal"],
                 "previous_outcome": latest["outcome"],
+                "reset_reviews": reset_reviews,
                 "root_requirement_id": runtime["root_requirement_id"],
             }
             self.db.add_event(
@@ -8023,6 +8193,7 @@ class TaskEngine(MergeQueueMixin):
             result = self._get(task_id)
             result["graph_rework"] = {
                 **audit,
+                "reset_review_node_ids": [item["node_id"] for item in reset_reviews],
                 "status": "pending",
                 "requested_at": now,
                 "root_status": rolled["root_status"],

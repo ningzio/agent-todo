@@ -530,12 +530,13 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
     ) -> dict[str, Any]:
         """Request rework as the orchestrator.
 
-        Legacy tasks retain first-stage rework. For an in_review Requirement graph,
+        Legacy tasks retain first-stage rework. For a held Requirement graph,
         this reopens one terminal agent Node in place, preserves prior attempts and
         results, and leaves batch enrollment and admission unchanged. A sole safe
         candidate may be selected automatically. Pass node_id when multiple candidates
-        exist. Running Nodes, approval Nodes, and Nodes with started downstream work
-        cannot be reopened.
+        exist. Running Nodes and approval Nodes cannot be reopened. Started downstream
+        work blocks rework unless every started descendant is a held readonly verdict
+        review; those reviews are reset to pending with their history preserved.
         """
         return summarize(engine.request_rework(
             task_id, feedback, actor="muse", node_id=node_id,
