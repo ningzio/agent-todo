@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Attachment uploads can include `expected_size` and `expected_sha256`; the Hub rejects mismatches before storing files, catching truncated payloads that otherwise look like valid unpadded base64.
 - Keep explicit blocked Cue/Dot graph results in human review with their reason and attempt evidence instead of retrying them as ordinary failures. Raise Cue's configurable default first-activity acknowledgement window from 120 to 300 seconds while retaining a finite timeout and retry path for silent dispatches.
 - Normalize attachment base64 data URI prefixes, ASCII whitespace, URL-safe characters and omitted padding before strict decoding. Failed uploads now return and log payload-free encoding statistics with task/Node/attempt context; decoded quotas and evidence ownership are preserved.
 - Requirement Graph now records a verified code delivery and releases dependent reviews and tests as soon as the writer finishes. Muse can recover a previously held delivery from its completed attempt without rerunning the writer. Final human acceptance and merge checks are unchanged.
