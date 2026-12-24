@@ -2933,6 +2933,14 @@ class TaskEngine(MergeQueueMixin):
             root = next(item for item in graph.requirements if item.requirement_id == root_id)
             awaiting = root.status == "awaiting_acceptance"
             accepted = root.status == "succeeded" and task["status"] == TaskStatus.DONE.value
+            approval_contexts = {
+                node.node_id: context
+                for node in graph.nodes
+                if (node.kind == "approval" and node.required_gate and node.status == "in_review")
+                if (context := self._graph_approval_context_locked(
+                    self.db._conn, task, root, node.model_dump(mode="json"),
+                )) is not None
+            }
             return {
                 "task_id": task_id,
                 "active": runtime is not None,
@@ -2948,8 +2956,125 @@ class TaskEngine(MergeQueueMixin):
                     "task_status": task["status"],
                     "requirement_status": root.status,
                 },
+                "approval_contexts": approval_contexts,
                 "graph": graph.model_dump(mode="json"),
             }
+
+    def _graph_approval_context_locked(
+        self, conn, task: dict[str, Any], root: GraphRequirement, node: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        if (node.get("kind") != "approval" or not node.get("required_gate")
+                or node.get("status") != "in_review"):
+            return None
+        requirement = conn.execute(
+            "SELECT requirement_id,revision,manifest_sha256,parent_node_id "
+            "FROM requirements WHERE requirement_id=? AND task_id=?",
+            (node["requirement_id"], task["id"]),
+        ).fetchone()
+        if requirement is None:
+            raise EngineError("approval Requirement is missing", code="invalid_graph")
+        previous = conn.execute(
+            "SELECT attempt_id,ordinal,outcome,verdict,finished_at FROM attempt_history "
+            "WHERE task_id=? AND node_id=? ORDER BY ordinal DESC LIMIT 1",
+            (task["id"], node["node_id"]),
+        ).fetchone()
+        nodes = self._graph_nodes(conn, task["id"])
+        by_id = {item["node_id"]: item for item in nodes}
+        pending = list(node.get("depends_on") or [])
+        if requirement["parent_node_id"]:
+            pending.append(requirement["parent_node_id"])
+        visited: set[str] = set()
+        upstream_snapshot: list[dict[str, Any]] = []
+        while pending:
+            ancestor_id = pending.pop()
+            if ancestor_id in visited:
+                continue
+            visited.add(ancestor_id)
+            ancestor = by_id.get(ancestor_id)
+            if ancestor is None:
+                raise EngineError("approval context has a missing prerequisite Node", code="invalid_graph")
+            pending.extend(ancestor.get("depends_on") or [])
+            ancestor_requirement = conn.execute(
+                "SELECT parent_node_id FROM requirements WHERE requirement_id=?",
+                (ancestor["requirement_id"],),
+            ).fetchone()
+            if ancestor_requirement and ancestor_requirement["parent_node_id"]:
+                pending.append(ancestor_requirement["parent_node_id"])
+            attempt = conn.execute(
+                "SELECT attempt_id,ordinal,outcome,verdict,input_digest,finished_at,session_ref_json "
+                "FROM attempt_history WHERE task_id=? AND node_id=? ORDER BY ordinal DESC LIMIT 1",
+                (task["id"], ancestor_id),
+            ).fetchone()
+            attempt_snapshot: dict[str, Any] | None = None
+            if attempt is not None:
+                result = conn.execute(
+                    "SELECT summary FROM result_summaries WHERE task_id=? AND node_id=? "
+                    "AND source_attempt_id=? ORDER BY created_at DESC,summary_id DESC LIMIT 1",
+                    (task["id"], ancestor_id, attempt["attempt_id"]),
+                ).fetchone()
+                summary = result["summary"] if result else ""
+                session_ref = json.loads(attempt["session_ref_json"] or "{}")
+                delivery = {
+                    key: session_ref[key]
+                    for key in (
+                        "branch_name", "published_branch", "commit_sha", "observed_head",
+                        "upstream_artifacts",
+                    )
+                    if key in session_ref
+                }
+                attempt_snapshot = {
+                    "attempt_id": attempt["attempt_id"],
+                    "ordinal": attempt["ordinal"],
+                    "outcome": attempt["outcome"],
+                    "verdict": attempt["verdict"],
+                    "input_digest": attempt["input_digest"],
+                    "finished_at": attempt["finished_at"],
+                    "summary_sha256": hashlib.sha256(summary.encode("utf-8")).hexdigest(),
+                    "delivery": delivery,
+                    "artifacts": self._graph_attempt_artifact_refs_locked(
+                        conn, task["id"], ancestor_id, attempt["attempt_id"],
+                    ),
+                }
+            upstream_snapshot.append({
+                "node_id": ancestor_id,
+                "node_key": ancestor["node_key"],
+                "status": ancestor["status"],
+                "attempt": attempt_snapshot,
+            })
+        upstream_snapshot.sort(key=lambda item: item["node_id"])
+        node_contract = {
+            key: node.get(key)
+            for key in (
+                "node_id", "node_key", "instruction", "acceptance", "kind", "execution_mode",
+                "depends_on", "permission_mode", "workspace_policy", "code_input", "code_output",
+                "required_permissions", "required_capabilities", "session_permissions_max",
+                "required_gate", "require_verdict", "on_reject", "max_reject_rounds",
+            )
+        }
+        snapshot = {
+            "task_id": task["id"],
+            "root_requirement_id": root.requirement_id,
+            "root_revision": root.revision,
+            "root_manifest_sha256": root.manifest_sha256,
+            "requirement_id": requirement["requirement_id"],
+            "requirement_revision": requirement["revision"],
+            "requirement_manifest_sha256": requirement["manifest_sha256"],
+            "node_contract": node_contract,
+            "task_description_sha256": hashlib.sha256(
+                (task.get("description") or "").encode("utf-8"),
+            ).hexdigest(),
+            "next_decision_ordinal": (previous["ordinal"] if previous else 0) + 1,
+            "previous_decision": ({
+                "attempt_id": previous["attempt_id"],
+                "ordinal": previous["ordinal"],
+                "outcome": previous["outcome"],
+                "verdict": previous["verdict"],
+                "finished_at": previous["finished_at"],
+            } if previous else None),
+            "upstream": upstream_snapshot,
+        }
+        digest = hashlib.sha256(canonical_json(snapshot).encode("utf-8")).hexdigest()
+        return {"context_digest": digest, **snapshot}
 
     def edit_requirement_graph_draft(
         self,
@@ -4178,7 +4303,8 @@ class TaskEngine(MergeQueueMixin):
             "WHERE task_id=? AND ("
             "(event_type='requirement_graph_node_reopened' "
             "AND json_extract(payload_json,'$.node_id')=?) OR "
-            "(event_type IN ('requirement_graph_node_rejected','requirement_graph_approval_rejected') "
+                "(event_type IN ('requirement_graph_node_rejected','requirement_graph_approval_rejected',"
+                "'requirement_graph_approval_delegated_rejected') "
             "AND json_extract(payload_json,'$.on_reject')=?)) "
             "ORDER BY id DESC LIMIT 1",
             (task_id, node_id, node_id),
@@ -4577,6 +4703,7 @@ class TaskEngine(MergeQueueMixin):
         rework_feedback: dict[str, Any] | None = None,
         upstream_artifacts: list[dict[str, Any]] | None = None,
         upstream_approval_conditions: list[dict[str, Any]] | None = None,
+        approval_context_digest: str | None = None,
     ) -> str:
         contract = {
             key: node.get(key)
@@ -4601,6 +4728,8 @@ class TaskEngine(MergeQueueMixin):
             digest_material["upstream_artifacts"] = upstream_artifacts
         if upstream_approval_conditions:
             digest_material["upstream_approval_conditions"] = upstream_approval_conditions
+        if approval_context_digest is not None:
+            digest_material["approval_context_digest"] = approval_context_digest
         digest_payload = canonical_json(digest_material)
         return hashlib.sha256(digest_payload.encode("utf-8")).hexdigest()
 
@@ -6241,16 +6370,25 @@ class TaskEngine(MergeQueueMixin):
         authorized_by: str | None = None,
         authorization_quote: str | None = None,
         authorization_at: str | datetime | None = None,
+        authorization_id: str | None = None,
+        expected_context_digest: str | None = None,
     ) -> dict[str, Any]:
         """Record a Dashboard human verdict or a fully attributed Muse delegation."""
         delegated = actor == "muse"
         if delegated:
-            if not isinstance(authorized_by, str) or not authorized_by.strip():
-                raise EngineError("authorized_by is required for delegated approval",
+            if not isinstance(authorized_by, str) or authorized_by.strip() != "Ning":
+                raise EngineError("authorized_by must identify the authorized owner Ning",
                                   code="invalid_arguments", field="authorized_by")
             if not isinstance(authorization_quote, str) or not authorization_quote.strip():
                 raise EngineError("authorization_quote is required for delegated approval",
                                   code="invalid_arguments", field="authorization_quote")
+            if not isinstance(authorization_id, str) or not authorization_id.strip():
+                raise EngineError("authorization_id is required for delegated approval",
+                                  code="invalid_arguments", field="authorization_id")
+            if (not isinstance(expected_context_digest, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", expected_context_digest) is None):
+                raise EngineError("expected_context_digest must be a SHA-256 approval context",
+                                  code="invalid_arguments", field="expected_context_digest")
             try:
                 parsed_authorization_at = (
                     authorization_at if isinstance(authorization_at, datetime)
@@ -6263,6 +6401,9 @@ class TaskEngine(MergeQueueMixin):
                     or parsed_authorization_at.utcoffset() is None):
                 raise EngineError("authorization_at must include a timezone",
                                   code="invalid_arguments", field="authorization_at")
+            if parsed_authorization_at > datetime.now().astimezone():
+                raise EngineError("authorization_at cannot be in the future",
+                                  code="invalid_arguments", field="authorization_at")
             if not isinstance(note, str) or not note.strip():
                 raise EngineError("note is required for delegated approval",
                                   code="invalid_arguments", field="note")
@@ -6270,7 +6411,8 @@ class TaskEngine(MergeQueueMixin):
             normalized_authorization_at = parsed_authorization_at.isoformat()
         else:
             if any(value is not None for value in (
-                authorized_by, authorization_quote, authorization_at,
+                authorized_by, authorization_quote, authorization_at, authorization_id,
+                expected_context_digest,
             )):
                 raise EngineError("delegated authorization fields require the Muse actor",
                                   code="invalid_arguments")
@@ -6293,6 +6435,24 @@ class TaskEngine(MergeQueueMixin):
             if node["status"] != "in_review":
                 raise EngineError("approval Node is not waiting for a human verdict",
                                   code="state_conflict")
+            graph = self._load_requirement_graph(conn, task_id)
+            root = next(
+                item for item in graph.requirements
+                if item.requirement_id == runtime["root_requirement_id"]
+            )
+            approval_context = self._graph_approval_context_locked(conn, task, root, node)
+            if approval_context is None:
+                raise EngineError("approval Node has no active decision context", code="state_conflict")
+            if delegated:
+                if conn.execute(
+                    "SELECT 1 FROM task_events WHERE json_extract(payload_json,'$.authorization_id')=? "
+                    "LIMIT 1", (authorization_id.strip(),),
+                ).fetchone():
+                    raise EngineError("delegated authorization has already been consumed",
+                                      code="authorization_replayed")
+                if approval_context["context_digest"] != expected_context_digest:
+                    raise EngineError("approval context changed; reread the current gate before deciding",
+                                      code="approval_context_stale")
             try:
                 upstream = self._resolve_graph_deliveries_locked(conn, task, node)
             except EngineError as exc:
@@ -6315,12 +6475,17 @@ class TaskEngine(MergeQueueMixin):
                 "ordinal": ordinal,
                 "input_digest": self._graph_node_input_digest(
                     requirement["manifest_sha256"], node, upstream_artifacts=upstream,
+                    approval_context_digest=(
+                        approval_context["context_digest"] if delegated else None
+                    ),
                 ),
                 "session_ref": (
                     {"actor": "muse", "delegated": True,
                      "authorized_by": authorized_by,
                      "authorization_quote": authorization_quote,
                      "authorization_at": normalized_authorization_at,
+                     "authorization_id": authorization_id.strip(),
+                     "authorization_context_digest": approval_context["context_digest"],
                      "note": note}
                     if delegated else
                     {"actor": actor,
@@ -6384,8 +6549,7 @@ class TaskEngine(MergeQueueMixin):
                         conn.execute("UPDATE nodes SET status='pending' WHERE node_id=?", (node_id,))
                         conn.execute("UPDATE nodes SET status='pending' WHERE node_id=?", (target_id,))
                 event_type = (
-                    "requirement_graph_approval_delegated_rejected" if delegated
-                    else "requirement_graph_approval_rejected"
+                    "requirement_graph_approval_rejected"
                 )
             event_payload = {
                 "node_id": node_id, "attempt_id": attempt_id, "verdict": verdict,
@@ -6401,6 +6565,8 @@ class TaskEngine(MergeQueueMixin):
                     "authorized_by": authorized_by,
                     "authorization_quote": authorization_quote,
                     "authorization_at": normalized_authorization_at,
+                    "authorization_id": authorization_id.strip(),
+                    "context_digest": approval_context["context_digest"],
                     "note": note,
                     "operator": "muse",
                 })
@@ -6413,7 +6579,10 @@ class TaskEngine(MergeQueueMixin):
                 conn, self._get(task_id), runtime["root_requirement_id"],
             )
             return {"task": self._get(task_id), "node_id": node_id,
-                    "attempt_id": attempt_id, "verdict": verdict, **result}
+                    "attempt_id": attempt_id, "verdict": verdict,
+                    **({"authorization_id": authorization_id.strip(),
+                        "context_digest": approval_context["context_digest"]} if delegated else {}),
+                    **result}
 
     def _cancel_requirement_graph_locked(
         self, conn, task: dict[str, Any], reason: str, actor: str,
@@ -7167,6 +7336,7 @@ class TaskEngine(MergeQueueMixin):
                     "rework_feedback": graph_node.get("rework_feedback"),
                     "input_digest": graph_view["attempt"]["input_digest"],
                     "upstream_artifacts": graph_view["upstream_artifacts"],
+                    "upstream_approval_conditions": graph_view["upstream_approval_conditions"],
                 }
                 return {
                     "id": task_id,
@@ -7181,6 +7351,7 @@ class TaskEngine(MergeQueueMixin):
                     "rework_feedback": graph_node.get("rework_feedback"),
                     "input_digest": graph_view["attempt"]["input_digest"],
                     "upstream_artifacts": graph_view["upstream_artifacts"],
+                    "upstream_approval_conditions": graph_view["upstream_approval_conditions"],
                     "graph_contract": graph_contract,
                     "execution_rules": [
                         "Act as a readonly adviser. Submit only your own graph Node report.",

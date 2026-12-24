@@ -46,9 +46,11 @@ INSTRUCTIONS = (
     "Wally may use complete_task to accept an in_review task after checking its result and "
     "acceptance criteria, and approve_proposal to release a draft into the queue. "
     "Legacy human gate decisions and Requirement graph root acceptance remain Dashboard/API-only. "
-    "For a required graph approval Node, decide_requirement_graph_approval is available only "
-    "for a Ning-authorized delegated decision; include the authorizing person's identifier, "
-    "verbatim authorization quote, timezone-aware authorization time, and condition note. "
+    "For a required graph approval Node, first read approval_contexts from get_requirement_graph_state. "
+    "decide_requirement_graph_approval is available only for a Ning-authorized delegated decision; "
+    "include the current context_digest, a unique one-time authorization_id, the literal owner "
+    "identifier Ning, verbatim quote, timezone-aware authorization time, and condition note. "
+    "Authorization is Wally/Muse's self-reported chat attribution; the Hub does not verify chat content. "
     "This MCP provides no legacy gate or skip actions and cannot accept a graph root. "
     "You are woken by email when a task is blocked, failed or ready for review. "
     "Write clear acceptance_criteria: executors use it to know when they are done. "
@@ -403,7 +405,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
     @mcp.tool(annotations=READ_ONLY)
     def get_requirement_graph_state(task_id: str) -> dict[str, Any]:
-        """Read the Requirement graph, attempts, results, and root/task acceptance projection."""
+        """Read the graph and current per-visit approval_contexts for in-review approval Nodes."""
         return engine.get_requirement_graph_state(task_id)
 
     @mcp.tool()
@@ -414,12 +416,16 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         authorized_by: Annotated[str, Field(min_length=1)],
         authorization_quote: Annotated[str, Field(min_length=1)],
         authorization_at: datetime,
+        authorization_id: Annotated[str, Field(min_length=1, max_length=200)],
+        expected_context_digest: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")],
         note: Annotated[str, Field(min_length=1)],
     ) -> dict[str, Any]:
-        """Record Ning's explicit delegated decision on the current required approval Node.
+        """Record Ning's explicitly authorized decision on the current required approval visit.
 
-        The provided authorization fields are preserved in the event and Node attempt audit.
-        This is not a legacy task gate decision or root Requirement acceptance.
+        Read expected_context_digest from get_requirement_graph_state.approval_contexts first.
+        authorization_id is single-use. Authorization is a Wally/Muse self-reported chat
+        attribution; the Hub does not independently verify the quote or chat source.
+        This does not decide a legacy gate or accept the graph root.
         """
         return engine.decide_requirement_graph_approval(
             task_id, node_id,
@@ -429,6 +435,8 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
             authorized_by=authorized_by,
             authorization_quote=authorization_quote,
             authorization_at=authorization_at,
+            authorization_id=authorization_id,
+            expected_context_digest=expected_context_digest,
         )
 
     @mcp.tool(annotations=READ_ONLY)

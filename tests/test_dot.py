@@ -208,6 +208,12 @@ async def test_tools_have_honest_annotations_and_no_write_surface(dot_app):
         assert not by_name["create_task"]["annotations"]["readOnlyHint"]
         assert by_name["create_task"]["annotations"]["idempotentHint"]
         assert by_name["list_assigned_tasks"]["annotations"]["idempotentHint"]
+        forbidden = await rpc(c, "tools/call", {
+            "name": "decide_requirement_graph_approval",
+            "arguments": {"task_id": "T-714", "node_id": "node:T-714:approval",
+                          "decision": "approved"},
+        })
+        assert forbidden.json()["error"]["code"] == -32003
         for name in ("workspace_apply_patch", "workspace_run_check", "create_subtask",
                      "complete_task", "propose_followup_task", "upload_attachment"):
             assert (await error(c, name, {}, "forbidden"))["code"] == -32003

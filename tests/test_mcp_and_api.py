@@ -374,6 +374,9 @@ def test_muse_can_record_only_authorized_graph_approval_decision(client):
         "authorized_by": "Ning",
         "authorization_quote": "ah 页面还没改版，我没有地方审批，你替我批准吧",
         "authorization_at": "2026-12-23T21:36:00+08:00",
+        "authorization_id": "T-714-mcp-auth-once",
+        "expected_context_digest": client.app.state.engine.get_requirement_graph_state(task_id)
+        ["approval_contexts"][approval["node_id"]]["context_digest"],
         "note": "六视图统一加本地今天，通知不例外",
     })
     assert decided["verdict"] == "approved"
@@ -381,12 +384,6 @@ def test_muse_can_record_only_authorized_graph_approval_decision(client):
 
     agent_tools = rpc(client, "/mcp/agent", "agent-tok", "tools/list").json()["result"]["tools"]
     assert "decide_requirement_graph_approval" not in {tool["name"] for tool in agent_tools}
-    dot_call = rpc(client, "/mcp/agent", "agent-tok", "tools/call", {
-        "name": "decide_requirement_graph_approval",
-        "arguments": {"task_id": task_id, "node_id": approval["node_id"], "decision": "approved"},
-    }).json()["result"]
-    assert dot_call["isError"] is True
-    assert dot_call["structuredContent"]["error"]["code"] == "unknown_tool"
 
 
 def test_orchestrator_mcp_graph_plan_revision_and_human_gate_isolation(client):
