@@ -24,7 +24,7 @@ MUSE_TOOLS = {
     "list_workers", "list_attachments", "get_attachment",
     "retry_stage", "list_workflow_presets",
     "set_task_pr",
-    "complete_task", "request_rework",
+    "complete_task", "delegated_acceptance", "request_rework",
     "list_merge_jobs", "enqueue_merge", "retry_merge",
     "get_requirement_graph_state", "create_requirement_graph_draft",
     "edit_requirement_graph_draft", "seal_requirement_graph", "recover_requirement_graph_delivery",
@@ -346,6 +346,270 @@ def test_wally_complete_task_uses_verified_no_diff_waiver_and_is_not_on_agent_mc
     })
     assert completed["status"] == "done"
     assert completed["pr_state"] == "not_required"
+
+
+def _final_legacy_task(client, title: str, *, repo: str | None = None) -> dict:
+    engine = client.app.state.engine
+    task = call(client, "/mcp/muse", "muse-tok", "create_task", {
+        "title": title, "repo": repo,
+    })
+    claimed = engine.claim("delegated-worker", ["codex"], finalize_push_check=False)
+    assert claimed["id"] == task["id"]
+    finished = engine.submit_stage_result(task["id"], "worker result")
+    assert finished["status"] == "in_review"
+    return engine._get(task["id"])
+
+
+def _delegated_args(**overrides):
+    args = {
+        "decision": "accept",
+        "authorized_by": "Ning",
+        "authorization_quote": "给 agent 开口子，不想当点按钮的机器",
+        "authorization_at": "2026-12-24T02:20:00+08:00",
+        "verification_summary": "PR merged: not required; deployed cf7b017; tests 1238 passed.",
+    }
+    args.update(overrides)
+    return args
+
+
+def test_delegated_acceptance_validates_audits_and_rejects_replay(client):
+    task = _final_legacy_task(client, "delegated root acceptance")
+    missing = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "delegated_acceptance",
+        "arguments": {"task_id": task["id"], "decision": "accept"},
+    }).json()["result"]
+    assert missing["isError"] is True
+    assert missing["structuredContent"]["error"]["code"] == "invalid_arguments"
+
+    accepted = call(client, "/mcp/muse", "muse-tok", "delegated_acceptance", {
+        "task_id": task["id"], **_delegated_args(),
+    })
+    assert accepted["task"]["status"] == "done"
+    event = client.app.state.db.list_events(task["id"])[-1]
+    assert event["event_type"] == "completed"
+    assert event["actor"] == "muse"
+    assert event["payload"]["delegated"] is True
+    assert event["payload"]["authorized_by"] == "Ning"
+    assert event["payload"]["authorization_quote"] == "给 agent 开口子，不想当点按钮的机器"
+    assert event["payload"]["verification_summary"].startswith("PR merged")
+
+    replay = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "delegated_acceptance",
+        "arguments": {"task_id": task["id"], **_delegated_args()},
+    }).json()["result"]
+    assert replay["isError"] is True
+    assert replay["structuredContent"]["error"]["code"] == "state_conflict"
+
+
+def test_delegated_acceptance_batch_is_partial_and_reject_writes_reason(client):
+    accepted_task = _final_legacy_task(client, "delegated batch success")
+    rejected_task = _final_legacy_task(client, "delegated batch rework")
+    queued_task = call(client, "/mcp/muse", "muse-tok", "create_task", {
+        "title": "delegated batch invalid state",
+    })
+    batch = call(client, "/mcp/muse", "muse-tok", "delegated_acceptance", {
+        "task_ids": [accepted_task["id"], queued_task["id"]],
+        **_delegated_args(),
+    })
+    assert batch["succeeded"] == [accepted_task["id"]]
+    assert batch["partial_failure"] is True
+    assert batch["failed"][0]["task_id"] == queued_task["id"]
+    batch_acceptance_event = client.app.state.db.list_events(accepted_task["id"])[-1]
+    assert batch_acceptance_event["event_type"] == "completed"
+    assert batch_acceptance_event["actor"] == "muse"
+    assert batch_acceptance_event["payload"]["delegated"] is True
+    assert batch_acceptance_event["payload"]["authorization_quote"] == (
+        _delegated_args()["authorization_quote"]
+    )
+    assert batch_acceptance_event["payload"]["verification_summary"] == (
+        _delegated_args()["verification_summary"]
+    )
+
+    rejected = call(client, "/mcp/muse", "muse-tok", "delegated_acceptance", {
+        "task_id": rejected_task["id"],
+        **_delegated_args(
+            decision="reject",
+            verification_summary="PR review failed: missing deployment evidence.",
+        ),
+    })
+    assert rejected["task"]["status"] == "queued"
+    assert client.app.state.engine._get(rejected_task["id"])["result_summary"] == (
+        "PR review failed: missing deployment evidence."
+    )
+    event = client.app.state.db.list_events(rejected_task["id"])[-1]
+    assert event["event_type"] == "rework_requested"
+    assert event["payload"]["delegated"] is True
+    assert event["payload"]["decision"] == "reject"
+    assert event["payload"]["authorization_quote"] == _delegated_args()["authorization_quote"]
+    assert event["payload"]["verification_summary"] == "PR review failed: missing deployment evidence."
+
+
+def test_delegated_graph_reject_reuses_root_rework_and_records_audit(client):
+    task_id, _ = prepare_in_review_graph(client, "delegated graph root rework")
+    rejected = call(client, "/mcp/muse", "muse-tok", "delegated_acceptance", {
+        "task_id": task_id,
+        **_delegated_args(
+            decision="reject",
+            verification_summary="Graph result needs a focused correction.",
+        ),
+    })
+    assert rejected["task"]["status"] == "running"
+    assert client.app.state.engine._get(task_id)["result_summary"] == (
+        "Graph result needs a focused correction."
+    )
+    event = next(
+        item for item in client.app.state.db.list_events(task_id)
+        if item["event_type"] == "requirement_graph_node_reopened"
+    )
+    assert event["actor"] == "muse"
+    assert event["payload"]["source"] == "manual_override"
+    assert event["payload"]["delegated"] is True
+    assert event["payload"]["decision"] == "reject"
+    assert event["payload"]["verification_summary"] == "Graph result needs a focused correction."
+
+
+def test_delegated_acceptance_can_finish_graph_root_with_distinct_audit(client):
+    task = call(client, "/mcp/muse", "muse-tok", "create_task", {
+        "title": "delegated graph root acceptance",
+    })
+    task_id = task["id"]
+    insert_direct_graph_draft(client, task_id, [{
+        "node_key": "approval", "kind": "approval", "execution_mode": "interactive",
+        "required_gate": True, "workspace_policy": "none",
+    }])
+    sealed = call(client, "/mcp/muse", "muse-tok", "seal_requirement_graph", {
+        "task_id": task_id, "expected_revision": 0,
+    })
+    node = sealed["graph"]["nodes"][0]
+    engine = client.app.state.engine
+    context = engine.get_requirement_graph_state(task_id)["approval_contexts"][node["node_id"]]
+    engine.decide_requirement_graph_approval(
+        task_id, node["node_id"], approved=True, actor="muse",
+        authorized_by="Ning", authorization_quote="Approve the completed work.",
+        authorization_at="2026-12-24T02:20:00+08:00",
+        authorization_id="T-715-prereq-approval", expected_context_digest=context["context_digest"],
+        note="Approved prerequisite gate.",
+    )
+    assert engine._get(task_id)["status"] == "in_review"
+    accepted = call(client, "/mcp/muse", "muse-tok", "delegated_acceptance", {
+        "task_id": task_id, **_delegated_args(),
+    })
+    assert accepted["task"]["status"] == "done"
+    event = client.app.state.db.list_events(task_id)[-1]
+    assert event["actor"] == "muse"
+    assert event["payload"]["execution_owner"] == "requirement_graph"
+    assert event["payload"]["delegated"] is True
+
+
+def test_delegated_acceptance_rejects_child_tasks_and_duplicate_batch_ids(client):
+    parent = call(client, "/mcp/muse", "muse-tok", "create_task", {
+        "title": "delegated parent", "allow_subtasks": True,
+    })
+    engine = client.app.state.engine
+    parent_claim = engine.claim("parent-worker", ["codex"])
+    assert parent_claim["id"] == parent["id"]
+    child = engine.create_subtask(parent["id"], TaskCreate(title="delegated child"))
+    child_claim = engine.claim("child-worker", ["codex"])
+    assert child_claim["id"] == child["id"]
+    engine.submit_stage_result(child["id"], "child result")
+    rejected_child = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "delegated_acceptance",
+        "arguments": {"task_id": child["id"], **_delegated_args()},
+    }).json()["result"]
+    assert rejected_child["isError"] is True
+    assert rejected_child["structuredContent"]["error"]["code"] == "forbidden"
+
+    duplicate = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "delegated_acceptance",
+        "arguments": {"task_ids": [child["id"], child["id"]], **_delegated_args()},
+    }).json()["result"]
+    assert duplicate["isError"] is True
+    assert duplicate["structuredContent"]["error"]["code"] == "invalid_arguments"
+
+
+def test_delegated_acceptance_rejects_unmerged_pr_and_is_muse_only(client):
+    muse_tools = rpc(client, "/mcp/muse", "muse-tok", "tools/list").json()["result"]["tools"]
+    assert "delegated_acceptance" in {tool["name"] for tool in muse_tools}
+
+    agent_tools = rpc(client, "/mcp/agent", "agent-tok", "tools/list").json()["result"]["tools"]
+    assert "delegated_acceptance" not in {tool["name"] for tool in agent_tools}
+
+    task = _final_legacy_task(client, "delegated unmerged code", repo="agent-todo")
+    engine = client.app.state.engine
+    engine.db.update_task(
+        task["id"],
+        artifacts={"branch_name": f"agent/{task['id']}", "pushed": True},
+        pr_state="open", pr_number=123, pr_url="https://github.com/ningzio/agent-todo/pull/123",
+        pr_base="main",
+    )
+    result = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "delegated_acceptance",
+        "arguments": {"task_id": task["id"], **_delegated_args()},
+    }).json()["result"]
+    assert result["isError"] is True
+    assert result["structuredContent"]["error"]["code"] == "pr_not_merged"
+    rejected_result = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "delegated_acceptance",
+        "arguments": {
+            "task_id": task["id"],
+            **_delegated_args(
+                decision="reject",
+                verification_summary="Cannot safely reject before the PR reaches a terminal state.",
+            ),
+        },
+    }).json()["result"]
+    assert rejected_result["isError"] is True
+    assert rejected_result["structuredContent"]["error"]["code"] == "pr_not_merged"
+
+
+def test_delegated_acceptance_rejects_unmerged_graph_root(client):
+    task = call(client, "/mcp/muse", "muse-tok", "create_task", {
+        "title": "delegated graph root with an open PR", "repo": "agent-todo",
+    })
+    task_id = task["id"]
+    insert_direct_graph_draft(client, task_id, [{
+        "node_key": "approval", "kind": "approval", "execution_mode": "interactive",
+        "required_gate": True, "workspace_policy": "none",
+    }])
+    sealed = call(client, "/mcp/muse", "muse-tok", "seal_requirement_graph", {
+        "task_id": task_id, "expected_revision": 0,
+    })
+    node = sealed["graph"]["nodes"][0]
+    engine = client.app.state.engine
+    context = engine.get_requirement_graph_state(task_id)["approval_contexts"][node["node_id"]]
+    engine.decide_requirement_graph_approval(
+        task_id, node["node_id"], approved=True, actor="muse",
+        authorized_by="Ning", authorization_quote="Approve the completed work.",
+        authorization_at="2026-12-24T02:20:00+08:00",
+        authorization_id="T-715-open-pr-approval", expected_context_digest=context["context_digest"],
+        note="Approved prerequisite gate.",
+    )
+    engine.db.update_task(
+        task_id,
+        artifacts={"branch_name": f"agent/{task_id}", "pushed": True},
+        pr_state="open", pr_number=124,
+        pr_url="https://github.com/ningzio/agent-todo/pull/124", pr_base="main",
+    )
+    result = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "delegated_acceptance",
+        "arguments": {"task_id": task_id, **_delegated_args()},
+    }).json()["result"]
+    assert result["isError"] is True
+    assert result["structuredContent"]["error"]["code"] == "pr_not_merged"
+    assert engine._get(task_id)["status"] == "in_review"
+    rejected_result = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "delegated_acceptance",
+        "arguments": {
+            "task_id": task_id,
+            **_delegated_args(
+                decision="reject",
+                verification_summary="Cannot safely rework before the PR reaches a terminal state.",
+            ),
+        },
+    }).json()["result"]
+    assert rejected_result["isError"] is True
+    assert rejected_result["structuredContent"]["error"]["code"] == "pr_not_merged"
+    assert engine._get(task_id)["status"] == "in_review"
 
 
 def test_muse_can_record_only_authorized_graph_approval_decision(client):

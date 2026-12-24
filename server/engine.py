@@ -8374,6 +8374,311 @@ class TaskEngine(MergeQueueMixin):
             self._transition_event(task_id, actor, EventType.COMPLETED, note or "accepted", before=task)
         return self._get(task_id)
 
+    @staticmethod
+    def _delegated_acceptance_audit(
+        *,
+        authorized_by: str,
+        authorization_quote: str,
+        authorization_at: str,
+        verification_summary: str,
+        decision: str,
+    ) -> dict[str, Any]:
+        return {
+            "delegated": True,
+            "authorized_by": authorized_by,
+            "authorization_quote": authorization_quote,
+            "authorization_at": authorization_at,
+            "verification_summary": verification_summary,
+            "decision": decision,
+            "operator": "muse",
+        }
+
+    @staticmethod
+    def _require_delegated_graph_root_acceptance_locked(conn, task, runtime):
+        if task.get("parent_id"):
+            raise EngineError(
+                "delegated root acceptance only applies to root tasks",
+                code="forbidden",
+            )
+        root = conn.execute(
+            "SELECT status,depth FROM requirements WHERE requirement_id=?",
+            (runtime["root_requirement_id"],),
+        ).fetchone()
+        if root is None or root["depth"] != 0:
+            raise EngineError(
+                "delegated root acceptance only applies to a graph root",
+                code="forbidden",
+            )
+        if task["status"] != TaskStatus.IN_REVIEW.value or not task.get("needs_human"):
+            raise EngineError(
+                "task is not awaiting delegated root acceptance",
+                code="state_conflict",
+            )
+        if root["status"] != "awaiting_acceptance":
+            raise EngineError(
+                "Requirement graph is not awaiting final acceptance",
+                code="state_conflict",
+            )
+        return root
+
+    def _sync_delegated_acceptance_pr(self, task_id: str) -> dict[str, Any]:
+        task = self._get(task_id)
+        if (task_pr_branch(task) or task["pr_state"] != PRState.NONE.value
+                or task["pr_number"] is not None):
+            self.sync_pr_state(task_id)
+        task = self._get(task_id)
+        branch = task_pr_branch(task)
+        if branch and task["pr_state"] not in {
+            PRState.MERGED.value, PRState.NOT_REQUIRED.value,
+        }:
+            raise EngineError(
+                f"task {task_id} requires pr_state=merged; PR is {task['pr_state']}",
+                code="pr_not_merged",
+                context={"pr_state": task["pr_state"]},
+            )
+        return task
+
+    def _delegated_accept_graph(
+        self,
+        task_id: str,
+        *,
+        decision: str,
+        verification_summary: str,
+        audit: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Accept or return a graph root through the explicitly delegated path."""
+        # Check the human-gated root before syncing PR metadata, then check it
+        # again in the transition or rework transaction below in case state changed.
+        with self.db.transaction() as conn:
+            task, runtime = self._require_graph_runtime(conn, task_id)
+            self._require_delegated_graph_root_acceptance_locked(conn, task, runtime)
+        task = self._sync_delegated_acceptance_pr(task_id)
+        if decision == "reject":
+            # Reuse the bounded graph rework path. It preserves all attempt and
+            # delivery history and refuses approval/side-effect Nodes exactly as
+            # the ordinary orchestrator rework action does.
+            return self._request_requirement_graph_rework(
+                task_id, verification_summary, actor="muse", node_id=None,
+                audit_payload=audit,
+                delegated_root_acceptance=True,
+            )
+        with self.db.transaction() as conn:
+            task, runtime = self._require_graph_runtime(conn, task_id)
+            self._require_delegated_graph_root_acceptance_locked(conn, task, runtime)
+            branch = task_pr_branch(task)
+            if branch:
+                self._ensure_no_active_merge(task)
+            conn.execute(
+                "UPDATE requirements SET status='succeeded' WHERE requirement_id=?",
+                (runtime["root_requirement_id"],),
+            )
+            self.db.update_task(
+                task_id,
+                status=TaskStatus.DONE.value,
+                finished_at=now_iso(),
+                needs_human=False,
+                result_summary=verification_summary,
+            )
+            self.db.add_event(
+                task_id,
+                "muse",
+                EventType.COMPLETED,
+                verification_summary,
+                {
+                    **audit,
+                    "root_requirement_id": runtime["root_requirement_id"],
+                    "execution_owner": "requirement_graph",
+                },
+            )
+            self.cleanup.mark_terminal(task_id)
+            return self._get(task_id)
+
+    def _delegated_accept_legacy(
+        self,
+        task_id: str,
+        *,
+        decision: str,
+        verification_summary: str,
+        audit: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Accept or rework a final legacy task without impersonating a human."""
+        task = self._get(task_id)
+        self._require_status(task, TaskStatus.IN_REVIEW)
+        if task.get("parent_id"):
+            raise EngineError(
+                "delegated root acceptance only applies to root tasks",
+                code="forbidden",
+            )
+        if task["current_stage"] == "design_review" or pending_human_gate(task):
+            raise EngineError(
+                "delegated root acceptance cannot bypass an intermediate human gate",
+                code="forbidden",
+            )
+        task = self._sync_delegated_acceptance_pr(task_id)
+        branch = task_pr_branch(task)
+        if decision == "reject":
+            return self.request_rework(
+                task_id,
+                verification_summary,
+                actor="muse",
+                audit_payload=audit,
+            )
+        with self.db.transaction():
+            task = self._get(task_id)
+            self._require_status(task, TaskStatus.IN_REVIEW)
+            if task.get("parent_id") or pending_human_gate(task):
+                raise EngineError(
+                    "delegated root acceptance cannot bypass an intermediate human gate",
+                    code="forbidden",
+                )
+            if branch:
+                self._ensure_no_active_merge(task)
+            self.db.update_task(
+                task_id,
+                status=TaskStatus.DONE.value,
+                finished_at=now_iso(),
+                needs_human=False,
+                result_summary=verification_summary,
+            )
+            self._transition_event(
+                task_id,
+                "muse",
+                EventType.COMPLETED,
+                verification_summary,
+                audit,
+                before=task,
+            )
+        return self._get(task_id)
+
+    def delegated_acceptance(
+        self,
+        task_ids: list[str],
+        *,
+        decision: str,
+        authorized_by: str,
+        authorization_quote: str,
+        authorization_at: str | datetime,
+        verification_summary: str,
+    ) -> dict[str, Any]:
+        """Perform independently checked final acceptance decisions for Ning-authorized work.
+
+        This is deliberately separate from ``complete_task``: every successful
+        transition records the Wally/Muse operator and the authorization evidence,
+        and no Dashboard human principal is synthesized.
+        """
+        if decision not in {"accept", "reject"}:
+            raise EngineError(
+                "decision must be accept or reject",
+                code="invalid_arguments", field="decision",
+            )
+        if not task_ids or any(not isinstance(item, str) or not item.strip() for item in task_ids):
+            raise EngineError(
+                "at least one nonblank task_id is required",
+                code="invalid_arguments", field="task_id",
+            )
+        if authorized_by.strip() != "Ning":
+            raise EngineError(
+                "authorized_by must identify the authorized owner Ning",
+                code="invalid_arguments", field="authorized_by",
+            )
+        if not authorization_quote.strip():
+            raise EngineError(
+                "authorization_quote is required",
+                code="invalid_arguments", field="authorization_quote",
+            )
+        if not verification_summary.strip():
+            raise EngineError(
+                "verification_summary is required",
+                code="invalid_arguments", field="verification_summary",
+            )
+        normalized_ids = [item.strip() for item in task_ids]
+        if len(set(normalized_ids)) != len(normalized_ids):
+            raise EngineError(
+                "task_ids must not contain duplicates",
+                code="invalid_arguments", field="task_ids",
+            )
+        try:
+            parsed_authorization_at = (
+                authorization_at
+                if isinstance(authorization_at, datetime)
+                else datetime.fromisoformat(str(authorization_at).replace("Z", "+00:00"))
+            )
+        except (TypeError, ValueError) as exc:
+            raise EngineError(
+                "authorization_at must be an ISO-8601 timestamp with timezone",
+                code="invalid_arguments", field="authorization_at",
+            ) from exc
+        if parsed_authorization_at.tzinfo is None or parsed_authorization_at.utcoffset() is None:
+            raise EngineError(
+                "authorization_at must include a timezone",
+                code="invalid_arguments", field="authorization_at",
+            )
+        if parsed_authorization_at > datetime.now().astimezone():
+            raise EngineError(
+                "authorization_at cannot be in the future",
+                code="invalid_arguments", field="authorization_at",
+            )
+        normalized_at = parsed_authorization_at.isoformat()
+        audit = self._delegated_acceptance_audit(
+            authorized_by=authorized_by.strip(),
+            authorization_quote=authorization_quote,
+            authorization_at=normalized_at,
+            verification_summary=verification_summary,
+            decision=decision,
+        )
+        results: list[dict[str, Any]] = []
+        for task_id in normalized_ids:
+            try:
+                if self._is_requirement_graph_active(task_id):
+                    task = self._delegated_accept_graph(
+                        task_id, decision=decision,
+                        verification_summary=verification_summary, audit=audit,
+                    )
+                else:
+                    task = self._delegated_accept_legacy(
+                        task_id, decision=decision,
+                        verification_summary=verification_summary, audit=audit,
+                    )
+                results.append({
+                    "task_id": task_id,
+                    "ok": True,
+                    "decision": decision,
+                    "task": summarize(task),
+                })
+            except EngineError as exc:
+                results.append({
+                    "task_id": task_id,
+                    "ok": False,
+                    "decision": decision,
+                    "error": {
+                        "code": exc.code,
+                        "message": str(exc),
+                        **exc.context,
+                    },
+                })
+            except ValueError as exc:
+                # Graph rework validates persisted graph contracts while inside
+                # a transaction. Report malformed per-task state without
+                # discarding successful decisions for other batch members.
+                results.append({
+                    "task_id": task_id,
+                    "ok": False,
+                    "decision": decision,
+                    "error": {
+                        "code": "state_conflict",
+                        "message": str(exc) or "task state is invalid for delegated acceptance",
+                    },
+                })
+        succeeded = [item["task_id"] for item in results if item["ok"]]
+        failed = [item for item in results if not item["ok"]]
+        return {
+            "decision": decision,
+            "results": results,
+            "succeeded": succeeded,
+            "failed": failed,
+            "partial_failure": bool(succeeded and failed),
+        }
+
     def _graph_started_downstream_nodes_locked(
         self, conn, task_id: str, nodes: list[dict[str, Any]],
     ) -> dict[str, list[str]]:
@@ -8473,6 +8778,8 @@ class TaskEngine(MergeQueueMixin):
 
     def _request_requirement_graph_rework(
         self, task_id: str, feedback: str, *, actor: str, node_id: str | None,
+        audit_payload: dict[str, Any] | None = None,
+        delegated_root_acceptance: bool = False,
     ) -> dict[str, Any]:
         """Reopen one terminal agent Node without changing enrollment or attempts."""
         if actor not in {"muse", "admin"}:
@@ -8488,6 +8795,8 @@ class TaskEngine(MergeQueueMixin):
 
         with self.db.transaction() as conn:
             task, runtime = self._require_graph_runtime(conn, task_id)
+            if delegated_root_acceptance:
+                self._require_delegated_graph_root_acceptance_locked(conn, task, runtime)
             nodes = self._graph_nodes(conn, task_id)
             nodes_by_id = {node["node_id"]: node for node in nodes}
             selected: dict[str, Any] | None = None
@@ -8734,6 +9043,10 @@ class TaskEngine(MergeQueueMixin):
                 self.db.update_task(
                     task_id, blocking_question=None, needs_human=False, finished_at=None,
                 )
+            if audit_payload and audit_payload.get("verification_summary"):
+                self.db.update_task(
+                    task_id, result_summary=audit_payload["verification_summary"],
+                )
 
             now = now_iso()
             audit = {
@@ -8752,6 +9065,8 @@ class TaskEngine(MergeQueueMixin):
                 "reset_reviews": reset_reviews,
                 "root_requirement_id": runtime["root_requirement_id"],
             }
+            if audit_payload:
+                audit.update(audit_payload)
             self.db.add_event(
                 task_id, actor, "requirement_graph_node_reopened", feedback,
                 audit, created_at=now,
@@ -8773,6 +9088,7 @@ class TaskEngine(MergeQueueMixin):
     def request_rework(
         self, task_id: str, feedback: str, actor: str = "muse",
         node_id: str | None = None,
+        audit_payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not feedback.strip():
             raise EngineError("feedback must contain non-whitespace characters",
@@ -8785,6 +9101,7 @@ class TaskEngine(MergeQueueMixin):
                 )
             return self._request_requirement_graph_rework(
                 task_id, feedback, actor=actor, node_id=node_id,
+                audit_payload=audit_payload,
             )
         if node_id is not None:
             raise EngineError("node_id is only valid for a Requirement graph task",
@@ -8815,6 +9132,8 @@ class TaskEngine(MergeQueueMixin):
                 retry_count=0,
                 finished_at=None,
                 merge_job_id=None, merge_status="none", merge_commit_sha=None,
+                **({"result_summary": audit_payload["verification_summary"]}
+                   if audit_payload and audit_payload.get("verification_summary") else {}),
             )
             if task["pr_state"] == PRState.MERGED.value:
                 # Rework may publish more commits on the same branch. Its old
@@ -8823,7 +9142,10 @@ class TaskEngine(MergeQueueMixin):
                 self.db.add_event(task_id, actor, EventType.PR_UPDATED,
                                   "Rework after merge: discover/create a PR for the next published commit",
                                   {"previous_pr_number": task["pr_number"], "previous_pr_url": task["pr_url"]})
-            self._transition_event(task_id, actor, EventType.REWORK_REQUESTED, feedback, before=task)
+            self._transition_event(
+                task_id, actor, EventType.REWORK_REQUESTED, feedback,
+                audit_payload, before=task,
+            )
         return self._get(task_id)
 
     def retry_review(

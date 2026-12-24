@@ -45,7 +45,9 @@ INSTRUCTIONS = (
     "more than one agent Node can be reopened. "
     "Wally may use complete_task to accept an in_review task after checking its result and "
     "acceptance criteria, and approve_proposal to release a draft into the queue. "
-    "Legacy human gate decisions and Requirement graph root acceptance remain Dashboard/API-only. "
+    "For final root acceptance only, delegated_acceptance accepts a Ning-authorized decision "
+    "with the verbatim authorization and Wally's verification summary; intermediate human "
+    "gate decisions remain Dashboard/API-only and delegated actions never impersonate a human session. "
     "For a required graph approval Node, first read approval_contexts from get_requirement_graph_state. "
     "decide_requirement_graph_approval is available only for a Ning-authorized delegated decision; "
     "include the current context_digest, a unique one-time authorization_id, the literal owner "
@@ -557,6 +559,53 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         This tool is available only on the Wally/Muse MCP endpoint.
         """
         return summarize(engine.complete_task(task_id, note, actor="muse"))
+
+    @mcp.tool()
+    def delegated_acceptance(
+        decision: Literal["accept", "reject"],
+        authorized_by: Annotated[str, Field(min_length=1)],
+        authorization_quote: Annotated[str, Field(min_length=1)],
+        authorization_at: str,
+        verification_summary: Annotated[str, Field(min_length=1)],
+        task_id: str | list[str] | None = None,
+        task_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Perform Ning-authorized final root acceptance with per-task audit.
+
+        ``task_id`` accepts one ID or a list for batch use. ``task_ids`` is an
+        equivalent batch spelling for connectors that model plural resources.
+        Each task is validated and recorded independently; one failure does not
+        roll back another task that was already accepted or sent to rework.
+        """
+        if task_id is None and task_ids is None:
+            raise EngineError("task_id is required", code="invalid_arguments", field="task_id")
+        if task_id is not None and task_ids is not None:
+            raise EngineError(
+                "provide task_id or task_ids, not both",
+                code="invalid_arguments", field="task_id",
+            )
+        ids = task_ids if task_ids is not None else (
+            task_id if isinstance(task_id, list) else [task_id]
+        )
+        result = engine.delegated_acceptance(
+            ids,
+            decision=decision,
+            authorized_by=authorized_by,
+            authorization_quote=authorization_quote,
+            authorization_at=authorization_at,
+            verification_summary=verification_summary,
+        )
+        if len(result["results"]) == 1 and not result["results"][0]["ok"]:
+            failed = result["results"][0]["error"]
+            raise EngineError(
+                failed["message"],
+                code=failed["code"],
+                context={key: value for key, value in failed.items()
+                         if key not in {"code", "message"}},
+            )
+        if len(result["results"]) == 1 and result["results"][0]["ok"]:
+            result["task"] = result["results"][0]["task"]
+        return result
 
     @mcp.tool()
     def request_rework(

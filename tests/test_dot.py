@@ -214,6 +214,11 @@ async def test_tools_have_honest_annotations_and_no_write_surface(dot_app):
                           "decision": "approved"},
         })
         assert forbidden.json()["error"]["code"] == -32003
+        delegated_acceptance = await rpc(c, "tools/call", {
+            "name": "delegated_acceptance",
+            "arguments": {"task_id": "T-715", "decision": "accept"},
+        })
+        assert delegated_acceptance.json()["error"]["code"] == -32003
         for name in ("workspace_apply_patch", "workspace_run_check", "create_subtask",
                      "complete_task", "propose_followup_task", "upload_attachment"):
             assert (await error(c, name, {}, "forbidden"))["code"] == -32003
