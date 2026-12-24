@@ -7,7 +7,8 @@ import hashlib
 import json
 import logging
 import re
-from datetime import datetime, timedelta
+import sqlite3
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
@@ -69,6 +70,7 @@ from .github import (
     GitHubError,
     PullRequest,
     code_branch,
+    has_write_stage,
     requires_published_task_branch,
     target_base,
     task_pr_branch,
@@ -8374,6 +8376,938 @@ class TaskEngine(MergeQueueMixin):
             self._transition_event(task_id, actor, EventType.COMPLETED, note or "accepted", before=task)
         return self._get(task_id)
 
+    @staticmethod
+    def _delegated_acceptance_timestamp(value: str | datetime) -> str:
+        try:
+            parsed = value if isinstance(value, datetime) else datetime.fromisoformat(
+                str(value).replace("Z", "+00:00")
+            )
+        except (TypeError, ValueError) as exc:
+            raise EngineError(
+                "authorization_at must be an ISO-8601 timestamp with timezone",
+                code="invalid_arguments", field="authorization_at",
+            ) from exc
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise EngineError(
+                "authorization_at must include a timezone",
+                code="invalid_arguments", field="authorization_at",
+            )
+        normalized = parsed.astimezone(timezone.utc)
+        if normalized > datetime.now(timezone.utc):
+            raise EngineError(
+                "authorization_at cannot be in the future",
+                code="invalid_arguments", field="authorization_at",
+            )
+        return normalized.isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+    @staticmethod
+    def _delegated_acceptance_source_id(
+        *, authorized_by: str, authorization_quote: str, authorization_at: str,
+    ) -> str:
+        normalized_by = authorized_by.strip().casefold()
+        encoded = json.dumps(
+            ["delegated-acceptance-authorization-v1", normalized_by,
+             authorization_quote, authorization_at],
+            ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    @staticmethod
+    def _delegated_acceptance_action_id(
+        *, authorization_source_id: str, task_id: str, decision: str,
+        expected_context_digest: str, reject_target: str | None,
+    ) -> str:
+        encoded = json.dumps(
+            ["delegated-acceptance-action-v1", authorization_source_id, task_id,
+             decision, expected_context_digest, reject_target],
+            ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    @staticmethod
+    def _delegated_acceptance_audit(
+        *, authorized_by: str, authorization_quote: str, authorization_at: str,
+        authorization_source_id: str, verification_summary: str, decision: str,
+        action_id: str, expected_context_digest: str, reject_target: str | None,
+        graph_delivery_proofs: list[dict[str, Any]],
+        legacy_delivery_proof: dict[str, Any] | None,
+        side_effect_authorized: bool,
+    ) -> dict[str, Any]:
+        return {
+            "delegated": True,
+            "operator": "muse",
+            "authorized_by": authorized_by,
+            "authorization_quote": authorization_quote,
+            "authorization_at": authorization_at,
+            "authorization_source_id": authorization_source_id,
+            "authorization_source_id_is_derived_stable_identifier": True,
+            "authorization_source_id_description": (
+                "Stable SHA-256 derived from normalized authorization fields. "
+                "It has no canonical chat-message linkage."
+            ),
+            "authorization_source_id_is_canonical_message_id": False,
+            "authorization_source_id_proves_authenticity": False,
+            "authorization_authenticity_trust_boundary": (
+                "The authenticated Muse channel self-reports authorization; "
+                "the Hub does not independently verify chat content."
+            ),
+            "replay_protection_scope": (
+                "Identical action IDs are single-use and stale visit digests fail closed. "
+                "One standing authorization may produce distinct actions for different tasks "
+                "or visits. A new request built from a reused old quote remains within the "
+                "authenticated Muse-channel trust boundary."
+            ),
+            "verification_summary": verification_summary,
+            "decision": decision,
+            "action_id": action_id,
+            "expected_context_digest": expected_context_digest,
+            "reject_target": reject_target,
+            "graph_delivery_proofs": graph_delivery_proofs,
+            "legacy_delivery_proof": legacy_delivery_proof,
+            "side_effect_authorized": side_effect_authorized,
+        }
+
+    @staticmethod
+    def _require_delegated_graph_root_acceptance_locked(conn, task, runtime):
+        if task.get("parent_id"):
+            raise EngineError(
+                "delegated root acceptance only applies to root tasks",
+                code="forbidden",
+            )
+        root = conn.execute(
+            "SELECT status,depth FROM requirements WHERE requirement_id=?",
+            (runtime["root_requirement_id"],),
+        ).fetchone()
+        if root is None or root["depth"] != 0:
+            raise EngineError(
+                "delegated root acceptance only applies to a graph root",
+                code="forbidden",
+            )
+        if task["status"] != TaskStatus.IN_REVIEW.value or not task.get("needs_human"):
+            raise EngineError(
+                "task is not awaiting delegated root acceptance",
+                code="state_conflict",
+            )
+        if root["status"] != "awaiting_acceptance":
+            raise EngineError(
+                "Requirement graph is not awaiting final acceptance",
+                code="state_conflict",
+            )
+        return root
+
+    def _current_graph_code_deliveries_locked(self, conn, task: dict[str, Any]) -> list[dict[str, Any]]:
+        """Return only publications from each writer's current successful attempt."""
+        graph = self._load_requirement_graph(conn, task["id"])
+        latest_by_node: dict[str, GraphAttemptHistory] = {}
+        for attempt in graph.attempt_history:
+            current = latest_by_node.get(attempt.node_id)
+            if current is None or attempt.ordinal > current.ordinal:
+                latest_by_node[attempt.node_id] = attempt
+        deliveries: list[dict[str, Any]] = []
+        for node in graph.nodes:
+            if node.kind != "agent" or not node.publishes_code:
+                continue
+            if node.status == "skipped":
+                continue
+            attempt = latest_by_node.get(node.node_id)
+            if attempt is None or node.status != "succeeded" or attempt.outcome != "completed":
+                if node.require_code_delivery:
+                    raise EngineError(
+                        f"current code delivery is missing for graph writer {node.node_key}",
+                        code="missing_code_input",
+                    )
+                continue
+            execution = attempt.session_ref.get("execution_session_ref")
+            has_publication = isinstance(execution, dict) and any(
+                key in execution for key in ("published_branch", "commit_sha")
+            )
+            if not has_publication:
+                raise EngineError(
+                    f"current publication proof is missing for graph writer {node.node_key}",
+                    code="missing_code_input",
+                )
+            try:
+                delivery = GraphCodeDelivery.from_attempt(
+                    task["id"], task.get("repo"), node.node_id, attempt.attempt_id,
+                    attempt.ordinal, attempt.session_ref,
+                )
+            except (TypeError, ValueError) as exc:
+                raise EngineError(
+                    f"current publication proof is invalid for graph writer {node.node_key}",
+                    code="missing_code_input",
+                ) from exc
+            if node.require_code_delivery and not conn.execute(
+                "SELECT 1 FROM deliverables WHERE task_id=? AND node_id=? "
+                "AND code_attempt_id=? AND status='satisfied' LIMIT 1",
+                (task["id"], node.node_id, attempt.attempt_id),
+            ).fetchone():
+                raise EngineError(
+                    f"registered code delivery is missing for graph writer {node.node_key}",
+                    code="missing_code_input",
+                )
+            deliveries.append(delivery.model_dump(mode="json"))
+        return sorted(deliveries, key=lambda item: (item["node_id"], item["attempt_id"]))
+
+    def _delegated_acceptance_context_locked(
+        self, conn, task: dict[str, Any],
+    ) -> tuple[str, list[dict[str, Any]], bool]:
+        if task.get("parent_id"):
+            raise EngineError(
+                "delegated root acceptance only applies to root tasks",
+                code="forbidden",
+            )
+        has_graph = conn.execute(
+            "SELECT 1 FROM requirement_graph_runtime WHERE task_id=?", (task["id"],),
+        ).fetchone() is not None
+        if has_graph:
+            _, runtime = self._require_graph_runtime(conn, task["id"])
+            self._require_delegated_graph_root_acceptance_locked(conn, task, runtime)
+            graph = self._load_requirement_graph(conn, task["id"])
+            deliveries = self._current_graph_code_deliveries_locked(conn, task)
+            graph_snapshot: dict[str, Any] | None = graph.model_dump(mode="json")
+        else:
+            if conn.execute(
+                "SELECT 1 FROM requirements WHERE task_id=? LIMIT 1", (task["id"],),
+            ).fetchone():
+                raise EngineError(
+                    "task has a Requirement graph that is not active",
+                    code="graph_not_active",
+                )
+            if task["status"] != TaskStatus.IN_REVIEW.value:
+                raise EngineError(
+                    "task is not in its final root acceptance review state",
+                    code="state_conflict",
+                )
+            if task["current_stage"] == "design_review" or pending_human_gate(task):
+                raise EngineError(
+                    "delegated root acceptance cannot bypass an intermediate human gate",
+                    code="forbidden",
+                )
+            deliveries = []
+            graph_snapshot = None
+
+        task_snapshot = {
+            key: task.get(key) for key in (
+                "id", "parent_id", "depth", "title", "description", "acceptance_criteria",
+                "workflow_type", "status", "status_revision", "current_stage", "needs_human",
+                "repo", "base_branch", "integration_branch",
+                "review_entry_id", "result_summary", "session_refs", "artifacts", "plan",
+                "stage_routes", "stage_history", "pr_number", "pr_url", "pr_state", "pr_base",
+                "merge_job_id", "merge_status", "merge_commit_sha",
+            )
+        }
+        task_snapshot["resolved_target_base"] = target_base(task)
+        task_snapshot["attachments"] = [
+            dict(row) for row in conn.execute(
+                "SELECT id,name,media_type,size_bytes,sha256,created_at FROM task_attachments "
+                "WHERE task_id=? ORDER BY created_at,id",
+                (task["id"],),
+            ).fetchall()
+        ]
+        payload = {
+            "version": "delegated-acceptance-context-v1",
+            "task": task_snapshot,
+            "requirement_graph": graph_snapshot,
+            "current_graph_code_deliveries": deliveries,
+        }
+        encoded = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True,
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest(), deliveries, has_graph
+
+    def get_delegated_acceptance_context(self, task_ids: list[str]) -> dict[str, Any]:
+        """Expose current review digests without synchronizing or creating PRs."""
+        if not isinstance(task_ids, list) or not task_ids:
+            raise EngineError("task_ids must contain at least one task", code="invalid_arguments")
+        results: list[dict[str, Any]] = []
+        for raw_task_id in task_ids:
+            task_id = raw_task_id.strip() if isinstance(raw_task_id, str) else ""
+            if not task_id:
+                results.append({
+                    "task_id": raw_task_id, "ok": False,
+                    "error": {"code": "invalid_arguments", "message": "task_id must be nonblank"},
+                })
+                continue
+            try:
+                with self.db.transaction() as conn:
+                    task = self._get(task_id)
+                    digest, deliveries, has_graph = self._delegated_acceptance_context_locked(conn, task)
+                    results.append({
+                        "task_id": task_id, "ok": True,
+                        "expected_context_digest": digest,
+                        "graph_code_deliveries": deliveries,
+                        "pr_state": task["pr_state"], "pr_number": task["pr_number"],
+                        "root_kind": "requirement_graph" if has_graph else "legacy",
+                    })
+            except (EngineError, ValueError) as exc:
+                code = exc.code if isinstance(exc, EngineError) else "state_conflict"
+                results.append({
+                    "task_id": task_id, "ok": False,
+                    "error": {"code": code, "message": str(exc)},
+                })
+        return {"results": results, "failed": [item for item in results if not item["ok"]]}
+
+    @staticmethod
+    def _delegated_evidence_is_fresh(evidence: dict[str, Any]) -> bool:
+        value = evidence.get("verified_at")
+        if not isinstance(value, str):
+            return False
+        try:
+            verified_at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if verified_at.tzinfo is None or verified_at.utcoffset() is None:
+            return False
+        age = datetime.now(timezone.utc) - verified_at.astimezone(timezone.utc)
+        return timedelta(0) <= age <= timedelta(seconds=30)
+
+    @staticmethod
+    def _legacy_unbound_delivery_metadata_conflict(task: dict[str, Any]) -> bool:
+        """Reject stale publication markers when no current delivery can be bound."""
+        artifacts = task.get("artifacts") or {}
+        explicit_pr_state = task.get("pr_state") in {
+            PRState.PENDING.value, PRState.OPEN.value,
+            PRState.MERGED.value, PRState.CLOSED.value,
+        }
+        explicit_pr_reference = (
+            (type(task.get("pr_number")) is int and task["pr_number"] > 0)
+            or (isinstance(task.get("pr_url"), str) and bool(task["pr_url"].strip()))
+        )
+        return explicit_pr_state or explicit_pr_reference or artifacts.get("pushed") is True
+
+    def _current_legacy_delivery_identity(self, task: dict[str, Any]) -> dict[str, Any] | None:
+        """Return the current worker-published legacy code delivery, if one exists."""
+        if not task.get("repo"):
+            if self._legacy_unbound_delivery_metadata_conflict(task):
+                raise EngineError(
+                    "legacy PR or publication metadata is not bound to a current delivery",
+                    code="pr_not_merged",
+                )
+            return None
+
+        plan = task.get("plan") or {}
+        write_stages = {
+            stage["name"] for stage in plan.get("stages", [])
+            if task_stage(task, stage["name"]).default_permission == "workspace-write"
+        }
+        has_code_writer = has_write_stage(task)
+        branch = task_pr_branch(task)
+        if not branch:
+            if has_code_writer:
+                raise EngineError(
+                    "code-writing task has no verified published branch for the current review",
+                    code="pr_not_merged",
+                )
+            if self._legacy_unbound_delivery_metadata_conflict(task):
+                raise EngineError(
+                    "legacy PR or publication metadata is not bound to a current delivery",
+                    code="pr_not_merged",
+                )
+            return None
+        if has_code_writer and not write_stages:
+            raise EngineError(
+                "code-writing task has no identifiable current writer stage",
+                code="pr_not_merged",
+            )
+        if branch != f"agent/{task['id']}" or task["artifacts"].get("pushed") is not True:
+            raise EngineError(
+                "legacy published branch is not the verified task-owned branch",
+                code="pr_not_merged",
+            )
+
+        commit_sha = task["artifacts"].get("commit_sha")
+        if (not isinstance(commit_sha, str) or len(commit_sha) not in {40, 64}
+                or any(char not in "0123456789abcdef" for char in commit_sha)):
+            raise EngineError(
+                "legacy published branch has no verified current commit SHA",
+                code="pr_not_merged",
+            )
+
+        history = task.get("stage_history") or []
+        if write_stages:
+            latest_writer = next(
+                (entry for entry in reversed(history) if entry.get("stage") in write_stages),
+                None,
+            )
+            if latest_writer is None or latest_writer.get("outcome") != "completed":
+                raise EngineError(
+                    "current code-writing stage has no completed publication attempt",
+                    code="pr_not_merged",
+                )
+            writer_artifacts = latest_writer.get("artifacts") or {}
+            if (writer_artifacts.get("branch_name") != branch
+                    or writer_artifacts.get("commit_sha") != commit_sha):
+                raise EngineError(
+                    "published code does not match the latest code-writing attempt",
+                    code="pr_not_merged",
+                )
+        else:
+            latest_publisher = next((
+                entry for entry in reversed(history)
+                if entry.get("outcome") == "completed"
+                and (entry.get("artifacts") or {}).get("branch_name") == branch
+                and (entry.get("artifacts") or {}).get("commit_sha") == commit_sha
+            ), None)
+            if latest_publisher is None:
+                raise EngineError(
+                    "published read-only branch is not tied to a completed task attempt",
+                    code="pr_not_merged",
+                )
+            latest_writer = latest_publisher
+
+        return {
+            "repo": task["repo"],
+            "branch_name": branch,
+            "commit_sha": commit_sha,
+            "base_branch": target_base(task),
+            "writer_stage": latest_writer.get("stage"),
+            "writer_attempt_id": latest_writer.get("attempt_id"),
+            "review_entry_id": task.get("review_entry_id"),
+        }
+
+    def _current_legacy_merge_job(self, task: dict[str, Any], delivery: dict[str, Any]) -> dict[str, Any] | None:
+        job_id = task.get("merge_job_id")
+        if not isinstance(job_id, int):
+            return None
+        job = self.db.get_merge_job(job_id)
+        if (not job or job.get("status") != "succeeded"
+                or task.get("merge_status") != "succeeded"
+                or not task.get("merge_commit_sha")
+                or job.get("merge_commit_sha") != task.get("merge_commit_sha")
+                or job.get("task_id") != task["id"]
+                or job.get("review_entry_id") != task.get("review_entry_id")
+                or job.get("repo") != delivery["repo"]
+                or job.get("source_branch") != delivery["branch_name"]
+                or job.get("target_branch") != delivery["base_branch"]
+                or job.get("source_sha") != delivery["commit_sha"]):
+            return None
+        return job
+
+    def _verify_legacy_delivery_pr_evidence(self, task: dict[str, Any]) -> dict[str, Any]:
+        """Verify current legacy publication evidence without trusting cached PR state."""
+        delivery = self._current_legacy_delivery_identity(task)
+        verified_at = now_iso()
+        if delivery is None:
+            return {"proof": "no_code_delivery", "repo": task.get("repo"), "verified_at": verified_at}
+
+        job = self._current_legacy_merge_job(task, delivery)
+        if job is not None:
+            return {
+                **delivery, "proof": "verified_merge_job", "merge_job_id": job["id"],
+                "source_sha": job["source_sha"], "merge_commit_sha": job["merge_commit_sha"],
+                "verified_at": verified_at,
+            }
+
+        try:
+            repo = self.github.repository(delivery["repo"])
+        except GitHubError as exc:
+            raise EngineError(
+                f"could not verify current legacy PR or no-diff status: {exc}",
+                code="pr_not_merged",
+            ) from None
+        number = task.get("pr_number")
+        if type(number) is int and number > 0:
+            try:
+                pr = self.github.get(repo, number, delivery["branch_name"], delivery["base_branch"])
+            except GitHubError:
+                pr = None
+            if (pr is not None and pr.state == PRState.MERGED
+                    and pr.head_sha == delivery["commit_sha"]):
+                return {
+                    **delivery, "proof": "merged_pr", "pr_number": pr.number,
+                    "pr_state": pr.state.value, "pr_base": pr.base,
+                    "pr_head_sha": pr.head_sha, "verified_at": now_iso(),
+                }
+
+        try:
+            comparison = self.github.compare_branches(
+                repo, delivery["base_branch"], delivery["branch_name"],
+            )
+        except GitHubError as exc:
+            raise EngineError(
+                f"could not verify current legacy PR or no-diff status: {exc}",
+                code="pr_not_merged",
+            ) from None
+        if comparison.head_sha != delivery["commit_sha"]:
+            raise EngineError(
+                "remote legacy branch no longer points to the current delivered commit",
+                code="pr_not_merged",
+                context={"expected_commit_sha": delivery["commit_sha"],
+                         "remote_head_sha": comparison.head_sha},
+            )
+        if comparison.has_diff:
+            raise EngineError(
+                "current legacy code delivery requires a merged PR at its delivered commit",
+                code="pr_not_merged",
+                context={"commit_sha": delivery["commit_sha"]},
+            )
+        return {
+            **delivery, "proof": "verified_no_diff", "base_sha": comparison.base_sha,
+            "head_sha": comparison.head_sha, "verified_at": now_iso(),
+        }
+
+    def _require_legacy_delivery_evidence_locked(
+        self, task: dict[str, Any], evidence: dict[str, Any],
+    ) -> None:
+        if not self._delegated_evidence_is_fresh(evidence):
+            raise EngineError("legacy PR evidence expired before acceptance", code="pr_not_merged")
+        current = self._current_legacy_delivery_identity(task)
+        if evidence.get("proof") == "no_code_delivery":
+            if current is not None or evidence.get("repo") != task.get("repo"):
+                raise EngineError("legacy code delivery changed before acceptance", code="context_mismatch")
+            return
+        if current is None:
+            raise EngineError("legacy code delivery disappeared before acceptance", code="context_mismatch")
+        if any(evidence.get(field) != current.get(field) for field in (
+            "repo", "branch_name", "commit_sha", "base_branch", "writer_stage",
+            "writer_attempt_id", "review_entry_id",
+        )):
+            raise EngineError("legacy PR evidence is not bound to the current delivery", code="context_mismatch")
+        proof = evidence.get("proof")
+        if proof == "merged_pr":
+            if (evidence.get("pr_state") != PRState.MERGED.value
+                    or evidence.get("pr_head_sha") != current["commit_sha"]
+                    or evidence.get("pr_base") != current["base_branch"]
+                    or type(evidence.get("pr_number")) is not int):
+                raise EngineError("legacy merged PR evidence is incomplete", code="pr_not_merged")
+        elif proof == "verified_no_diff":
+            if (evidence.get("head_sha") != current["commit_sha"]
+                    or evidence.get("pr_number") is not None):
+                raise EngineError("legacy no-diff evidence is incomplete", code="pr_not_merged")
+        elif proof == "verified_merge_job":
+            job = self._current_legacy_merge_job(task, current)
+            if (job is None or evidence.get("merge_job_id") != job["id"]
+                    or evidence.get("source_sha") != current["commit_sha"]
+                    or evidence.get("merge_commit_sha") != job.get("merge_commit_sha")):
+                raise EngineError("legacy merge job is not current for this delivery", code="pr_not_merged")
+        else:
+            raise EngineError("legacy code delivery has no accepted PR proof", code="pr_not_merged")
+
+    def _require_delegated_pr_gate_locked(
+        self, task: dict[str, Any], *, has_graph: bool,
+        legacy_delivery_evidence: dict[str, Any] | None,
+    ) -> None:
+        self._ensure_no_active_merge(task)
+        if has_graph:
+            if (task_pr_branch(task) or task.get("pr_number") or task.get("pr_url")
+                    or task["pr_state"] != PRState.NONE.value):
+                raise EngineError(
+                    "graph root PR metadata is not tied to a current graph writer delivery",
+                    code="pr_not_merged",
+                )
+            return
+        if legacy_delivery_evidence is None:
+            raise EngineError("legacy current delivery evidence is missing", code="pr_not_merged")
+        self._require_legacy_delivery_evidence_locked(task, legacy_delivery_evidence)
+
+    def _verify_graph_delivery_pr_evidence(
+        self, task: dict[str, Any], deliveries: list[dict[str, Any]],
+        raw_delivery_prs: Any,
+    ) -> list[dict[str, Any]]:
+        if not isinstance(raw_delivery_prs, list):
+            raise EngineError(
+                "delivery_prs must be a list of current graph writer PR references",
+                code="invalid_arguments", field="delivery_prs",
+            )
+        delivery_by_key = {
+            (item["node_id"], item["attempt_id"]): item for item in deliveries
+        }
+        pr_by_key: dict[tuple[str, str], int] = {}
+        for item in raw_delivery_prs:
+            if not isinstance(item, dict):
+                raise EngineError("each delivery_prs entry must be an object", code="invalid_arguments")
+            node_id, attempt_id, number = item.get("node_id"), item.get("attempt_id"), item.get("pr_number")
+            key = (node_id, attempt_id) if isinstance(node_id, str) and isinstance(attempt_id, str) else None
+            if (key is None or key not in delivery_by_key or type(number) is not int or number <= 0
+                    or key in pr_by_key):
+                raise EngineError(
+                    "delivery_prs must uniquely identify a current delivery by node_id, attempt_id, and positive pr_number",
+                    code="invalid_arguments", field="delivery_prs",
+                )
+            pr_by_key[key] = number
+
+        if deliveries and not task.get("repo"):
+            raise EngineError("graph code delivery has no repository", code="pr_not_merged")
+        evidence: list[dict[str, Any]] = []
+        try:
+            repo = self.github.repository(task["repo"]) if task.get("repo") else None
+            base = target_base(task)
+            for key, delivery in delivery_by_key.items():
+                if key in pr_by_key:
+                    pr = self.github.get(
+                        repo, pr_by_key[key], delivery["branch_name"], base,
+                    )
+                    if pr.state != PRState.MERGED or pr.head_sha != delivery["commit_sha"]:
+                        raise EngineError(
+                            f"graph writer {delivery['node_id']} delivery PR is not merged at its current commit",
+                            code="pr_not_merged",
+                            context={"node_id": delivery["node_id"], "attempt_id": delivery["attempt_id"]},
+                        )
+                    evidence.append({
+                        **delivery, "proof": "merged_pr", "pr_number": pr.number,
+                        "pr_state": pr.state.value, "pr_base": pr.base,
+                        "pr_head_sha": pr.head_sha, "base_branch": base,
+                        "verified_at": now_iso(),
+                    })
+                else:
+                    comparison = self.github.compare_branches(
+                        repo, base, delivery["branch_name"],
+                    )
+                    if comparison.head_sha != delivery["commit_sha"]:
+                        raise EngineError(
+                            f"graph writer {delivery['node_id']} branch no longer points to its delivered commit",
+                            code="state_conflict",
+                            context={"node_id": delivery["node_id"], "attempt_id": delivery["attempt_id"]},
+                        )
+                    if comparison.has_diff:
+                        raise EngineError(
+                            f"graph writer {delivery['node_id']} delivery needs a merged PR",
+                            code="pr_not_merged",
+                            context={"node_id": delivery["node_id"], "attempt_id": delivery["attempt_id"]},
+                        )
+                    evidence.append({
+                        **delivery, "proof": "verified_no_diff", "pr_number": None,
+                        "base_branch": base, "base_sha": comparison.base_sha,
+                        "head_sha": comparison.head_sha, "verified_at": now_iso(),
+                    })
+        except GitHubError as exc:
+            raise EngineError(
+                f"could not verify graph writer PR or no-diff status: {exc}",
+                code="pr_not_merged",
+            ) from None
+        return evidence
+
+    @staticmethod
+    def _require_graph_delivery_evidence_locked(
+        deliveries: list[dict[str, Any]], evidence: list[dict[str, Any]],
+        *, expected_base: str,
+    ) -> None:
+        expected = {
+            (item["node_id"], item["attempt_id"]): item for item in deliveries
+        }
+        supplied = {
+            (item["node_id"], item["attempt_id"]): item for item in evidence
+        }
+        if set(expected) != set(supplied):
+            raise EngineError(
+                "graph writer PR evidence does not cover the current deliveries",
+                code="state_conflict",
+            )
+        for key, delivery in expected.items():
+            proof = supplied[key]
+            if any(proof.get(field) != delivery.get(field) for field in (
+                "node_id", "attempt_id", "fence", "branch_name", "commit_sha", "repo",
+            )) or proof.get("proof") not in {"merged_pr", "verified_no_diff"}:
+                raise EngineError(
+                    "graph writer PR evidence is not bound to the current delivery",
+                    code="state_conflict",
+                )
+            if (proof.get("base_branch") != expected_base
+                    or not TaskEngine._delegated_evidence_is_fresh(proof)):
+                raise EngineError(
+                    "graph writer PR evidence has a stale or mismatched base",
+                    code="pr_not_merged",
+                )
+            if proof["proof"] == "merged_pr" and (
+                proof.get("pr_state") != PRState.MERGED.value
+                or proof.get("pr_head_sha") != delivery["commit_sha"]
+                or type(proof.get("pr_number")) is not int
+            ):
+                raise EngineError("graph writer PR proof is incomplete", code="pr_not_merged")
+            if proof["proof"] == "verified_no_diff" and (
+                proof.get("head_sha") != delivery["commit_sha"]
+                or proof.get("pr_number") is not None
+            ):
+                raise EngineError("graph writer no-diff proof is incomplete", code="pr_not_merged")
+
+    @staticmethod
+    def _consume_delegated_acceptance_action_locked(
+        conn, *, action_id: str, task_id: str, authorization_source_id: str,
+        decision: str, expected_context_digest: str, reject_target: str | None,
+    ) -> None:
+        try:
+            conn.execute(
+                "INSERT INTO delegated_acceptance_actions(action_id,task_id,authorization_source_id,"
+                "decision,expected_context_digest,reject_target,consumed_at) VALUES (?,?,?,?,?,?,?)",
+                (action_id, task_id, authorization_source_id, decision,
+                 expected_context_digest, reject_target, now_iso()),
+            )
+        except sqlite3.IntegrityError as exc:
+            if conn.execute(
+                "SELECT 1 FROM delegated_acceptance_actions WHERE action_id=?", (action_id,),
+            ).fetchone():
+                raise EngineError(
+                    "delegated acceptance action was already consumed",
+                    code="replayed_action", context={"action_id": action_id},
+                ) from None
+            raise
+
+    @staticmethod
+    def _normalize_delegated_reject_target(value: Any, *, has_graph: bool) -> tuple[str, str | None, bool]:
+        if not isinstance(value, str) or not value.strip():
+            raise EngineError(
+                "reject requires an explicit root or graph target",
+                code="invalid_arguments", field="reject_target",
+            )
+        target = value.strip()
+        if not has_graph:
+            if target != "root":
+                raise EngineError(
+                    "legacy rejection target must be 'root'",
+                    code="invalid_arguments", field="reject_target",
+                )
+            return target, None, False
+        scope, separator, node_id = target.partition(":")
+        if not separator or not node_id.strip() or scope not in {"node", "side_effect"}:
+            raise EngineError(
+                "graph rejection target must be node:<node_id> or side_effect:<node_id>",
+                code="invalid_arguments", field="reject_target",
+            )
+        return target, node_id.strip(), scope == "side_effect"
+
+    def _apply_delegated_acceptance_item(
+        self, item: dict[str, Any], *, authorization_source_id: str,
+        authorized_by: str, authorization_quote: str, authorization_at: str,
+    ) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise EngineError("each item must be an object", code="invalid_arguments", field="items")
+        task_id = item.get("task_id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise EngineError("task_id is required for every item", code="invalid_arguments", field="task_id")
+        task_id = task_id.strip()
+        decision = item.get("decision")
+        if not isinstance(decision, str) or decision not in {"accept", "reject"}:
+            raise EngineError("decision must be accept or reject", code="invalid_arguments", field="decision")
+        summary = item.get("verification_summary")
+        if not isinstance(summary, str) or not summary.strip():
+            raise EngineError(
+                "verification_summary is required for every item",
+                code="invalid_arguments", field="verification_summary",
+            )
+        expected_digest = item.get("expected_context_digest")
+        if (not isinstance(expected_digest, str) or len(expected_digest) != 64
+                or any(char not in "0123456789abcdef" for char in expected_digest)):
+            raise EngineError(
+                "expected_context_digest must be a lowercase SHA-256 hex digest",
+                code="invalid_arguments", field="expected_context_digest",
+            )
+
+        task = self._get(task_id)
+        has_graph_hint = self._is_requirement_graph_active(task_id)
+        reject_target: str | None = None
+        target_node_id: str | None = None
+        side_effect_authorized = False
+        if decision == "reject":
+            reject_target, target_node_id, side_effect_authorized = self._normalize_delegated_reject_target(
+                item.get("reject_target"), has_graph=has_graph_hint,
+            )
+        elif item.get("reject_target") is not None:
+            raise EngineError(
+                "accept decisions must use reject_target=null",
+                code="invalid_arguments", field="reject_target",
+            )
+        requested_side_effect_authorization = item.get("side_effect_authorized", False)
+        if type(requested_side_effect_authorization) is not bool:
+            raise EngineError(
+                "side_effect_authorized must be a boolean",
+                code="invalid_arguments", field="side_effect_authorized",
+            )
+        if requested_side_effect_authorization and not side_effect_authorized:
+            raise EngineError(
+                "side_effect_authorized is only valid with a side_effect:<node_id> reject target",
+                code="invalid_arguments", field="side_effect_authorized",
+            )
+        action_id = self._delegated_acceptance_action_id(
+            authorization_source_id=authorization_source_id,
+            task_id=task_id,
+            decision=decision,
+            expected_context_digest=expected_digest,
+            reject_target=reject_target,
+        )
+        if self.db.query_one(
+            "SELECT 1 FROM delegated_acceptance_actions WHERE action_id=?", (action_id,),
+        ):
+            raise EngineError(
+                "delegated acceptance action was already consumed",
+                code="replayed_action", context={"action_id": action_id},
+            )
+
+        with self.db.transaction() as conn:
+            task = self._get(task_id)
+            current_digest, deliveries, has_graph = self._delegated_acceptance_context_locked(conn, task)
+        if current_digest != expected_digest:
+            raise EngineError(
+                "expected_context_digest does not match the current root review visit",
+                code="context_mismatch",
+                context={"current_context_digest": current_digest},
+            )
+
+        legacy_delivery_proof: dict[str, Any] | None = None
+        delivery_proofs: list[dict[str, Any]] = []
+        if not has_graph and item.get("delivery_prs") not in (None, []):
+            raise EngineError(
+                "delivery_prs is only valid for graph writer publications",
+                code="invalid_arguments", field="delivery_prs",
+            )
+        if has_graph:
+            delivery_proofs = self._verify_graph_delivery_pr_evidence(
+                task, deliveries, item.get("delivery_prs", []),
+            )
+        else:
+            legacy_delivery_proof = self._verify_legacy_delivery_pr_evidence(task)
+
+        with self.db.transaction() as conn:
+            task = self._get(task_id)
+            current_digest, current_deliveries, current_is_graph = self._delegated_acceptance_context_locked(
+                conn, task,
+            )
+            if current_digest != expected_digest:
+                raise EngineError(
+                    "root review context changed before delegated acceptance committed",
+                    code="context_mismatch",
+                    context={"current_context_digest": current_digest},
+                )
+            if current_is_graph != has_graph:
+                raise EngineError("task kind changed during delegated acceptance", code="context_mismatch")
+            self._require_delegated_pr_gate_locked(
+                task, has_graph=has_graph,
+                legacy_delivery_evidence=legacy_delivery_proof,
+            )
+            self._require_graph_delivery_evidence_locked(
+                current_deliveries, delivery_proofs, expected_base=target_base(task),
+            )
+            if decision == "reject" and side_effect_authorized:
+                if item.get("side_effect_authorized") is not True:
+                    raise EngineError(
+                        "side-effect graph rework requires side_effect_authorized=true for this item",
+                        code="forbidden", field="side_effect_authorized",
+                    )
+            audit = self._delegated_acceptance_audit(
+                authorized_by=authorized_by,
+                authorization_quote=authorization_quote,
+                authorization_at=authorization_at,
+                authorization_source_id=authorization_source_id,
+                verification_summary=summary,
+                decision=decision,
+                action_id=action_id,
+                expected_context_digest=expected_digest,
+                reject_target=reject_target,
+                graph_delivery_proofs=delivery_proofs,
+                legacy_delivery_proof=legacy_delivery_proof,
+                side_effect_authorized=requested_side_effect_authorization,
+            )
+            self._consume_delegated_acceptance_action_locked(
+                conn, action_id=action_id, task_id=task_id,
+                authorization_source_id=authorization_source_id,
+                decision=decision, expected_context_digest=expected_digest,
+                reject_target=reject_target,
+            )
+            if has_graph:
+                if decision == "reject":
+                    result = self._request_requirement_graph_rework(
+                        task_id, summary, actor="muse", node_id=target_node_id,
+                        audit_payload=audit, delegated_root_acceptance=True,
+                        delegated_side_effect_authorized=side_effect_authorized,
+                    )
+                else:
+                    _, runtime = self._require_graph_runtime(conn, task_id)
+                    self._require_delegated_graph_root_acceptance_locked(conn, task, runtime)
+                    conn.execute(
+                        "UPDATE requirements SET status='succeeded' WHERE requirement_id=?",
+                        (runtime["root_requirement_id"],),
+                    )
+                    self.db.update_task(
+                        task_id, status=TaskStatus.DONE.value, finished_at=now_iso(),
+                        needs_human=False,
+                    )
+                    self.db.add_event(
+                        task_id, "muse", EventType.COMPLETED, summary,
+                        {**audit, "root_requirement_id": runtime["root_requirement_id"],
+                         "execution_owner": "requirement_graph"},
+                    )
+                    self.cleanup.mark_terminal(task_id)
+                    result = self._get(task_id)
+            elif decision == "reject":
+                result = self.request_rework(
+                    task_id, summary, actor="muse", audit_payload=audit,
+                )
+            else:
+                self._require_status(task, TaskStatus.IN_REVIEW)
+                if task.get("parent_id") or pending_human_gate(task):
+                    raise EngineError(
+                        "delegated root acceptance cannot bypass an intermediate human gate",
+                        code="forbidden",
+                    )
+                self.db.update_task(
+                    task_id, status=TaskStatus.DONE.value, finished_at=now_iso(),
+                    needs_human=False,
+                )
+                self._transition_event(
+                    task_id, "muse", EventType.COMPLETED, summary, audit, before=task,
+                )
+                result = self._get(task_id)
+        return {"task_id": task_id, "ok": True, "decision": decision,
+                "action_id": action_id, "task": summarize(result)}
+
+    def delegated_acceptance(
+        self, items: list[dict[str, Any]], *, authorized_by: str,
+        authorization_quote: str, authorization_at: str | datetime,
+    ) -> dict[str, Any]:
+        """Apply per-task delegated decisions, each bound to one immutable review visit."""
+        if not isinstance(items, list) or not items:
+            raise EngineError("items must contain at least one decision", code="invalid_arguments")
+        if not isinstance(authorized_by, str) or authorized_by.strip().casefold() != "ning":
+            raise EngineError(
+                "authorized_by must identify the authorized owner Ning",
+                code="invalid_arguments", field="authorized_by",
+            )
+        if not isinstance(authorization_quote, str) or not authorization_quote.strip():
+            raise EngineError(
+                "authorization_quote is required", code="invalid_arguments", field="authorization_quote",
+            )
+        normalized_by = authorized_by.strip().casefold()
+        normalized_at = self._delegated_acceptance_timestamp(authorization_at)
+        authorization_source_id = self._delegated_acceptance_source_id(
+            authorized_by=normalized_by,
+            authorization_quote=authorization_quote,
+            authorization_at=normalized_at,
+        )
+        results: list[dict[str, Any]] = []
+        for item in items:
+            try:
+                results.append(self._apply_delegated_acceptance_item(
+                    item,
+                    authorization_source_id=authorization_source_id,
+                    authorized_by="Ning",
+                    authorization_quote=authorization_quote,
+                    authorization_at=normalized_at,
+                ))
+            except EngineError as exc:
+                results.append({
+                    "task_id": item.get("task_id") if isinstance(item, dict) else None,
+                    "ok": False,
+                    "decision": item.get("decision") if isinstance(item, dict) else None,
+                    "error": {"code": exc.code, "message": str(exc), **exc.context},
+                })
+            except ValueError as exc:
+                results.append({
+                    "task_id": item.get("task_id") if isinstance(item, dict) else None,
+                    "ok": False,
+                    "decision": item.get("decision") if isinstance(item, dict) else None,
+                    "error": {"code": "state_conflict", "message": str(exc)},
+                })
+        succeeded = [item["task_id"] for item in results if item["ok"]]
+        failed = [item for item in results if not item["ok"]]
+        return {
+            "authorization_source_id": authorization_source_id,
+            "authorization_source_id_is_canonical_message_id": False,
+            "authorization_source_id_proves_authenticity": False,
+            "results": results,
+            "succeeded": succeeded,
+            "failed": failed,
+            "partial_failure": bool(succeeded and failed),
+        }
+
     def _graph_started_downstream_nodes_locked(
         self, conn, task_id: str, nodes: list[dict[str, Any]],
     ) -> dict[str, list[str]]:
@@ -8473,6 +9407,9 @@ class TaskEngine(MergeQueueMixin):
 
     def _request_requirement_graph_rework(
         self, task_id: str, feedback: str, *, actor: str, node_id: str | None,
+        audit_payload: dict[str, Any] | None = None,
+        delegated_root_acceptance: bool = False,
+        delegated_side_effect_authorized: bool = False,
     ) -> dict[str, Any]:
         """Reopen one terminal agent Node without changing enrollment or attempts."""
         if actor not in {"muse", "admin"}:
@@ -8488,6 +9425,8 @@ class TaskEngine(MergeQueueMixin):
 
         with self.db.transaction() as conn:
             task, runtime = self._require_graph_runtime(conn, task_id)
+            if delegated_root_acceptance:
+                self._require_delegated_graph_root_acceptance_locked(conn, task, runtime)
             nodes = self._graph_nodes(conn, task_id)
             nodes_by_id = {node["node_id"]: node for node in nodes}
             selected: dict[str, Any] | None = None
@@ -8655,6 +9594,20 @@ class TaskEngine(MergeQueueMixin):
                         })
 
             assert selected is not None and latest is not None
+            if delegated_root_acceptance:
+                safe_to_reopen = (
+                    selected.get("permission_mode") == "readonly"
+                    and not GraphNode.model_validate(selected).publishes_code
+                    and self._graph_verdict_reopen_permissions_are_safe_locked(
+                        conn, task_id, selected,
+                    )
+                )
+                if not safe_to_reopen and not delegated_side_effect_authorized:
+                    raise EngineError(
+                        "reopening this graph Node may repeat side effects; use an explicit side_effect:<node_id> target only when Ning authorized it",
+                        code="forbidden",
+                        context={"node_id": selected["node_id"]},
+                    )
             other_held = [
                 node["node_id"] for node in nodes
                 if node["node_id"] != selected["node_id"]
@@ -8734,6 +9687,10 @@ class TaskEngine(MergeQueueMixin):
                 self.db.update_task(
                     task_id, blocking_question=None, needs_human=False, finished_at=None,
                 )
+            if audit_payload and audit_payload.get("verification_summary"):
+                self.db.update_task(
+                    task_id, result_summary=audit_payload["verification_summary"],
+                )
 
             now = now_iso()
             audit = {
@@ -8752,6 +9709,8 @@ class TaskEngine(MergeQueueMixin):
                 "reset_reviews": reset_reviews,
                 "root_requirement_id": runtime["root_requirement_id"],
             }
+            if audit_payload:
+                audit.update(audit_payload)
             self.db.add_event(
                 task_id, actor, "requirement_graph_node_reopened", feedback,
                 audit, created_at=now,
@@ -8773,6 +9732,7 @@ class TaskEngine(MergeQueueMixin):
     def request_rework(
         self, task_id: str, feedback: str, actor: str = "muse",
         node_id: str | None = None,
+        audit_payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not feedback.strip():
             raise EngineError("feedback must contain non-whitespace characters",
@@ -8785,6 +9745,7 @@ class TaskEngine(MergeQueueMixin):
                 )
             return self._request_requirement_graph_rework(
                 task_id, feedback, actor=actor, node_id=node_id,
+                audit_payload=audit_payload,
             )
         if node_id is not None:
             raise EngineError("node_id is only valid for a Requirement graph task",
@@ -8815,6 +9776,8 @@ class TaskEngine(MergeQueueMixin):
                 retry_count=0,
                 finished_at=None,
                 merge_job_id=None, merge_status="none", merge_commit_sha=None,
+                **({"result_summary": audit_payload["verification_summary"]}
+                   if audit_payload and audit_payload.get("verification_summary") else {}),
             )
             if task["pr_state"] == PRState.MERGED.value:
                 # Rework may publish more commits on the same branch. Its old
@@ -8823,7 +9786,10 @@ class TaskEngine(MergeQueueMixin):
                 self.db.add_event(task_id, actor, EventType.PR_UPDATED,
                                   "Rework after merge: discover/create a PR for the next published commit",
                                   {"previous_pr_number": task["pr_number"], "previous_pr_url": task["pr_url"]})
-            self._transition_event(task_id, actor, EventType.REWORK_REQUESTED, feedback, before=task)
+            self._transition_event(
+                task_id, actor, EventType.REWORK_REQUESTED, feedback,
+                audit_payload, before=task,
+            )
         return self._get(task_id)
 
     def retry_review(
