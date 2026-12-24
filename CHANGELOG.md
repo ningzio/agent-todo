@@ -3,6 +3,9 @@
 ## Unreleased
 
 - Attachment uploads can include `expected_size` and `expected_sha256`; the Hub rejects mismatches before storing files, catching truncated payloads that otherwise look like valid unpadded base64.
+- Carry the complete `on_reject` verdict and references to the rejected delivery into the next frozen Node input and place it at the top of the worker prompt, with explicit bounded rework instructions.
+- Allow orchestrators to reopen an upstream agent Node when every started downstream Node is a held, readonly verdict review; reset those review Nodes to pending while preserving their attempt and result history. Continue to reject approvals and side-effect Nodes.
+- Resolve legacy cross-Node rejection feedback only when the target attempt was settled by rejection time, and include only artifact refs created by then; return the sealed Node contract on Dot dispatch and replay; restrict manual review resets to an explicit read/verdict permission allowlist and fail closed on unknown history, including Dot attempts whose `dot.create_task` OAuth scope was not frozen.
 - Reject impossible Requirement Graph code inputs during draft edits and seal, naming the consumer and conflicting writers. Add explicit non-code output Nodes with unchanged-checkout verification, a whole-graph code-input preflight, and a revision-guarded Muse repair tool for blocked unexpanded graphs that preserves completed attempts and evidence, verifies old no-op publications, and never discards a required or registered code delivery.
 - Keep explicit blocked Cue/Dot graph results in human review with their reason and attempt evidence instead of retrying them as ordinary failures. Raise Cue's configurable default first-activity acknowledgement window from 120 to 300 seconds while retaining a finite timeout and retry path for silent dispatches.
 - Normalize attachment base64 data URI prefixes, ASCII whitespace, URL-safe characters and omitted padding before strict decoding. Failed uploads now return and log payload-free encoding statistics with task/Node/attempt context; decoded quotas and evidence ownership are preserved.
@@ -64,7 +67,7 @@
 
 ### 新功能
 
-- Muse `request_rework` can reopen one terminal agent Node on an in-review Requirement graph, keeping its task and batch enrollment while preserving prior attempts and results. Ambiguous selection, active Nodes, and started downstream work are rejected.
+- Muse `request_rework` can reopen one terminal agent Node on a held Requirement graph, keeping its task and batch enrollment while preserving prior attempts and results. Ambiguous selection and active Nodes are rejected; started readonly verdict reviews are reset, while approval and side-effect Nodes remain protected.
 - Dot 可在项目授权范围内读取任务附件元数据、分块读取原件，并通过 SHA-256 校验完整内容。
 - 新任务生命周期事件提供版本化迁移字段，关联前后状态、阶段、执行尝试和下一负责人；历史事件及受限的实时事件字段保持兼容。
 - Worker 心跳超时与恢复记录持久边沿事件，保留实际超时和观测时间，正常心跳不产生通知噪音。
