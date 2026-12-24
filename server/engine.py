@@ -84,6 +84,17 @@ from .workflow_config import WorkflowConfig
 _VERDICT_REOPEN_SAFE_PERMISSIONS = frozenset({
     "task.claim", "task.submit", "task.review", "code.read", "project.view",
 })
+_VERDICT_REOPEN_PUBLICATION_KEYS = frozenset({
+    # These fields are written by a worker only after a workspace-write
+    # checkout has been committed or pushed.  Keep the list explicit so a
+    # frozen upstream delivery under ``upstream_artifacts`` is not mistaken
+    # for a publication by the reviewer itself.
+    "published_branch", "branch_name", "commit_sha", "push_checkpoint",
+    "changed_files", "auto_committed", "pushed", "pr_number", "pr_url",
+    "merge_commit_sha", "delivery", "deliverables", "publication", "published",
+    "external_execution", "external_result", "side_effect", "side_effect_authorized",
+    "deploy",
+})
 
 MAX_SUBTASKS = 3
 OSAKA_GRAPH_WORKER_ID = "osaka-a1-01"
@@ -9371,8 +9382,26 @@ class TaskEngine(MergeQueueMixin):
         its external effect, so reopening cannot safely pretend it was absent.
         """
         safe_permissions = set(_VERDICT_REOPEN_SAFE_PERMISSIONS)
-        if allow_workspace_write and node.get("permission_mode") == "workspace-write":
+        workspace_write = node.get("permission_mode") == "workspace-write"
+        if workspace_write:
+            # ``code.write`` is required by the workspace-write contract, but
+            # it is safe to preserve a verdict attempt only for a sealed
+            # report/test checkout that cannot publish code.  ``auto`` output
+            # is deliberately rejected even when code.push is absent because
+            # the worker still auto-commits and verifies the remote branch.
+            if not allow_workspace_write or node.get("code_output") != "none":
+                return False
+            try:
+                if GraphNode.model_validate(node).publishes_code:
+                    return False
+            except (TypeError, ValueError):
+                return False
             safe_permissions.add("code.write")
+            required_capabilities = set(node.get("required_capabilities") or [])
+            if "server-ops" in required_capabilities:
+                return False
+        elif allow_workspace_write:
+            return False
         required = set(node.get("required_permissions") or [])
         ceiling = set(node.get("session_permissions_max") or [])
         if (not required <= safe_permissions
@@ -9383,7 +9412,8 @@ class TaskEngine(MergeQueueMixin):
             return False
 
         attempts = conn.execute(
-            "SELECT owner_kind,executor,permissions_snapshot_json FROM attempt_history "
+            "SELECT owner_kind,executor,permissions_snapshot_json,"
+            "capabilities_snapshot_json,session_ref_json FROM attempt_history "
             "WHERE task_id=? AND node_id=? ORDER BY ordinal",
             (task_id, node["node_id"]),
         ).fetchall()
@@ -9400,10 +9430,21 @@ class TaskEngine(MergeQueueMixin):
                 return False
             try:
                 snapshot = json.loads(attempt["permissions_snapshot_json"])
+                capabilities = json.loads(attempt["capabilities_snapshot_json"] or "[]")
+                session_ref = json.loads(attempt["session_ref_json"] or "{}")
             except (TypeError, json.JSONDecodeError):
                 return False
             if (not isinstance(snapshot, list)
-                    or any(not isinstance(permission, str) for permission in snapshot)):
+                    or any(not isinstance(permission, str) for permission in snapshot)
+                    or not isinstance(capabilities, list)
+                    or any(not isinstance(capability, str) for capability in capabilities)
+                    or not isinstance(session_ref, dict)):
+                return False
+            if workspace_write and "server-ops" in capabilities:
+                return False
+            if workspace_write and TaskEngine._graph_session_ref_has_publication_or_side_effect(
+                session_ref,
+            ):
                 return False
             effective = set(snapshot)
             if (not required <= effective
@@ -9411,6 +9452,31 @@ class TaskEngine(MergeQueueMixin):
                     or not effective <= safe_permissions):
                 return False
         return True
+
+    @staticmethod
+    def _graph_session_ref_has_publication_or_side_effect(session_ref: dict[str, Any]) -> bool:
+        """Reject worker/session evidence that could have caused an external effect.
+
+        A reviewer can consume a frozen upstream delivery, so the recursive
+        scan intentionally skips ``upstream_artifacts``.  Publication proof for
+        the reviewed attempt is stored at the attempt root or under
+        ``execution_session_ref`` and remains fail-closed when any known marker
+        is present.
+        """
+        def visit(value: Any) -> bool:
+            if isinstance(value, dict):
+                for key, nested in value.items():
+                    if key == "upstream_artifacts":
+                        continue
+                    if key in _VERDICT_REOPEN_PUBLICATION_KEYS:
+                        return True
+                    if visit(nested):
+                        return True
+            elif isinstance(value, list):
+                return any(visit(item) for item in value)
+            return False
+
+        return visit(session_ref)
 
     def reroute_requirement_graph_node(
         self,
