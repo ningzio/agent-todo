@@ -9453,6 +9453,13 @@ class TaskEngine(MergeQueueMixin):
             node = self._decode_graph_node(row)
             if node["kind"] != "agent":
                 raise EngineError("only agent Nodes can be rerouted", code="forbidden")
+            routing = self._graph_node_routing(task, node)
+            if routing["executor"] != "codex":
+                raise EngineError(
+                    "model rerouting is supported only for Nodes resolved to the Codex executor",
+                    code="forbidden",
+                    context={"resolved_executor": routing["executor"]},
+                )
             if node["status"] not in {"pending", "ready", "blocked", "failed"}:
                 if not (node["status"] == "cancelled"
                         and task["status"] == TaskStatus.FAILED.value
@@ -9482,13 +9489,13 @@ class TaskEngine(MergeQueueMixin):
                                   code="state_conflict")
             self.db.add_event(
                 task_id, actor, "requirement_graph_node_model_rerouted",
-                f"Node {node['node_key']} model rerouted from {previous_model!r} to {model!r}",
+                f"Node {node['node_key']} requested model rerouted from {previous_model!r} to {model!r}",
                 {
                     "node_id": node_id,
                     "node_key": node["node_key"],
                     "requirement_id": node["requirement_id"],
                     "previous_model": previous_model,
-                    "new_model": model,
+                    "requested_model": model,
                     "actor": actor,
                     "reason": reason,
                     "previous_status": node["status"],
@@ -9594,6 +9601,7 @@ class TaskEngine(MergeQueueMixin):
             )
             reset_reviews: list[dict[str, Any]] = []
             reset_blocked_descendants: list[str] = []
+            reset_cancelled_unattempted: list[str] = []
             if selected is None:
                 candidates = []
                 for node in nodes:
@@ -9729,6 +9737,69 @@ class TaskEngine(MergeQueueMixin):
                         code="forbidden",
                         context={"node_id": selected["node_id"]},
                     )
+
+            if task["status"] == TaskStatus.FAILED.value:
+                if selected["status"] != "failed" or latest["outcome"] != "failed":
+                    raise EngineError(
+                        "failed graph recovery must reopen its failed Node; successful Nodes are preserved",
+                        code="state_conflict",
+                    )
+                other_failed_nodes = [
+                    node["node_id"] for node in nodes
+                    if node["node_id"] != selected["node_id"] and node["status"] == "failed"
+                ]
+                if other_failed_nodes:
+                    raise EngineError(
+                        "failed graph recovery is unsafe while another Node has failed",
+                        code="state_conflict",
+                        context={"node_ids": other_failed_nodes},
+                    )
+                child_requirements = conn.execute(
+                    "SELECT requirement_id,status FROM requirements WHERE task_id=? AND depth>0",
+                    (task_id,),
+                ).fetchall()
+                if child_requirements:
+                    raise EngineError(
+                        "failed graph recovery cannot safely resume a graph with child Requirements",
+                        code="state_conflict",
+                        context={"requirement_ids": [row["requirement_id"] for row in child_requirements]},
+                    )
+
+                dependency_descendants: set[str] = set()
+                frontier = {selected["node_id"]}
+                while frontier:
+                    next_frontier: set[str] = set()
+                    for candidate in nodes:
+                        if (candidate["requirement_id"] != selected["requirement_id"]
+                                or candidate["node_id"] in dependency_descendants
+                                or candidate["node_id"] in frontier
+                                or not any(dep in frontier for dep in candidate["depends_on"])):
+                            continue
+                        dependency_descendants.add(candidate["node_id"])
+                        next_frontier.add(candidate["node_id"])
+                    frontier = next_frontier
+
+                for candidate in nodes:
+                    if candidate["node_id"] == selected["node_id"]:
+                        continue
+                    has_history = conn.execute(
+                        "SELECT 1 FROM attempt_history WHERE task_id=? AND node_id=? LIMIT 1",
+                        (task_id, candidate["node_id"]),
+                    ).fetchone() is not None
+                    if candidate["status"] in {"succeeded", "skipped"}:
+                        continue
+                    if candidate["status"] == "cancelled" and not has_history:
+                        if candidate["node_id"] not in reset_blocked_descendants:
+                            reset_cancelled_unattempted.append(candidate["node_id"])
+                        continue
+                    if (candidate["status"] == "blocked" and not has_history
+                            and candidate["node_id"] in dependency_descendants):
+                        continue
+                    raise EngineError(
+                        "failed graph recovery found a Node with unknown state, history, or side effects",
+                        code="state_conflict",
+                        context={"node_id": candidate["node_id"], "status": candidate["status"]},
+                    )
             other_held = [
                 node["node_id"] for node in nodes
                 if node["node_id"] != selected["node_id"]
@@ -9807,6 +9878,11 @@ class TaskEngine(MergeQueueMixin):
                     "AND status IN ('blocked','cancelled')",
                     (task_id, descendant_id),
                 )
+            for cancelled_node_id in reset_cancelled_unattempted:
+                conn.execute(
+                    "UPDATE nodes SET status='pending' WHERE task_id=? AND node_id=? AND status='cancelled'",
+                    (task_id, cancelled_node_id),
+                )
             conn.execute(
                 "UPDATE nodes SET status='pending' WHERE node_id=?",
                 (selected["node_id"],),
@@ -9836,6 +9912,7 @@ class TaskEngine(MergeQueueMixin):
                 ),
                 "reset_reviews": reset_reviews,
                 "reset_blocked_descendant_node_ids": reset_blocked_descendants,
+                "reset_cancelled_unattempted_node_ids": reset_cancelled_unattempted,
                 "root_requirement_id": runtime["root_requirement_id"],
             }
             if audit_payload:

@@ -624,14 +624,17 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         model: Annotated[str, Field(min_length=1)],
         reason: Annotated[str, Field(min_length=1)],
     ) -> dict[str, Any]:
-        """Change only an inactive, unsuccessful agent Node's model on a sealed graph.
+        """Change only an inactive, unsuccessful agent Node's requested Codex model.
 
         Pending, ready, blocked, and failed Nodes are eligible. Cancelled Nodes are
-        eligible only while their graph is failed. Succeeded, running, and approval
-        Nodes are never rerouted. For a failed graph, reroute the failed Node first,
-        then call request_rework with that node_id; the next attempt uses the new
-        model. Other Node contracts, dependencies, permissions, statuses, and attempt
-        history are preserved. Muse-only.
+        eligible only while their graph is failed. The Node's resolved executor must
+        be Codex. Dot, Cue, auto, and unknown routes are rejected without mutation.
+        The next claim and Attempt record the requested model, which the Codex worker
+        passes to its CLI. This records requested routing and does not attest to a
+        provider's execution. Succeeded, running, and approval Nodes are never
+        rerouted. For a failed graph, reroute the failed Node first, then call
+        request_rework with that node_id. Other Node contracts, dependencies,
+        permissions, and historical attempts are preserved. Muse-only.
         """
         return engine.reroute_requirement_graph_node(
             task_id, node_id, model, reason, actor="muse",
@@ -649,10 +652,13 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         this reopens one terminal agent Node in place, including the failed Node of a
         failed graph, and preserves prior attempts and results. For a failed graph that
         needs a model change, call reroute_requirement_graph_node first, then reopen the
-        failed Node here with node_id; otherwise its next attempt keeps the prior model.
-        Untouched descendants blocked only by that failed Node return to pending. A sole
-        safe candidate may be selected automatically for other held graphs. Running Nodes
-        and approval Nodes cannot be reopened. Started downstream
+        failed Node here with node_id. The next Codex attempt receives the requested
+        model. Recovery preflights the whole root graph in one transaction. It restores
+        untouched cancelled Nodes with no attempt history and blocked descendants that
+        depend on the failed Node. Succeeded and skipped Nodes remain unchanged. Recovery
+        fails closed if another Node failed, a child Requirement exists, or a cancelled
+        Node has attempt history. A sole safe candidate may be selected automatically
+        for other held graphs. Running Nodes and approval Nodes cannot be reopened. Started downstream
         work blocks rework unless every started descendant is a held readonly verdict
         review; those reviews are reset to pending with their history preserved. The
         reset fails closed for Dot attempts because the historical `dot.create_task`
