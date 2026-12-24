@@ -961,6 +961,64 @@ def test_delegated_readonly_research_without_branch_needs_no_pr(client):
     assert event["payload"]["legacy_delivery_proof"]["proof"] == "no_code_delivery"
 
 
+def test_delegated_readonly_explicit_pr_without_delivery_is_rejected(client):
+    task = _final_readonly_research_task(client, "delegated readonly stale PR", repo="agent-todo")
+    engine = client.app.state.engine
+    engine.db.update_task(
+        task["id"], pr_state=PRState.OPEN.value, pr_number=991,
+        pr_url="https://github.com/ningzio/agent-todo/pull/991", pr_base="main",
+    )
+    context = _delegated_context(client, task["id"])
+    before_events = len(engine.db.list_events(task["id"]))
+    result = _call_delegated(
+        client, [_delegated_item(task["id"], context["expected_context_digest"])],
+    )
+    assert result["results"][0]["error"]["code"] == "pr_not_merged"
+    assert engine._get(task["id"])["status"] == "in_review"
+    assert len(engine.db.list_events(task["id"])) == before_events
+    assert engine.db.query_one(
+        "SELECT COUNT(*) AS n FROM delegated_acceptance_actions WHERE task_id=?", (task["id"],),
+    )["n"] == 0
+
+
+def test_delegated_readonly_garbage_branch_without_push_needs_no_pr(client):
+    task = _final_readonly_research_task(client, "delegated readonly stale branch", repo="agent-todo")
+    engine = client.app.state.engine
+    engine.db.update_task(
+        task["id"], artifacts={**task["artifacts"], "branch_name": "legacy/report", "pushed": False},
+    )
+    context = _delegated_context(client, task["id"])
+    result = _call_delegated(
+        client, [_delegated_item(task["id"], context["expected_context_digest"])],
+    )
+    assert result["results"][0]["ok"] is True
+    assert engine._get(task["id"])["status"] == "done"
+    assert engine.db.list_events(task["id"])[-1]["payload"]["legacy_delivery_proof"]["proof"] == "no_code_delivery"
+
+
+@pytest.mark.parametrize("branch", [None, "agent/not-this-task"])
+def test_delegated_readonly_pushed_without_bound_delivery_is_rejected(client, branch):
+    task = _final_readonly_research_task(client, "delegated readonly pushed marker", repo="agent-todo")
+    engine = client.app.state.engine
+    artifacts = {**task["artifacts"], "pushed": True}
+    if branch is None:
+        artifacts.pop("branch_name", None)
+    else:
+        artifacts["branch_name"] = branch
+    engine.db.update_task(task["id"], artifacts=artifacts)
+    context = _delegated_context(client, task["id"])
+    before_events = len(engine.db.list_events(task["id"]))
+    result = _call_delegated(
+        client, [_delegated_item(task["id"], context["expected_context_digest"])],
+    )
+    assert result["results"][0]["error"]["code"] == "pr_not_merged"
+    assert engine._get(task["id"])["status"] == "in_review"
+    assert len(engine.db.list_events(task["id"])) == before_events
+    assert engine.db.query_one(
+        "SELECT COUNT(*) AS n FROM delegated_acceptance_actions WHERE task_id=?", (task["id"],),
+    )["n"] == 0
+
+
 def test_delegated_published_readonly_report_still_requires_pr_gate(client):
     task = _final_readonly_research_task(client, "delegated published readonly report", repo="agent-todo")
     task = _publish_legacy_delivery(client, task["id"], "8" * 40)

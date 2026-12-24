@@ -8661,9 +8661,28 @@ class TaskEngine(MergeQueueMixin):
         age = datetime.now(timezone.utc) - verified_at.astimezone(timezone.utc)
         return timedelta(0) <= age <= timedelta(seconds=30)
 
+    @staticmethod
+    def _legacy_unbound_delivery_metadata_conflict(task: dict[str, Any]) -> bool:
+        """Reject stale publication markers when no current delivery can be bound."""
+        artifacts = task.get("artifacts") or {}
+        explicit_pr_state = task.get("pr_state") in {
+            PRState.PENDING.value, PRState.OPEN.value,
+            PRState.MERGED.value, PRState.CLOSED.value,
+        }
+        explicit_pr_reference = (
+            (type(task.get("pr_number")) is int and task["pr_number"] > 0)
+            or (isinstance(task.get("pr_url"), str) and bool(task["pr_url"].strip()))
+        )
+        return explicit_pr_state or explicit_pr_reference or artifacts.get("pushed") is True
+
     def _current_legacy_delivery_identity(self, task: dict[str, Any]) -> dict[str, Any] | None:
         """Return the current worker-published legacy code delivery, if one exists."""
         if not task.get("repo"):
+            if self._legacy_unbound_delivery_metadata_conflict(task):
+                raise EngineError(
+                    "legacy PR or publication metadata is not bound to a current delivery",
+                    code="pr_not_merged",
+                )
             return None
 
         plan = task.get("plan") or {}
@@ -8677,6 +8696,11 @@ class TaskEngine(MergeQueueMixin):
             if has_code_writer:
                 raise EngineError(
                     "code-writing task has no verified published branch for the current review",
+                    code="pr_not_merged",
+                )
+            if self._legacy_unbound_delivery_metadata_conflict(task):
+                raise EngineError(
+                    "legacy PR or publication metadata is not bound to a current delivery",
                     code="pr_not_merged",
                 )
             return None
