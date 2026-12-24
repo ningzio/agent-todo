@@ -293,6 +293,20 @@ def build_graph_prompt(
     lines.extend([
         "",
         f"Node key {node.get('node_key') or node['node_id']}",
+    ])
+    approval_conditions = (task.get("_graph_execution") or {}).get(
+        "upstream_approval_conditions", [],
+    )
+    if approval_conditions:
+        lines.extend(["", "UPSTREAM APPROVAL CONDITIONS"])
+        for condition in approval_conditions:
+            source = condition.get("node_key") or condition.get("node_id") or "approval Node"
+            lines.extend([
+                f"Condition from approved Node {source} (attempt {condition.get('attempt_id') or 'unknown'}):",
+                condition.get("note") or "No additional condition was recorded.",
+            ])
+    lines.extend([
+        "",
         "Node instruction",
         node.get("instruction") or "Complete the assigned work for this Node.",
     ])

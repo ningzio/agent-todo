@@ -1091,6 +1091,308 @@ def test_graph_freezes_writer_identity_through_readonly_and_approval(stack):
             )
 
 
+def test_delegated_graph_approval_audit_unlocks_downstream_with_frozen_condition(stack):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "approval", "kind": "approval", "execution_mode": "interactive",
+         "required_gate": True, "workspace_policy": "none"},
+        {"key": "develop", "dependencies": ("@approval",), "workspace_policy": "none",
+         "code_input": "none"},
+    ])
+    task_id = task["id"]
+    approval_id = f"node:{task_id}:approval"
+    develop_id = f"node:{task_id}:develop"
+    quote = "ah 页面还没改版，我没有地方审批，你替我批准吧"
+    note = "六视图统一加本地今天，通知不例外"
+    approval_context = stack.engine.get_requirement_graph_state(task_id)["approval_contexts"][approval_id]
+    authorization = {
+        "authorized_by": "Ning",
+        "authorization_quote": quote,
+        "authorization_at": now_iso(),
+        "authorization_id": "T-714-auth-approved-once",
+        "expected_context_digest": approval_context["context_digest"],
+    }
+
+    for incomplete_authorization in (
+        {},
+        {"authorized_by": "Ning"},
+        {"authorized_by": "Ning", "authorization_quote": quote},
+    ):
+        with pytest.raises(EngineError) as missing:
+            stack.engine.decide_requirement_graph_approval(
+                task_id, approval_id, approved=True, note=note, actor="muse",
+                **incomplete_authorization,
+            )
+        assert missing.value.code == "invalid_arguments"
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (approval_id,),
+    )["status"] == "in_review"
+
+    decision = stack.engine.decide_requirement_graph_approval(
+        task_id, approval_id, approved=True, note=note, actor="muse", **authorization,
+    )
+    assert decision["verdict"] == "approved"
+    with pytest.raises(EngineError) as duplicate:
+        stack.engine.decide_requirement_graph_approval(
+            task_id, approval_id, approved=True, note=note, actor="muse", **authorization,
+        )
+    assert duplicate.value.code == "state_conflict"
+
+    event = stack.db.query_one(
+        "SELECT actor,event_type,payload_json FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_approval_delegated_accepted'",
+        (task_id,),
+    )
+    payload = json.loads(event["payload_json"])
+    assert event["actor"] == "muse"
+    assert payload["delegated"] is True
+    assert payload["authorized_by"] == "Ning"
+    assert payload["authorization_quote"] == quote
+    assert payload["authorization_at"] == authorization["authorization_at"]
+    assert payload["authorization_id"] == authorization["authorization_id"]
+    assert payload["context_digest"] == approval_context["context_digest"]
+    assert payload["note"] == note
+    assert payload["operator"] == "muse"
+
+    approval_attempt = stack.db.query_one(
+        "SELECT owner_kind,owner_id,executor,finished_at,session_ref_json FROM attempt_history "
+        "WHERE attempt_id=?", (decision["attempt_id"],),
+    )
+    approval_session = json.loads(approval_attempt["session_ref_json"])
+    assert (approval_attempt["owner_kind"], approval_attempt["owner_id"],
+            approval_attempt["executor"]) == ("orchestrator", "muse", "muse")
+    assert approval_session["delegated"] is True
+    assert approval_session["authorized_by"] == "Ning"
+    assert approval_session["authorization_quote"] == quote
+    assert approval_session["authorization_at"] == authorization["authorization_at"]
+    assert approval_session["authorization_id"] == authorization["authorization_id"]
+    assert approval_session["authorization_context_digest"] == approval_context["context_digest"]
+    assert "human_principal_source" not in approval_session
+
+    claim = stack.engine.claim_requirement_graph_node(task_id, develop_id, "osaka-a1-01")
+    expected_condition = {
+        "node_id": approval_id,
+        "node_key": "approval",
+        "attempt_id": decision["attempt_id"],
+        "note": note,
+        "decided_at": approval_attempt["finished_at"],
+        "delegated": True,
+        "authorized_by": "Ning",
+        "authorization_at": authorization["authorization_at"],
+    }
+    condition = claim["upstream_approval_conditions"][0]
+    assert condition == expected_condition
+    view = stack.engine.get_my_requirement_graph_node(
+        task_id, develop_id, claim["attempt_id"], claim["fence"],
+    )
+    assert view["upstream_approval_conditions"] == [condition]
+    assert condition["note"] == note
+    requirement = stack.db.query_one(
+        "SELECT manifest_sha256 FROM requirements WHERE task_id=? AND depth=0", (task_id,),
+    )
+    node = next(item for item in stack.engine.get_requirement_graph_state(task_id)["graph"]["nodes"]
+                if item["node_id"] == develop_id)
+    assert claim["input_digest"] == TaskEngine._graph_node_input_digest(
+        requirement["manifest_sha256"], node, upstream_approval_conditions=[condition],
+    )
+    assert claim["input_digest"] != TaskEngine._graph_node_input_digest(
+        requirement["manifest_sha256"], node,
+    )
+
+
+def test_delegated_graph_approval_rejection_uses_bounded_on_reject_path(stack):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "design", "workspace_policy": "none"},
+        {"key": "approval", "kind": "approval", "execution_mode": "interactive",
+         "required_gate": True, "require_verdict": True, "on_reject": "@design",
+         "max_reject_rounds": 2, "workspace_policy": "none", "dependencies": ("@design",)},
+    ])
+    task_id = task["id"]
+    design_id = f"node:{task_id}:design"
+    node_id = f"node:{task_id}:approval"
+    design = stack.engine.claim_requirement_graph_node(task_id, design_id, "osaka-a1-01")
+    attachment = stack.engine.upload_requirement_graph_node_evidence(
+        task_id, design_id, design["attempt_id"], design["fence"], "osaka-a1-01",
+        AttachmentUpload(filename="design.html", content_base64=base64.b64encode(b"design").decode()),
+    )
+    stack.engine.finish_requirement_graph_node(
+        task_id, design_id, design["attempt_id"], design["fence"], "osaka-a1-01", "Initial design.",
+    )
+    context = stack.engine.get_requirement_graph_state(task_id)["approval_contexts"][node_id]
+    authorization_at = now_iso()
+    result = stack.engine.decide_requirement_graph_approval(
+        task_id, node_id, approved=False, actor="muse", note="缺少通知视图验收",
+        authorized_by="Ning", authorization_quote="请按条件修改",
+        authorization_at=authorization_at, authorization_id="T-714-auth-cross-node-reject",
+        expected_context_digest=context["context_digest"],
+    )
+    assert result["verdict"] == "changes_requested"
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (design_id,),
+    )["status"] == "pending"
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (node_id,),
+    )["status"] == "pending"
+    attempt = stack.db.query_one(
+        "SELECT outcome,verdict FROM attempt_history WHERE attempt_id=?", (result["attempt_id"],),
+    )
+    assert (attempt["outcome"], attempt["verdict"]) == ("rejected", "changes_requested")
+    event = stack.db.query_one(
+        "SELECT payload_json FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_approval_rejected'",
+        (task_id,),
+    )
+    payload = json.loads(event["payload_json"])
+    assert payload["rejection_round"] == 1
+    assert payload["max_reject_rounds"] == 2
+    assert payload["on_reject"] == design_id
+    assert payload["delegated"] is True
+    assert payload["authorization_id"] == "T-714-auth-cross-node-reject"
+    assert payload["context_digest"] == context["context_digest"]
+
+    rework = stack.engine.claim_requirement_graph_node(task_id, design_id, "osaka-a1-01")
+    feedback = stack.engine.get_my_requirement_graph_node(
+        task_id, design_id, rework["attempt_id"], rework["fence"], "osaka-a1-01",
+    )["node"]["rework_feedback"]
+    assert feedback["review_node_id"] == node_id
+    assert feedback["reason"] == "缺少通知视图验收"
+    assert feedback["previous_attempt_id"] == design["attempt_id"]
+    assert feedback["previous_fence"] == design["fence"]
+    assert feedback["rejected_artifacts"] == [{
+        "id": attachment["id"], "sha256": attachment["sha256"], "name": "design.html",
+        "node_id": design_id, "attempt_id": design["attempt_id"],
+    }]
+
+
+def test_delegated_graph_authorization_is_bound_to_one_approval_visit(stack):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "design", "workspace_policy": "none"},
+        {"key": "approval", "kind": "approval", "execution_mode": "interactive",
+         "required_gate": True, "require_verdict": True, "on_reject": "@design",
+         "max_reject_rounds": 2, "workspace_policy": "none", "dependencies": ("@design",)},
+    ])
+    task_id = task["id"]
+    design_id, approval_id = f"node:{task_id}:design", f"node:{task_id}:approval"
+    first_design = stack.engine.claim_requirement_graph_node(task_id, design_id, "osaka-a1-01")
+    stack.engine.finish_requirement_graph_node(
+        task_id, design_id, first_design["attempt_id"], first_design["fence"],
+        "osaka-a1-01", "First design.",
+    )
+    first_context = stack.engine.get_requirement_graph_state(task_id)["approval_contexts"][approval_id]
+    first_authorization = {
+        "authorized_by": "Ning", "authorization_quote": "Please request this revision.",
+        "authorization_at": now_iso(), "authorization_id": "T-714-auth-visit-one",
+        "expected_context_digest": first_context["context_digest"],
+    }
+    stack.engine.decide_requirement_graph_approval(
+        task_id, approval_id, approved=False, actor="muse", note="Revise the design.",
+        **first_authorization,
+    )
+    event_count = stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM task_events WHERE task_id=?", (task_id,),
+    )["n"]
+
+    second_design = stack.engine.claim_requirement_graph_node(task_id, design_id, "osaka-a1-01")
+    stack.engine.finish_requirement_graph_node(
+        task_id, design_id, second_design["attempt_id"], second_design["fence"],
+        "osaka-a1-01", "Revised design.",
+    )
+    second_context = stack.engine.get_requirement_graph_state(task_id)["approval_contexts"][approval_id]
+    assert second_context["context_digest"] != first_context["context_digest"]
+    before_replay_count = stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM task_events WHERE task_id=?", (task_id,),
+    )["n"]
+    before_attempt_count = stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM attempt_history WHERE task_id=?", (task_id,),
+    )["n"]
+    second_authorization = {
+        "authorized_by": "Ning", "authorization_quote": "Approve the revised design.",
+        "authorization_at": now_iso(), "authorization_id": "T-714-auth-visit-two",
+        "expected_context_digest": second_context["context_digest"],
+    }
+
+    for invalid_authorization in (
+        {**second_authorization, "authorized_by": "Wally"},
+        {**second_authorization, "authorization_at": "2999-01-01T00:00:00+00:00"},
+    ):
+        with pytest.raises(EngineError) as invalid:
+            stack.engine.decide_requirement_graph_approval(
+                task_id, approval_id, approved=True, actor="muse", note="Approve the design.",
+                **invalid_authorization,
+            )
+        assert invalid.value.code == "invalid_arguments"
+        assert stack.db.query_one(
+            "SELECT COUNT(*) AS n FROM task_events WHERE task_id=?", (task_id,),
+        )["n"] == before_replay_count
+        assert stack.db.query_one(
+            "SELECT COUNT(*) AS n FROM attempt_history WHERE task_id=?", (task_id,),
+        )["n"] == before_attempt_count
+        assert stack.db.query_one(
+            "SELECT status FROM nodes WHERE node_id=?", (approval_id,),
+        )["status"] == "in_review"
+
+    with pytest.raises(EngineError) as replay:
+        stack.engine.decide_requirement_graph_approval(
+            task_id, approval_id, approved=True, actor="muse", note="Approve old authorization.",
+            **first_authorization,
+        )
+    assert replay.value.code == "authorization_replayed"
+    assert stack.db.query_one("SELECT COUNT(*) AS n FROM task_events WHERE task_id=?", (task_id,))["n"] == before_replay_count
+    assert stack.db.query_one("SELECT COUNT(*) AS n FROM attempt_history WHERE task_id=?", (task_id,))["n"] == before_attempt_count
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (approval_id,),
+    )["status"] == "in_review"
+
+    with pytest.raises(EngineError) as stale:
+        stack.engine.decide_requirement_graph_approval(
+            task_id, approval_id, approved=True, actor="muse", note="Approve the revised design.",
+            authorized_by="Ning", authorization_quote="Approve the revised design.",
+            authorization_at=now_iso(), authorization_id="T-714-auth-stale-context",
+            expected_context_digest=first_context["context_digest"],
+        )
+    assert stale.value.code == "approval_context_stale"
+    assert stack.db.query_one("SELECT COUNT(*) AS n FROM task_events WHERE task_id=?", (task_id,))["n"] == before_replay_count
+    assert stack.db.query_one("SELECT COUNT(*) AS n FROM attempt_history WHERE task_id=?", (task_id,))["n"] == before_attempt_count
+
+    approved = stack.engine.decide_requirement_graph_approval(
+        task_id, approval_id, approved=True, actor="muse", note="Approve the revised design.",
+        **second_authorization,
+    )
+    assert approved["verdict"] == "approved"
+
+
+def test_delegated_graph_approval_rejects_non_approval_node(stack):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "work", "workspace_policy": "none"},
+        {"key": "approval", "kind": "approval", "execution_mode": "interactive",
+         "required_gate": True, "workspace_policy": "none", "dependencies": ("@work",)},
+    ])
+    task_id = task["id"]
+    node_id = f"node:{task_id}:work"
+    approval_id = f"node:{task_id}:approval"
+    authorization = {
+        "authorized_by": "Ning", "authorization_quote": "please approve",
+        "authorization_at": "2026-12-23T21:36:00+08:00",
+        "authorization_id": "T-714-auth-invalid-target",
+        "expected_context_digest": "a" * 64,
+    }
+    with pytest.raises(EngineError) as not_ready:
+        stack.engine.decide_requirement_graph_approval(
+            task_id, approval_id, approved=True, actor="muse", note="approve", **authorization,
+        )
+    assert not_ready.value.code == "state_conflict"
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (approval_id,),
+    )["status"] == "pending"
+    with pytest.raises(EngineError) as rejected:
+        stack.engine.decide_requirement_graph_approval(
+            task_id, node_id, approved=True, actor="muse", note="approve", **authorization,
+        )
+    assert rejected.value.code == "forbidden"
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (node_id,),
+    )["status"] in {"pending", "ready"}
+
+
 @pytest.mark.parametrize(("sha", "missing_branch"), [(None, False), ("bad", False), ("a" * 40, True)])
 def test_graph_missing_delivery_cannot_be_hidden_by_another_writer(stack, sha, missing_branch):
     task, _ = _root_graph(stack, nodes=[

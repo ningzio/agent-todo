@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Allow Muse to record a Ning-authorized delegated decision for an in-review required graph approval Node, preserve the authorization and operator in audit events, and freeze approval conditions into downstream worker input.
+- Bind delegated approval to a per-visit context digest and single-use authorization reference, reject stale or replayed decisions, preserve delegated rejection feedback through the existing rework contract, and expose frozen approval conditions in Dot dispatch contracts.
 - Attachment uploads can include `expected_size` and `expected_sha256`; the Hub rejects mismatches before storing files, catching truncated payloads that otherwise look like valid unpadded base64.
 - Carry the complete `on_reject` verdict and references to the rejected delivery into the next frozen Node input and place it at the top of the worker prompt, with explicit bounded rework instructions.
 - Allow orchestrators to reopen an upstream agent Node when every started downstream Node is a held, readonly verdict review; reset those review Nodes to pending while preserving their attempt and result history. Continue to reject approvals and side-effect Nodes.
