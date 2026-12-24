@@ -42,7 +42,9 @@ INSTRUCTIONS = (
     "You can also answer clarification questions and retry or reassign failed legacy stages with retry_stage. "
     "Use request_rework for legacy workflow rework or to reopen a terminal agent Node on an "
     "in_review Requirement graph task. For a graph, provide feedback and pass node_id when "
-    "more than one agent Node can be reopened. "
+    "more than one agent Node can be reopened. For a failed graph that needs a model change, "
+    "call reroute_requirement_graph_node first, then reopen the failed Node with request_rework "
+    "and its node_id; the next attempt uses the new model. "
     "Wally may use complete_task for an eligible final legacy in_review acceptance after checking "
     "its result and acceptance criteria, and approve_proposal to release a draft into the queue. "
     "For final root acceptance only, first call get_delegated_acceptance_context to obtain each "
@@ -616,6 +618,26 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         return result
 
     @mcp.tool()
+    def reroute_requirement_graph_node(
+        task_id: str,
+        node_id: str,
+        model: Annotated[str, Field(min_length=1)],
+        reason: Annotated[str, Field(min_length=1)],
+    ) -> dict[str, Any]:
+        """Change only an inactive, unsuccessful agent Node's model on a sealed graph.
+
+        Pending, ready, blocked, and failed Nodes are eligible. Cancelled Nodes are
+        eligible only while their graph is failed. Succeeded, running, and approval
+        Nodes are never rerouted. For a failed graph, reroute the failed Node first,
+        then call request_rework with that node_id; the next attempt uses the new
+        model. Other Node contracts, dependencies, permissions, statuses, and attempt
+        history are preserved. Muse-only.
+        """
+        return engine.reroute_requirement_graph_node(
+            task_id, node_id, model, reason, actor="muse",
+        )
+
+    @mcp.tool()
     def request_rework(
         task_id: str,
         feedback: Annotated[str, Field(min_length=1)],
@@ -624,10 +646,13 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         """Request rework as the orchestrator.
 
         Legacy tasks retain first-stage rework. For a held Requirement graph,
-        this reopens one terminal agent Node in place, preserves prior attempts and
-        results, and leaves batch enrollment and admission unchanged. A sole safe
-        candidate may be selected automatically. Pass node_id when multiple candidates
-        exist. Running Nodes and approval Nodes cannot be reopened. Started downstream
+        this reopens one terminal agent Node in place, including the failed Node of a
+        failed graph, and preserves prior attempts and results. For a failed graph that
+        needs a model change, call reroute_requirement_graph_node first, then reopen the
+        failed Node here with node_id; otherwise its next attempt keeps the prior model.
+        Untouched descendants blocked only by that failed Node return to pending. A sole
+        safe candidate may be selected automatically for other held graphs. Running Nodes
+        and approval Nodes cannot be reopened. Started downstream
         work blocks rework unless every started descendant is a held readonly verdict
         review; those reviews are reset to pending with their history preserved. The
         reset fails closed for Dot attempts because the historical `dot.create_task`

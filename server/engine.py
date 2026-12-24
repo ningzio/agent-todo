@@ -5018,6 +5018,7 @@ class TaskEngine(MergeQueueMixin):
                     "executor": candidate["executor"],
                     "fence": ordinal,
                     "permission_mode": node["permission_mode"],
+                    "model": (node.get("legacy_stage_config") or {}).get("model"),
                 }
                 if rework_feedback is not None:
                     # Keep the exact context paired with the digest so recovery
@@ -5076,6 +5077,7 @@ class TaskEngine(MergeQueueMixin):
                     "executor": candidate["executor"], "lease_expires_at": deadline,
                     "lease_seconds": 90,
                     "permission_mode": node["permission_mode"],
+                    "model": session_ref.get("model"),
                     "permissions": candidate["permissions_snapshot"],
                     "capabilities": candidate["capabilities_snapshot"],
                     "rework_feedback": rework_feedback,
@@ -5392,6 +5394,7 @@ class TaskEngine(MergeQueueMixin):
                         "started_at", "lease_expires_at", "outcome", "input_digest", "session_ref",
                     )
                 } | {
+                    "model": attempt["session_ref"].get("model"),
                     "permissions_snapshot": permissions_snapshot,
                     "capabilities_snapshot": capabilities_snapshot,
                 },
@@ -9405,6 +9408,95 @@ class TaskEngine(MergeQueueMixin):
                 return False
         return True
 
+    def reroute_requirement_graph_node(
+        self,
+        task_id: str,
+        node_id: str,
+        model: str,
+        reason: str,
+        *,
+        actor: str = "muse",
+    ) -> dict[str, Any]:
+        """Change only an inactive agent Node's model routing on a sealed graph."""
+        if actor != "muse":
+            raise EngineError(
+                "Requirement graph Node model routing is available only to Muse",
+                code="forbidden",
+            )
+        if not node_id.strip():
+            raise EngineError("node_id must be nonblank", code="invalid_arguments", field="node_id")
+        model = model.strip()
+        reason = reason.strip()
+        if not model:
+            raise EngineError("model must be nonblank", code="invalid_arguments", field="model")
+        if not reason:
+            raise EngineError("reason must be nonblank", code="invalid_arguments", field="reason")
+
+        with self.db.transaction() as conn:
+            task, runtime = self._require_graph_runtime(conn, task_id)
+            root = conn.execute(
+                "SELECT status,revision FROM requirements WHERE requirement_id=?",
+                (runtime["root_requirement_id"],),
+            ).fetchone()
+            if root is None:
+                raise EngineError("Requirement graph root is missing", code="invalid_graph")
+            if task["status"] in {TaskStatus.DONE.value, TaskStatus.CANCELLED.value} \
+                    or root["status"] in {"succeeded", "cancelled"}:
+                raise EngineError("completed or cancelled Requirement graphs cannot be rerouted",
+                                  code="state_conflict")
+
+            row = conn.execute(
+                "SELECT * FROM nodes WHERE task_id=? AND node_id=?", (task_id, node_id),
+            ).fetchone()
+            if row is None:
+                raise EngineError(f"Node {node_id} not found", code="not_found")
+            node = self._decode_graph_node(row)
+            if node["kind"] != "agent":
+                raise EngineError("only agent Nodes can be rerouted", code="forbidden")
+            if node["status"] not in {"pending", "ready", "blocked", "failed"}:
+                if not (node["status"] == "cancelled"
+                        and task["status"] == TaskStatus.FAILED.value
+                        and root["status"] == "failed"):
+                    raise EngineError(
+                        f"Node {node_id} has status {node['status']}; only inactive, unsuccessful agent Nodes can be rerouted",
+                        code="state_conflict",
+                    )
+            if conn.execute(
+                "SELECT 1 FROM attempt_history WHERE task_id=? AND node_id=? "
+                "AND outcome='running' LIMIT 1",
+                (task_id, node_id),
+            ).fetchone():
+                raise EngineError(f"Node {node_id} has an active attempt and cannot be rerouted",
+                                  code="state_conflict")
+
+            stage_config = dict(node["legacy_stage_config"])
+            previous_model = stage_config.get("model")
+            stage_config["model"] = model
+            updated = conn.execute(
+                "UPDATE nodes SET legacy_stage_config_json=? "
+                "WHERE task_id=? AND node_id=? AND status=?",
+                (canonical_json(stage_config), task_id, node_id, node["status"]),
+            )
+            if updated.rowcount != 1:
+                raise EngineError("Node changed while its model was being rerouted",
+                                  code="state_conflict")
+            self.db.add_event(
+                task_id, actor, "requirement_graph_node_model_rerouted",
+                f"Node {node['node_key']} model rerouted from {previous_model!r} to {model!r}",
+                {
+                    "node_id": node_id,
+                    "node_key": node["node_key"],
+                    "requirement_id": node["requirement_id"],
+                    "previous_model": previous_model,
+                    "new_model": model,
+                    "actor": actor,
+                    "reason": reason,
+                    "previous_status": node["status"],
+                    "root_revision": root["revision"],
+                },
+            )
+        return self.get_requirement_graph_state(task_id)
+
     def _request_requirement_graph_rework(
         self, task_id: str, feedback: str, *, actor: str, node_id: str | None,
         audit_payload: dict[str, Any] | None = None,
@@ -9458,9 +9550,9 @@ class TaskEngine(MergeQueueMixin):
                         "only terminal agent Nodes can be reopened; approval Nodes keep their existing reject flow",
                         code="forbidden",
                     )
-                if selected["status"] not in {"succeeded", "in_review", "needs_review"}:
+                if selected["status"] not in {"succeeded", "in_review", "needs_review", "failed"}:
                     raise EngineError(
-                        f"Node {node_id} has status {selected['status']}; only succeeded or in_review agent Nodes can be reopened",
+                        f"Node {node_id} has status {selected['status']}; only terminal agent Nodes can be reopened",
                         code="state_conflict",
                     )
                 if latest is None:
@@ -9468,24 +9560,26 @@ class TaskEngine(MergeQueueMixin):
                         f"Node {node_id} has no prior attempt to preserve and fence",
                         code="state_conflict",
                     )
-            elif task["status"] != TaskStatus.IN_REVIEW.value:
+            elif task["status"] not in {TaskStatus.IN_REVIEW.value, TaskStatus.FAILED.value}:
                 raise EngineError(
-                    f"graph task is {task['status']}, not in_review",
+                    f"graph task is {task['status']}, not in_review or failed",
                     code="state_conflict",
                 )
 
-            if task["status"] not in {TaskStatus.IN_REVIEW.value, TaskStatus.BLOCKED.value}:
+            if task["status"] not in {
+                TaskStatus.IN_REVIEW.value, TaskStatus.BLOCKED.value, TaskStatus.FAILED.value,
+            }:
                 raise EngineError(
-                    f"graph task is {task['status']}, not held for review",
+                    f"graph task is {task['status']}, not held for review or failure",
                     code="state_conflict",
                 )
             root = conn.execute(
                 "SELECT * FROM requirements WHERE requirement_id=?",
                 (runtime["root_requirement_id"],),
             ).fetchone()
-            if root is None or root["status"] not in {"awaiting_acceptance", "needs_review"}:
+            if root is None or root["status"] not in {"awaiting_acceptance", "needs_review", "failed"}:
                 raise EngineError(
-                    "Requirement graph is not held for acceptance or review",
+                    "Requirement graph is not held for acceptance, review, or failure",
                     code="state_conflict",
                 )
 
@@ -9499,11 +9593,12 @@ class TaskEngine(MergeQueueMixin):
                 conn, task_id, nodes,
             )
             reset_reviews: list[dict[str, Any]] = []
+            reset_blocked_descendants: list[str] = []
             if selected is None:
                 candidates = []
                 for node in nodes:
                     if node["kind"] != "agent" or node["status"] not in {
-                        "succeeded", "in_review", "needs_review",
+                        "succeeded", "in_review", "needs_review", "failed",
                     }:
                         continue
                     latest = conn.execute(
@@ -9535,7 +9630,33 @@ class TaskEngine(MergeQueueMixin):
                     "SELECT attempt_id,ordinal,outcome FROM attempt_history "
                     "WHERE node_id=? ORDER BY ordinal DESC LIMIT 1", (selected["node_id"],),
                 ).fetchone()
-                downstream = downstream_by_node[selected["node_id"]]
+                if (task["status"] == TaskStatus.FAILED.value
+                        and selected["status"] == "failed"):
+                    frontier = {selected["node_id"]}
+                    while frontier:
+                        next_frontier: set[str] = set()
+                        for descendant in nodes:
+                            if (descendant["requirement_id"] != selected["requirement_id"]
+                                    or descendant["node_id"] in frontier
+                                    or descendant["node_id"] in reset_blocked_descendants
+                                    or not any(dep in frontier for dep in descendant["depends_on"])):
+                                continue
+                            prior_attempt = conn.execute(
+                                "SELECT 1 FROM attempt_history WHERE node_id=? LIMIT 1",
+                                (descendant["node_id"],),
+                            ).fetchone()
+                            if (descendant["status"] in {"pending", "ready"}
+                                    and prior_attempt is None):
+                                next_frontier.add(descendant["node_id"])
+                            elif (descendant["status"] in {"blocked", "cancelled"}
+                                  and prior_attempt is None):
+                                reset_blocked_descendants.append(descendant["node_id"])
+                                next_frontier.add(descendant["node_id"])
+                        frontier = next_frontier
+                downstream = [
+                    descendant_id for descendant_id in downstream_by_node[selected["node_id"]]
+                    if descendant_id not in reset_blocked_descendants
+                ]
                 if downstream:
                     for descendant_id in downstream:
                         descendant = nodes_by_id[descendant_id]
@@ -9612,6 +9733,7 @@ class TaskEngine(MergeQueueMixin):
                 node["node_id"] for node in nodes
                 if node["node_id"] != selected["node_id"]
                 and node["node_id"] not in {item["node_id"] for item in reset_reviews}
+                and node["node_id"] not in reset_blocked_descendants
                 and node["status"] in {"running", "waiting_children", "in_review", "needs_review", "blocked"}
             ]
             if other_held:
@@ -9679,6 +9801,12 @@ class TaskEngine(MergeQueueMixin):
                     "AND status IN ('blocked','in_review','pending')",
                     (task_id, review["node_id"]),
                 )
+            for descendant_id in reset_blocked_descendants:
+                conn.execute(
+                    "UPDATE nodes SET status='pending' WHERE task_id=? AND node_id=? "
+                    "AND status IN ('blocked','cancelled')",
+                    (task_id, descendant_id),
+                )
             conn.execute(
                 "UPDATE nodes SET status='pending' WHERE node_id=?",
                 (selected["node_id"],),
@@ -9707,6 +9835,7 @@ class TaskEngine(MergeQueueMixin):
                     conn, task_id, selected["node_id"], latest["attempt_id"],
                 ),
                 "reset_reviews": reset_reviews,
+                "reset_blocked_descendant_node_ids": reset_blocked_descendants,
                 "root_requirement_id": runtime["root_requirement_id"],
             }
             if audit_payload:
