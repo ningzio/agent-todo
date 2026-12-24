@@ -9361,7 +9361,8 @@ class TaskEngine(MergeQueueMixin):
 
     @staticmethod
     def _graph_verdict_reopen_permissions_are_safe_locked(
-        conn, task_id: str, node: dict[str, Any],
+        conn, task_id: str, node: dict[str, Any], *,
+        allow_workspace_write: bool = False,
     ) -> bool:
         """Prove a reopened review has only known read/verdict permissions.
 
@@ -9369,10 +9370,13 @@ class TaskEngine(MergeQueueMixin):
         contract: a previously granted task mutation would already have had
         its external effect, so reopening cannot safely pretend it was absent.
         """
+        safe_permissions = set(_VERDICT_REOPEN_SAFE_PERMISSIONS)
+        if allow_workspace_write and node.get("permission_mode") == "workspace-write":
+            safe_permissions.add("code.write")
         required = set(node.get("required_permissions") or [])
         ceiling = set(node.get("session_permissions_max") or [])
-        if (not required <= _VERDICT_REOPEN_SAFE_PERMISSIONS
-                or not ceiling <= _VERDICT_REOPEN_SAFE_PERMISSIONS
+        if (not required <= safe_permissions
+                or not ceiling <= safe_permissions
                 or not required <= ceiling):
             return False
         if node.get("can_expand") or node.get("require_code_delivery"):
@@ -9404,7 +9408,7 @@ class TaskEngine(MergeQueueMixin):
             effective = set(snapshot)
             if (not required <= effective
                     or not effective <= ceiling
-                    or not effective <= _VERDICT_REOPEN_SAFE_PERMISSIONS):
+                    or not effective <= safe_permissions):
                 return False
         return True
 
@@ -9638,34 +9642,52 @@ class TaskEngine(MergeQueueMixin):
                     "SELECT attempt_id,ordinal,outcome FROM attempt_history "
                     "WHERE node_id=? ORDER BY ordinal DESC LIMIT 1", (selected["node_id"],),
                 ).fetchone()
-                if (task["status"] == TaskStatus.FAILED.value
-                        and selected["status"] == "failed"):
+                failed_graph_recovery = (
+                    task["status"] == TaskStatus.FAILED.value
+                    and selected["status"] == "failed"
+                )
+                if failed_graph_recovery:
+                    # A prior verdict attempt can sit between the failed Node
+                    # and untouched blocked descendants. Walk every level in
+                    # frozen node order so that this history barrier does not
+                    # strand Nodes that have never started, while retaining the
+                    # established audit ordering.
                     frontier = {selected["node_id"]}
+                    visited: set[str] = set(frontier)
                     while frontier:
                         next_frontier: set[str] = set()
                         for descendant in nodes:
                             if (descendant["requirement_id"] != selected["requirement_id"]
-                                    or descendant["node_id"] in frontier
-                                    or descendant["node_id"] in reset_blocked_descendants
+                                    or descendant["node_id"] in visited
                                     or not any(dep in frontier for dep in descendant["depends_on"])):
                                 continue
+                            visited.add(descendant["node_id"])
                             prior_attempt = conn.execute(
-                                "SELECT 1 FROM attempt_history WHERE node_id=? LIMIT 1",
-                                (descendant["node_id"],),
+                                "SELECT 1 FROM attempt_history WHERE task_id=? AND node_id=? LIMIT 1",
+                                (task_id, descendant["node_id"]),
                             ).fetchone()
-                            if (descendant["status"] in {"pending", "ready"}
+                            if (descendant["status"] in {"blocked", "cancelled"}
                                     and prior_attempt is None):
-                                next_frontier.add(descendant["node_id"])
-                            elif (descendant["status"] in {"blocked", "cancelled"}
-                                  and prior_attempt is None):
                                 reset_blocked_descendants.append(descendant["node_id"])
-                                next_frontier.add(descendant["node_id"])
+                            next_frontier.add(descendant["node_id"])
                         frontier = next_frontier
                 downstream = [
                     descendant_id for descendant_id in downstream_by_node[selected["node_id"]]
                     if descendant_id not in reset_blocked_descendants
                 ]
                 if downstream:
+                    rework_target_ids = {selected["node_id"]}
+                    ancestor_frontier = list(selected.get("depends_on") or [])
+                    while ancestor_frontier:
+                        ancestor_id = ancestor_frontier.pop()
+                        if ancestor_id in rework_target_ids:
+                            continue
+                        ancestor = nodes_by_id.get(ancestor_id)
+                        if (ancestor is None
+                                or ancestor["requirement_id"] != selected["requirement_id"]):
+                            continue
+                        rework_target_ids.add(ancestor_id)
+                        ancestor_frontier.extend(ancestor.get("depends_on") or [])
                     for descendant_id in downstream:
                         descendant = nodes_by_id[descendant_id]
                         review_attempt = conn.execute(
@@ -9676,14 +9698,22 @@ class TaskEngine(MergeQueueMixin):
                             "SELECT 1 FROM attempt_history WHERE node_id=? AND outcome='running' LIMIT 1",
                             (descendant_id,),
                         ).fetchone()
-                        safe_verdict_permissions = self._graph_verdict_reopen_permissions_are_safe_locked(
-                            conn, task_id, descendant,
+                        permission_mode_allowed = (
+                            descendant["permission_mode"] == "readonly"
+                            or (failed_graph_recovery
+                                and descendant["permission_mode"] == "workspace-write")
+                        )
+                        safe_verdict_permissions = permission_mode_allowed and (
+                            self._graph_verdict_reopen_permissions_are_safe_locked(
+                                conn, task_id, descendant,
+                                allow_workspace_write=failed_graph_recovery,
+                            )
                         )
                         verdict_only = (
                             descendant["requirement_id"] == selected["requirement_id"]
                             and descendant["kind"] == "agent"
                             and descendant["require_verdict"]
-                            and descendant["permission_mode"] == "readonly"
+                            and descendant.get("on_reject") in rework_target_ids
                             and safe_verdict_permissions
                             and descendant["status"] in {"blocked", "in_review", "pending"}
                             and review_attempt is not None
@@ -9781,6 +9811,10 @@ class TaskEngine(MergeQueueMixin):
 
                 for candidate in nodes:
                     if candidate["node_id"] == selected["node_id"]:
+                        continue
+                    if candidate["node_id"] in {
+                        review["node_id"] for review in reset_reviews
+                    }:
                         continue
                     has_history = conn.execute(
                         "SELECT 1 FROM attempt_history WHERE task_id=? AND node_id=? LIMIT 1",
