@@ -589,7 +589,7 @@ def test_legacy_cross_node_rejection_resolves_target_attempt_and_artifacts(stack
             "Add the omitted states.", verdict="changes_requested",
         )
     rejection = stack.db.query_one(
-        "SELECT id,payload_json FROM task_events WHERE task_id=? "
+        "SELECT id,payload_json,created_at FROM task_events WHERE task_id=? "
         "AND event_type=? ORDER BY id DESC LIMIT 1",
         (tid, "requirement_graph_approval_rejected" if review_kind == "approval"
          else "requirement_graph_node_rejected"),
@@ -606,6 +606,19 @@ def test_legacy_cross_node_rejection_resolves_target_attempt_and_artifacts(stack
             "UPDATE task_events SET payload_json=? WHERE id=?",
             (canonical_json(legacy_payload), rejection["id"]),
         )
+        conn.execute(
+            "INSERT INTO artifacts(artifact_id,task_id,requirement_id,node_id,attempt_id,"
+            "name,media_type,size_bytes,sha256,uri,legacy,created_at) "
+            "VALUES (?,?,?,?,?,'late.html','text/html',4,?,'/late',0,?)",
+            (f"late-{uuid4().hex}", tid, f"req:{tid}", design_id, design["attempt_id"],
+             "f" * 64, iso(now_dt() + timedelta(days=1))),
+        )
+    settled_target = stack.db.query_one(
+        "SELECT created_at,finished_at FROM attempt_history WHERE attempt_id=?",
+        (design["attempt_id"],),
+    )
+    assert settled_target["created_at"] <= rejection["created_at"]
+    assert settled_target["finished_at"] <= rejection["created_at"]
 
     second = stack.engine.claim_requirement_graph_node(tid, design_id, "osaka-a1-01")
     rework = stack.engine.get_my_requirement_graph_node(
@@ -616,6 +629,7 @@ def test_legacy_cross_node_rejection_resolves_target_attempt_and_artifacts(stack
     assert rework["previous_fence"] == design["fence"]
     assert rework["previous_outcome"] == "completed"
     assert rework["previous_attempt_resolution"] == "verified"
+    assert rework["rework_trigger_status"] == "unknown"
     assert rework["rejected_artifacts"] == [{
         "id": attachment["id"], "sha256": attachment["sha256"], "name": "legacy-design.html",
         "node_id": design_id, "attempt_id": design["attempt_id"],
@@ -638,7 +652,7 @@ def test_legacy_self_rejection_resolves_its_own_attempt(stack):
         "Revise this review.", verdict="changes_requested",
     )
     rejection = stack.db.query_one(
-        "SELECT id,payload_json FROM task_events WHERE task_id=? "
+        "SELECT id,payload_json,created_at FROM task_events WHERE task_id=? "
         "AND event_type='requirement_graph_node_rejected' ORDER BY id DESC LIMIT 1", (tid,),
     )
     legacy_payload = json.loads(rejection["payload_json"])
@@ -652,6 +666,12 @@ def test_legacy_self_rejection_resolves_its_own_attempt(stack):
             "UPDATE task_events SET payload_json=? WHERE id=?",
             (canonical_json(legacy_payload), rejection["id"]),
         )
+    settled_self = stack.db.query_one(
+        "SELECT created_at,finished_at FROM attempt_history WHERE attempt_id=?",
+        (first["attempt_id"],),
+    )
+    assert settled_self["created_at"] <= rejection["created_at"]
+    assert settled_self["finished_at"] <= rejection["created_at"]
 
     second = stack.engine.claim_requirement_graph_node(tid, review_id, "osaka-a1-01")
     rework = stack.engine.get_my_requirement_graph_node(
@@ -661,6 +681,7 @@ def test_legacy_self_rejection_resolves_its_own_attempt(stack):
     assert rework["previous_fence"] == first["fence"]
     assert rework["previous_outcome"] == "rejected"
     assert rework["previous_attempt_resolution"] == "verified"
+    assert rework["rework_trigger_status"] == "verified_triggered"
     assert rework["rejected_artifacts"] == [{
         "id": attachment["id"], "sha256": attachment["sha256"], "name": "self-review.md",
         "node_id": review_id, "attempt_id": first["attempt_id"],
@@ -717,6 +738,110 @@ def test_legacy_cross_node_rejection_without_target_attempt_is_explicitly_missin
     )
     assert "Previous target attempt resolution: missing (no_target_attempt_before_rejection)" in prompt
     assert "do not attribute any artifact to an unverified attempt" in prompt
+
+
+def test_legacy_rejection_does_not_reuse_attempt_finished_after_rejection(stack):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "design"},
+        {"key": "review", "require_verdict": True, "on_reject": "@design"},
+    ])
+    tid = task["id"]
+    design_id, review_id = f"node:{tid}:design", f"node:{tid}:review"
+    earlier_design = stack.engine.claim_requirement_graph_node(tid, design_id, "osaka-a1-01")
+    stack.engine.finish_requirement_graph_node(
+        tid, design_id, earlier_design["attempt_id"], earlier_design["fence"],
+        "osaka-a1-01", "Earlier settled design.",
+    )
+    with stack.db.transaction() as conn:
+        conn.execute("UPDATE nodes SET status='pending' WHERE node_id=?", (design_id,))
+    design = stack.engine.claim_requirement_graph_node(tid, design_id, "osaka-a1-01")
+    attachment = stack.engine.upload_requirement_graph_node_evidence(
+        tid, design_id, design["attempt_id"], design["fence"], "osaka-a1-01",
+        AttachmentUpload(filename="in-progress.html", content_base64=base64.b64encode(b"draft").decode()),
+    )
+    review = stack.engine.claim_requirement_graph_node(tid, review_id, "osaka-a1-01")
+    stack.engine.finish_requirement_graph_node(
+        tid, review_id, review["attempt_id"], review["fence"], "osaka-a1-01",
+        "Revise the in-progress delivery.", verdict="changes_requested",
+    )
+    rejection = stack.db.query_one(
+        "SELECT id,created_at,payload_json FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_node_rejected' ORDER BY id DESC LIMIT 1", (tid,),
+    )
+    # The target was running at the exact rejection time. Its later completion
+    # must not make it look settled in the persisted historical event.
+    settled_after_rejection = iso(now_dt() + timedelta(seconds=5))
+    with stack.db.transaction() as conn:
+        conn.execute(
+            "UPDATE attempt_history SET outcome='completed',lease_expires_at=NULL,finished_at=? "
+            "WHERE attempt_id=? AND outcome='running'",
+            (settled_after_rejection, design["attempt_id"]),
+        )
+        conn.execute("UPDATE nodes SET status='succeeded' WHERE node_id=?", (design_id,))
+    attempt = stack.db.query_one(
+        "SELECT created_at,finished_at FROM attempt_history WHERE attempt_id=?",
+        (design["attempt_id"],),
+    )
+    assert attempt["created_at"] < rejection["created_at"] < attempt["finished_at"]
+    assert earlier_design["attempt_id"] != design["attempt_id"]
+    payload = json.loads(rejection["payload_json"])
+    assert payload["on_reject"] == design_id
+    assert "rework_target_attempt_id" not in payload
+
+    with stack.db.read_snapshot():
+        feedback = stack.engine._latest_graph_node_rework_feedback_locked(
+            stack.db._conn, tid, design_id,
+        )
+    assert feedback["previous_attempt_id"] is None
+    assert feedback["previous_attempt_resolution"] == "blocked"
+    assert feedback["previous_attempt_missing_reason"] == "target_attempt_was_not_settled_at_rejection"
+    assert feedback["rework_trigger_status"] == "not_triggered"
+    assert attachment["id"] not in {item["id"] for item in feedback["rejected_artifacts"]}
+
+
+@pytest.mark.parametrize("self_reject", [False, True], ids=["cross-node", "self"])
+def test_legacy_rejection_with_missing_finished_at_fails_closed(stack, self_reject):
+    nodes = ([{"key": "review", "require_verdict": True, "on_reject": ""}]
+             if self_reject else [
+                 {"key": "design"},
+                 {"key": "review", "require_verdict": True, "on_reject": "@design"},
+             ])
+    task, root = _root_graph(stack, nodes=nodes)
+    tid = task["id"]
+    review_id = f"node:{tid}:review"
+    design_id = review_id if self_reject else f"node:{tid}:design"
+    now = now_iso()
+    target_attempt_id = f"legacy-target-{uuid4().hex}"
+    with stack.db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO attempt_history(attempt_id,task_id,requirement_id,node_id,ordinal,"
+            "owner_kind,owner_id,executor,started_at,lease_expires_at,finished_at,outcome,verdict,"
+            "permissions_snapshot_json,capabilities_snapshot_json,input_digest,previous_attempt_id,"
+            "session_ref_json,created_at) VALUES (?,?,?,?,1,'agent','legacy-agent','codex',?,NULL,"
+            "NULL,'completed',NULL,'[]','[]',?,NULL,'{}',?)",
+            (target_attempt_id, tid, root, design_id, now, "a" * 64, now),
+        )
+        conn.execute("UPDATE nodes SET status='succeeded' WHERE node_id=?", (design_id,))
+    rejection_time = iso(now_dt() + timedelta(seconds=1))
+    stack.db.add_event(
+        tid, "worker:legacy", "requirement_graph_node_rejected", "legacy rejection",
+        {"node_id": design_id if self_reject else review_id,
+         "attempt_id": target_attempt_id if self_reject else "legacy-review-attempt",
+         "on_reject": design_id,
+         "verdict": "changes_requested"}, created_at=rejection_time,
+    )
+    with stack.db.read_snapshot():
+        feedback = stack.engine._latest_graph_node_rework_feedback_locked(
+            stack.db._conn, tid, design_id,
+        )
+    assert feedback["previous_attempt_id"] is None
+    assert feedback["previous_attempt_resolution"] == "blocked"
+    assert feedback["previous_attempt_missing_reason"] == (
+        "self_rejected_attempt_not_settled_at_rejection" if self_reject
+        else "target_attempt_was_not_settled_at_rejection"
+    )
+    assert feedback["rework_trigger_status"] == "not_triggered"
+    assert feedback["rejected_artifacts"] == []
 
 
 def test_legacy_cross_node_rejection_with_ambiguous_target_attempt_is_blocked(stack, monkeypatch):

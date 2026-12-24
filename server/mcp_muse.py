@@ -536,7 +536,9 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         candidate may be selected automatically. Pass node_id when multiple candidates
         exist. Running Nodes and approval Nodes cannot be reopened. Started downstream
         work blocks rework unless every started descendant is a held readonly verdict
-        review; those reviews are reset to pending with their history preserved.
+        review; those reviews are reset to pending with their history preserved. The
+        reset fails closed for Dot attempts because the historical `dot.create_task`
+        OAuth scope is not frozen in AttemptHistory.
         """
         return summarize(engine.request_rework(
             task_id, feedback, actor="muse", node_id=node_id,

@@ -426,6 +426,10 @@ descendant is a held, readonly verdict-only agent review. In that case those
 review Nodes return to pending with their attempt and result history intact.
 Approval Nodes and Nodes with write or other side-effect permissions cannot be
 reset by this path.
+Manual review resets also fail closed when an earlier attempt's effective
+permissions cannot be proven. Dot attempts are excluded because the separate
+`dot.create_task` OAuth scope is not frozen in graph attempt history; do not use
+this path to reopen an upstream Node after a Dot review has started.
 
 ## Artifact retention and cleanup
 

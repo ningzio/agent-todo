@@ -546,6 +546,7 @@ async def test_dot_mcp_graph_fetch_and_replay_preserve_sealed_rework_contract(do
     assert feedback["reason"] == "The review needs one more concrete example."
     assert feedback["previous_attempt_id"] == first["graph_attempt_id"]
     assert feedback["previous_attempt_resolution"] == "verified"
+    assert feedback["rework_trigger_status"] == "verified_triggered"
     assert feedback["rejected_artifacts"] == [{
         "id": artifact_id, "sha256": artifact_sha, "name": "review-source.md",
         "node_id": node_id, "attempt_id": first["graph_attempt_id"],
@@ -568,6 +569,115 @@ async def test_dot_mcp_graph_fetch_and_replay_preserve_sealed_rework_contract(do
     assert replay["rework_feedback"] == retried["rework_feedback"]
     assert replay["input_digest"] == retried["input_digest"]
     assert replay["upstream_artifacts"] == retried["upstream_artifacts"]
+
+
+async def test_dot_mcp_cross_node_rework_fetch_and_replay_preserve_target_refs(dot_app):
+    engine, db = dot_app.state.engine, dot_app.state.db
+    engine.grant_dot_project("agent-todo")
+    task = engine.create_task(TaskCreate(
+        title="Cross-node Dot rework fixture", repo="agent-todo", draft=True,
+    ))
+    tid = task["id"]
+    engine.create_requirement_graph_draft(tid)
+    readonly_permissions = ["task.claim", "task.submit", "project.view"]
+    engine.edit_requirement_graph_draft(tid, 0, [
+        {
+            "node_key": "dot_design",
+            "instruction": "Produce the initial design evidence for this Node.",
+            "acceptance": "Give the downstream approval enough detail to decide whether this design is complete.",
+            "kind": "agent",
+            "execution_mode": "auto",
+            "permission_mode": "readonly",
+            "workspace_policy": "none",
+            "code_input": "none",
+            "required_permissions": readonly_permissions,
+            "session_permissions_max": readonly_permissions,
+            "required_capabilities": ["dot"],
+            "legacy_stage_config": {"default_executor": "dot"},
+        },
+        {
+            "node_key": "human_approval",
+            "instruction": "Review the Dot design delivery.",
+            "acceptance": "Approve the delivery or provide rework feedback.",
+            "kind": "approval",
+            "execution_mode": "interactive",
+            "permission_mode": "readonly",
+            "workspace_policy": "none",
+            "code_input": "none",
+            "required_gate": True,
+            "require_verdict": True,
+            "depends_on": ["dot_design"],
+            "on_reject": "dot_design",
+            "max_reject_rounds": 1,
+        },
+    ])
+    engine.approve_proposal(tid)
+    engine.seal_requirement_graph(tid, 1)
+
+    async with connected(dot_app) as client:
+        assigned = (await call(client, "list_assigned_tasks"))["tasks"]
+        assert len(assigned) == 1 and assigned[0]["task_id"] == tid
+        first_dispatch_id = assigned[0]["dispatch_id"]
+        first = await call(client, "fetch_assigned_task", {
+            "task_id": tid, "dispatch_id": first_dispatch_id,
+        })
+        assert first["stage"] == "dot_design"
+        target_node_id = first["graph_node_id"]
+
+        artifact_id = "cross-node-dot-design-artifact"
+        artifact_sha = "cd" * 32
+        with db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO artifacts(artifact_id,task_id,requirement_id,node_id,attempt_id,"
+                "name,media_type,size_bytes,sha256,uri,legacy,created_at) "
+                "VALUES (?,?,?,?,?,'dot-design.md','text/markdown',8,?,'/fixture',0,?)",
+                (artifact_id, tid, first["graph_contract"]["requirement"]["requirement_id"],
+                 target_node_id, first["graph_attempt_id"], artifact_sha, iso(now_dt())),
+            )
+        submitted = await call(client, "submit_stage_result", {
+            "task_id": tid, "attempt_id": first_dispatch_id,
+            "summary": "Initial Dot design submitted.\nAgentTodo acceptance: satisfied",
+        })
+        assert submitted["node_status"] == "succeeded", submitted
+
+        approval_node_id = next(
+            node["node_id"] for node in engine.get_requirement_graph_state(tid)["graph"]["nodes"]
+            if node["node_key"] == "human_approval"
+        )
+        decision = engine.decide_requirement_graph_approval(
+            tid, approval_node_id, approved=False,
+            note="Add the missing responsive state before approval.",
+        )
+        assert decision["verdict"] == "changes_requested"
+
+        await error(client, "fetch_assigned_task", {
+            "task_id": tid, "dispatch_id": first_dispatch_id,
+        }, "stale_dispatch")
+        reassigned = (await call(client, "list_assigned_tasks"))["tasks"]
+        assert len(reassigned) == 1 and reassigned[0]["task_id"] == tid
+        retry_dispatch_id = reassigned[0]["dispatch_id"]
+        retried = await call(client, "fetch_assigned_task", {
+            "task_id": tid, "dispatch_id": retry_dispatch_id,
+        })
+        replay = await call(client, "fetch_assigned_task", {
+            "task_id": tid, "dispatch_id": retry_dispatch_id,
+        })
+
+    feedback = retried["rework_feedback"]
+    assert feedback["source"] == "on_reject"
+    assert feedback["reason"] == "Add the missing responsive state before approval."
+    assert feedback["review_node_id"] == approval_node_id
+    assert feedback["previous_attempt_id"] == first["graph_attempt_id"]
+    assert feedback["rework_trigger_status"] == "verified_triggered"
+    assert feedback["rejected_artifacts"] == [{
+        "id": artifact_id, "sha256": artifact_sha, "name": "dot-design.md",
+        "node_id": target_node_id, "attempt_id": first["graph_attempt_id"],
+    }]
+    assert retried["input_digest"] != first["input_digest"]
+    assert replay["idempotent_replay"] is True
+    assert replay["rework_feedback"] == feedback
+    assert replay["input_digest"] == retried["input_digest"]
+    assert replay["node"] == retried["node"]
 
 
 @pytest.mark.parametrize("reason", [

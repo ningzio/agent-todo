@@ -208,6 +208,12 @@ def build_graph_prompt(
                 f"Previous target attempt resolution: {attempt_resolution} ({resolution_reason}); "
                 "do not attribute any artifact to an unverified attempt."
             )
+        trigger_status = rework_feedback.get("rework_trigger_status")
+        if trigger_status and trigger_status != "verified_triggered":
+            lines.append(
+                f"Recorded rejection rework status: {trigger_status}; do not assume the rejection "
+                "actually reopened this Node or that its delivery was frozen at rejection time."
+            )
         if rework_feedback.get("source") == "on_reject":
             round_no = rework_feedback.get("rejection_round") or "unknown"
             max_rounds = rework_feedback.get("max_reject_rounds") or "unknown"

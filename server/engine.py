@@ -4195,12 +4195,13 @@ class TaskEngine(MergeQueueMixin):
             )
             previous_attempt = None
             resolution_reason = None
+            rework_trigger_status = "unknown"
             if snapshot_fields_present:
                 target_node_matches = payload.get("rework_target_node_id", node_id) == node_id
                 previous_attempt_id = payload.get("rework_target_attempt_id")
                 if target_node_matches and previous_attempt_id:
                     previous_attempt = conn.execute(
-                        "SELECT attempt_id,ordinal,outcome,created_at FROM attempt_history "
+                        "SELECT attempt_id,ordinal,outcome,created_at,finished_at FROM attempt_history "
                         "WHERE task_id=? AND node_id=? AND attempt_id=?",
                         (task_id, node_id, previous_attempt_id),
                     ).fetchone()
@@ -4208,12 +4209,18 @@ class TaskEngine(MergeQueueMixin):
                         previous_attempt = None
                         resolution_reason = "snapshotted_target_attempt_not_found"
                     elif (previous_attempt["outcome"] == "running"
-                          or ("rework_target_fence" in payload
+                          or not previous_attempt["finished_at"]
+                          or previous_attempt["finished_at"] > event["created_at"]):
+                        previous_attempt = None
+                        resolution_reason = "snapshotted_target_attempt_not_settled_at_rejection"
+                    elif (("rework_target_fence" in payload
                               and payload.get("rework_target_fence") != previous_attempt["ordinal"])
                           or ("rework_target_outcome" in payload
                               and payload.get("rework_target_outcome") != previous_attempt["outcome"])):
                         previous_attempt = None
                         resolution_reason = "snapshotted_target_attempt_metadata_mismatch"
+                    else:
+                        rework_trigger_status = "verified_triggered"
                 else:
                     resolution_reason = (
                         "snapshotted_target_node_mismatch" if not target_node_matches
@@ -4226,13 +4233,26 @@ class TaskEngine(MergeQueueMixin):
                 previous_attempt_id = payload.get("attempt_id")
                 if previous_attempt_id:
                     previous_attempt = conn.execute(
-                        "SELECT attempt_id,ordinal,outcome,created_at FROM attempt_history "
+                        "SELECT attempt_id,ordinal,outcome,created_at,finished_at FROM attempt_history "
                         "WHERE task_id=? AND node_id=? AND attempt_id=?",
                         (task_id, node_id, previous_attempt_id),
                     ).fetchone()
                     if previous_attempt is None or previous_attempt["created_at"] > event["created_at"]:
                         previous_attempt = None
                         resolution_reason = "self_rejected_attempt_not_found"
+                    elif (previous_attempt["outcome"] == "running"
+                          or not previous_attempt["finished_at"]
+                          or previous_attempt["finished_at"] > event["created_at"]):
+                        previous_attempt = None
+                        resolution_reason = "self_rejected_attempt_not_settled_at_rejection"
+                    else:
+                        rework_trigger_status = (
+                            "not_triggered"
+                            if (payload.get("rejection_round") is not None
+                                and payload.get("max_reject_rounds") is not None
+                                and payload["rejection_round"] > payload["max_reject_rounds"])
+                            else "verified_triggered"
+                        )
                 else:
                     resolution_reason = "self_rejected_attempt_missing"
             else:
@@ -4240,16 +4260,20 @@ class TaskEngine(MergeQueueMixin):
                 # attempt_id. Recover the latest settled target attempt that
                 # existed before the rejection, never the reviewer attempt.
                 prior_attempts = conn.execute(
-                    "SELECT attempt_id,ordinal,outcome,created_at FROM attempt_history "
+                    "SELECT attempt_id,ordinal,outcome,created_at,finished_at FROM attempt_history "
                     "WHERE task_id=? AND node_id=? AND created_at<=? "
                     "ORDER BY created_at DESC,ordinal DESC",
                     (task_id, node_id, event["created_at"]),
                 ).fetchall()
                 if not prior_attempts:
                     resolution_reason = "no_target_attempt_before_rejection"
-                elif prior_attempts[0]["outcome"] == "running":
+                elif (prior_attempts[0]["outcome"] == "running"
+                      or not prior_attempts[0]["finished_at"]
+                      or prior_attempts[0]["finished_at"] > event["created_at"]):
                     # A target that was still running when the old rejection
                     # was written has no settled delivery we can safely reuse.
+                    # Do not fall back to an older attempt: the latest target
+                    # version at rejection time is the one whose state matters.
                     previous_attempt = None
                     resolution_reason = "target_attempt_was_not_settled_at_rejection"
                 elif sum(
@@ -4264,6 +4288,20 @@ class TaskEngine(MergeQueueMixin):
                     resolution_reason = "ambiguous_target_attempt_at_rejection"
                 else:
                     previous_attempt = prior_attempts[0]
+                    if (payload.get("rejection_round") is not None
+                            and payload.get("max_reject_rounds") is not None
+                            and payload["rejection_round"] > payload["max_reject_rounds"]):
+                        rework_trigger_status = "not_triggered"
+
+            if snapshot_fields_present and not previous_attempt:
+                if resolution_reason == "no_target_attempt_at_rejection":
+                    rework_trigger_status = "not_triggered"
+            elif resolution_reason in {
+                "no_target_attempt_before_rejection", "self_rejected_attempt_missing",
+                "self_rejected_attempt_not_found", "self_rejected_attempt_not_settled_at_rejection",
+                "target_attempt_was_not_settled_at_rejection",
+            }:
+                rework_trigger_status = "not_triggered"
 
             previous_attempt_id = previous_attempt["attempt_id"] if previous_attempt else None
             previous_fence = previous_attempt["ordinal"] if previous_attempt else None
@@ -4273,6 +4311,7 @@ class TaskEngine(MergeQueueMixin):
             if previous_attempt_id:
                 rejected_artifacts = TaskEngine._graph_attempt_artifact_refs_locked(
                     conn, task_id, node_id, previous_attempt_id,
+                    created_at_or_before=None if snapshot_fields_present else event["created_at"],
                 )
                 if snapshot_fields_present and "rejected_artifacts" in payload:
                     frozen_refs = payload.get("rejected_artifacts")
@@ -4330,6 +4369,7 @@ class TaskEngine(MergeQueueMixin):
                     } else "blocked"
                 ),
                 "previous_attempt_missing_reason": resolution_reason if not previous_attempt_id else None,
+                "rework_trigger_status": rework_trigger_status,
                 "previous_reason": None,
                 "verdict": payload.get("verdict"),
                 "review_node_id": payload.get("node_id"),
@@ -4382,14 +4422,19 @@ class TaskEngine(MergeQueueMixin):
     @staticmethod
     def _graph_attempt_artifact_refs_locked(
         conn, task_id: str, node_id: str, attempt_id: str | None,
+        *, created_at_or_before: str | None = None,
     ) -> list[dict[str, Any]]:
         if not attempt_id:
             return []
+        time_filter = " AND created_at<=?" if created_at_or_before is not None else ""
+        arguments: tuple[Any, ...] = (task_id, node_id, attempt_id)
+        if created_at_or_before is not None:
+            arguments = (*arguments, created_at_or_before)
         rows = conn.execute(
             "SELECT artifact_id,name,sha256,node_id,attempt_id FROM artifacts "
-            "WHERE task_id=? AND node_id=? AND attempt_id=? AND legacy=0 "
+            "WHERE task_id=? AND node_id=? AND attempt_id=? AND legacy=0" + time_filter + " "
             "ORDER BY created_at,artifact_id",
-            (task_id, node_id, attempt_id),
+            arguments,
         ).fetchall()
         return [
             {"id": row["artifact_id"], "sha256": row["sha256"], "name": row["name"],
