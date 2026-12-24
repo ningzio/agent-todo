@@ -1301,6 +1301,34 @@ def test_delegated_graph_authorization_is_bound_to_one_approval_visit(stack):
     before_replay_count = stack.db.query_one(
         "SELECT COUNT(*) AS n FROM task_events WHERE task_id=?", (task_id,),
     )["n"]
+    before_attempt_count = stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM attempt_history WHERE task_id=?", (task_id,),
+    )["n"]
+    second_authorization = {
+        "authorized_by": "Ning", "authorization_quote": "Approve the revised design.",
+        "authorization_at": now_iso(), "authorization_id": "T-714-auth-visit-two",
+        "expected_context_digest": second_context["context_digest"],
+    }
+
+    for invalid_authorization in (
+        {**second_authorization, "authorized_by": "Wally"},
+        {**second_authorization, "authorization_at": "2999-01-01T00:00:00+00:00"},
+    ):
+        with pytest.raises(EngineError) as invalid:
+            stack.engine.decide_requirement_graph_approval(
+                task_id, approval_id, approved=True, actor="muse", note="Approve the design.",
+                **invalid_authorization,
+            )
+        assert invalid.value.code == "invalid_arguments"
+        assert stack.db.query_one(
+            "SELECT COUNT(*) AS n FROM task_events WHERE task_id=?", (task_id,),
+        )["n"] == before_replay_count
+        assert stack.db.query_one(
+            "SELECT COUNT(*) AS n FROM attempt_history WHERE task_id=?", (task_id,),
+        )["n"] == before_attempt_count
+        assert stack.db.query_one(
+            "SELECT status FROM nodes WHERE node_id=?", (approval_id,),
+        )["status"] == "in_review"
 
     with pytest.raises(EngineError) as replay:
         stack.engine.decide_requirement_graph_approval(
@@ -1309,6 +1337,7 @@ def test_delegated_graph_authorization_is_bound_to_one_approval_visit(stack):
         )
     assert replay.value.code == "authorization_replayed"
     assert stack.db.query_one("SELECT COUNT(*) AS n FROM task_events WHERE task_id=?", (task_id,))["n"] == before_replay_count
+    assert stack.db.query_one("SELECT COUNT(*) AS n FROM attempt_history WHERE task_id=?", (task_id,))["n"] == before_attempt_count
     assert stack.db.query_one(
         "SELECT status FROM nodes WHERE node_id=?", (approval_id,),
     )["status"] == "in_review"
@@ -1322,12 +1351,11 @@ def test_delegated_graph_authorization_is_bound_to_one_approval_visit(stack):
         )
     assert stale.value.code == "approval_context_stale"
     assert stack.db.query_one("SELECT COUNT(*) AS n FROM task_events WHERE task_id=?", (task_id,))["n"] == before_replay_count
+    assert stack.db.query_one("SELECT COUNT(*) AS n FROM attempt_history WHERE task_id=?", (task_id,))["n"] == before_attempt_count
 
     approved = stack.engine.decide_requirement_graph_approval(
         task_id, approval_id, approved=True, actor="muse", note="Approve the revised design.",
-        authorized_by="Ning", authorization_quote="Approve the revised design.",
-        authorization_at=now_iso(), authorization_id="T-714-auth-visit-two",
-        expected_context_digest=second_context["context_digest"],
+        **second_authorization,
     )
     assert approved["verdict"] == "approved"
 

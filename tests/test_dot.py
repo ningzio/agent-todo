@@ -646,13 +646,21 @@ async def test_dot_mcp_cross_node_rework_fetch_and_replay_preserve_target_refs(d
         })
         assert submitted["node_status"] == "succeeded", submitted
 
-        approval_node_id = next(
-            node["node_id"] for node in engine.get_requirement_graph_state(tid)["graph"]["nodes"]
-            if node["node_key"] == "human_approval"
-        )
+        state = engine.get_requirement_graph_state(tid)
+        approval = next(node for node in state["graph"]["nodes"]
+                        if node["node_key"] == "human_approval")
+        approval_node_id = approval["node_id"]
+        approval_context = state["approval_contexts"][approval_node_id]
+        authorization_at = iso(now_dt())
         decision = engine.decide_requirement_graph_approval(
             tid, approval_node_id, approved=False,
+            actor="muse",
             note="Add the missing responsive state before approval.",
+            authorized_by="Ning",
+            authorization_quote="Please revise the design before approval.",
+            authorization_at=authorization_at,
+            authorization_id="T-714-dot-cross-node-rework-once",
+            expected_context_digest=approval_context["context_digest"],
         )
         assert decision["verdict"] == "changes_requested"
 
@@ -674,16 +682,154 @@ async def test_dot_mcp_cross_node_rework_fetch_and_replay_preserve_target_refs(d
     assert feedback["reason"] == "Add the missing responsive state before approval."
     assert feedback["review_node_id"] == approval_node_id
     assert feedback["previous_attempt_id"] == first["graph_attempt_id"]
+    assert feedback["previous_fence"] == first["graph_fence"]
     assert feedback["rework_trigger_status"] == "verified_triggered"
     assert feedback["rejected_artifacts"] == [{
         "id": artifact_id, "sha256": artifact_sha, "name": "dot-design.md",
         "node_id": target_node_id, "attempt_id": first["graph_attempt_id"],
     }]
     assert retried["input_digest"] != first["input_digest"]
+    rejection = db.query_one(
+        "SELECT actor,event_type,payload_json FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_approval_rejected'", (tid,),
+    )
+    payload = json.loads(rejection["payload_json"])
+    assert rejection["actor"] == "muse"
+    assert payload["delegated"] is True
+    assert payload["authorization_id"] == "T-714-dot-cross-node-rework-once"
+    assert payload["context_digest"] == approval_context["context_digest"]
+    assert payload["on_reject"] == target_node_id
+    sealed_view = engine.get_my_requirement_graph_node(
+        tid, retried["graph_node_id"], retried["graph_attempt_id"],
+        retried["graph_fence"], "dot", actor="executor:dot", allow_push_node=True,
+    )
+    assert retried["node"] == sealed_view["node"]
+    assert retried["input_digest"] == sealed_view["attempt"]["input_digest"]
     assert replay["idempotent_replay"] is True
     assert replay["rework_feedback"] == feedback
     assert replay["input_digest"] == retried["input_digest"]
     assert replay["node"] == retried["node"]
+
+
+async def test_dot_mcp_fetch_and_replay_include_delegated_approval_conditions(dot_app):
+    engine = dot_app.state.engine
+    engine.grant_dot_project("agent-todo")
+    task = engine.create_task(TaskCreate(
+        title="Dot receives delegated approval condition", repo="agent-todo", draft=True,
+    ))
+    tid = task["id"]
+    engine.create_requirement_graph_draft(tid)
+    readonly_permissions = ["task.claim", "task.submit", "project.view"]
+    engine.edit_requirement_graph_draft(tid, 0, [
+        {
+            "node_key": "dot_design",
+            "instruction": "Produce the design delivery for this Node.",
+            "acceptance": "Submit the first design delivery.",
+            "kind": "agent",
+            "execution_mode": "auto",
+            "permission_mode": "readonly",
+            "workspace_policy": "none",
+            "code_input": "none",
+            "required_permissions": readonly_permissions,
+            "session_permissions_max": readonly_permissions,
+            "required_capabilities": ["dot"],
+            "legacy_stage_config": {"default_executor": "dot"},
+        },
+        {
+            "node_key": "human_approval",
+            "instruction": "Review the Dot design delivery.",
+            "acceptance": "Approve the delivery or provide rework feedback.",
+            "kind": "approval",
+            "execution_mode": "interactive",
+            "permission_mode": "readonly",
+            "workspace_policy": "none",
+            "code_input": "none",
+            "required_gate": True,
+            "require_verdict": True,
+            "depends_on": ["dot_design"],
+            "on_reject": "dot_design",
+            "max_reject_rounds": 1,
+        },
+        {
+            "node_key": "dot_followup",
+            "instruction": "Continue from the approved design and preserve its conditions.",
+            "acceptance": "Report how the approval condition was applied.",
+            "kind": "agent",
+            "execution_mode": "auto",
+            "permission_mode": "readonly",
+            "workspace_policy": "none",
+            "code_input": "none",
+            "required_permissions": readonly_permissions,
+            "session_permissions_max": readonly_permissions,
+            "required_capabilities": ["dot"],
+            "depends_on": ["human_approval"],
+            "legacy_stage_config": {"default_executor": "dot"},
+        },
+    ])
+    engine.approve_proposal(tid)
+    engine.seal_requirement_graph(tid, 1)
+
+    note = "六视图统一加本地今天，通知不例外"
+    authorization_at = iso(now_dt())
+    async with connected(dot_app) as client:
+        assigned = (await call(client, "list_assigned_tasks"))["tasks"]
+        assert len(assigned) == 1 and assigned[0]["task_id"] == tid
+        first = await call(client, "fetch_assigned_task", {
+            "task_id": tid, "dispatch_id": assigned[0]["dispatch_id"],
+        })
+        submitted = await call(client, "submit_stage_result", {
+            "task_id": tid,
+            "attempt_id": first["dispatch_id"],
+            "summary": "Initial Dot design submitted.\nAgentTodo acceptance: satisfied",
+        })
+        assert submitted["node_status"] == "succeeded", submitted
+
+        state = engine.get_requirement_graph_state(tid)
+        approval = next(node for node in state["graph"]["nodes"]
+                        if node["node_key"] == "human_approval")
+        approval_context = state["approval_contexts"][approval["node_id"]]
+        decision = engine.decide_requirement_graph_approval(
+            tid, approval["node_id"], approved=True, actor="muse", note=note,
+            authorized_by="Ning",
+            authorization_quote="统一加上今天吧；ah 页面还没改版，你替我批准吧",
+            authorization_at=authorization_at,
+            authorization_id="T-714-dot-approval-condition-once",
+            expected_context_digest=approval_context["context_digest"],
+        )
+
+        followup_assignment = (await call(client, "list_assigned_tasks"))["tasks"]
+        assert len(followup_assignment) == 1 and followup_assignment[0]["task_id"] == tid
+        dispatch_id = followup_assignment[0]["dispatch_id"]
+        first_followup = await call(client, "fetch_assigned_task", {
+            "task_id": tid, "dispatch_id": dispatch_id,
+        })
+        replay = await call(client, "fetch_assigned_task", {
+            "task_id": tid, "dispatch_id": dispatch_id,
+        })
+
+    condition, = first_followup["upstream_approval_conditions"]
+    assert condition["node_id"] == approval["node_id"]
+    assert condition["node_key"] == "human_approval"
+    assert condition["attempt_id"] == decision["attempt_id"]
+    assert condition["note"] == note
+    assert condition["delegated"] is True
+    assert condition["authorized_by"] == "Ning"
+    assert condition["authorization_at"] == authorization_at
+    assert "authorization_quote" not in condition and "authorization_id" not in condition
+    assert first_followup["graph_contract"]["upstream_approval_conditions"] == [condition]
+
+    graph_view = engine.get_my_requirement_graph_node(
+        tid, first_followup["graph_node_id"], first_followup["graph_attempt_id"],
+        first_followup["graph_fence"], "dot", actor="executor:dot", allow_push_node=True,
+    )
+    assert graph_view["upstream_approval_conditions"] == [condition]
+    assert first_followup["input_digest"] == graph_view["attempt"]["input_digest"]
+    assert first_followup["graph_contract"]["input_digest"] == first_followup["input_digest"]
+    assert replay["idempotent_replay"] is True
+    assert replay["graph_attempt_id"] == first_followup["graph_attempt_id"]
+    assert replay["upstream_approval_conditions"] == [condition]
+    assert replay["graph_contract"]["upstream_approval_conditions"] == [condition]
+    assert replay["input_digest"] == first_followup["input_digest"]
 
 
 @pytest.mark.parametrize("reason", [
