@@ -28,6 +28,7 @@ MUSE_TOOLS = {
     "complete_task", "get_delegated_acceptance_context", "delegated_acceptance", "request_rework",
     "list_merge_jobs", "enqueue_merge", "retry_merge",
     "get_requirement_graph_state", "create_requirement_graph_draft",
+    "reroute_requirement_graph_node",
     "edit_requirement_graph_draft", "seal_requirement_graph", "recover_requirement_graph_delivery",
     "preflight_requirement_graph_code_inputs", "repair_requirement_graph_code_inputs",
     "decide_requirement_graph_approval",
@@ -172,6 +173,8 @@ def test_tools_lists_are_role_separated(client):
                 "seal_requirement_graph", "repair_requirement_graph_code_inputs",
                 "preflight_requirement_graph_code_inputs"} & agent_names
     assert "expand_requirement_graph" in agent_names and "expand_requirement_graph" not in muse_names
+    assert "reroute_requirement_graph_node" in muse_names
+    assert "reroute_requirement_graph_node" not in agent_names
 
     denied_calls = [
         ("/mcp/muse", "muse-tok", name) for name in (
@@ -188,6 +191,7 @@ def test_tools_lists_are_role_separated(client):
             "seal_requirement_graph", "get_requirement_graph_state", "recover_requirement_graph_delivery",
             "decide_requirement_graph_approval",
             "preflight_requirement_graph_code_inputs", "repair_requirement_graph_code_inputs",
+            "reroute_requirement_graph_node",
         )
     ]
     for path, token, name in denied_calls:
@@ -196,6 +200,49 @@ def test_tools_lists_are_role_separated(client):
         }).json()["result"]
         assert denied["isError"] is True, (path, name, denied)
         assert denied["structuredContent"]["error"]["code"] == "unknown_tool"
+
+
+def test_sealed_graph_model_reroute_is_callable_only_on_muse(client):
+    engine = client.app.state.engine
+    task_id = engine.create_task(TaskCreate(
+        title="Muse-only graph model reroute", repo="agent-todo",
+    ))["id"]
+    insert_direct_graph_draft(client, task_id, [
+        {"node_key": "upstream"},
+        {
+            "node_key": "target",
+            "depends_on": ["upstream"],
+            "legacy_stage_config": {"default_executor": "codex", "model": "legacy-test-model"},
+        },
+    ])
+    engine.seal_requirement_graph(task_id, expected_revision=0)
+    node_id = next(
+        node["node_id"]
+        for node in engine.get_requirement_graph_state(task_id)["graph"]["nodes"]
+        if node["node_key"] == "target"
+    )
+
+    routed = call(client, "/mcp/muse", "muse-tok", "reroute_requirement_graph_node", {
+        "task_id": task_id,
+        "node_id": node_id,
+        "model": "gpt-6.3-astra",
+        "reason": "Use the approved Astra model.",
+    })
+    target = next(node for node in routed["graph"]["nodes"] if node["node_id"] == node_id)
+    assert target["status"] == "pending"
+    assert target["legacy_stage_config"]["model"] == "gpt-6.3-astra"
+
+    denied = rpc(client, "/mcp/agent", "agent-tok", "tools/call", {
+        "name": "reroute_requirement_graph_node",
+        "arguments": {
+            "task_id": task_id,
+            "node_id": node_id,
+            "model": "gpt-6.3-astra",
+            "reason": "Worker route changes are not allowed.",
+        },
+    }).json()["result"]
+    assert denied["isError"] is True
+    assert denied["structuredContent"]["error"]["code"] == "unknown_tool"
 
 
 def test_orchestrator_code_input_preflight_and_repair_use_guarded_engine_path(client):

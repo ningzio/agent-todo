@@ -112,8 +112,13 @@ def _activate(engine, task, root_id: str):
     )
 
 
-def _root_graph(stack, *, max_retries: int = 2, nodes: list[dict] | None = None):
+def _root_graph(
+    stack, *, max_retries: int = 2, nodes: list[dict] | None = None,
+    stage_routes: dict | None = None,
+):
     task = _new_task(stack, max_retries=max_retries)
+    if stage_routes is not None:
+        task = stack.db.update_task(task["id"], stage_routes=stage_routes)
     root = f"req:{task['id']}"
     _insert_requirement(stack.db, task["id"], root)
     nodes = nodes or [{"id": f"node:{task['id']}:only", "key": "only"}]
@@ -141,9 +146,466 @@ def _root_graph(stack, *, max_retries: int = 2, nodes: list[dict] | None = None)
             required_gate=spec.get("required_gate"),
             permissions=spec.get("permissions"),
             capabilities=spec.get("capabilities"),
+            legacy_stage_config=spec.get("legacy_stage_config"),
         )
     _activate(stack.engine, task, root)
     return task, root
+
+
+def test_failed_graph_model_reroute_then_rework_uses_new_model_and_preserves_contracts(stack):
+    task, root = _root_graph(stack, max_retries=0, nodes=[
+        {
+            "key": "prior",
+            "legacy_stage_config": {"default_executor": "codex", "model": "legacy-test-model"},
+        },
+        {
+            "key": "develop",
+            "dependencies": ("@prior",),
+            "legacy_stage_config": {"default_executor": "codex", "model": "legacy-test-model"},
+        },
+        {
+            "key": "independent_test",
+            "dependencies": ("@develop",),
+            "legacy_stage_config": {"default_executor": "codex", "model": "legacy-test-model"},
+        },
+        {
+            "key": "deploy",
+            "dependencies": ("@independent_test",),
+            "legacy_stage_config": {"default_executor": "codex", "model": "legacy-test-model"},
+        },
+        {
+            "key": "release_gate",
+            "dependencies": ("@deploy",),
+            "kind": "approval",
+            "execution_mode": "interactive",
+            "required_gate": True,
+        },
+    ])
+    node_ids = {key: f"node:{task['id']}:{key}" for key in (
+        "prior", "develop", "independent_test", "deploy", "release_gate",
+    )}
+
+    prior_claim = stack.engine.claim_requirement_graph_node(
+        task["id"], node_ids["prior"], "osaka-a1-01", executor="codex",
+    )
+    stack.engine.finish_requirement_graph_node(
+        task["id"], node_ids["prior"], prior_claim["attempt_id"], prior_claim["fence"],
+        "osaka-a1-01", "Prior work completed.",
+    )
+    failed_claim = stack.engine.claim_requirement_graph_node(
+        task["id"], node_ids["develop"], "osaka-a1-01", executor="codex",
+    )
+    stack.engine.finish_requirement_graph_node(
+        task["id"], node_ids["develop"], failed_claim["attempt_id"], failed_claim["fence"],
+        "osaka-a1-01", "The worker stream ended.", outcome="failed",
+    )
+
+    before = stack.engine.get_requirement_graph_state(task["id"])
+    assert before["task_status"] == "failed"
+    assert before["root_status"] == "failed"
+    original_nodes = {node["node_key"]: node for node in before["graph"]["nodes"]}
+    assert original_nodes["prior"]["status"] == "succeeded"
+    assert original_nodes["develop"]["status"] == "failed"
+    assert original_nodes["independent_test"]["status"] == "blocked"
+    assert original_nodes["deploy"]["status"] == "blocked"
+    assert original_nodes["release_gate"]["status"] == "blocked"
+    prior_attempt_before = dict(stack.db.query_one(
+        "SELECT attempt_id,ordinal,outcome,session_ref_json FROM attempt_history WHERE attempt_id=?",
+        (prior_claim["attempt_id"],),
+    ))
+    failed_attempt_before = dict(stack.db.query_one(
+        "SELECT attempt_id,ordinal,outcome,session_ref_json FROM attempt_history WHERE attempt_id=?",
+        (failed_claim["attempt_id"],),
+    ))
+
+    for key in ("develop", "independent_test", "deploy"):
+        stack.engine.reroute_requirement_graph_node(
+            task["id"], node_ids[key], "gpt-6.3-astra", "Use the approved Astra route.",
+            actor="muse",
+        )
+
+    rerouted = stack.engine.get_requirement_graph_state(task["id"])
+    assert rerouted["revision"] == before["revision"]
+    rerouted_nodes = {node["node_key"]: node for node in rerouted["graph"]["nodes"]}
+    protected_fields = (
+        "instruction", "acceptance", "kind", "depends_on", "permission_mode",
+        "required_permissions", "required_capabilities", "session_permissions_max",
+        "workspace_policy", "code_input", "code_output",
+    )
+    for key, original in original_nodes.items():
+        current = rerouted_nodes[key]
+        assert current["status"] == original["status"]
+        assert {field: current[field] for field in protected_fields} == {
+            field: original[field] for field in protected_fields
+        }
+        expected_config = dict(original["legacy_stage_config"])
+        if key in {"develop", "independent_test", "deploy"}:
+            expected_config["model"] = "gpt-6.3-astra"
+        assert current["legacy_stage_config"] == expected_config
+
+    audit = stack.db.query_one(
+        "SELECT actor,event_type,payload_json FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_node_model_rerouted' "
+        "AND json_extract(payload_json,'$.node_id')=? ORDER BY id DESC LIMIT 1",
+        (task["id"], node_ids["develop"]),
+    )
+    audit_payload = json.loads(audit["payload_json"])
+    assert audit["actor"] == "muse"
+    assert audit_payload["actor"] == "muse"
+    assert audit_payload["previous_model"] == "legacy-test-model"
+    assert audit_payload["requested_model"] == "gpt-6.3-astra"
+    assert audit_payload["node_id"] == node_ids["develop"]
+    assert audit_payload["reason"] == "Use the approved Astra route."
+
+    reopened = stack.engine.request_rework(
+        task["id"], "Retry development after changing its model.",
+        actor="muse", node_id=node_ids["develop"],
+    )
+    assert reopened["status"] == "running"
+    assert reopened["graph_rework"]["reset_blocked_descendant_node_ids"] == [
+        node_ids["independent_test"], node_ids["deploy"], node_ids["release_gate"],
+    ]
+    current_nodes = {
+        node["node_key"]: node
+        for node in stack.engine.get_requirement_graph_state(task["id"])["graph"]["nodes"]
+    }
+    assert current_nodes["prior"]["status"] == "succeeded"
+    assert current_nodes["develop"]["status"] == "pending"
+    assert current_nodes["independent_test"]["status"] == "pending"
+    assert current_nodes["deploy"]["status"] == "pending"
+    assert current_nodes["release_gate"]["status"] == "pending"
+    assert current_nodes["release_gate"]["required_gate"] is True
+
+    next_claim = stack.engine.claim_next_requirement_graph_node(
+        "osaka-a1-01", available_executors=["codex"],
+    )
+    assert next_claim["node_id"] == node_ids["develop"]
+    assert next_claim["model"] == "gpt-6.3-astra"
+    assert next_claim["node"]["legacy_stage_config"]["model"] == "gpt-6.3-astra"
+    live = stack.engine.get_my_requirement_graph_node(
+        task["id"], node_ids["develop"], next_claim["attempt_id"], next_claim["fence"],
+        worker_id="osaka-a1-01",
+    )
+    assert live["attempt"]["model"] == "gpt-6.3-astra"
+    assert live["node"]["legacy_stage_config"]["model"] == live["attempt"]["model"]
+
+    stack.engine.finish_requirement_graph_node(
+        task["id"], node_ids["develop"], next_claim["attempt_id"], next_claim["fence"],
+        "osaka-a1-01", "Development is complete.",
+    )
+    test_claim = stack.engine.claim_next_requirement_graph_node(
+        "osaka-a1-01", available_executors=["codex"],
+    )
+    assert test_claim["node_id"] == node_ids["independent_test"]
+    assert test_claim["model"] == "gpt-6.3-astra"
+    stack.engine.finish_requirement_graph_node(
+        task["id"], node_ids["independent_test"], test_claim["attempt_id"], test_claim["fence"],
+        "osaka-a1-01", "Independent tests passed.",
+    )
+    deploy_claim = stack.engine.claim_next_requirement_graph_node(
+        "osaka-a1-01", available_executors=["codex"],
+    )
+    assert deploy_claim["node_id"] == node_ids["deploy"]
+    assert deploy_claim["model"] == "gpt-6.3-astra"
+    stack.engine.finish_requirement_graph_node(
+        task["id"], node_ids["deploy"], deploy_claim["attempt_id"], deploy_claim["fence"],
+        "osaka-a1-01", "Deployment verification is complete.",
+    )
+    held_for_gate = stack.engine.get_requirement_graph_state(task["id"])
+    release_gate = next(
+        node for node in held_for_gate["graph"]["nodes"]
+        if node["node_id"] == node_ids["release_gate"]
+    )
+    assert held_for_gate["task_status"] == "in_review"
+    assert release_gate["status"] == "in_review"
+    assert release_gate["kind"] == "approval"
+    assert stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM attempt_history WHERE node_id=?", (node_ids["release_gate"],),
+    )["n"] == 0
+
+    prior_attempt_after = dict(stack.db.query_one(
+        "SELECT attempt_id,ordinal,outcome,session_ref_json FROM attempt_history WHERE attempt_id=?",
+        (prior_claim["attempt_id"],),
+    ))
+    failed_attempt_after = dict(stack.db.query_one(
+        "SELECT attempt_id,ordinal,outcome,session_ref_json FROM attempt_history WHERE attempt_id=?",
+        (failed_claim["attempt_id"],),
+    ))
+    assert prior_attempt_after == prior_attempt_before
+    assert failed_attempt_after == failed_attempt_before
+    assert json.loads(failed_attempt_after["session_ref_json"])["model"] == "legacy-test-model"
+    next_attempt_ref = json.loads(stack.db.query_one(
+        "SELECT session_ref_json FROM attempt_history WHERE attempt_id=?", (next_claim["attempt_id"],),
+    )["session_ref_json"])
+    assert next_attempt_ref["model"] == "gpt-6.3-astra"
+
+
+def test_failed_parallel_rework_restores_unattempted_cancelled_sibling_and_finishes_graph(stack):
+    task, _ = _root_graph(stack, max_retries=0, nodes=[
+        {"key": "failed-work", "legacy_stage_config": {
+            "name": "failed-work", "default_executor": "codex", "model": "previous-model",
+        }},
+        {"key": "parallel-work", "legacy_stage_config": {
+            "name": "parallel-work", "default_executor": "codex", "model": "previous-model",
+        }},
+    ])
+    failed_id = f"node:{task['id']}:failed-work"
+    sibling_id = f"node:{task['id']}:parallel-work"
+    failed_attempt = stack.engine.claim_requirement_graph_node(
+        task["id"], failed_id, "osaka-a1-01", executor="codex",
+    )
+    stack.engine.finish_requirement_graph_node(
+        task["id"], failed_id, failed_attempt["attempt_id"], failed_attempt["fence"],
+        "osaka-a1-01", "provider stream stopped", outcome="failed",
+    )
+    assert stack.db.query_one("SELECT status FROM nodes WHERE node_id=?", (sibling_id,))["status"] == "cancelled"
+    assert stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM attempt_history WHERE node_id=?", (sibling_id,),
+    )["n"] == 0
+
+    stack.engine.reroute_requirement_graph_node(
+        task["id"], failed_id, "gpt-6.3-astra", "Use the requested Codex route.", actor="muse",
+    )
+    reopened = stack.engine.request_rework(
+        task["id"], "Retry the failed work after rerouting.", actor="muse", node_id=failed_id,
+    )
+    assert reopened["status"] == "running"
+    assert reopened["graph_rework"]["reset_cancelled_unattempted_node_ids"] == [sibling_id]
+    assert stack.db.query_one("SELECT status FROM nodes WHERE node_id=?", (sibling_id,))["status"] == "pending"
+    assert stack.db.query_one(
+        "SELECT outcome,session_ref_json FROM attempt_history WHERE attempt_id=?",
+        (failed_attempt["attempt_id"],),
+    )["outcome"] == "failed"
+
+    rerun = stack.engine.claim_requirement_graph_node(
+        task["id"], failed_id, "osaka-a1-01", executor="codex",
+    )
+    assert rerun["model"] == "gpt-6.3-astra"
+    stack.engine.finish_requirement_graph_node(
+        task["id"], failed_id, rerun["attempt_id"], rerun["fence"],
+        "osaka-a1-01", "failed work completed",
+    )
+    sibling = stack.engine.claim_requirement_graph_node(
+        task["id"], sibling_id, "osaka-a1-01", executor="codex",
+    )
+    stack.engine.finish_requirement_graph_node(
+        task["id"], sibling_id, sibling["attempt_id"], sibling["fence"],
+        "osaka-a1-01", "parallel work completed",
+    )
+    final = stack.engine.get_requirement_graph_state(task["id"])
+    assert final["root_status"] == "awaiting_acceptance"
+    statuses = {node["node_id"]: node["status"] for node in final["graph"]["nodes"]}
+    assert statuses[failed_id] == statuses[sibling_id] == "succeeded"
+
+
+@pytest.mark.parametrize("blocker", ["sibling_attempt", "other_failed", "child_requirement"])
+def test_failed_graph_rework_fails_closed_without_partial_mutation(stack, blocker):
+    if blocker == "child_requirement":
+        task = _new_task(stack, max_retries=0)
+        root = f"req:{task['id']}"
+        failed_id = f"node:{task['id']}:failed-work"
+        parent_id = f"node:{task['id']}:expand"
+        child_id = f"req:{task['id']}:child"
+        child_node_id = f"node:{task['id']}:child:work"
+        _insert_requirement(stack.db, task["id"], root)
+        _insert_node(stack.db, task["id"], root, failed_id, key="failed-work")
+        _insert_node(stack.db, task["id"], root, parent_id, key="expand", can_expand=True)
+        _insert_requirement(
+            stack.db, task["id"], child_id, status="draft", depth=1,
+            parent_requirement_id=root, parent_node_id=parent_id,
+            permission_ceiling=_PERMISSIONS,
+        )
+        _insert_node(stack.db, task["id"], child_id, child_node_id, key="work")
+        _activate(stack.engine, task, root)
+        failed = stack.engine.claim_requirement_graph_node(
+            task["id"], failed_id, "osaka-a1-01", executor="codex",
+        )
+        parent = stack.engine.claim_requirement_graph_node(
+            task["id"], parent_id, "osaka-a1-01", executor="codex",
+        )
+        stack.engine.yield_requirement_graph_node_for_children(
+            task["id"], parent_id, parent["attempt_id"], parent["fence"],
+            "osaka-a1-01", child_id, "Expanded a child Requirement.",
+        )
+        stack.engine.finish_requirement_graph_node(
+            task["id"], failed_id, failed["attempt_id"], failed["fence"],
+            "osaka-a1-01", "failed work stopped", outcome="failed",
+        )
+    else:
+        task, _ = _root_graph(stack, max_retries=0, nodes=[
+            {"key": "failed-work", "legacy_stage_config": {"default_executor": "codex"}},
+            {"key": "parallel-work", "legacy_stage_config": {"default_executor": "codex"}},
+        ])
+        failed_id = f"node:{task['id']}:failed-work"
+        sibling_id = f"node:{task['id']}:parallel-work"
+        failed = stack.engine.claim_requirement_graph_node(
+            task["id"], failed_id, "osaka-a1-01", executor="codex",
+        )
+        if blocker == "sibling_attempt":
+            stack.engine.claim_requirement_graph_node(
+                task["id"], sibling_id, "osaka-a1-01", executor="codex",
+            )
+        stack.engine.finish_requirement_graph_node(
+            task["id"], failed_id, failed["attempt_id"], failed["fence"],
+            "osaka-a1-01", "failed work stopped", outcome="failed",
+        )
+        if blocker == "other_failed":
+            with stack.db.transaction() as conn:
+                conn.execute("UPDATE nodes SET status='failed' WHERE node_id=?", (sibling_id,))
+
+    node_before = [dict(row) for row in stack.db.query_all(
+        "SELECT node_id,status,legacy_stage_config_json FROM nodes WHERE task_id=? ORDER BY node_id",
+        (task["id"],),
+    )]
+    attempts_before = [dict(row) for row in stack.db.query_all(
+        "SELECT attempt_id,node_id,ordinal,outcome,session_ref_json FROM attempt_history "
+        "WHERE task_id=? ORDER BY ordinal,node_id", (task["id"],),
+    )]
+    task_before = dict(stack.db.query_one(
+        "SELECT status,needs_human,blocking_question,finished_at,status_revision "
+        "FROM tasks WHERE id=?", (task["id"],),
+    ))
+    requirements_before = [dict(row) for row in stack.db.query_all(
+        "SELECT requirement_id,status,revision FROM requirements WHERE task_id=? "
+        "ORDER BY depth,requirement_id", (task["id"],),
+    )]
+    event_count_before = stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM task_events WHERE task_id=?", (task["id"],),
+    )["n"]
+    reopened_events_before = stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_node_reopened'", (task["id"],),
+    )["n"]
+
+    with pytest.raises(EngineError) as denied:
+        stack.engine.request_rework(
+            task["id"], "Retry only after proving recovery is safe.",
+            actor="muse", node_id=failed_id,
+        )
+    assert denied.value.code == "state_conflict"
+    assert [dict(row) for row in stack.db.query_all(
+        "SELECT node_id,status,legacy_stage_config_json FROM nodes WHERE task_id=? ORDER BY node_id",
+        (task["id"],),
+    )] == node_before
+    assert [dict(row) for row in stack.db.query_all(
+        "SELECT attempt_id,node_id,ordinal,outcome,session_ref_json FROM attempt_history "
+        "WHERE task_id=? ORDER BY ordinal,node_id", (task["id"],),
+    )] == attempts_before
+    assert dict(stack.db.query_one(
+        "SELECT status,needs_human,blocking_question,finished_at,status_revision "
+        "FROM tasks WHERE id=?", (task["id"],),
+    )) == task_before
+    assert [dict(row) for row in stack.db.query_all(
+        "SELECT requirement_id,status,revision FROM requirements WHERE task_id=? "
+        "ORDER BY depth,requirement_id", (task["id"],),
+    )] == requirements_before
+    assert stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM task_events WHERE task_id=?", (task["id"],),
+    )["n"] == event_count_before
+    assert stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_node_reopened'", (task["id"],),
+    )["n"] == reopened_events_before
+
+
+@pytest.mark.parametrize("status", ["pending", "blocked"])
+def test_requirement_graph_model_reroute_keeps_pending_and_blocked_status(stack, status):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "upstream"},
+        {"key": "target", "dependencies": ("@upstream",)},
+    ])
+    node_id = f"node:{task['id']}:target"
+    if status == "blocked":
+        with stack.db.transaction() as conn:
+            conn.execute("UPDATE nodes SET status='blocked' WHERE node_id=?", (node_id,))
+
+    state = stack.engine.get_requirement_graph_state(task["id"])
+    original = next(node for node in state["graph"]["nodes"] if node["node_id"] == node_id)
+    assert original["status"] == status
+    changed = stack.engine.reroute_requirement_graph_node(
+        task["id"], node_id, "gpt-6.3-astra", "Use the alternate model.", actor="muse",
+    )
+    rerouted = next(node for node in changed["graph"]["nodes"] if node["node_id"] == node_id)
+    assert rerouted["status"] == status
+    assert rerouted["legacy_stage_config"]["model"] == "gpt-6.3-astra"
+
+
+def test_requirement_graph_model_reroute_rejects_running_succeeded_and_approval_nodes(stack):
+    running_task, _ = _root_graph(stack)
+    running_node = f"node:{running_task['id']}:only"
+    stack.engine.claim_requirement_graph_node(
+        running_task["id"], running_node, "osaka-a1-01", executor="codex",
+    )
+    with pytest.raises(EngineError, match="running"):
+        stack.engine.reroute_requirement_graph_node(
+            running_task["id"], running_node, "gpt-6.3-astra", "Switch model.", actor="muse",
+        )
+
+    succeeded_task, _ = _root_graph(stack)
+    succeeded_node = f"node:{succeeded_task['id']}:only"
+    succeeded_attempt = stack.engine.claim_requirement_graph_node(
+        succeeded_task["id"], succeeded_node, "osaka-a1-01", executor="codex",
+    )
+    stack.engine.finish_requirement_graph_node(
+        succeeded_task["id"], succeeded_node, succeeded_attempt["attempt_id"],
+        succeeded_attempt["fence"], "osaka-a1-01", "Node completed.",
+    )
+    with pytest.raises(EngineError, match="succeeded"):
+        stack.engine.reroute_requirement_graph_node(
+            succeeded_task["id"], succeeded_node, "gpt-6.3-astra", "Switch model.", actor="muse",
+        )
+
+    approval_task, _ = _root_graph(stack, nodes=[{
+        "key": "approval", "kind": "approval", "execution_mode": "interactive",
+        "required_gate": True,
+    }])
+    approval_node = f"node:{approval_task['id']}:approval"
+    with pytest.raises(EngineError, match="only agent Nodes"):
+        stack.engine.reroute_requirement_graph_node(
+            approval_task["id"], approval_node, "gpt-6.3-astra", "Switch model.", actor="muse",
+        )
+
+
+@pytest.mark.parametrize(("configured_executor", "route_override"), [
+    ("dot", None),
+    ("cue", None),
+    ("auto", None),
+    ("unsupported-executor", None),
+    ("codex", {"only": {"executor": "dot"}}),
+    ("codex", {"only": {"executor": "auto"}}),
+])
+def test_requirement_graph_model_reroute_rejects_non_codex_routes_without_mutation(
+    stack, configured_executor, route_override,
+):
+    task, _ = _root_graph(stack, nodes=[{
+        "key": "only",
+        "legacy_stage_config": {
+            "name": "only", "default_executor": configured_executor, "model": "previous-model",
+        },
+    }], stage_routes=route_override)
+    node_id = f"node:{task['id']}:only"
+    before = stack.db.query_one(
+        "SELECT status,legacy_stage_config_json FROM nodes WHERE node_id=?", (node_id,),
+    )
+    event_count = stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_node_model_rerouted'", (task["id"],),
+    )["n"]
+
+    with pytest.raises(EngineError) as denied:
+        stack.engine.reroute_requirement_graph_node(
+            task["id"], node_id, "gpt-6.3-astra", "Use only a supported model route.", actor="muse",
+        )
+
+    assert denied.value.code == "forbidden"
+    after = stack.db.query_one(
+        "SELECT status,legacy_stage_config_json FROM nodes WHERE node_id=?", (node_id,),
+    )
+    assert tuple(after) == tuple(before)
+    assert stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_node_model_rerouted'", (task["id"],),
+    )["n"] == event_count
 
 
 def _t618_like_enrolled_graph(stack):

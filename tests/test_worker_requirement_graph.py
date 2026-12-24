@@ -73,8 +73,10 @@ def _create_graph(engine, db, *, node_permissions: tuple[str, ...] = ("readonly"
     return task, [f"node:{task['id']}:1", f"node:{task['id']}:2"]
 
 
-def _create_dependent_write_graph(engine, db):
-    task = engine.create_task(TaskCreate(title="worker graph delivery integration", repo="agent-todo"))
+def _create_dependent_write_graph(engine, db, *, max_retries: int = 2):
+    task = engine.create_task(TaskCreate(
+        title="worker graph delivery integration", repo="agent-todo", max_retries=max_retries,
+    ))
     requirement_id = f"req:{task['id']}"
     manifest = {"task_id": task["id"], "requirement_id": requirement_id}
     writer_id = f"node:{task['id']}:writer"
@@ -117,6 +119,96 @@ def _create_dependent_write_graph(engine, db):
         expected_plan_sha256=engine._graph_plan_sha256(task),
     )
     return task, writer_id, verifier_id
+
+
+@pytest.mark.asyncio
+async def test_rerouted_graph_model_reaches_codex_adapter_command(tmp_path, settings):
+    app = create_app(settings)
+    repo = _make_repo(tmp_path)
+    codex_bin = tmp_path / "bin" / "codex"
+    codex_bin.parent.mkdir()
+    argv_path = tmp_path / "codex-argv.json"
+    codex_bin.write_text(f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+Path({str(argv_path)!r}).write_text(json.dumps(args), encoding="utf-8")
+Path(args[args.index("-o") + 1]).write_text("node completed", encoding="utf-8")
+print(json.dumps({{"type": "thread.started", "thread_id": "rerouted-thread"}}))
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "node completed"}}}}))
+""", encoding="utf-8")
+    codex_bin.chmod(0o755)
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://hub.test") as client:
+            hub = HubClient("http://hub.test", settings.worker_token, client=client)
+            task, writer_id, _verifier_id = _create_dependent_write_graph(
+                app.state.engine, app.state.db, max_retries=0,
+            )
+            with app.state.db.transaction() as conn:
+                config = json.loads(conn.execute(
+                    "SELECT legacy_stage_config_json FROM nodes WHERE node_id=?", (writer_id,),
+                ).fetchone()["legacy_stage_config_json"])
+                config["model"] = "previous-model"
+                conn.execute(
+                    "UPDATE nodes SET legacy_stage_config_json=? WHERE node_id=?",
+                    (canonical_json(config), writer_id),
+                )
+            await hub.heartbeat(
+                worker_id="osaka-a1-01", name="Osaka Codex",
+                capabilities=["codex", "linux", "server-ops"],
+                max_concurrency=1, running_task_ids=[],
+            )
+            failed = app.state.engine.claim_requirement_graph_node(
+                task["id"], writer_id, "osaka-a1-01", executor="codex",
+            )
+            assert failed["model"] == "previous-model"
+            app.state.engine.finish_requirement_graph_node(
+                task["id"], writer_id, failed["attempt_id"], failed["fence"],
+                "osaka-a1-01", "simulated provider failure", outcome="failed",
+            )
+            app.state.engine.reroute_requirement_graph_node(
+                task["id"], writer_id, "gpt-6.3-astra", "Route the retry to Astra.", actor="muse",
+            )
+            app.state.engine.request_rework(
+                task["id"], "Retry after the requested model change.", actor="muse", node_id=writer_id,
+            )
+
+            config = WorkerConfig(
+                worker_id="osaka-a1-01", hub_url="http://hub.test",
+                worker_token=settings.worker_token, agent_mcp_token=settings.agent_mcp_token,
+                capabilities=["codex", "linux", "server-ops"], concurrency_limit=1,
+                codex_bin=str(codex_bin), worktree_root=str(tmp_path / "worktrees"),
+                scratch_root=str(tmp_path / "scratch"), repos={"agent-todo": str(repo)},
+            )
+            daemon = WorkerDaemon(
+                config, hub,
+                WorktreeManager(config.repos, config.worktree_root, config.scratch_root),
+                build_adapters(config),
+            )
+            await daemon.heartbeat_once()
+            assert await daemon.poll_once()
+            await asyncio.gather(*list(daemon._running.values()))
+
+            argv = json.loads(argv_path.read_text(encoding="utf-8"))
+            model_indices = [index for index, arg in enumerate(argv) if arg == "-m"]
+            assert len(model_indices) == 1
+            assert argv[model_indices[0] + 1] == "gpt-6.3-astra"
+            assert "previous-model" not in argv
+            latest = app.state.db.query_one(
+                "SELECT outcome,session_ref_json FROM attempt_history WHERE node_id=? "
+                "ORDER BY ordinal DESC LIMIT 1", (writer_id,),
+            )
+            assert latest["outcome"] == "completed"
+            assert json.loads(latest["session_ref_json"])["model"] == "gpt-6.3-astra"
+
+            history = app.state.db.query_all(
+                "SELECT outcome,session_ref_json FROM attempt_history WHERE node_id=? ORDER BY ordinal",
+                (writer_id,),
+            )
+            assert history[0]["outcome"] == "failed"
+            assert json.loads(history[0]["session_ref_json"])["model"] == "previous-model"
 
 
 async def test_default_graph_runs_isolated_deployment_probes(tmp_path, settings, monkeypatch):
