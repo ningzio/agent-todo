@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from server.auth import COOKIE_NAME
 from server.db import now_iso
+from server.github import GitHubError
 from server.main import create_app
 from shared.models import PRState, TaskCreate, WorkerFinalizeRequest, WorkerHeartbeatRequest, WorkflowType
 from shared.requirement_graph import Requirement, graph_attempt_branch, manifest_digest
@@ -394,6 +395,50 @@ def _delegated_item(task_id: str, digest: str, *, decision: str = "accept",
     }
 
 
+def _publish_legacy_delivery(client, task_id: str, commit_sha: str) -> dict:
+    engine = client.app.state.engine
+    task = engine._get(task_id)
+    branch = f"agent/{task_id}"
+    write_stages = {
+        stage["name"] for stage in task["plan"]["stages"]
+        if stage["default_permission"] == "workspace-write"
+    }
+    history = list(task["stage_history"])
+    index = (next(
+        index for index in range(len(history) - 1, -1, -1)
+        if history[index]["stage"] in write_stages
+    ) if write_stages else len(history) - 1)
+    assert history[index]["outcome"] == "completed"
+    history[index] = {
+        **history[index],
+        "artifacts": {
+            **history[index].get("artifacts", {}),
+            "branch_name": branch,
+            "commit_sha": commit_sha,
+        },
+    }
+    engine.db.update_task(
+        task_id,
+        artifacts={**task["artifacts"], "branch_name": branch,
+                   "commit_sha": commit_sha, "pushed": True},
+        stage_history=history,
+    )
+    return engine._get(task_id)
+
+
+def _final_readonly_research_task(client, title: str, *, repo: str) -> dict:
+    engine = client.app.state.engine
+    task = engine.create_task(TaskCreate(
+        title=title, repo=repo, workflow_type=WorkflowType.RESEARCH,
+        stage_executor="antigravity",
+    ))
+    claimed = engine.claim("delegated-research-worker", ["antigravity"], finalize_push_check=False)
+    assert claimed["id"] == task["id"]
+    finished = engine.submit_stage_result(task["id"], "Read-only research report.")
+    assert finished["status"] == "in_review"
+    return engine._get(task["id"])
+
+
 def _call_delegated(client, items: list[dict], **auth_overrides):
     return call(
         client, "/mcp/muse", "muse-tok", "delegated_acceptance",
@@ -602,6 +647,35 @@ def test_delegated_batch_uses_independent_context_and_verification(client):
     assert engine.db.list_events(accepted_task["id"])[-1]["payload"]["verification_summary"] == accepted_item["verification_summary"]
 
 
+def test_delegated_batch_continues_after_non_string_decision(client):
+    first = _final_legacy_task(client, "delegated malformed batch first")
+    malformed = _final_legacy_task(client, "delegated malformed batch middle")
+    last = _final_legacy_task(client, "delegated malformed batch last")
+    engine = client.app.state.engine
+    first_context = _delegated_context(client, first["id"])
+    malformed_context = _delegated_context(client, malformed["id"])
+    last_context = _delegated_context(client, last["id"])
+    first_item = _delegated_item(first["id"], first_context["expected_context_digest"])
+    malformed_item = _delegated_item(
+        malformed["id"], malformed_context["expected_context_digest"], decision=[],
+    )
+    last_item = _delegated_item(last["id"], last_context["expected_context_digest"])
+
+    result = _call_delegated(client, [first_item, malformed_item, last_item])
+    assert [item["ok"] for item in result["results"]] == [True, False, True]
+    assert result["results"][1]["error"]["code"] == "invalid_arguments"
+    assert engine._get(first["id"])["status"] == "done"
+    assert engine._get(malformed["id"])["status"] == "in_review"
+    assert engine._get(last["id"])["status"] == "done"
+    assert engine.db.query_one(
+        "SELECT COUNT(*) AS n FROM delegated_acceptance_actions WHERE task_id=?", (malformed["id"],),
+    )["n"] == 0
+
+    replay = _call_delegated(client, [first_item])
+    assert replay["results"][0]["error"]["code"] == "replayed_action"
+    assert engine._get(last["id"])["status"] == "done"
+
+
 def test_delegated_action_id_ignores_verification_wording(client):
     engine = client.app.state.engine
     source_id = engine._delegated_acceptance_source_id(
@@ -638,26 +712,32 @@ def test_delegated_action_id_ignores_verification_wording(client):
 
 
 def test_delegated_final_transaction_rechecks_legacy_context(client, monkeypatch):
-    task = _final_legacy_task(client, "delegated final context transaction check")
+    task = _final_legacy_task(
+        client, "delegated final delivery transaction check", repo="agent-todo",
+    )
+    task = _publish_legacy_delivery(client, task["id"], "a" * 40)
     engine = client.app.state.engine
+    engine.github.repository = lambda repo: "ningzio/agent-todo"
+    engine.github.compare_branches = lambda repo, base, head: type("Comparison", (), {
+        "has_diff": False, "base_sha": "9" * 40, "head_sha": task["artifacts"]["commit_sha"],
+    })()
     context = _delegated_context(client, task["id"])
     item = _delegated_item(task["id"], context["expected_context_digest"])
     original_summary = task["result_summary"]
-    original_refresh = engine._refresh_existing_delegated_pr
-    calls = 0
+    original_verify = engine._verify_legacy_delivery_pr_evidence
 
-    def refresh_with_context_change(task_id: str):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            engine.db.update_task(task_id, result_summary="changed after context read")
-        return original_refresh(task_id)
+    def verify_with_context_change(snapshot: dict):
+        assert not engine.db._conn.in_transaction
+        proof = original_verify(snapshot)
+        _publish_legacy_delivery(client, task["id"], "c" * 40)
+        return proof
 
-    monkeypatch.setattr(engine, "_refresh_existing_delegated_pr", refresh_with_context_change)
+    monkeypatch.setattr(engine, "_verify_legacy_delivery_pr_evidence", verify_with_context_change)
     result = _call_delegated(client, [item])
     assert result["results"][0]["error"]["code"] == "context_mismatch"
     assert engine._get(task["id"])["status"] == "in_review"
     assert engine._get(task["id"])["result_summary"] == original_summary
+    assert engine._get(task["id"])["artifacts"]["commit_sha"] == "c" * 40
     assert engine.db.query_one(
         "SELECT COUNT(*) AS n FROM delegated_acceptance_actions WHERE task_id=?", (task["id"],),
     )["n"] == 0
@@ -807,12 +887,21 @@ def test_delegated_legacy_explicit_pr_without_published_branch_is_rejected(clien
 
 def test_delegated_legacy_open_pr_with_branch_is_rejected(client):
     task = _final_legacy_task(client, "delegated open legacy PR", repo="agent-todo")
+    task = _publish_legacy_delivery(client, task["id"], "5" * 40)
     engine = client.app.state.engine
     engine.db.update_task(
-        task["id"], artifacts={"branch_name": f"agent/{task['id']}", "pushed": True},
+        task["id"],
         pr_state="open", pr_number=992,
         pr_url="https://github.com/ningzio/agent-todo/pull/992", pr_base="main",
     )
+    engine.github.repository = lambda repo: "ningzio/agent-todo"
+    engine.github.get = lambda repo, number, head, base: type("PR", (), {
+        "number": number, "url": f"https://github.com/{repo}/pull/{number}",
+        "state": PRState.OPEN, "base": base, "head_sha": task["artifacts"]["commit_sha"],
+    })()
+    engine.github.compare_branches = lambda repo, base, head: type("Comparison", (), {
+        "has_diff": True, "base_sha": "6" * 40, "head_sha": task["artifacts"]["commit_sha"],
+    })()
     context = _delegated_context(client, task["id"])
     result = _call_delegated(client, [_delegated_item(task["id"], context["expected_context_digest"])])
     assert result["results"][0]["error"]["code"] == "pr_not_merged"
@@ -822,29 +911,206 @@ def test_delegated_legacy_open_pr_with_branch_is_rejected(client):
     )["n"] == 0
 
 
-def test_delegated_legacy_syncs_published_branch_before_final_pr_gate(client, monkeypatch):
-    task = _final_legacy_task(client, "delegated merged legacy PR sync", repo="agent-todo")
+def test_delegated_legacy_accepts_merged_pr_at_current_commit(client):
+    task = _final_legacy_task(client, "delegated current merged legacy PR", repo="agent-todo")
+    task = _publish_legacy_delivery(client, task["id"], "7" * 40)
     engine = client.app.state.engine
     engine.db.update_task(
-        task["id"], artifacts={"branch_name": f"agent/{task['id']}", "pushed": True},
+        task["id"], pr_state=PRState.MERGED.value, pr_number=996,
+        pr_url="https://github.com/ningzio/agent-todo/pull/996", pr_base="main",
     )
-    sync_calls: list[str] = []
+    engine.github.repository = lambda repo: "ningzio/agent-todo"
+    engine.github.get = lambda repo, number, head, base: type("PR", (), {
+        "number": number, "url": f"https://github.com/{repo}/pull/{number}",
+        "state": PRState.MERGED, "base": base, "head_sha": task["artifacts"]["commit_sha"],
+    })()
+    context = _delegated_context(client, task["id"])
+    result = _call_delegated(
+        client, [_delegated_item(task["id"], context["expected_context_digest"])],
+    )
+    assert result["results"][0]["ok"] is True
+    proof = engine.db.list_events(task["id"])[-1]["payload"]["legacy_delivery_proof"]
+    assert proof["proof"] == "merged_pr"
+    assert proof["pr_head_sha"] == task["artifacts"]["commit_sha"]
 
-    def sync_pr_state(task_id: str):
-        sync_calls.append(task_id)
-        return engine.db.update_task(
-            task_id, pr_state=PRState.MERGED.value, pr_number=993,
-            pr_url=f"https://github.com/ningzio/agent-todo/pull/993", pr_base="main",
-        )
 
-    monkeypatch.setattr(engine, "sync_pr_state", sync_pr_state)
+def test_delegated_code_task_without_published_branch_fails_closed(client):
+    task = _final_legacy_task(client, "delegated missing legacy branch", repo="agent-todo")
+    engine = client.app.state.engine
+    context = _delegated_context(client, task["id"])
+    result = _call_delegated(
+        client, [_delegated_item(task["id"], context["expected_context_digest"])],
+    )
+    assert result["results"][0]["error"]["code"] == "pr_not_merged"
+    assert engine._get(task["id"])["status"] == "in_review"
+    assert engine.db.query_one(
+        "SELECT COUNT(*) AS n FROM delegated_acceptance_actions WHERE task_id=?", (task["id"],),
+    )["n"] == 0
+
+
+def test_delegated_readonly_research_without_branch_needs_no_pr(client):
+    task = _final_readonly_research_task(client, "delegated readonly report", repo="agent-todo")
+    engine = client.app.state.engine
     context = _delegated_context(client, task["id"])
     result = _call_delegated(
         client, [_delegated_item(task["id"], context["expected_context_digest"])],
     )
     assert result["results"][0]["ok"] is True
     assert engine._get(task["id"])["status"] == "done"
-    assert sync_calls == [task["id"]] * 3
+    event = engine.db.list_events(task["id"])[-1]
+    assert event["payload"]["legacy_delivery_proof"]["proof"] == "no_code_delivery"
+
+
+def test_delegated_published_readonly_report_still_requires_pr_gate(client):
+    task = _final_readonly_research_task(client, "delegated published readonly report", repo="agent-todo")
+    task = _publish_legacy_delivery(client, task["id"], "8" * 40)
+    engine = client.app.state.engine
+    engine.github.repository = lambda repo: "ningzio/agent-todo"
+    engine.github.compare_branches = lambda repo, base, head: type("Comparison", (), {
+        "has_diff": True, "base_sha": "9" * 40, "head_sha": task["artifacts"]["commit_sha"],
+    })()
+
+    context = _delegated_context(client, task["id"])
+    result = _call_delegated(
+        client, [_delegated_item(task["id"], context["expected_context_digest"])],
+    )
+    assert result["results"][0]["error"]["code"] == "pr_not_merged"
+    assert engine._get(task["id"])["status"] == "in_review"
+    assert engine.db.query_one(
+        "SELECT COUNT(*) AS n FROM delegated_acceptance_actions WHERE task_id=?", (task["id"],),
+    )["n"] == 0
+
+
+def test_delegated_code_task_accepts_server_verified_current_no_diff(client):
+    task = _final_legacy_task(client, "delegated current no-diff proof", repo="agent-todo")
+    task = _publish_legacy_delivery(client, task["id"], "b" * 40)
+    engine = client.app.state.engine
+    engine.github.repository = lambda repo: "ningzio/agent-todo"
+
+    def compare(repo, base, head):
+        assert not engine.db._conn.in_transaction
+        assert base == "main"
+        assert head == task["artifacts"]["branch_name"]
+        return type("Comparison", (), {
+            "has_diff": False, "base_sha": "b" * 40, "head_sha": task["artifacts"]["commit_sha"],
+        })()
+
+    engine.github.compare_branches = compare
+    context = _delegated_context(client, task["id"])
+    result = _call_delegated(
+        client, [_delegated_item(task["id"], context["expected_context_digest"])],
+    )
+    assert result["results"][0]["ok"] is True
+    proof = engine.db.list_events(task["id"])[-1]["payload"]["legacy_delivery_proof"]
+    assert proof["proof"] == "verified_no_diff"
+    assert proof["head_sha"] == task["artifacts"]["commit_sha"]
+
+
+def test_delegated_legacy_merged_pr_must_match_current_commit(client):
+    task = _final_legacy_task(client, "delegated stale merged legacy PR", repo="agent-todo")
+    task = _publish_legacy_delivery(client, task["id"], "c" * 40)
+    engine = client.app.state.engine
+    engine.db.update_task(
+        task["id"], pr_state=PRState.MERGED.value, pr_number=994,
+        pr_url="https://github.com/ningzio/agent-todo/pull/994", pr_base="main",
+    )
+    engine.github.repository = lambda repo: "ningzio/agent-todo"
+    engine.github.get = lambda repo, number, head, base: type("PR", (), {
+        "number": number, "url": f"https://github.com/{repo}/pull/{number}",
+        "state": PRState.MERGED, "base": base, "head_sha": "a" * 40,
+    })()
+    engine.github.compare_branches = lambda repo, base, head: type("Comparison", (), {
+        "has_diff": True, "base_sha": "d" * 40, "head_sha": "c" * 40,
+    })()
+    context = _delegated_context(client, task["id"])
+    result = _call_delegated(
+        client, [_delegated_item(task["id"], context["expected_context_digest"])],
+    )
+    assert result["results"][0]["error"]["code"] == "pr_not_merged"
+    assert engine._get(task["id"])["status"] == "in_review"
+    assert engine.db.query_one(
+        "SELECT COUNT(*) AS n FROM delegated_acceptance_actions WHERE task_id=?", (task["id"],),
+    )["n"] == 0
+
+
+def test_delegated_legacy_rejects_remote_branch_moved_since_delivery(client):
+    task = _final_legacy_task(client, "delegated moved legacy branch", repo="agent-todo")
+    task = _publish_legacy_delivery(client, task["id"], "e" * 40)
+    engine = client.app.state.engine
+    engine.github.repository = lambda repo: "ningzio/agent-todo"
+    engine.github.compare_branches = lambda repo, base, head: type("Comparison", (), {
+        "has_diff": False, "base_sha": "f" * 40, "head_sha": "1" * 40,
+    })()
+    context = _delegated_context(client, task["id"])
+    result = _call_delegated(
+        client, [_delegated_item(task["id"], context["expected_context_digest"])],
+    )
+    assert result["results"][0]["error"]["code"] == "pr_not_merged"
+    assert engine._get(task["id"])["status"] == "in_review"
+    assert engine.db.query_one(
+        "SELECT COUNT(*) AS n FROM delegated_acceptance_actions WHERE task_id=?", (task["id"],),
+    )["n"] == 0
+
+
+def test_delegated_legacy_ignores_stale_cached_merge_when_github_unavailable(client):
+    task = _final_legacy_task(client, "delegated unavailable stale merged PR", repo="agent-todo")
+    task = _publish_legacy_delivery(client, task["id"], "2" * 40)
+    engine = client.app.state.engine
+    engine.db.update_task(
+        task["id"], pr_state=PRState.MERGED.value, pr_number=995,
+        pr_url="https://github.com/ningzio/agent-todo/pull/995", pr_base="main",
+    )
+    engine.github.repository = lambda repo: "ningzio/agent-todo"
+
+    def unavailable(*args):
+        raise GitHubError("GitHub is unavailable")
+
+    engine.github.get = unavailable
+    engine.github.compare_branches = unavailable
+    context = _delegated_context(client, task["id"])
+    result = _call_delegated(
+        client, [_delegated_item(task["id"], context["expected_context_digest"])],
+    )
+    assert result["results"][0]["error"]["code"] == "pr_not_merged"
+    assert engine._get(task["id"])["status"] == "in_review"
+
+
+def test_delegated_legacy_accepts_current_verified_merge_job_without_github(client):
+    task = _final_legacy_task(client, "delegated current merge job", repo="agent-todo")
+    task = _publish_legacy_delivery(client, task["id"], "3" * 40)
+    engine = client.app.state.engine
+    merge_commit = "4" * 40
+    with engine.db.transaction() as conn:
+        cursor = conn.execute(
+            "INSERT INTO merge_jobs(task_id,repo,source_branch,target_branch,source_sha,review_entry_id,"
+            "status,merge_commit_sha,created_at,updated_at,finished_at) "
+            "VALUES (?,?,?,?,?,?,'succeeded',?,?,?,?)",
+            (task["id"], "agent-todo", task["artifacts"]["branch_name"], "main",
+             task["artifacts"]["commit_sha"], task["review_entry_id"], merge_commit,
+             now_iso(), now_iso(), now_iso()),
+        )
+        job_id = cursor.lastrowid
+        engine.db.update_task(
+            task["id"], merge_job_id=job_id, merge_status="succeeded",
+            merge_commit_sha=merge_commit,
+        )
+    context = _delegated_context(client, task["id"])
+    result = _call_delegated(
+        client, [_delegated_item(task["id"], context["expected_context_digest"])],
+    )
+    assert result["results"][0]["ok"] is True
+    proof = engine.db.list_events(task["id"])[-1]["payload"]["legacy_delivery_proof"]
+    assert proof["proof"] == "verified_merge_job"
+    assert proof["source_sha"] == task["artifacts"]["commit_sha"]
+
+
+def test_delegated_context_digest_binds_repository_and_target_base(client):
+    task = _final_legacy_task(client, "delegated base-bound context")
+    engine = client.app.state.engine
+    first = _delegated_context(client, task["id"])
+    engine.db.update_task(task["id"], repo="agent-todo", base_branch="release")
+    second = _delegated_context(client, task["id"])
+    assert second["expected_context_digest"] != first["expected_context_digest"]
 
 
 def test_delegated_graph_writer_requires_current_merged_delivery_pr(client):

@@ -51,10 +51,11 @@ INSTRUCTIONS = (
     "reject_target when rejecting. Supply Ning's verbatim authorization and timezone-aware time. "
     "A graph reject target is node:<node_id> for a safe node or side_effect:<node_id> only when "
     "Ning explicitly authorized reopening that side effect. Graph writer PR evidence is checked "
-    "against the current delivery commit. Intermediate human gates remain Dashboard/API-only. "
-    "authorization_source_id is a stable hash derived from authorization fields, not a canonical "
-    "chat message ID and not proof of authenticity. The Hub trusts the authenticated Muse channel's "
-    "self-report and does not independently verify chat content. One standing authorization may "
+    "against the current delivery commit. Legacy intermediate human gates remain Dashboard/API-only. "
+    "Required graph approval Nodes keep the separate Ning-authorized delegated approval path. "
+    "authorization_source_id is a stable hash derived from authorization fields. It has no canonical "
+    "chat-message linkage and provides no proof of authenticity. The Hub trusts the authenticated "
+    "Muse channel's self-report and does not independently verify chat content. One standing authorization may "
     "produce distinct action IDs for different tasks or review visits. Single-use checks reject an "
     "identical old request, while expected_context_digest rejects reuse against a different visit. "
     "They do not prevent Wally from constructing a new request from an old quote, which remains "
@@ -76,7 +77,7 @@ INSTRUCTIONS = (
     "the default full view preserves audit history. Creation receipts preview the saved brief "
     "and report advisory eligibility; diagnostics do not guarantee a claim. "
     "Tool errors have isError=true and error {code,message,retryable,fields}. "
-    "Do not use complete_task to decide legacy human gates or accept a root Requirement. "
+    "Do not use complete_task to decide intermediate legacy human gates or accept a root Requirement. "
     "Use delegated_acceptance only with Ning authorization for final root decisions. "
     "Use the authenticated Dashboard/API for non-delegated human decisions."
 )
@@ -582,8 +583,9 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
     ) -> dict[str, Any]:
         """Read current eligible root review digests and graph writer publication identities.
 
-        A later decision must pass each returned expected_context_digest. Graph code deliveries
-        also require a matching merged PR or server-verified no-diff evidence.
+        This preflight does not synchronize PR state or create a PR. A later decision must pass
+        each returned expected_context_digest. The final decision independently checks current
+        legacy or graph delivery evidence without trusting cached PR state.
         """
         return engine.get_delegated_acceptance_context(task_ids)
 
@@ -598,8 +600,10 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
         Each item requires task_id, decision, expected_context_digest, and its own
         verification_summary. A reject also requires reject_target. Graph writer PRs
-        must identify current delivery node_id, attempt_id, and pr_number. Failures
-        are reported per item without rolling back successful decisions.
+        must identify current delivery node_id, attempt_id, and pr_number. Legacy code
+        delivery requires a current commit-bound merged PR, verified merge job, or no-diff
+        proof. Cached PR state alone is insufficient. Failures are reported per item without
+        rolling back successful decisions.
         """
         result = engine.delegated_acceptance(
             items,
