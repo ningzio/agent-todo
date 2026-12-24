@@ -29,6 +29,7 @@ MUSE_TOOLS = {
     "get_requirement_graph_state", "create_requirement_graph_draft",
     "edit_requirement_graph_draft", "seal_requirement_graph", "recover_requirement_graph_delivery",
     "preflight_requirement_graph_code_inputs", "repair_requirement_graph_code_inputs",
+    "decide_requirement_graph_approval",
 }
 AGENT_TOOLS = {
     "get_my_task", "report_progress", "request_clarification",
@@ -164,6 +165,8 @@ def test_tools_lists_are_role_separated(client):
     assert not forbidden_human_actions & muse_names
     assert "approve_proposal" in muse_names and "approve_proposal" not in agent_names
     assert "complete_task" in muse_names and "complete_task" not in agent_names
+    assert "decide_requirement_graph_approval" in muse_names
+    assert "decide_requirement_graph_approval" not in agent_names
     assert not {"create_requirement_graph_draft", "edit_requirement_graph_draft",
                 "seal_requirement_graph", "repair_requirement_graph_code_inputs",
                 "preflight_requirement_graph_code_inputs"} & agent_names
@@ -182,6 +185,7 @@ def test_tools_lists_are_role_separated(client):
             "request_rework",
             "create_requirement_graph_draft", "edit_requirement_graph_draft",
             "seal_requirement_graph", "get_requirement_graph_state", "recover_requirement_graph_delivery",
+            "decide_requirement_graph_approval",
             "preflight_requirement_graph_code_inputs", "repair_requirement_graph_code_inputs",
         )
     ]
@@ -342,6 +346,47 @@ def test_wally_complete_task_uses_verified_no_diff_waiver_and_is_not_on_agent_mc
     })
     assert completed["status"] == "done"
     assert completed["pr_state"] == "not_required"
+
+
+def test_muse_can_record_only_authorized_graph_approval_decision(client):
+    task = call(client, "/mcp/muse", "muse-tok", "create_task", {"title": "delegated graph gate"})
+    task_id = task["id"]
+    insert_direct_graph_draft(client, task_id, [
+        {"node_key": "approval", "kind": "approval", "execution_mode": "interactive",
+         "required_gate": True, "workspace_policy": "none"},
+    ])
+    sealed = call(client, "/mcp/muse", "muse-tok", "seal_requirement_graph", {
+        "task_id": task_id, "expected_revision": 0,
+    })
+    approval = next(node for node in sealed["graph"]["nodes"] if node["node_key"] == "approval")
+    assert approval["status"] == "in_review"
+
+    missing_auth = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "decide_requirement_graph_approval",
+        "arguments": {"task_id": task_id, "node_id": approval["node_id"], "decision": "approved"},
+    }).json()["result"]
+    assert missing_auth["isError"] is True
+
+    decided = call(client, "/mcp/muse", "muse-tok", "decide_requirement_graph_approval", {
+        "task_id": task_id,
+        "node_id": approval["node_id"],
+        "decision": "approved",
+        "authorized_by": "Ning",
+        "authorization_quote": "ah 页面还没改版，我没有地方审批，你替我批准吧",
+        "authorization_at": "2026-12-23T21:36:00+08:00",
+        "note": "六视图统一加本地今天，通知不例外",
+    })
+    assert decided["verdict"] == "approved"
+    assert client.app.state.engine.get_requirement_graph_state(task_id)["graph"]["nodes"][0]["status"] == "succeeded"
+
+    agent_tools = rpc(client, "/mcp/agent", "agent-tok", "tools/list").json()["result"]["tools"]
+    assert "decide_requirement_graph_approval" not in {tool["name"] for tool in agent_tools}
+    dot_call = rpc(client, "/mcp/agent", "agent-tok", "tools/call", {
+        "name": "decide_requirement_graph_approval",
+        "arguments": {"task_id": task_id, "node_id": approval["node_id"], "decision": "approved"},
+    }).json()["result"]
+    assert dot_call["isError"] is True
+    assert dot_call["structuredContent"]["error"]["code"] == "unknown_tool"
 
 
 def test_orchestrator_mcp_graph_plan_revision_and_human_gate_isolation(client):

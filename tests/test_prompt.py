@@ -125,6 +125,27 @@ def test_graph_prompt_prioritizes_rework_feedback_and_acceptance_marker(tmp_path
     )
 
 
+def test_graph_prompt_shows_upstream_approval_condition(tmp_path):
+    note = "六视图统一加本地今天，通知不例外"
+    prompt = build_graph_prompt(
+        {
+            "id": "T-714", "title": "Delegated approval condition", "permission_mode": "readonly",
+            "_graph_execution": {"upstream_approval_conditions": [{
+                "node_id": "node:T-714:approval", "node_key": "approval",
+                "attempt_id": "approval-attempt", "note": note, "delegated": True,
+            }]},
+        },
+        {"node_id": "node:T-714:develop", "node_key": "develop",
+         "instruction": "Implement the approved feature."},
+        WorktreeHandle(workdir=tmp_path / "wt", repo_path=tmp_path / "app",
+                       branch_name=None, is_git=True),
+        attempt_id="develop-attempt", fence=1, worker_id="osaka-a1-01",
+    )
+    assert "UPSTREAM APPROVAL CONDITIONS" in prompt
+    assert "Condition from approved Node approval (attempt approval-attempt):" in prompt
+    assert note in prompt
+
+
 @pytest.mark.parametrize("server_ops", [True, False])
 def test_graph_prompt_limits_host_git_network_and_credentials(tmp_path, server_ops):
     prompt = build_graph_prompt(

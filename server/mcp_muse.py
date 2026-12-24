@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from datetime import datetime
 from typing import Annotated, Any, Literal, Sequence
 
 from mcp.server.fastmcp import FastMCP
@@ -44,9 +45,11 @@ INSTRUCTIONS = (
     "more than one agent Node can be reopened. "
     "Wally may use complete_task to accept an in_review task after checking its result and "
     "acceptance criteria, and approve_proposal to release a draft into the queue. "
-    "Human gate decisions, Requirement graph node approval/rejection, and Requirement graph "
-    "root acceptance use the authenticated Dashboard/API. This MCP provides no gate, rejection, "
-    "or skip actions. "
+    "Legacy human gate decisions and Requirement graph root acceptance remain Dashboard/API-only. "
+    "For a required graph approval Node, decide_requirement_graph_approval is available only "
+    "for a Ning-authorized delegated decision; include the authorizing person's identifier, "
+    "verbatim authorization quote, timezone-aware authorization time, and condition note. "
+    "This MCP provides no legacy gate or skip actions and cannot accept a graph root. "
     "You are woken by email when a task is blocked, failed or ready for review. "
     "Write clear acceptance_criteria: executors use it to know when they are done. "
     "Use description for the task brief; unknown tool arguments are rejected. "
@@ -55,8 +58,8 @@ INSTRUCTIONS = (
     "the default full view preserves audit history. Creation receipts preview the saved brief "
     "and report advisory eligibility; diagnostics do not guarantee a claim. "
     "Tool errors have isError=true and error {code,message,retryable,fields}. "
-    "Do not use this MCP to decide human gates or accept a root Requirement. "
-    "Use the authenticated Dashboard/API for human decisions."
+    "Do not use this MCP to decide legacy human gates or accept a root Requirement. "
+    "Use the authenticated Dashboard/API for non-delegated human decisions."
 )
 
 
@@ -403,6 +406,31 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         """Read the Requirement graph, attempts, results, and root/task acceptance projection."""
         return engine.get_requirement_graph_state(task_id)
 
+    @mcp.tool()
+    def decide_requirement_graph_approval(
+        task_id: str,
+        node_id: str,
+        decision: Literal["approved", "changes_requested"],
+        authorized_by: Annotated[str, Field(min_length=1)],
+        authorization_quote: Annotated[str, Field(min_length=1)],
+        authorization_at: datetime,
+        note: Annotated[str, Field(min_length=1)],
+    ) -> dict[str, Any]:
+        """Record Ning's explicit delegated decision on the current required approval Node.
+
+        The provided authorization fields are preserved in the event and Node attempt audit.
+        This is not a legacy task gate decision or root Requirement acceptance.
+        """
+        return engine.decide_requirement_graph_approval(
+            task_id, node_id,
+            approved=decision == "approved",
+            note=note,
+            actor="muse",
+            authorized_by=authorized_by,
+            authorization_quote=authorization_quote,
+            authorization_at=authorization_at,
+        )
+
     @mcp.tool(annotations=READ_ONLY)
     def preflight_requirement_graph_code_inputs(task_id: str) -> dict[str, Any]:
         """Report every Node's declared code input and upstream writer ancestors."""
@@ -517,7 +545,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
         Review the task report against its acceptance criteria first. The engine still
         requires a merged PR for code changes and honors its verified no-diff exemption.
-        Human gates and Requirement graph acceptance remain Dashboard-only.
+        Legacy human gates and Requirement graph root acceptance remain Dashboard-only.
         This tool is available only on the Wally/Muse MCP endpoint.
         """
         return summarize(engine.complete_task(task_id, note, actor="muse"))

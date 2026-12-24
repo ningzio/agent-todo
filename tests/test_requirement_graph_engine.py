@@ -1091,6 +1091,171 @@ def test_graph_freezes_writer_identity_through_readonly_and_approval(stack):
             )
 
 
+def test_delegated_graph_approval_audit_unlocks_downstream_with_frozen_condition(stack):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "approval", "kind": "approval", "execution_mode": "interactive",
+         "required_gate": True, "workspace_policy": "none"},
+        {"key": "develop", "dependencies": ("@approval",), "workspace_policy": "none",
+         "code_input": "none"},
+    ])
+    task_id = task["id"]
+    approval_id = f"node:{task_id}:approval"
+    develop_id = f"node:{task_id}:develop"
+    quote = "ah 页面还没改版，我没有地方审批，你替我批准吧"
+    note = "六视图统一加本地今天，通知不例外"
+    authorization = {
+        "authorized_by": "Ning",
+        "authorization_quote": quote,
+        "authorization_at": "2026-12-23T21:36:00+08:00",
+    }
+
+    for incomplete_authorization in (
+        {},
+        {"authorized_by": "Ning"},
+        {"authorized_by": "Ning", "authorization_quote": quote},
+    ):
+        with pytest.raises(EngineError) as missing:
+            stack.engine.decide_requirement_graph_approval(
+                task_id, approval_id, approved=True, note=note, actor="muse",
+                **incomplete_authorization,
+            )
+        assert missing.value.code == "invalid_arguments"
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (approval_id,),
+    )["status"] == "in_review"
+
+    decision = stack.engine.decide_requirement_graph_approval(
+        task_id, approval_id, approved=True, note=note, actor="muse", **authorization,
+    )
+    assert decision["verdict"] == "approved"
+    with pytest.raises(EngineError) as duplicate:
+        stack.engine.decide_requirement_graph_approval(
+            task_id, approval_id, approved=True, note=note, actor="muse", **authorization,
+        )
+    assert duplicate.value.code == "state_conflict"
+
+    event = stack.db.query_one(
+        "SELECT actor,event_type,payload_json FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_approval_delegated_accepted'",
+        (task_id,),
+    )
+    payload = json.loads(event["payload_json"])
+    assert event["actor"] == "muse"
+    assert payload["delegated"] is True
+    assert payload["authorized_by"] == "Ning"
+    assert payload["authorization_quote"] == quote
+    assert payload["authorization_at"] == "2026-12-23T21:36:00+08:00"
+    assert payload["note"] == note
+    assert payload["operator"] == "muse"
+
+    approval_attempt = stack.db.query_one(
+        "SELECT owner_kind,owner_id,executor,finished_at,session_ref_json FROM attempt_history "
+        "WHERE attempt_id=?", (decision["attempt_id"],),
+    )
+    approval_session = json.loads(approval_attempt["session_ref_json"])
+    assert (approval_attempt["owner_kind"], approval_attempt["owner_id"],
+            approval_attempt["executor"]) == ("orchestrator", "muse", "muse")
+    assert approval_session["delegated"] is True
+    assert approval_session["authorized_by"] == "Ning"
+    assert approval_session["authorization_quote"] == quote
+    assert approval_session["authorization_at"] == "2026-12-23T21:36:00+08:00"
+    assert "human_principal_source" not in approval_session
+
+    claim = stack.engine.claim_requirement_graph_node(task_id, develop_id, "osaka-a1-01")
+    expected_condition = {
+        "node_id": approval_id,
+        "node_key": "approval",
+        "attempt_id": decision["attempt_id"],
+        "note": note,
+        "decided_at": approval_attempt["finished_at"],
+        "delegated": True,
+        "authorized_by": "Ning",
+        "authorization_at": "2026-12-23T21:36:00+08:00",
+    }
+    condition = claim["upstream_approval_conditions"][0]
+    assert condition == expected_condition
+    view = stack.engine.get_my_requirement_graph_node(
+        task_id, develop_id, claim["attempt_id"], claim["fence"],
+    )
+    assert view["upstream_approval_conditions"] == [condition]
+    assert condition["note"] == note
+    requirement = stack.db.query_one(
+        "SELECT manifest_sha256 FROM requirements WHERE task_id=? AND depth=0", (task_id,),
+    )
+    node = next(item for item in stack.engine.get_requirement_graph_state(task_id)["graph"]["nodes"]
+                if item["node_id"] == develop_id)
+    assert claim["input_digest"] == TaskEngine._graph_node_input_digest(
+        requirement["manifest_sha256"], node, upstream_approval_conditions=[condition],
+    )
+    assert claim["input_digest"] != TaskEngine._graph_node_input_digest(
+        requirement["manifest_sha256"], node,
+    )
+
+
+def test_delegated_graph_approval_rejection_uses_bounded_on_reject_path(stack):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "approval", "kind": "approval", "execution_mode": "interactive",
+         "required_gate": True, "require_verdict": True, "on_reject": "",
+         "max_reject_rounds": 2, "workspace_policy": "none"},
+    ])
+    task_id = task["id"]
+    node_id = f"node:{task_id}:approval"
+    result = stack.engine.decide_requirement_graph_approval(
+        task_id, node_id, approved=False, actor="muse", note="缺少通知视图验收",
+        authorized_by="Ning", authorization_quote="请按条件修改",
+        authorization_at="2026-12-23T21:36:00+08:00",
+    )
+    assert result["verdict"] == "changes_requested"
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (node_id,),
+    )["status"] == "pending"
+    attempt = stack.db.query_one(
+        "SELECT outcome,verdict FROM attempt_history WHERE attempt_id=?", (result["attempt_id"],),
+    )
+    assert (attempt["outcome"], attempt["verdict"]) == ("rejected", "changes_requested")
+    event = stack.db.query_one(
+        "SELECT payload_json FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_approval_delegated_rejected'",
+        (task_id,),
+    )
+    payload = json.loads(event["payload_json"])
+    assert payload["rejection_round"] == 1
+    assert payload["max_reject_rounds"] == 2
+    assert payload["on_reject"] == node_id
+    assert payload["delegated"] is True
+
+
+def test_delegated_graph_approval_rejects_non_approval_node(stack):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "work", "workspace_policy": "none"},
+        {"key": "approval", "kind": "approval", "execution_mode": "interactive",
+         "required_gate": True, "workspace_policy": "none", "dependencies": ("@work",)},
+    ])
+    task_id = task["id"]
+    node_id = f"node:{task_id}:work"
+    approval_id = f"node:{task_id}:approval"
+    authorization = {
+        "authorized_by": "Ning", "authorization_quote": "please approve",
+        "authorization_at": "2026-12-23T21:36:00+08:00",
+    }
+    with pytest.raises(EngineError) as not_ready:
+        stack.engine.decide_requirement_graph_approval(
+            task_id, approval_id, approved=True, actor="muse", note="approve", **authorization,
+        )
+    assert not_ready.value.code == "state_conflict"
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (approval_id,),
+    )["status"] == "pending"
+    with pytest.raises(EngineError) as rejected:
+        stack.engine.decide_requirement_graph_approval(
+            task_id, node_id, approved=True, actor="muse", note="approve", **authorization,
+        )
+    assert rejected.value.code == "forbidden"
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (node_id,),
+    )["status"] in {"pending", "ready"}
+
+
 @pytest.mark.parametrize(("sha", "missing_branch"), [(None, False), ("bad", False), ("a" * 40, True)])
 def test_graph_missing_delivery_cannot_be_hidden_by_another_writer(stack, sha, missing_branch):
     task, _ = _root_graph(stack, nodes=[

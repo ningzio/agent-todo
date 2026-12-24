@@ -677,6 +677,9 @@ class WorkerDaemon:
                         "legacy_stage_config": stage_config,
                         "require_verdict": node.get("require_verdict", False),
                         "upstream_artifacts": graph_claim.get("upstream_artifacts", []),
+                        "upstream_approval_conditions": graph_claim.get(
+                            "upstream_approval_conditions", [],
+                        ),
                     },
                 })
                 for field in ("model", "effort", "timeout_sec", "max_turns"):

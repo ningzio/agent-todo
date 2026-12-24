@@ -4576,6 +4576,7 @@ class TaskEngine(MergeQueueMixin):
         node: dict[str, Any],
         rework_feedback: dict[str, Any] | None = None,
         upstream_artifacts: list[dict[str, Any]] | None = None,
+        upstream_approval_conditions: list[dict[str, Any]] | None = None,
     ) -> str:
         contract = {
             key: node.get(key)
@@ -4598,8 +4599,56 @@ class TaskEngine(MergeQueueMixin):
             digest_material["orchestrator_rework"] = rework_feedback
         if upstream_artifacts:
             digest_material["upstream_artifacts"] = upstream_artifacts
+        if upstream_approval_conditions:
+            digest_material["upstream_approval_conditions"] = upstream_approval_conditions
         digest_payload = canonical_json(digest_material)
         return hashlib.sha256(digest_payload.encode("utf-8")).hexdigest()
+
+    def _graph_upstream_approval_conditions_locked(
+        self, conn, task_id: str, node: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        nodes = self._graph_nodes(conn, task_id)
+        by_id = {item["node_id"]: item for item in nodes}
+        pending = list(node.get("depends_on") or [])
+        visited: set[str] = set()
+        conditions: list[dict[str, Any]] = []
+        while pending:
+            node_id = pending.pop()
+            if node_id in visited:
+                continue
+            visited.add(node_id)
+            upstream_node = by_id.get(node_id)
+            if upstream_node is None:
+                continue
+            pending.extend(upstream_node.get("depends_on") or [])
+            if upstream_node["kind"] != "approval":
+                continue
+            attempt = conn.execute(
+                "SELECT history.attempt_id,history.finished_at,history.session_ref_json,"
+                "result.summary FROM attempt_history AS history "
+                "LEFT JOIN result_summaries AS result ON result.source_attempt_id=history.attempt_id "
+                "WHERE history.task_id=? AND history.node_id=? AND history.outcome='completed' "
+                "AND history.verdict='approved' ORDER BY history.ordinal DESC LIMIT 1",
+                (task_id, node_id),
+            ).fetchone()
+            if attempt is None:
+                continue
+            session_ref = json.loads(attempt["session_ref_json"] or "{}")
+            if session_ref.get("delegated") is not True:
+                continue
+            condition = {
+                "node_id": node_id,
+                "node_key": upstream_node["node_key"],
+                "attempt_id": attempt["attempt_id"],
+                "note": session_ref.get("note") or attempt["summary"] or "",
+                "decided_at": attempt["finished_at"],
+                "delegated": True,
+            }
+            for field in ("authorized_by", "authorization_at"):
+                if session_ref.get(field) is not None:
+                    condition[field] = session_ref[field]
+            conditions.append(condition)
+        return sorted(conditions, key=lambda item: (item["node_id"], item["attempt_id"]))
 
     def _finish_graph_attempt_locked(
         self,
@@ -4824,8 +4873,12 @@ class TaskEngine(MergeQueueMixin):
                 rework_feedback = self._latest_graph_node_rework_feedback_locked(
                     conn, task_id, node_id,
                 )
+                approval_conditions = self._graph_upstream_approval_conditions_locked(
+                    conn, task_id, node,
+                )
                 input_digest = self._graph_node_input_digest(
                     requirement["manifest_sha256"], node, rework_feedback, upstream,
+                    approval_conditions,
                 )
                 session_ref = {
                     "worker_id": worker_id,
@@ -4845,6 +4898,8 @@ class TaskEngine(MergeQueueMixin):
                     session_ref["code_output"] = node["code_output"]
                 if upstream:
                     session_ref["upstream_artifacts"] = upstream
+                if approval_conditions:
+                    session_ref["upstream_approval_conditions"] = approval_conditions
                 conn.execute(
                     "INSERT INTO attempt_history(attempt_id,task_id,requirement_id,node_id,ordinal,"
                     "owner_kind,owner_id,executor,started_at,lease_expires_at,outcome,"
@@ -4893,6 +4948,7 @@ class TaskEngine(MergeQueueMixin):
                     "permissions": candidate["permissions_snapshot"],
                     "capabilities": candidate["capabilities_snapshot"],
                     "rework_feedback": rework_feedback,
+                    "upstream_approval_conditions": approval_conditions,
                 }
         if denied:
             code = denied_code or (
@@ -5183,6 +5239,9 @@ class TaskEngine(MergeQueueMixin):
                 "root_requirement_id": runtime["root_requirement_id"],
                 "root_revision": root["revision"],
                 "upstream_artifacts": attempt["session_ref"].get("upstream_artifacts", []),
+                "upstream_approval_conditions": attempt["session_ref"].get(
+                    "upstream_approval_conditions", [],
+                ),
                 "requirement": {
                     "requirement_id": requirement["requirement_id"],
                     "parent_requirement_id": requirement["parent_requirement_id"],
@@ -6179,14 +6238,48 @@ class TaskEngine(MergeQueueMixin):
         approved: bool,
         note: str = "",
         actor: str = "admin",
+        authorized_by: str | None = None,
+        authorization_quote: str | None = None,
+        authorization_at: str | datetime | None = None,
     ) -> dict[str, Any]:
-        """Record an authenticated human verdict for a required approval Node."""
+        """Record a Dashboard human verdict or a fully attributed Muse delegation."""
+        delegated = actor == "muse"
+        if delegated:
+            if not isinstance(authorized_by, str) or not authorized_by.strip():
+                raise EngineError("authorized_by is required for delegated approval",
+                                  code="invalid_arguments", field="authorized_by")
+            if not isinstance(authorization_quote, str) or not authorization_quote.strip():
+                raise EngineError("authorization_quote is required for delegated approval",
+                                  code="invalid_arguments", field="authorization_quote")
+            try:
+                parsed_authorization_at = (
+                    authorization_at if isinstance(authorization_at, datetime)
+                    else datetime.fromisoformat(str(authorization_at).replace("Z", "+00:00"))
+                )
+            except (TypeError, ValueError) as exc:
+                raise EngineError("authorization_at must be an ISO-8601 timestamp with timezone",
+                                  code="invalid_arguments", field="authorization_at") from exc
+            if (parsed_authorization_at.tzinfo is None
+                    or parsed_authorization_at.utcoffset() is None):
+                raise EngineError("authorization_at must include a timezone",
+                                  code="invalid_arguments", field="authorization_at")
+            if not isinstance(note, str) or not note.strip():
+                raise EngineError("note is required for delegated approval",
+                                  code="invalid_arguments", field="note")
+            authorized_by = authorized_by.strip()
+            normalized_authorization_at = parsed_authorization_at.isoformat()
+        else:
+            if any(value is not None for value in (
+                authorized_by, authorization_quote, authorization_at,
+            )):
+                raise EngineError("delegated authorization fields require the Muse actor",
+                                  code="invalid_arguments")
+            self._require_authenticated_human_actor(actor)
         if not approved and not note.strip():
             raise EngineError("rejection feedback is required", code="invalid_arguments", field="note")
         now = now_iso()
         verdict = "approved" if approved else "changes_requested"
         with self.db.transaction() as conn:
-            self._require_authenticated_human_actor(actor)
             task, runtime = self._require_graph_runtime(conn, task_id)
             row = conn.execute(
                 "SELECT * FROM nodes WHERE task_id=? AND node_id=?", (task_id, node_id)
@@ -6223,8 +6316,16 @@ class TaskEngine(MergeQueueMixin):
                 "input_digest": self._graph_node_input_digest(
                     requirement["manifest_sha256"], node, upstream_artifacts=upstream,
                 ),
-                "session_ref": {"actor": actor,
-                                "human_principal_source": "authenticated_dashboard_session"},
+                "session_ref": (
+                    {"actor": "muse", "delegated": True,
+                     "authorized_by": authorized_by,
+                     "authorization_quote": authorization_quote,
+                     "authorization_at": normalized_authorization_at,
+                     "note": note}
+                    if delegated else
+                    {"actor": actor,
+                     "human_principal_source": "authenticated_dashboard_session"}
+                ),
             }
             if upstream:
                 attempt["session_ref"]["upstream_artifacts"] = upstream
@@ -6232,9 +6333,12 @@ class TaskEngine(MergeQueueMixin):
                 "INSERT INTO attempt_history(attempt_id,task_id,requirement_id,node_id,ordinal,"
                 "owner_kind,owner_id,executor,started_at,lease_expires_at,outcome,verdict,"
                 "input_digest,previous_attempt_id,session_ref_json,created_at) "
-                "VALUES (?,?,?,?,?,'human','human-ning','human',?,NULL,'running',NULL,?,?,?,?)",
+                "VALUES (?,?,?,?,?,?,?,?,?,NULL,'running',NULL,?,?,?,?)",
                 (attempt_id, task_id, node["requirement_id"], node_id, ordinal,
-                 now, attempt["input_digest"], previous["attempt_id"] if previous else None,
+                 "orchestrator" if delegated else "human",
+                 "muse" if delegated else "human-ning",
+                 "muse" if delegated else "human", now, attempt["input_digest"],
+                 previous["attempt_id"] if previous else None,
                  canonical_json(attempt["session_ref"]), now),
             )
             self._finish_graph_attempt_locked(
@@ -6245,7 +6349,10 @@ class TaskEngine(MergeQueueMixin):
             self._sync_requirement_graph_task_result_locked(conn, task_id)
             if approved:
                 conn.execute("UPDATE nodes SET status='succeeded' WHERE node_id=?", (node_id,))
-                event_type = "requirement_graph_approval_accepted"
+                event_type = (
+                    "requirement_graph_approval_delegated_accepted" if delegated
+                    else "requirement_graph_approval_accepted"
+                )
             else:
                 rejections = conn.execute(
                     "SELECT COUNT(*) FROM attempt_history WHERE node_id=? AND outcome='rejected'",
@@ -6276,15 +6383,30 @@ class TaskEngine(MergeQueueMixin):
                         )
                         conn.execute("UPDATE nodes SET status='pending' WHERE node_id=?", (node_id,))
                         conn.execute("UPDATE nodes SET status='pending' WHERE node_id=?", (target_id,))
-                event_type = "requirement_graph_approval_rejected"
+                event_type = (
+                    "requirement_graph_approval_delegated_rejected" if delegated
+                    else "requirement_graph_approval_rejected"
+                )
+            event_payload = {
+                "node_id": node_id, "attempt_id": attempt_id, "verdict": verdict,
+                "upstream_artifacts": upstream, "input_digest": attempt["input_digest"],
+                "rejection_round": None if approved else rejections,
+                "max_reject_rounds": None if approved else node["max_reject_rounds"],
+                **({} if approved else rework_snapshot),
+                "on_reject": None if approved else node.get("on_reject"),
+            }
+            if delegated:
+                event_payload.update({
+                    "delegated": True,
+                    "authorized_by": authorized_by,
+                    "authorization_quote": authorization_quote,
+                    "authorization_at": normalized_authorization_at,
+                    "note": note,
+                    "operator": "muse",
+                })
             self.db.add_event(
                 task_id, actor, event_type, note or "approval Node accepted",
-                {"node_id": node_id, "attempt_id": attempt_id, "verdict": verdict,
-                 "upstream_artifacts": upstream, "input_digest": attempt["input_digest"],
-                 "rejection_round": None if approved else rejections,
-                 "max_reject_rounds": None if approved else node["max_reject_rounds"],
-                 **({} if approved else rework_snapshot),
-                 "on_reject": None if approved else node.get("on_reject")},
+                event_payload,
             )
             self._refresh_requirement_graph_locked(conn, task_id, runtime["root_requirement_id"])
             result = self._rollup_requirement_graph_locked(
