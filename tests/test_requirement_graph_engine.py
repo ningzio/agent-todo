@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import pytest
 
-from server.db import Database, iso, now_iso
+from server.db import Database, iso, now_dt, now_iso
 from server.engine import EngineError, TaskEngine
 from server.github import BranchComparison, GitHubError
 from server.notifier.console import ConsoleEmailProvider
@@ -717,6 +717,58 @@ def test_legacy_cross_node_rejection_without_target_attempt_is_explicitly_missin
     )
     assert "Previous target attempt resolution: missing (no_target_attempt_before_rejection)" in prompt
     assert "do not attribute any artifact to an unverified attempt" in prompt
+
+
+def test_legacy_cross_node_rejection_with_ambiguous_target_attempt_is_blocked(stack, monkeypatch):
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "design"},
+        {"key": "review", "require_verdict": True, "on_reject": "@design"},
+    ])
+    import server.db as db_module
+    import server.engine as engine_module
+    fixed_datetime = now_dt()
+    monkeypatch.setattr(engine_module, "now_dt", lambda: fixed_datetime)
+    monkeypatch.setattr(db_module, "now_dt", lambda: fixed_datetime)
+    tid = task["id"]
+    design_id, review_id = f"node:{tid}:design", f"node:{tid}:review"
+    first = stack.engine.claim_requirement_graph_node(tid, design_id, "osaka-a1-01")
+    stack.engine.finish_requirement_graph_node(
+        tid, design_id, first["attempt_id"], first["fence"], "osaka-a1-01", "design delivered",
+    )
+    review = stack.engine.claim_requirement_graph_node(tid, review_id, "osaka-a1-01")
+    stack.engine.finish_requirement_graph_node(
+        tid, review_id, review["attempt_id"], review["fence"], "osaka-a1-01",
+        "The design needs another pass.", verdict="changes_requested",
+    )
+    second = stack.engine.claim_requirement_graph_node(tid, design_id, "osaka-a1-01")
+    stack.engine.finish_requirement_graph_node(
+        tid, design_id, second["attempt_id"], second["fence"], "osaka-a1-01", "retry delivered",
+    )
+    rejection = stack.db.query_one(
+        "SELECT id,payload_json FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_node_rejected' ORDER BY id DESC LIMIT 1", (tid,),
+    )
+    legacy_payload = json.loads(rejection["payload_json"])
+    for key in (
+        "rework_target_node_id", "rework_target_previous_status", "rework_target_attempt_id",
+        "rework_target_fence", "rework_target_outcome", "rejected_artifacts",
+    ):
+        legacy_payload.pop(key, None)
+    with stack.db.transaction() as conn:
+        conn.execute(
+            "UPDATE task_events SET payload_json=? WHERE id=?",
+            (canonical_json(legacy_payload), rejection["id"]),
+        )
+    with stack.db.read_snapshot():
+        # Simulate a pre-upgrade history where two settled target attempts have
+        # the same timestamp and the rejection carries no frozen target id.
+        feedback = stack.engine._latest_graph_node_rework_feedback_locked(
+            stack.db._conn, tid, design_id,
+        )
+    assert feedback["previous_attempt_id"] is None
+    assert feedback["previous_attempt_resolution"] == "blocked"
+    assert feedback["previous_attempt_missing_reason"] == "ambiguous_target_attempt_at_rejection"
+    assert feedback["rejected_artifacts"] == []
 
 
 def _held_readonly_review(stack):

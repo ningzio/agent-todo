@@ -4239,17 +4239,31 @@ class TaskEngine(MergeQueueMixin):
                 # Pre-snapshot cross-Node events carry the reviewer attempt in
                 # attempt_id. Recover the latest settled target attempt that
                 # existed before the rejection, never the reviewer attempt.
-                previous_attempt = conn.execute(
+                prior_attempts = conn.execute(
                     "SELECT attempt_id,ordinal,outcome,created_at FROM attempt_history "
                     "WHERE task_id=? AND node_id=? AND created_at<=? "
-                    "ORDER BY created_at DESC,ordinal DESC LIMIT 1",
+                    "ORDER BY created_at DESC,ordinal DESC",
                     (task_id, node_id, event["created_at"]),
-                ).fetchone()
-                if previous_attempt is None:
+                ).fetchall()
+                if not prior_attempts:
                     resolution_reason = "no_target_attempt_before_rejection"
-                elif previous_attempt["outcome"] == "running":
+                elif prior_attempts[0]["outcome"] == "running":
+                    # A target that was still running when the old rejection
+                    # was written has no settled delivery we can safely reuse.
                     previous_attempt = None
                     resolution_reason = "target_attempt_was_not_settled_at_rejection"
+                elif sum(
+                    attempt["created_at"] == prior_attempts[0]["created_at"]
+                    for attempt in prior_attempts
+                ) > 1:
+                    # Pre-upgrade rows have no frozen target attempt id. Two
+                    # candidates with the same timestamp cannot be ordered
+                    # from the historical event, so fail closed instead of
+                    # attaching one arbitrarily.
+                    previous_attempt = None
+                    resolution_reason = "ambiguous_target_attempt_at_rejection"
+                else:
+                    previous_attempt = prior_attempts[0]
 
             previous_attempt_id = previous_attempt["attempt_id"] if previous_attempt else None
             previous_fence = previous_attempt["ordinal"] if previous_attempt else None
@@ -4313,7 +4327,7 @@ class TaskEngine(MergeQueueMixin):
                     "missing" if resolution_reason in {
                         "no_target_attempt_before_rejection", "no_target_attempt_at_rejection",
                         "self_rejected_attempt_missing",
-                    } else "unverified"
+                    } else "blocked"
                 ),
                 "previous_attempt_missing_reason": resolution_reason if not previous_attempt_id else None,
                 "previous_reason": None,
