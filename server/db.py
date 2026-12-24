@@ -352,6 +352,17 @@ class Database:
                 "CREATE INDEX IF NOT EXISTS idx_events_task ON task_events(task_id)"
             )
             c.execute(
+                "CREATE TABLE IF NOT EXISTS delegated_acceptance_actions ("
+                "action_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),"
+                "authorization_source_id TEXT NOT NULL, decision TEXT NOT NULL "
+                "CHECK(decision IN ('accept','reject')), expected_context_digest TEXT NOT NULL,"
+                "reject_target TEXT, consumed_at TEXT NOT NULL)"
+            )
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_delegated_acceptance_task "
+                "ON delegated_acceptance_actions(task_id, consumed_at)"
+            )
+            c.execute(
                 "CREATE TABLE IF NOT EXISTS task_attachments ("
                 "id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),"
                 "name TEXT NOT NULL, media_type TEXT NOT NULL, size_bytes INTEGER NOT NULL,"
