@@ -14,6 +14,7 @@ from typing import Any
 from shared.models import PushCheckpoint
 
 from .adapters.antigravity import AntigravityAdapter, AntigravityCliAdapter
+from .adapters.app_server import CodexAppServerAdapter, CodexPilot
 from .adapters.base import ExecutorAdapter
 from .adapters.codex import CodexAdapter
 from .adapters.cue_webhook import (
@@ -80,13 +81,19 @@ def build_adapters(
     caps = set(config.capabilities)
     if "codex" in caps:
         assert config.agent_mcp_token is not None
-        adapters["codex"] = CodexAdapter(
+        cli = CodexAdapter(
             codex_bin=config.codex_bin,
             hub_url=config.hub_url,
             agent_mcp_token=config.agent_mcp_token,
             write_sandbox=config.codex_write_sandbox,
             env_passthrough=config.adapter_env_passthrough.get("codex", []),
         )
+        adapters["codex"] = cli
+        if config.codex_provider == "keyruo":
+            assert config.keyruo_codex_home is not None
+            adapters["codex"] = CodexPilot(
+                CodexAppServerAdapter(cli, config.keyruo_codex_home), config.keyruo_task_ids,
+            )
     if "antigravity" in caps:
         assert config.agent_mcp_token is not None
         if config.antigravity_mode == "cli":
@@ -1163,6 +1170,11 @@ class WorkerDaemon:
             is_resume = bool(
                 existing_ref.get("thread_id") or existing_ref.get("session_id")
             )
+            if adapter.name == "codex" and existing_ref.get("provider") == "keyruo" and (
+                not isinstance(adapter, CodexPilot) or not adapter.selected(task)
+            ):
+                # Rebuild the full prompt on explicit rollback to a different Codex home.
+                existing_ref, is_resume = {}, False
             if is_external and self.config.cue_worktree_mode == "disabled":
                 handle = None
                 prompt = ""
