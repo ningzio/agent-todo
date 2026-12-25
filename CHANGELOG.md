@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Count only completed `changes_requested` verdicts toward the T-704 rejection limit, preserving failed provider retries in attempt history while rejecting publication evidence on any review attempt.
+- Count only completed `changes_requested` verdicts toward the T-704 rejection limit. Keep generic and B recovery proof requirements unchanged, and bind A's residual-risk exception to the exact failed retries recorded by the frozen T-704 event history.
 - Add a Muse-only, single-use, context-bound T-704 authorization to reopen develop after the third independent-test rejection. Preserve review history and feedback, reset only untouched downstream Nodes, and keep the release approval gate closed.
 
 - Add an opt-in, task-allowlisted Keyruo route for Codex 0.174.0 app-server and gpt-6.3-astra with isolated sessions, usage reporting and explicit rollback to the existing exec provider. Existing workers continue using exec by default.
