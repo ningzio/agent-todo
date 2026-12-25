@@ -98,7 +98,7 @@ _VERDICT_REOPEN_PUBLICATION_KEYS = frozenset({
 })
 
 # This is an intentionally narrow, non-configurable exception.  It is the
-# only graph recovery path that may reopen the sealed T-704 workspace-write
+# only family of recovery paths that may reopen the sealed T-704 workspace-write
 # verdict after the generic safety proof rejects its server-ops contract.
 _T704_RECOVERY_TASK_ID = "T-704"
 _T704_RECOVERY_FAILED_NODE_ID = "node:cb48eac050e441c0bb02dae9797424fc"
@@ -108,6 +108,12 @@ _T704_RECOVERY_REASON = "接受无法证明无宿主副作用的残余风险"
 _T704_RECOVERY_AUTHORIZED_BY = "Ning"
 _T704_RECOVERY_AUTHORIZATION_QUOTE = "B，一次性例外救 T-704"
 _T704_RECOVERY_AUTHORIZATION_AT = "2026-12-25T12:34:19+08:00"
+
+# Independent of the earlier failed-writer authorization. The chat record
+# gives minute precision, so do not infer a more precise timestamp.
+_T704_LIMIT_QUOTE = "A，再给 develop 一轮返工"
+_T704_LIMIT_AT = "2026-12-25T16:30:00+08:00"
+_T704_LIMIT_ID = "T-704-develop-round3-20261225T1630+0800"
 
 MAX_SUBTASKS = 3
 OSAKA_GRAPH_WORKER_ID = "osaka-a1-01"
@@ -9546,10 +9552,15 @@ class TaskEngine(MergeQueueMixin):
             return context
 
     @staticmethod
-    def _require_t704_failure(context: dict[str, Any], graph: RequirementGraph) -> None:
+    def _require_t704_recovery_state(
+        context: dict[str, Any], graph: RequirementGraph, *, over_limit: bool = False,
+    ) -> None:
+        expected = ("blocked", "needs_review", "succeeded") if over_limit else (
+            "failed", "failed", "failed",
+        )
         nodes = {node.node_key: node for node in graph.nodes}
         chain = ("develop", "independent_test", "cue_verify", "ning_release_decision", "deploy")
-        if (context["task_status"] != "failed" or context["root_status"] != "failed"
+        if ((context["task_status"], context["root_status"]) != expected[:2]
                 or len(graph.requirements) != 1 or len(graph.nodes) != 10
                 or not set(chain) <= nodes.keys()
                 or any(node.status != "succeeded" for node in graph.nodes if node.node_key not in chain)
@@ -9558,7 +9569,7 @@ class TaskEngine(MergeQueueMixin):
             raise EngineError("unexpected T-704 graph state or dependencies", code="state_conflict")
         develop, review, cue, gate, deploy = (nodes[key] for key in chain)
         if (develop.node_id != context["failed_node_id"] or develop.kind != "agent"
-                or develop.status != "failed" or review.node_id != context["downstream_node_id"]
+                or develop.status != expected[2] or review.node_id != context["downstream_node_id"]
                 or review.status != "blocked" or review.kind != "agent"
                 or not review.require_verdict or review.on_reject != develop.node_id
                 or review.permission_mode != "workspace-write" or review.code_output != "none"
@@ -9575,15 +9586,24 @@ class TaskEngine(MergeQueueMixin):
         tail = {cue.node_id, gate.node_id, deploy.node_id}
         reviews = [a for a in graph.attempt_history if a.node_id == review.node_id]
         if (any(a.outcome == "running" or a.node_id in tail for a in graph.attempt_history)
-                or [a.ordinal for a in reviews] != [1, 2]
+                or [a.ordinal for a in reviews] != ([1, 2, 3] if over_limit else [1, 2])
                 or any(a.executor != "codex" or a.outcome != "rejected"
                        or a.verdict != "changes_requested"
                        or a.session_ref.get("permission_mode") != "workspace-write"
                        or a.session_ref.get("worker_id") != OSAKA_GRAPH_WORKER_ID
+                       or "server-ops" not in a.capabilities_snapshot
                        for a in reviews)
                 or any(d.node_id == review.node_id and d.code_delivery is not None
                        for d in graph.deliverables)):
             raise EngineError("unexpected T-704 attempt or publication history", code="state_conflict")
+
+        if over_limit and (
+            review.max_reject_rounds != 2 or not develop.publishes_code
+            or any(TaskEngine._graph_session_ref_has_publication_or_side_effect(a.session_ref)
+                       for a in reviews)
+            or any(d.node_id in tail and d.code_delivery is not None for d in graph.deliverables)
+        ):
+            raise EngineError("unexpected rejection limit or delivery state", code="state_conflict")
 
     def delegated_one_time_graph_recovery(
         self, task_id: str, failed_node_id: str, downstream_node_id: str, *,
@@ -9608,7 +9628,7 @@ class TaskEngine(MergeQueueMixin):
             )
             if context["context_digest"] != expected_context_digest:
                 raise EngineError("T-704 graph context changed", code="context_mismatch")
-            self._require_t704_failure(context, graph)
+            self._require_t704_recovery_state(context, graph)
             conn.execute(
                 "INSERT INTO graph_recovery_authorizations(authorization_id,task_id,consumed_at) "
                 "VALUES (?,?,?)", (authorization_id, task_id, now_iso()),
@@ -9636,6 +9656,82 @@ class TaskEngine(MergeQueueMixin):
             }
             self.db.add_event(
                 task_id, actor, EventType.REQUIREMENT_GRAPH_ONE_TIME_RECOVERY, reason, audit,
+            )
+            return audit
+
+    def delegated_rejection_limit_rework(
+        self, task_id: str, develop_node_id: str, downstream_node_id: str, *,
+        authorized_by: str, authorization_quote: str, authorization_at: str,
+        authorization_id: str, expected_context_digest: str, feedback: str, actor: str = "muse",
+    ) -> dict[str, Any]:
+        """Allow exactly one extra develop round for the third T-704 rejection."""
+        if (actor != "muse" or authorized_by != "Ning" or authorization_quote != _T704_LIMIT_QUOTE
+                or authorization_at != _T704_LIMIT_AT or authorization_id != _T704_LIMIT_ID):
+            raise EngineError("invalid rejection limit authorization", code="forbidden")
+        if not isinstance(feedback, str) or not feedback.strip():
+            raise EngineError("feedback is required", code="invalid_arguments", field="feedback")
+        with self.db.transaction() as conn:
+            if conn.execute(
+                "SELECT 1 FROM graph_rework_authorizations WHERE authorization_id=? "
+                "UNION ALL SELECT 1 FROM task_events WHERE json_extract(payload_json,"
+                "'$.authorization_id')=? LIMIT 1", (authorization_id, authorization_id),
+            ).fetchone():
+                raise EngineError("authorization already consumed", code="authorization_replayed")
+            context, graph = self._t704_recovery_context_locked(
+                conn, task_id, develop_node_id, downstream_node_id,
+            )
+            if context["context_digest"] != expected_context_digest:
+                raise EngineError("T-704 graph context changed", code="context_mismatch")
+            self._require_t704_recovery_state(context, graph, over_limit=True)
+            review = next(n for n in graph.nodes if n.node_id == downstream_node_id)
+            latest = max((a for a in graph.attempt_history if a.node_id == downstream_node_id),
+                         key=lambda a: a.ordinal)
+            deliveries = self._resolve_graph_deliveries_locked(
+                conn, self._get(task_id), review.model_dump(mode="json"),
+            )
+            if (len(deliveries) != 1 or deliveries[0]["node_id"] != develop_node_id
+                    or latest.session_ref.get("upstream_artifacts") != deliveries
+                    or latest.session_ref.get("execution_session_ref", {}).get("observed_head")
+                    != deliveries[0]["commit_sha"]):
+                raise EngineError("third rejection must match current delivery", code="state_conflict")
+            conn.execute(
+                "INSERT INTO graph_rework_authorizations(authorization_id,task_id,consumed_at) "
+                "VALUES (?,?,?)", (authorization_id, task_id, now_iso()),
+            )
+            rework = self._request_requirement_graph_rework(
+                task_id, feedback, actor=actor, node_id=develop_node_id,
+                authorized_review_id=downstream_node_id,
+            )["graph_rework"]
+            tail = {n.node_id for n in graph.nodes if n.node_key in {
+                "cue_verify", "ning_release_decision", "deploy",
+            }}
+            if (rework["reset_review_node_ids"] != [downstream_node_id]
+                    or set(rework["reset_blocked_descendant_node_ids"]) != tail
+                    or rework["previous_outcome"] != "completed"
+                    or rework["previous_attempt_id"] != deliveries[0]["attempt_id"]
+                    or rework["task_status"] != "running" or rework["root_status"] != "running"):
+                raise EngineError("unexpected T-704 rework result", code="state_conflict")
+            rejection = rework["reset_reviews"][0]
+            if (rejection["verdict"] != "changes_requested" or rejection["rejection_round"] != 3
+                    or rejection["max_reject_rounds"] != 2):
+                raise EngineError("missing third rejection event", code="state_conflict")
+            audit = {
+                "task_id": task_id, "develop_node_id": develop_node_id,
+                "downstream_node_id": downstream_node_id, "operator": actor,
+                "authorized_by": authorized_by, "authorization_quote": authorization_quote,
+                "authorization_at": authorization_at, "authorization_id": authorization_id,
+                "expected_context_digest": expected_context_digest, "feedback": feedback,
+                "rejection_round": 3, "max_reject_rounds": 2,
+                "review_attempt_id": latest.attempt_id, "delivery": deliveries[0],
+                "host_side_effects_verified_absent": False,
+                "old_status": {"task": "blocked", "root": "needs_review", "develop": "succeeded",
+                               "independent_test": "blocked"},
+                "new_status": {"task": "running", "root": "running", "develop": "pending",
+                               "independent_test": "pending"},
+                "pending_dependency_node_ids": rework["reset_blocked_descendant_node_ids"],
+            }
+            self.db.add_event(
+                task_id, actor, "requirement_graph_rejection_limit_rework", feedback, audit,
             )
             return audit
 
@@ -9874,7 +9970,8 @@ class TaskEngine(MergeQueueMixin):
                     task["status"] == TaskStatus.FAILED.value
                     and selected["status"] == "failed"
                 )
-                if failed_graph_recovery:
+                # Only the two preflighted Muse authorizations can supply this ID.
+                if failed_graph_recovery or authorized_review_id is not None:
                     # A prior verdict attempt can sit between the failed Node
                     # and untouched blocked descendants. Walk every level in
                     # frozen node order so that this history barrier does not
@@ -9926,15 +10023,16 @@ class TaskEngine(MergeQueueMixin):
                             "SELECT 1 FROM attempt_history WHERE node_id=? AND outcome='running' LIMIT 1",
                             (descendant_id,),
                         ).fetchone()
+                        allow_write_review = failed_graph_recovery or descendant_id == authorized_review_id
                         permission_mode_allowed = (
                             descendant["permission_mode"] == "readonly"
-                            or (failed_graph_recovery
+                            or (allow_write_review
                                 and descendant["permission_mode"] == "workspace-write")
                         )
                         safe_verdict_permissions = permission_mode_allowed and (
                             self._graph_verdict_reopen_permissions_are_safe_locked(
                                 conn, task_id, descendant,
-                                allow_workspace_write=failed_graph_recovery,
+                                allow_workspace_write=allow_write_review,
                                 t704_exception=descendant_id == authorized_review_id,
                             )
                         )

@@ -33,6 +33,7 @@ MUSE_TOOLS = {
     "preflight_requirement_graph_code_inputs", "repair_requirement_graph_code_inputs",
     "decide_requirement_graph_approval", "get_delegated_one_time_graph_recovery_context",
     "delegated_one_time_graph_recovery",
+    "get_t704_rejection_limit_context", "delegated_t704_rejection_limit_rework",
 }
 AGENT_TOOLS = {
     "get_my_task", "report_progress", "request_clarification",
@@ -192,6 +193,7 @@ def test_tools_lists_are_role_separated(client):
             "seal_requirement_graph", "get_requirement_graph_state", "recover_requirement_graph_delivery",
             "decide_requirement_graph_approval",
             "get_delegated_one_time_graph_recovery_context", "delegated_one_time_graph_recovery",
+            "get_t704_rejection_limit_context", "delegated_t704_rejection_limit_rework",
             "preflight_requirement_graph_code_inputs", "repair_requirement_graph_code_inputs",
             "reroute_requirement_graph_node",
         )

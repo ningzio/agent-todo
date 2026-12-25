@@ -472,6 +472,32 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
             actor="muse",
         )
 
+    @mcp.tool(annotations=READ_ONLY)
+    def get_t704_rejection_limit_context() -> dict[str, Any]:
+        """Read the current graph digest for the single-use T-704 round-limit override."""
+        return engine.get_delegated_one_time_graph_recovery_context(
+            "T-704", "node:cb48eac050e441c0bb02dae9797424fc",
+            "node:53c2890bb7ce4dcda2da897c73763f0a",
+        )
+
+    @mcp.tool()
+    def delegated_t704_rejection_limit_rework(
+        authorized_by: Annotated[str, Field(min_length=1)],
+        authorization_quote: Annotated[str, Field(min_length=1)],
+        authorization_at: Annotated[str, Field(min_length=1)],
+        authorization_id: Annotated[str, Field(min_length=1, max_length=200)],
+        expected_context_digest: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")],
+        feedback: Annotated[str, Field(min_length=1)],
+    ) -> dict[str, Any]:
+        """Consume Ning's single-use authorization for T-704's third rejection."""
+        return engine.delegated_rejection_limit_rework(
+            "T-704", "node:cb48eac050e441c0bb02dae9797424fc",
+            "node:53c2890bb7ce4dcda2da897c73763f0a",
+            authorized_by=authorized_by, authorization_quote=authorization_quote,
+            authorization_at=authorization_at, authorization_id=authorization_id,
+            expected_context_digest=expected_context_digest, feedback=feedback, actor="muse",
+        )
+
     @mcp.tool()
     def decide_requirement_graph_approval(
         task_id: str,

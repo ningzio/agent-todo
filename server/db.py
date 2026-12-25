@@ -367,6 +367,13 @@ class Database:
                 "authorization_id TEXT PRIMARY KEY, task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),"
                 "consumed_at TEXT NOT NULL)"
             )
+            # A prior failed-writer recovery may already occupy the unique
+            # task slot in graph_recovery_authorizations. Keep its ledger intact.
+            c.execute(
+                "CREATE TABLE IF NOT EXISTS graph_rework_authorizations ("
+                "authorization_id TEXT PRIMARY KEY, task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),"
+                "consumed_at TEXT NOT NULL)"
+            )
             c.execute(
                 "CREATE TABLE IF NOT EXISTS task_attachments ("
                 "id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),"
