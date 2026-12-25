@@ -2426,6 +2426,8 @@ def test_request_rework_resets_held_verdict_descendant_and_preserves_history(sta
 def _prepare_failed_graph_rework_fixture(
     stack, *, reject_target="develop", reviewer_code_output="none",
     reviewer_capabilities=("codex", "macos", "local-dev"), publication_proof=False,
+    reviewer_permission_mode="workspace-write", reviewer_session_permissions=None,
+    reviewer_session_ref_extra=None,
 ):
     task, root = _root_graph(stack, max_retries=0, nodes=[
         {"key": "prior"},
@@ -2435,10 +2437,11 @@ def _prepare_failed_graph_rework_fixture(
             "dependencies": ("@develop",),
             "require_verdict": True,
             "on_reject": f"@{reject_target}",
-            "permission_mode": "workspace-write",
+            "permission_mode": reviewer_permission_mode,
             "code_input": {"from_node": "develop"},
             "code_output": reviewer_code_output,
             "capabilities": list(reviewer_capabilities),
+            "session_permissions": reviewer_session_permissions,
             "max_reject_rounds": 2,
         },
         {
@@ -2510,6 +2513,8 @@ def _prepare_failed_graph_rework_fixture(
             "observed_head": development_delivery["commit_sha"],
             "no_code_changes_verified": True,
         }
+        if reviewer_session_ref_extra:
+            reviewer_session_ref.update(reviewer_session_ref_extra)
         if publication_proof and round_no == 1:
             reviewer_session_ref.update({
                 "published_branch": "agent/forged-review-publication",
@@ -2667,6 +2672,62 @@ def test_failed_graph_rework_resets_workspace_write_verdict_and_blocked_tail(
     ) is None
 
 
+def test_failed_graph_rework_allows_readonly_verdict_review(stack):
+    fixture = _prepare_failed_graph_rework_fixture(
+        stack,
+        reviewer_permission_mode="readonly",
+        reviewer_code_output="auto",
+        reviewer_capabilities=("codex", "linux", "server-ops"),
+    )
+    tid = fixture["tid"]
+    node_ids = fixture["node_ids"]
+
+    reopened = stack.engine.request_rework(
+        tid, "Retry develop after the failed readonly review path.",
+        actor="muse", node_id=node_ids["develop"],
+    )
+
+    assert reopened["status"] == "running"
+    assert reopened["graph_rework"]["reset_review_node_ids"] == [
+        node_ids["independent_test"],
+    ]
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE task_id=? AND node_id=?",
+        (tid, node_ids["independent_test"]),
+    )["status"] == "pending"
+
+
+def test_failed_graph_rework_allows_osaka_non_code_verdict_with_ambient_server_ops(stack):
+    fixture = _prepare_failed_graph_rework_fixture(
+        stack,
+        reviewer_capabilities=("codex", "linux", "server-ops"),
+        reviewer_session_permissions=[
+            "task.claim", "task.submit", "code.read", "code.write",
+            "project.view", "code.push",
+        ],
+    )
+    tid = fixture["tid"]
+    node_ids = fixture["node_ids"]
+
+    reopened = stack.engine.request_rework(
+        tid, "Retry develop after the failed Osaka review attempt.",
+        actor="muse", node_id=node_ids["develop"],
+    )
+
+    assert reopened["status"] == "running"
+    assert reopened["graph_rework"]["reset_review_node_ids"] == [
+        node_ids["independent_test"],
+    ]
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE task_id=? AND node_id=?",
+        (tid, node_ids["independent_test"]),
+    )["status"] == "pending"
+    assert stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM attempt_history WHERE task_id=? AND node_id=?",
+        (tid, node_ids["independent_test"]),
+    )["n"] == 2
+
+
 @pytest.mark.parametrize("unsafe_case", ["auto_output", "server_ops", "publication_proof"])
 def test_failed_graph_rework_rejects_unsafe_workspace_write_verdict_atomically(stack, unsafe_case):
     config = {
@@ -2674,6 +2735,7 @@ def test_failed_graph_rework_rejects_unsafe_workspace_write_verdict_atomically(s
         "server_ops": {
             "reviewer_code_output": "none",
             "reviewer_capabilities": ("codex", "linux", "server-ops"),
+            "reviewer_session_ref_extra": {"host_operation": "docker compose ps"},
         },
         "publication_proof": {"reviewer_code_output": "none", "publication_proof": True},
     }[unsafe_case]

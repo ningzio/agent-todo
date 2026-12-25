@@ -93,7 +93,8 @@ _VERDICT_REOPEN_PUBLICATION_KEYS = frozenset({
     "changed_files", "auto_committed", "pushed", "pr_number", "pr_url",
     "merge_commit_sha", "delivery", "deliverables", "publication", "published",
     "external_execution", "external_result", "side_effect", "side_effect_authorized",
-    "deploy",
+    "deploy", "host_operation", "host_operations", "host_command", "host_commands",
+    "docker_operation", "network_operation", "network_access", "credential_access",
 })
 
 MAX_SUBTASKS = 3
@@ -9383,6 +9384,8 @@ class TaskEngine(MergeQueueMixin):
         """
         safe_permissions = set(_VERDICT_REOPEN_SAFE_PERMISSIONS)
         workspace_write = node.get("permission_mode") == "workspace-write"
+        if node.get("permission_mode") not in {"readonly", "workspace-write"}:
+            return False
         if workspace_write:
             # ``code.write`` is required by the workspace-write contract, but
             # it is safe to preserve a verdict attempt only for a sealed
@@ -9397,15 +9400,15 @@ class TaskEngine(MergeQueueMixin):
             except (TypeError, ValueError):
                 return False
             safe_permissions.add("code.write")
-            required_capabilities = set(node.get("required_capabilities") or [])
-            if "server-ops" in required_capabilities:
-                return False
-        elif allow_workspace_write:
-            return False
+            # A workspace-write verdict Node may retain the generic Osaka
+            # ``server-ops`` routing label and a code.push session ceiling.
+            # Those are safe to preserve only when every historical attempt
+            # proves it was a non-code report/test run below.
         required = set(node.get("required_permissions") or [])
         ceiling = set(node.get("session_permissions_max") or [])
+        historical_permissions = safe_permissions | ({"code.push"} if workspace_write else set())
         if (not required <= safe_permissions
-                or not ceiling <= safe_permissions
+                or not ceiling <= historical_permissions
                 or not required <= ceiling):
             return False
         if node.get("can_expand") or node.get("require_code_delivery"):
@@ -9440,17 +9443,27 @@ class TaskEngine(MergeQueueMixin):
                     or any(not isinstance(capability, str) for capability in capabilities)
                     or not isinstance(session_ref, dict)):
                 return False
-            if workspace_write and "server-ops" in capabilities:
-                return False
-            if workspace_write and TaskEngine._graph_session_ref_has_publication_or_side_effect(
-                session_ref,
-            ):
-                return False
             effective = set(snapshot)
             if (not required <= effective
-                    or not effective <= ceiling
-                    or not effective <= safe_permissions):
+                    or not effective <= historical_permissions):
                 return False
+            if workspace_write:
+                # ``code_output=none`` is persisted in the claim snapshot and
+                # every attempt must also carry the worker's checkout proof.
+                # This is the evidence contract that permits an Osaka node
+                # carrying the ambient server-ops label to be reopened.  Any
+                # missing or malformed field remains fail-closed.
+                if session_ref.get("code_output") != "none":
+                    return False
+                execution = session_ref.get("execution_session_ref")
+                if (not isinstance(execution, dict)
+                        or ("code_output" in execution
+                            and execution.get("code_output") != "none")
+                        or execution.get("no_code_changes_verified") is not True
+                        or TaskEngine._graph_session_ref_has_publication_or_side_effect(
+                            session_ref,
+                        )):
+                    return False
         return True
 
     @staticmethod
