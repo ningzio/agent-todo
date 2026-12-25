@@ -15,6 +15,7 @@ from ..progress import one_line
 from .base import ProgressCallback
 from .codex import _extract_progress
 
+SUPPORTED_VERSION = "0.174.0"
 log = logging.getLogger(__name__)
 Json = dict[str, Any]
 
@@ -57,6 +58,7 @@ class Turn:
         self.message_id = ""
         self.error = ""
         self.status = ""
+        self.completed_ids: set[str] = set()
         self.usage: Json = {}
         self.counts: Counter[str] = Counter()
 
@@ -73,6 +75,10 @@ class Turn:
             turn = params["turn"]
             if turn["id"] != self.turn_id:
                 return
+            for item in turn.get("items", []):
+                if item["id"] not in self.completed_ids:
+                    self.notify("item/completed", {"item": item, "turnId": self.turn_id,
+                                                   "threadId": self.thread_id})
             self.status = turn["status"]
             if self.status not in {"completed", "failed", "interrupted"}:
                 raise ProtocolError("invalid turn completion")
@@ -98,7 +104,7 @@ class Turn:
                         and type(val) is int}
                 for scope in ("total", "last")
             }
-            self.emit(f"codex thread tokens {self.usage['total']['totalTokens']}", "usage")
+            self.emit(f"codex thread tokens {self.usage['total']['totalTokens']}", "lifecycle")
         elif method == "item/agentMessage/delta":
             if self.message_id != params["itemId"]:
                 self.message_id = params["itemId"]
@@ -109,6 +115,7 @@ class Turn:
             item = params["item"]
             kind = item["type"]
             if method == "item/completed":
+                self.completed_ids.add(item["id"])
                 self.counts[kind] += 1
                 if kind == "agentMessage":
                     self.message_id = item["id"]
@@ -136,6 +143,8 @@ class Connection:
         self.proc = proc
         self.turn = turn
         self.seq = 0
+        self.starting = False
+        self.early: list[tuple[str, Json]] = []
 
     async def send(self, msg: Json) -> None:
         assert self.proc.stdin
@@ -162,7 +171,13 @@ class Connection:
             if "error" in reply:
                 raise ProtocolError("unsupported app-server request denied")
         else:
-            self.turn.notify(method, msg.get("params") or {})
+            params = msg.get("params") or {}
+            if self.starting and params.get("threadId") == self.turn.thread_id:
+                if len(self.early) >= 256:
+                    raise ProtocolError("too many notifications before turn id")
+                self.early.append((method, params))
+            else:
+                self.turn.notify(method, params)
         return None
 
     async def request(self, method: str, params: Json, timeout: float = 30) -> Json:
@@ -182,7 +197,10 @@ class Connection:
                 return msg["result"]
 
     async def run(self, params: Json, prompt: str) -> None:
-        await self.request("initialize", {"clientInfo": {"name": "agenttodo-worker", "version": "0.1.0"}})
+        init = await self.request("initialize", {"clientInfo": {"name": "agenttodo-worker", "version": "0.1.0"}})
+        user_agent = init.get("userAgent", "")
+        if user_agent.partition(" ")[0] != f"agenttodo-worker/{SUPPORTED_VERSION}":
+            raise ProtocolError("unsupported codex app-server version")
         await self.send({"method": "initialized"})
         method = "thread/resume" if "threadId" in params else "thread/start"
         reply = await self.request(method, params)
@@ -191,37 +209,53 @@ class Connection:
         if not self.turn.thread_id or self.turn.thread_id != params.get("threadId", self.turn.thread_id):
             raise ProtocolError("unexpected thread id")
         self.turn.emit(f"codex session started ({self.turn.thread_id})", "lifecycle")
+        self.starting = True
         result = await self.request("turn/start", {
             "threadId": self.turn.thread_id, "input": [{"type": "text", "text": prompt}],
         })
         self.turn.turn_id = result["turn"]["id"]
         if not self.turn.turn_id:
             raise ProtocolError("missing turn id")
+        self.starting = False
+        for event, data in self.early:
+            self.turn.notify(event, data)
+        self.early.clear()
         while not self.turn.status:
             if await self.receive() is not None:
                 raise ProtocolError("unexpected response during turn")
 
     async def close(self) -> None:
-        await reap(self.proc)
+        try:
+            if self.turn.turn_id and not self.turn.status and self.proc.returncode is None:
+                with suppress(Exception):
+                    await self.request("turn/interrupt", {
+                        "threadId": self.turn.thread_id, "turnId": self.turn.turn_id,
+                    }, timeout=2)
+        finally:
+            await reap(self.proc)
 
 
 async def reap(proc: asyncio.subprocess.Process) -> None:
     """Own a separate Unix process group, including CLI wrappers and their children."""
     if proc.stdin:
         proc.stdin.close()
+    async def drain() -> None:
+        if proc.stdout:
+            while await proc.stdout.read(65536):
+                pass
+        await proc.wait()
     with suppress(ProcessLookupError):
         os.killpg(proc.pid, signal.SIGTERM)
     # Drain pipes even on an oversized/invalid frame so wait cannot deadlock.
     try:
         async with asyncio.timeout(2):
-            await proc.communicate()
+            await drain()
     except TimeoutError:
         pass
     finally:
         with suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
-        if proc.returncode is None:
-            await proc.wait()
+        await drain()
 
 
 def check_policy(params: Json, reply: Json) -> None:
