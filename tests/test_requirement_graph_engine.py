@@ -2435,6 +2435,7 @@ def _prepare_failed_graph_rework_fixture(
     reviewer_capabilities=("codex", "macos", "local-dev"), publication_proof=False,
     reviewer_permission_mode="workspace-write", reviewer_session_permissions=None,
     reviewer_session_ref_extra=None, t704=False, no_review=False,
+    develop_failed_retries=0,
 ):
     if t704:
         with stack.db.transaction() as conn:
@@ -2560,6 +2561,14 @@ def _prepare_failed_graph_rework_fixture(
                 "UPDATE nodes SET status='pending' WHERE task_id=? AND node_id=?",
                 (tid, node_ids["develop"]),
             )
+    if develop_failed_retries:
+        stack.db.update_task(tid, max_retries=develop_failed_retries)
+        for _ in range(develop_failed_retries):
+            retry = claim("develop")
+            stack.engine.finish_requirement_graph_node(
+                tid, node_ids["develop"], retry["attempt_id"], retry["fence"],
+                "osaka-a1-01", "provider upstream_error", outcome="failed",
+            )
     failed_develop = claim("develop")
     stack.engine.finish_requirement_graph_node(
         tid, node_ids["develop"], failed_develop["attempt_id"], failed_develop["fence"],
@@ -2612,13 +2621,30 @@ def _recovery_args(engine):
     }
 
 
-def _prepare_rejection_limit_fixture(stack, *, third_publication_proof=False):
-    fixture = _prepare_failed_graph_rework_fixture(stack, t704=True)
+def _prepare_rejection_limit_fixture(
+    stack, *, third_publication_proof=False, failed_review_retries=False,
+    failed_retry_publication=False,
+):
+    fixture = _prepare_failed_graph_rework_fixture(
+        stack, t704=True, develop_failed_retries=6,
+    )
     tid, ids = fixture["tid"], fixture["node_ids"]
     # The previous, already-consumed authorization covers a different failure.
     stack.engine.delegated_one_time_graph_recovery(**_recovery_args(stack.engine))
     delivery = _finish_graph_writer(stack, tid, "develop", "e" * 40, node_id=ids["develop"])
     review_id = ids["independent_test"]
+    if failed_review_retries:
+        stack.db.update_task(tid, max_retries=3)
+        for retry in range(3):
+            failed = stack.engine.claim_requirement_graph_node(
+                tid, review_id, "osaka-a1-01", executor="codex",
+            )
+            stack.engine.finish_requirement_graph_node(
+                tid, review_id, failed["attempt_id"], failed["fence"], "osaka-a1-01",
+                "provider upstream_error", outcome="failed",
+                session_ref={"commit_sha": "f" * 40}
+                if failed_retry_publication and retry == 0 else {},
+            )
     review = stack.engine.claim_requirement_graph_node(
         tid, review_id, "osaka-a1-01", executor="codex",
     )
@@ -2673,14 +2699,27 @@ def _rejection_limit_args(engine, **overrides):
 
 
 def test_t704_rejection_limit_authorization_reopens_once_and_preserves_gate(stack):
-    fixture = _prepare_rejection_limit_fixture(stack)
+    fixture = _prepare_rejection_limit_fixture(stack, failed_review_retries=True)
+    review_history = [row for row in fixture["task_records"]("attempt_history")
+                      if row["node_id"] == fixture["node_ids"]["independent_test"]]
+    assert [row["ordinal"] for row in review_history] == [1, 2, 3, 4, 5, 6]
+    assert [row["outcome"] for row in review_history] == [
+        "rejected", "rejected", "failed", "failed", "failed", "rejected",
+    ]
+    assert len([row for row in fixture["task_records"]("attempt_history")
+                if row["node_id"] == fixture["node_ids"]["develop"]]) == 10
     args = _rejection_limit_args(stack.engine)
+    assert stack.db.query_one(
+        "SELECT ordinal,outcome FROM attempt_history WHERE node_id=? ORDER BY ordinal DESC LIMIT 1",
+        (fixture["node_ids"]["independent_test"],),
+    )["outcome"] == "rejected"
     before_history = [dict(row) for row in fixture["task_records"]("attempt_history")]
     audit = stack.engine.delegated_rejection_limit_rework(**args)
     assert audit["authorization_id"] == args["authorization_id"]
     assert audit["authorization_quote"] == args["authorization_quote"]
     assert audit["authorization_at"] == args["authorization_at"]
     assert audit["rejection_round"] == 3 and audit["max_reject_rounds"] == 2
+    assert audit["review_attempt_id"] == fixture["review_attempts"][-1]["attempt_id"]
     assert audit["host_side_effects_verified_absent"] is False
     event = stack.db.query_one(
         "SELECT actor,payload_json FROM task_events WHERE task_id='T-704' "
@@ -2700,6 +2739,17 @@ def test_t704_rejection_limit_authorization_reopens_once_and_preserves_gate(stac
     with pytest.raises(EngineError, match="already consumed"):
         stack.engine.delegated_rejection_limit_rework(**args)
     assert list(stack.db._conn.iterdump()) == after
+
+
+def test_t704_rejection_limit_rejects_publication_on_failed_retry(stack):
+    _prepare_rejection_limit_fixture(
+        stack, failed_review_retries=True, failed_retry_publication=True,
+    )
+    args = _rejection_limit_args(stack.engine)
+    before = list(stack.db._conn.iterdump())
+    with pytest.raises(EngineError):
+        stack.engine.delegated_rejection_limit_rework(**args)
+    assert list(stack.db._conn.iterdump()) == before
 
 
 @pytest.mark.parametrize(("field", "wrong"), [

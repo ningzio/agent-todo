@@ -9434,7 +9434,7 @@ class TaskEngine(MergeQueueMixin):
             return False
 
         attempts = conn.execute(
-            "SELECT owner_kind,executor,permissions_snapshot_json,"
+            "SELECT owner_kind,executor,outcome,permissions_snapshot_json,"
             "capabilities_snapshot_json,session_ref_json FROM attempt_history "
             "WHERE task_id=? AND node_id=? ORDER BY ordinal",
             (task_id, node["node_id"]),
@@ -9473,18 +9473,21 @@ class TaskEngine(MergeQueueMixin):
                 return False
             if workspace_write:
                 # ``code_output=none`` is persisted in the claim snapshot and
-                # every attempt must also carry the worker's checkout proof.
-                # Checkout evidence cannot attest to the absence of host effects.
+                # successful verdicts must carry the worker's checkout proof.
+                # Failed provider retries never reach the worker publish step,
+                # so they have no checkout proof. Their references are still
+                # scanned above for publication or side-effect markers.
                 if session_ref.get("code_output") != "none":
                     return False
                 execution = session_ref.get("execution_session_ref")
-                if (not isinstance(execution, dict)
-                        or ("code_output" in execution
+                if ((execution is not None and not isinstance(execution, dict))
+                        or (isinstance(execution, dict) and "code_output" in execution
                             and execution.get("code_output") != "none")
-                        or execution.get("no_code_changes_verified") is not True
-                        or TaskEngine._graph_session_ref_has_publication_or_side_effect(
-                            session_ref,
-                        )):
+                        or TaskEngine._graph_session_ref_has_publication_or_side_effect(session_ref)):
+                    return False
+                if (attempt["outcome"] not in {"failed", "lease_expired"}
+                        and (not isinstance(execution, dict)
+                             or execution.get("no_code_changes_verified") is not True)):
                     return False
         return True
 
@@ -9584,15 +9587,28 @@ class TaskEngine(MergeQueueMixin):
                 or any(node.status != "blocked" for node in (cue, gate, deploy))):
             raise EngineError("T-704 recovery contract changed", code="state_conflict")
         tail = {cue.node_id, gate.node_id, deploy.node_id}
-        reviews = [a for a in graph.attempt_history if a.node_id == review.node_id]
+        reviews = sorted(
+            (a for a in graph.attempt_history if a.node_id == review.node_id),
+            key=lambda attempt: attempt.ordinal,
+        )
+        rejections = [
+            attempt for attempt in reviews
+            if attempt.outcome == "rejected" and attempt.verdict == "changes_requested"
+        ]
+        # Provider/network failures consume attempts, not rejection rounds. T-704's
+        # sixth review attempt is its third rejection after three failed retries.
         if (any(a.outcome == "running" or a.node_id in tail for a in graph.attempt_history)
-                or [a.ordinal for a in reviews] != ([1, 2, 3] if over_limit else [1, 2])
-                or any(a.executor != "codex" or a.outcome != "rejected"
-                       or a.verdict != "changes_requested"
+                or (over_limit and len(rejections) != 3)
+                or (not over_limit and len(rejections) != 2)
+                or any(a.outcome not in {"rejected", "failed", "lease_expired"}
+                       or (a.outcome == "rejected" and a.verdict != "changes_requested")
+                       or (a.outcome != "rejected" and a.verdict is not None)
+                       or a.executor != "codex"
                        or a.session_ref.get("permission_mode") != "workspace-write"
                        or a.session_ref.get("worker_id") != OSAKA_GRAPH_WORKER_ID
                        or "server-ops" not in a.capabilities_snapshot
                        for a in reviews)
+                or reviews[-1].attempt_id != rejections[-1].attempt_id
                 or any(d.node_id == review.node_id and d.code_delivery is not None
                        for d in graph.deliverables)):
             raise EngineError("unexpected T-704 attempt or publication history", code="state_conflict")
@@ -9600,7 +9616,13 @@ class TaskEngine(MergeQueueMixin):
         if over_limit and (
             review.max_reject_rounds != 2 or not develop.publishes_code
             or any(TaskEngine._graph_session_ref_has_publication_or_side_effect(a.session_ref)
-                       for a in reviews)
+                   for a in reviews)
+            or any(
+                a.outcome == "rejected"
+                and (a.session_ref.get("execution_session_ref") or {}).get("no_code_changes_verified")
+                is not True
+                for a in rejections
+            )
             or any(d.node_id in tail and d.code_delivery is not None for d in graph.deliverables)
         ):
             raise EngineError("unexpected rejection limit or delivery state", code="state_conflict")
@@ -9684,8 +9706,12 @@ class TaskEngine(MergeQueueMixin):
                 raise EngineError("T-704 graph context changed", code="context_mismatch")
             self._require_t704_recovery_state(context, graph, over_limit=True)
             review = next(n for n in graph.nodes if n.node_id == downstream_node_id)
-            latest = max((a for a in graph.attempt_history if a.node_id == downstream_node_id),
-                         key=lambda a: a.ordinal)
+            latest = max(
+                (a for a in graph.attempt_history
+                 if a.node_id == downstream_node_id and a.outcome == "rejected"
+                 and a.verdict == "changes_requested"),
+                key=lambda a: a.ordinal,
+            )
             deliveries = self._resolve_graph_deliveries_locked(
                 conn, self._get(task_id), review.model_dump(mode="json"),
             )
