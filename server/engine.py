@@ -91,7 +91,7 @@ _VERDICT_REOPEN_PUBLICATION_KEYS = frozenset({
     # for a publication by the reviewer itself.
     "published_branch", "branch_name", "commit_sha", "push_checkpoint",
     "changed_files", "auto_committed", "pushed", "pr_number", "pr_url",
-    "merge_commit_sha", "delivery", "deliverables", "publication", "published",
+    "merge_commit_sha", "delivery", "code_delivery", "deliverables", "publication", "published",
     "external_execution", "external_result", "side_effect", "side_effect_authorized",
     "deploy", "host_operation", "host_operations", "host_command", "host_commands",
     "docker_operation", "network_operation", "network_access", "credential_access",
@@ -4674,7 +4674,7 @@ class TaskEngine(MergeQueueMixin):
                 raise EngineError(f"no registered delivery for {ancestor.node_key}",
                                   code="missing_code_input")
             try:
-                ref = json.loads(attempt["session_ref_json"] or "{}")
+                ref = json.loads(attempt["session_ref_json"])
                 if not isinstance(ref, dict):
                     raise ValueError
                 if not ancestor.publishes_code:
@@ -4788,7 +4788,7 @@ class TaskEngine(MergeQueueMixin):
             ).fetchone()
             if attempt is None:
                 continue
-            session_ref = json.loads(attempt["session_ref_json"])
+            session_ref = json.loads(attempt["session_ref_json"] or "{}")
             if session_ref.get("delegated") is not True:
                 continue
             condition = {
@@ -9550,7 +9550,8 @@ class TaskEngine(MergeQueueMixin):
         nodes = {node.node_key: node for node in graph.nodes}
         chain = ("develop", "independent_test", "cue_verify", "ning_release_decision", "deploy")
         if (context["task_status"] != "failed" or context["root_status"] != "failed"
-                or len(graph.requirements) != 1 or not set(chain) <= nodes.keys()
+                or len(graph.requirements) != 1 or len(graph.nodes) != 10
+                or not set(chain) <= nodes.keys()
                 or any(node.status != "succeeded" for node in graph.nodes if node.node_key not in chain)
                 or any(nodes[prev].node_id not in nodes[key].depends_on
                        for prev, key in zip(chain, chain[1:]))):
@@ -9566,6 +9567,7 @@ class TaskEngine(MergeQueueMixin):
                 or set(review.required_permissions) != {
                     "task.claim", "task.submit", "code.read", "code.write", "project.view",
                 }
+                or set(review.session_permissions_max) != {*review.required_permissions, "code.push"}
                 or gate.kind != "approval" or not gate.required_gate
                 or cue.kind != "agent" or deploy.kind != "agent"
                 or any(node.status != "blocked" for node in (cue, gate, deploy))):
@@ -9575,7 +9577,10 @@ class TaskEngine(MergeQueueMixin):
         if (any(a.outcome == "running" or a.node_id in tail for a in graph.attempt_history)
                 or [a.ordinal for a in reviews] != [1, 2]
                 or any(a.executor != "codex" or a.outcome != "rejected"
-                       or a.verdict != "changes_requested" for a in reviews)
+                       or a.verdict != "changes_requested"
+                       or a.session_ref.get("permission_mode") != "workspace-write"
+                       or a.session_ref.get("worker_id") != OSAKA_GRAPH_WORKER_ID
+                       for a in reviews)
                 or any(d.node_id == review.node_id and d.code_delivery is not None
                        for d in graph.deliverables)):
             raise EngineError("unexpected T-704 attempt or publication history", code="state_conflict")

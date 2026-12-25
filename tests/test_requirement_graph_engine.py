@@ -2434,15 +2434,17 @@ def _prepare_failed_graph_rework_fixture(
     stack, *, reject_target="develop", reviewer_code_output="none",
     reviewer_capabilities=("codex", "macos", "local-dev"), publication_proof=False,
     reviewer_permission_mode="workspace-write", reviewer_session_permissions=None,
-    reviewer_session_ref_extra=None, t704=False,
+    reviewer_session_ref_extra=None, t704=False, no_review=False,
 ):
     if t704:
         with stack.db.transaction() as conn:
             conn.execute("INSERT INTO sequences(name,value) VALUES('task',703)")
         reviewer_capabilities = ("server-ops",)
         reviewer_session_permissions = [*_PERMISSIONS, "code.write", "project.view", "code.push"]
+    upstream = ["inventory", "acceptance_criteria", "design", "dot_design_review"] if t704 else []
     task, root = _root_graph(stack, max_retries=0, nodes=[
-        {"key": "prior"},
+        *[{"key": key} for key in upstream],
+        {"key": "prior", "dependencies": tuple(f"@{key}" for key in upstream)},
         {"key": "develop", "id": _T704_DEVELOP if t704 else None,
          "dependencies": ("@prior",), "permission_mode": "workspace-write"},
         {
@@ -2504,7 +2506,16 @@ def _prepare_failed_graph_rework_fixture(
         )
         return active
 
+    for key in upstream:
+        complete(key)
     complete("prior")
+    if no_review:
+        failed = claim("develop")
+        stack.engine.finish_requirement_graph_node(
+            tid, node_ids["develop"], failed["attempt_id"], failed["fence"],
+            "osaka-a1-01", "stream disconnected", outcome="failed",
+        )
+        return {"tid": tid, "node_ids": node_ids}
     development_delivery = _finish_graph_writer(stack, tid, "develop", "d" * 40, node_id=node_ids["develop"])
     review_attempts = []
     attachment = None
@@ -2631,7 +2642,9 @@ def test_one_time_recovery_preserves_history_and_gates(stack):
     assert {table: fixture["task_records"](table) for table in history} == history
     assert stack.db.get_task("T-704")["status"] == "running"
     assert {node["node_key"]: node["status"] for node in fixture["task_records"]("nodes")} == {
-        key: "succeeded" if key == "prior" else "pending" for key in ids
+        key: "pending" if key in {"develop", "independent_test", "cue_verify",
+                                  "ning_release_decision", "deploy"} else "succeeded"
+        for key in ids
     }
     after = list(stack.db._conn.iterdump())
     for replay in (args, _recovery_args(stack.engine)):
@@ -2639,6 +2652,213 @@ def test_one_time_recovery_preserves_history_and_gates(stack):
             stack.engine.delegated_one_time_graph_recovery(**replay)
     assert list(stack.db._conn.iterdump()) == after
     _assert_resumed_graph_stops_at_release_gate(stack, fixture, "osaka-a1-01")
+
+
+@pytest.mark.asyncio
+async def test_one_time_recovery_muse_requires_every_field_and_rejects_replay(stack):
+    from server.mcp_muse import create_muse_mcp
+
+    _prepare_failed_graph_rework_fixture(stack, t704=True)
+    muse = create_muse_mcp(stack.engine, stack.db)
+    read = "get_delegated_one_time_graph_recovery_context"
+    write = "delegated_one_time_graph_recovery"
+    args = _recovery_args(stack.engine)
+    _, context = await muse.call_tool(read, _T704_TARGET)
+    assert context["context_digest"] == args["expected_context_digest"]
+    before = list(stack.db._conn.iterdump())
+    for missing in args:
+        denied = await muse.call_tool(write, {k: v for k, v in args.items() if k != missing})
+        assert denied.isError and denied.structuredContent["error"]["code"] == "invalid_arguments"
+    assert list(stack.db._conn.iterdump()) == before
+    _, result = await muse.call_tool(write, args)
+    assert result["authorization_id"] == args["authorization_id"]
+    after = list(stack.db._conn.iterdump())
+    replay = await muse.call_tool(write, args)
+    assert replay.isError and replay.structuredContent["error"]["code"] == "authorization_replayed"
+    assert list(stack.db._conn.iterdump()) == after
+
+
+@pytest.mark.parametrize(("field", "wrong"), [
+    ("task_id", "T-705"), ("downstream_node_id", "node:T-704:ning_release_decision"),
+    ("failed_node_id", "node:T-704:prior"), ("authorized_by", "muse"), ("actor", "admin"),
+    ("authorization_quote", "B,一次性例外救 T-704"), ("authorization_at", "2026-12-25T12:34:20+08:00"),
+    ("authorization_id", ""), ("authorization_id", "different-id"),
+    ("reason", "不接受无法证明无宿主副作用的残余风险"), ("expected_context_digest", "0" * 64),
+])
+def test_one_time_recovery_wrong_binding_changes_nothing(stack, field, wrong):
+    _prepare_failed_graph_rework_fixture(stack, t704=True)
+    args = _recovery_args(stack.engine)
+    before = list(stack.db._conn.iterdump())
+    with pytest.raises(EngineError):
+        stack.engine.delegated_one_time_graph_recovery(**{**args, field: wrong})
+    assert list(stack.db._conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE tasks SET status='running'",
+    "UPDATE requirements SET status='running'",
+    "UPDATE nodes SET status='succeeded' WHERE node_key='develop'",
+    "UPDATE nodes SET status='succeeded' WHERE node_key='independent_test'",
+    "UPDATE nodes SET status='running' WHERE node_key='independent_test'",
+    "UPDATE nodes SET status='pending' WHERE node_key='independent_test'",
+    "UPDATE nodes SET code_output='auto' WHERE node_key='independent_test'",
+    "UPDATE nodes SET require_verdict=0,on_reject=NULL WHERE node_key='independent_test'",
+    "UPDATE nodes SET on_reject='needs_human' WHERE node_key='independent_test'",
+    "UPDATE nodes SET kind='approval',execution_mode='interactive',workspace_policy='none',"
+    "code_input_json=json_quote('none') WHERE node_key='independent_test'",
+    "UPDATE nodes SET kind='agent',required_gate=0 WHERE node_key='ning_release_decision'",
+    "DELETE FROM node_dependencies WHERE node_id='node:T-704:deploy'",
+    "UPDATE nodes SET status='succeeded' WHERE node_key='cue_verify'",
+], ids=["task", "root", "develop", "succeeded", "running", "pending", "code-output",
+        "verdict", "reject-target", "approval", "missing-gate", "deploy-edge", "cue"])
+def test_one_time_recovery_rejects_changed_graph_even_with_fresh_digest(stack, change):
+    _prepare_failed_graph_rework_fixture(stack, t704=True)
+    with stack.db.transaction() as conn:
+        conn.execute(change)
+    args = _recovery_args(stack.engine)
+    before = list(stack.db._conn.iterdump())
+    with pytest.raises(EngineError):
+        stack.engine.delegated_one_time_graph_recovery(**args)
+    assert list(stack.db._conn.iterdump()) == before
+
+
+def _insert_review_history(stack, review_id, *, first_change=None):
+    # Seed legacy snapshots directly. Finished attempts are immutable in SQLite.
+    node = stack.db.query_one("SELECT * FROM nodes WHERE node_id=?", (review_id,))
+    with stack.db.transaction() as conn:
+        for ordinal in (1, 2):
+            execution = {"no_code_changes_verified": True, "observed_head": "a" * 40}
+            session = {"worker_id": "osaka-a1-01", "permission_mode": node["permission_mode"],
+                       "code_output": "none", "execution_session_ref": execution}
+            permissions = json.loads(node["session_permissions_max_json"])
+            capabilities = ["codex", "linux", "server-ops"] if review_id == _T704_REVIEW else [
+                "codex", "macos", "local-dev",
+            ]
+            fields = {"outcome": "rejected", "verdict": "changes_requested", "executor": "codex"}
+            if ordinal == 1:
+                if first_change == "over-ceiling":
+                    permissions.append("task.review")
+                elif first_change == "missing-grant":
+                    permissions.clear()
+                elif first_change == "missing-capability":
+                    capabilities.clear()
+                elif first_change == "published":
+                    execution["published_branch"] = "agent/reviewer"
+                elif first_change == "commit":
+                    session["commit_sha"] = "b" * 40
+                elif first_change == "nested-publication":
+                    execution["upstream_artifacts"] = [{"pushed": True}]
+                elif first_change == "execution-output":
+                    execution["code_output"] = "auto"
+                elif first_change == "missing-proof":
+                    del execution["no_code_changes_verified"]
+                elif first_change in ("running", "completed"):
+                    fields["outcome"] = first_change
+                elif first_change == "verdict":
+                    fields["verdict"] = None
+                elif first_change == "dot":
+                    fields["executor"] = "dot"
+            conn.execute(
+                "INSERT INTO attempt_history(attempt_id,task_id,requirement_id,node_id,ordinal,"
+                "owner_kind,executor,outcome,verdict,permissions_snapshot_json,capabilities_snapshot_json,"
+                "session_ref_json,previous_attempt_id,created_at) VALUES (?,?,?,?,?,'agent',?,?,?,?,?,?,?,?)",
+                (f"review-{ordinal}", node["task_id"], node["requirement_id"], review_id, ordinal,
+                 fields["executor"], fields["outcome"], fields["verdict"], canonical_json(permissions),
+                 canonical_json(capabilities), canonical_json(session), "review-1" if ordinal == 2 else None,
+                 now_iso()),
+            )
+
+
+@pytest.mark.parametrize("change", [
+    None, "over-ceiling", "missing-grant", "missing-capability", "published", "commit",
+    "nested-publication", "execution-output", "missing-proof", "running", "completed", "verdict", "dot",
+])
+def test_one_time_recovery_checks_earlier_attempt_atomically(stack, change):
+    _prepare_failed_graph_rework_fixture(stack, t704=True, no_review=True)
+    _insert_review_history(stack, _T704_REVIEW, first_change=change)
+    args = _recovery_args(stack.engine)
+    if change is None:
+        assert stack.engine.delegated_one_time_graph_recovery(**args)["residual_risk_accepted"]
+        return
+    before = list(stack.db._conn.iterdump())
+    with pytest.raises(EngineError):
+        stack.engine.delegated_one_time_graph_recovery(**args)
+    assert list(stack.db._conn.iterdump()) == before
+
+
+def test_one_time_recovery_requires_review_attempt_history(stack):
+    _prepare_failed_graph_rework_fixture(stack, t704=True, no_review=True)
+    args = _recovery_args(stack.engine)
+    before = list(stack.db._conn.iterdump())
+    with pytest.raises(EngineError, match="history"):
+        stack.engine.delegated_one_time_graph_recovery(**args)
+    assert list(stack.db._conn.iterdump()) == before
+
+
+def test_one_time_recovery_concurrent_consumers_commit_once(stack):
+    _prepare_failed_graph_rework_fixture(stack, t704=True)
+    args = _recovery_args(stack.engine)
+
+    def recover():
+        try:
+            stack.engine.delegated_one_time_graph_recovery(**args)
+        except EngineError as exc:
+            return exc.code
+        return "success"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [pool.submit(recover) for _ in range(2)]
+    assert sorted(f.result() for f in results) == ["authorization_replayed", "success"]
+    assert stack.db.query_one("SELECT COUNT(*) AS n FROM graph_recovery_authorizations")["n"] == 1
+    assert stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM task_events WHERE event_type='requirement_graph_one_time_recovery'",
+    )["n"] == 1
+
+
+def test_one_time_recovery_stale_context_and_audit_failure_do_not_consume(stack, monkeypatch):
+    _prepare_failed_graph_rework_fixture(stack, t704=True)
+    stale = _recovery_args(stack.engine)
+    stack.engine.reroute_requirement_graph_node(
+        "T-704", _T704_DEVELOP, "gpt-6.3-astra", "Change model before recovery.", actor="muse",
+    )
+    before = list(stack.db._conn.iterdump())
+    with pytest.raises(EngineError, match="context changed"):
+        stack.engine.delegated_one_time_graph_recovery(**stale)
+    assert list(stack.db._conn.iterdump()) == before
+    args = _recovery_args(stack.engine)
+    add_event = stack.db.add_event
+
+    def fail_audit(task_id, actor, event_type, *args, **kwargs):
+        if event_type == "requirement_graph_one_time_recovery":
+            raise sqlite3.OperationalError("audit write failed")
+        return add_event(task_id, actor, event_type, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(stack.db, "add_event", fail_audit)
+        with pytest.raises(sqlite3.OperationalError, match="audit write failed"):
+            stack.engine.delegated_one_time_graph_recovery(**args)
+    assert list(stack.db._conn.iterdump()) == before
+    assert stack.engine.delegated_one_time_graph_recovery(**args)["residual_risk_accepted"]
+
+
+@pytest.mark.parametrize("mode", ["readonly", "workspace-write"])
+def test_failed_graph_rework_does_not_exceed_ceiling_even_for_safe_grants(stack, mode):
+    fixture = _prepare_failed_graph_rework_fixture(stack, reviewer_permission_mode=mode, no_review=True)
+    _insert_review_history(stack, fixture["node_ids"]["independent_test"], first_change="over-ceiling")
+    before = list(stack.db._conn.iterdump())
+    with pytest.raises(EngineError, match="downstream Node"):
+        stack.engine.request_rework(fixture["tid"], "retry", node_id=fixture["node_ids"]["develop"])
+    assert list(stack.db._conn.iterdump()) == before
+
+
+def test_failed_graph_rework_unknown_permission_mode_fails_closed(stack):
+    fixture = _prepare_failed_graph_rework_fixture(stack)
+    review = next(node for node in stack.engine._graph_nodes(stack.db._conn, fixture["tid"])
+                  if node["node_key"] == "independent_test")
+    assert not stack.engine._graph_verdict_reopen_permissions_are_safe_locked(
+        stack.db._conn, fixture["tid"], {**review, "permission_mode": "unknown"},
+        allow_workspace_write=True,
+    )
 
 
 @pytest.mark.parametrize("reject_target", ["develop", "prior"])
@@ -2765,15 +2985,18 @@ def test_failed_graph_rework_allows_readonly_verdict_review(stack):
     )["status"] == "pending"
 
 
-def test_failed_graph_rework_rejects_osaka_non_code_verdict_with_ambient_server_ops(stack):
+@pytest.mark.parametrize("source", ["sealed", "historical", "push-ceiling"])
+def test_failed_graph_rework_rejects_unsafe_grants_even_with_clean_checkout(stack, source):
     fixture = _prepare_failed_graph_rework_fixture(
         stack,
-        reviewer_capabilities=("codex", "linux", "server-ops"),
-        reviewer_session_permissions=[
-            "task.claim", "task.submit", "code.read", "code.write",
-            "project.view", "code.push",
-        ],
+        reviewer_capabilities=(("codex", "macos") if source == "push-ceiling" else ("server-ops",)),
+        reviewer_session_permissions=(
+            [*_PERMISSIONS, "code.write", "code.push"] if source == "push-ceiling" else None
+        ),
     )
+    if source == "historical":
+        with stack.db.transaction() as conn:
+            conn.execute("UPDATE nodes SET required_capabilities_json='[]' WHERE node_key='independent_test'")
     tid = fixture["tid"]
     node_ids = fixture["node_ids"]
 
