@@ -2612,6 +2612,46 @@ def _recovery_args(engine):
     }
 
 
+def _prepare_rejection_limit_fixture(stack):
+    fixture = _prepare_failed_graph_rework_fixture(stack, t704=True)
+    tid, ids = fixture["tid"], fixture["node_ids"]
+    # The previous, already-consumed authorization covers a different failure.
+    stack.engine.delegated_one_time_graph_recovery(**_recovery_args(stack.engine))
+    delivery = _finish_graph_writer(stack, tid, "develop", "e" * 40, node_id=ids["develop"])
+    review_id = ids["independent_test"]
+    review = stack.engine.claim_requirement_graph_node(
+        tid, review_id, "osaka-a1-01", executor="codex",
+    )
+    fixture["review_attempts"].append(review)
+    attachment = stack.engine.upload_requirement_graph_node_evidence(
+        tid, review_id, review["attempt_id"], review["fence"], "osaka-a1-01",
+        AttachmentUpload(filename="round-3.txt", content_base64="cm91bmQgMw=="),
+    )
+    stack.engine.finish_requirement_graph_node(
+        tid, review_id, review["attempt_id"], review["fence"], "osaka-a1-01",
+        "rejection round 3", verdict="changes_requested",
+        session_ref={"observed_head": delivery["commit_sha"], "no_code_changes_verified": True},
+    )
+    assert stack.db.get_task(tid)["status"] == "blocked"
+    assert stack.db.query_one(
+        "SELECT status FROM requirements WHERE requirement_id=?", (fixture["root"],),
+    )["status"] == "needs_review"
+    assert {row["node_key"]: row["status"] for row in fixture["task_records"]("nodes")} == {
+        key: "blocked" if key in {"independent_test", "cue_verify", "ning_release_decision", "deploy"}
+        else "succeeded" for key in ids
+    }
+    assert attachment["id"] in json.dumps(fixture["task_records"]("artifacts"))
+    return fixture
+
+
+def test_generic_rework_still_rejects_t704_at_rejection_limit(stack):
+    _prepare_rejection_limit_fixture(stack)
+    before = list(stack.db._conn.iterdump())
+    with pytest.raises(EngineError, match="downstream Node.*already started or succeeded"):
+        stack.engine.request_rework("T-704", "retry", actor="muse", node_id=_T704_DEVELOP)
+    assert list(stack.db._conn.iterdump()) == before
+
+
 def test_one_time_recovery_preserves_history_and_gates(stack):
     fixture = _prepare_failed_graph_rework_fixture(stack, t704=True)
     args = _recovery_args(stack.engine)
