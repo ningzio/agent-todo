@@ -363,6 +363,11 @@ class Database:
                 "ON delegated_acceptance_actions(task_id, consumed_at)"
             )
             c.execute(
+                "CREATE TABLE IF NOT EXISTS graph_recovery_authorizations ("
+                "authorization_id TEXT PRIMARY KEY, task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),"
+                "consumed_at TEXT NOT NULL)"
+            )
+            c.execute(
                 "CREATE TABLE IF NOT EXISTS task_attachments ("
                 "id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),"
                 "name TEXT NOT NULL, media_type TEXT NOT NULL, size_bytes INTEGER NOT NULL,"

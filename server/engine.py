@@ -84,6 +84,30 @@ from .workflow_config import WorkflowConfig
 _VERDICT_REOPEN_SAFE_PERMISSIONS = frozenset({
     "task.claim", "task.submit", "task.review", "code.read", "project.view",
 })
+_VERDICT_REOPEN_PUBLICATION_KEYS = frozenset({
+    # These fields are written by a worker only after a workspace-write
+    # checkout has been committed or pushed.  Keep the list explicit so a
+    # frozen upstream delivery under ``upstream_artifacts`` is not mistaken
+    # for a publication by the reviewer itself.
+    "published_branch", "branch_name", "commit_sha", "push_checkpoint",
+    "changed_files", "auto_committed", "pushed", "pr_number", "pr_url",
+    "merge_commit_sha", "delivery", "code_delivery", "deliverables", "publication", "published",
+    "external_execution", "external_result", "side_effect", "side_effect_authorized",
+    "deploy", "host_operation", "host_operations", "host_command", "host_commands",
+    "docker_operation", "network_operation", "network_access", "credential_access",
+})
+
+# This is an intentionally narrow, non-configurable exception.  It is the
+# only graph recovery path that may reopen the sealed T-704 workspace-write
+# verdict after the generic safety proof rejects its server-ops contract.
+_T704_RECOVERY_TASK_ID = "T-704"
+_T704_RECOVERY_FAILED_NODE_ID = "node:cb48eac050e441c0bb02dae9797424fc"
+_T704_RECOVERY_DOWNSTREAM_NODE_ID = "node:53c2890bb7ce4dcda2da897c73763f0a"
+_T704_RECOVERY_AUTHORIZATION_ID = "T-704-independent-test-20261225T123419+0800"
+_T704_RECOVERY_REASON = "接受无法证明无宿主副作用的残余风险"
+_T704_RECOVERY_AUTHORIZED_BY = "Ning"
+_T704_RECOVERY_AUTHORIZATION_QUOTE = "B，一次性例外救 T-704"
+_T704_RECOVERY_AUTHORIZATION_AT = "2026-12-25T12:34:19+08:00"
 
 MAX_SUBTASKS = 3
 OSAKA_GRAPH_WORKER_ID = "osaka-a1-01"
@@ -9361,7 +9385,8 @@ class TaskEngine(MergeQueueMixin):
 
     @staticmethod
     def _graph_verdict_reopen_permissions_are_safe_locked(
-        conn, task_id: str, node: dict[str, Any],
+        conn, task_id: str, node: dict[str, Any], *,
+        allow_workspace_write: bool = False, t704_exception: bool = False,
     ) -> bool:
         """Prove a reopened review has only known read/verdict permissions.
 
@@ -9369,17 +9394,42 @@ class TaskEngine(MergeQueueMixin):
         contract: a previously granted task mutation would already have had
         its external effect, so reopening cannot safely pretend it was absent.
         """
+        safe_permissions = set(_VERDICT_REOPEN_SAFE_PERMISSIONS)
+        workspace_write = node.get("permission_mode") == "workspace-write"
+        if node.get("permission_mode") not in {"readonly", "workspace-write"}:
+            return False
+        if workspace_write:
+            # ``code.write`` is required by the workspace-write contract, but
+            # it is safe to preserve a verdict attempt only for a sealed
+            # report/test checkout that cannot publish code.  ``auto`` output
+            # is deliberately rejected even when code.push is absent because
+            # the worker still auto-commits and verifies the remote branch.
+            if not allow_workspace_write or node.get("code_output") != "none":
+                return False
+            try:
+                if GraphNode.model_validate(node).publishes_code:
+                    return False
+            except (TypeError, ValueError):
+                return False
+            safe_permissions.add("code.write")
+            # The generic recovery route never reopens a workspace-write
+            # verdict carrying the host-operation capability.  T-704 has a
+            # separate, explicitly authorized one-time exception below.
+            if not t704_exception and "server-ops" in node["required_capabilities"]:
+                return False
         required = set(node.get("required_permissions") or [])
         ceiling = set(node.get("session_permissions_max") or [])
-        if (not required <= _VERDICT_REOPEN_SAFE_PERMISSIONS
-                or not ceiling <= _VERDICT_REOPEN_SAFE_PERMISSIONS
+        historical_permissions = safe_permissions | ({"code.push"} if t704_exception else set())
+        if (not required <= safe_permissions
+                or not ceiling <= historical_permissions
                 or not required <= ceiling):
             return False
         if node.get("can_expand") or node.get("require_code_delivery"):
             return False
 
         attempts = conn.execute(
-            "SELECT owner_kind,executor,permissions_snapshot_json FROM attempt_history "
+            "SELECT owner_kind,executor,permissions_snapshot_json,"
+            "capabilities_snapshot_json,session_ref_json FROM attempt_history "
             "WHERE task_id=? AND node_id=? ORDER BY ordinal",
             (task_id, node["node_id"]),
         ).fetchall()
@@ -9396,17 +9446,198 @@ class TaskEngine(MergeQueueMixin):
                 return False
             try:
                 snapshot = json.loads(attempt["permissions_snapshot_json"])
+                capabilities = json.loads(attempt["capabilities_snapshot_json"])
+                session_ref = json.loads(attempt["session_ref_json"])
             except (TypeError, json.JSONDecodeError):
                 return False
             if (not isinstance(snapshot, list)
-                    or any(not isinstance(permission, str) for permission in snapshot)):
+                    or any(not isinstance(permission, str) for permission in snapshot)
+                    or not isinstance(capabilities, list)
+                    or any(not isinstance(capability, str) for capability in capabilities)
+                    or not isinstance(session_ref, dict)):
+                return False
+            if not set(node["required_capabilities"]) <= set(capabilities):
+                return False
+            if workspace_write and not t704_exception and "server-ops" in capabilities:
                 return False
             effective = set(snapshot)
             if (not required <= effective
                     or not effective <= ceiling
-                    or not effective <= _VERDICT_REOPEN_SAFE_PERMISSIONS):
+                    or not effective <= historical_permissions):
                 return False
+            if workspace_write:
+                # ``code_output=none`` is persisted in the claim snapshot and
+                # every attempt must also carry the worker's checkout proof.
+                # Checkout evidence cannot attest to the absence of host effects.
+                if session_ref.get("code_output") != "none":
+                    return False
+                execution = session_ref.get("execution_session_ref")
+                if (not isinstance(execution, dict)
+                        or ("code_output" in execution
+                            and execution.get("code_output") != "none")
+                        or execution.get("no_code_changes_verified") is not True
+                        or TaskEngine._graph_session_ref_has_publication_or_side_effect(
+                            session_ref,
+                        )):
+                    return False
         return True
+
+    @staticmethod
+    def _graph_session_ref_has_publication_or_side_effect(session_ref: dict[str, Any]) -> bool:
+        """Reject worker/session evidence that could have caused an external effect.
+
+        A reviewer can consume a frozen upstream delivery, so the recursive
+        scan intentionally skips ``upstream_artifacts``.  Publication proof for
+        the reviewed attempt is stored at the attempt root or under
+        ``execution_session_ref`` and remains fail-closed when any known marker
+        is present.
+        """
+        def visit(value: Any) -> bool:
+            if isinstance(value, dict):
+                for key, nested in value.items():
+                    if value is session_ref and key == "upstream_artifacts":
+                        continue
+                    if key in _VERDICT_REOPEN_PUBLICATION_KEYS:
+                        return True
+                    if visit(nested):
+                        return True
+            elif isinstance(value, list):
+                return any(visit(item) for item in value)
+            return False
+
+        return visit(session_ref)
+
+    def _t704_recovery_context_locked(
+        self, conn, task_id: str, failed_node_id: str, downstream_node_id: str,
+    ) -> tuple[dict[str, Any], RequirementGraph]:
+        if (task_id != _T704_RECOVERY_TASK_ID
+                or failed_node_id != _T704_RECOVERY_FAILED_NODE_ID
+                or downstream_node_id != _T704_RECOVERY_DOWNSTREAM_NODE_ID):
+            raise EngineError("wrong T-704 recovery target", code="forbidden")
+        task, runtime = self._require_graph_runtime(conn, task_id)
+        try:
+            graph = self._load_requirement_graph(conn, task_id)
+        except (ValueError, TypeError) as exc:
+            raise EngineError("invalid recovery graph or history", code="state_conflict") from exc
+        # Hash the full frozen contracts, routing, attempts and evidence. Return
+        # only the binding and public statuses, never the session snapshots.
+        snapshot = {
+            "runtime": runtime, "graph": graph.model_dump(mode="json"),
+            "task": {key: task.get(key) for key in (
+                "status", "status_revision", "blocking_question", "needs_human", "updated_at",
+            )},
+        }
+        return {
+            "task_id": task_id, "failed_node_id": failed_node_id,
+            "downstream_node_id": downstream_node_id,
+            "context_digest": hashlib.sha256(canonical_json(snapshot).encode()).hexdigest(),
+            "task_status": task["status"],
+            "root_status": graph.requirements[0].status,
+            "node_statuses": {node.node_id: node.status for node in graph.nodes},
+        }, graph
+
+    def get_delegated_one_time_graph_recovery_context(
+        self, task_id: str, failed_node_id: str, downstream_node_id: str,
+    ) -> dict[str, Any]:
+        with self.db.read_snapshot():
+            context, _ = self._t704_recovery_context_locked(
+                self.db._conn, task_id, failed_node_id, downstream_node_id,
+            )
+            return context
+
+    @staticmethod
+    def _require_t704_failure(context: dict[str, Any], graph: RequirementGraph) -> None:
+        nodes = {node.node_key: node for node in graph.nodes}
+        chain = ("develop", "independent_test", "cue_verify", "ning_release_decision", "deploy")
+        if (context["task_status"] != "failed" or context["root_status"] != "failed"
+                or len(graph.requirements) != 1 or len(graph.nodes) != 10
+                or not set(chain) <= nodes.keys()
+                or any(node.status != "succeeded" for node in graph.nodes if node.node_key not in chain)
+                or any(nodes[prev].node_id not in nodes[key].depends_on
+                       for prev, key in zip(chain, chain[1:]))):
+            raise EngineError("unexpected T-704 graph state or dependencies", code="state_conflict")
+        develop, review, cue, gate, deploy = (nodes[key] for key in chain)
+        if (develop.node_id != context["failed_node_id"] or develop.kind != "agent"
+                or develop.status != "failed" or review.node_id != context["downstream_node_id"]
+                or review.status != "blocked" or review.kind != "agent"
+                or not review.require_verdict or review.on_reject != develop.node_id
+                or review.permission_mode != "workspace-write" or review.code_output != "none"
+                or review.workspace_policy != "isolated_checkout"
+                or review.required_capabilities != ["server-ops"]
+                or set(review.required_permissions) != {
+                    "task.claim", "task.submit", "code.read", "code.write", "project.view",
+                }
+                or set(review.session_permissions_max) != {*review.required_permissions, "code.push"}
+                or gate.kind != "approval" or not gate.required_gate
+                or cue.kind != "agent" or deploy.kind != "agent"
+                or any(node.status != "blocked" for node in (cue, gate, deploy))):
+            raise EngineError("T-704 recovery contract changed", code="state_conflict")
+        tail = {cue.node_id, gate.node_id, deploy.node_id}
+        reviews = [a for a in graph.attempt_history if a.node_id == review.node_id]
+        if (any(a.outcome == "running" or a.node_id in tail for a in graph.attempt_history)
+                or [a.ordinal for a in reviews] != [1, 2]
+                or any(a.executor != "codex" or a.outcome != "rejected"
+                       or a.verdict != "changes_requested"
+                       or a.session_ref.get("permission_mode") != "workspace-write"
+                       or a.session_ref.get("worker_id") != OSAKA_GRAPH_WORKER_ID
+                       for a in reviews)
+                or any(d.node_id == review.node_id and d.code_delivery is not None
+                       for d in graph.deliverables)):
+            raise EngineError("unexpected T-704 attempt or publication history", code="state_conflict")
+
+    def delegated_one_time_graph_recovery(
+        self, task_id: str, failed_node_id: str, downstream_node_id: str, *,
+        authorized_by: str, authorization_quote: str, authorization_at: str,
+        authorization_id: str, expected_context_digest: str, reason: str, actor: str = "muse",
+    ) -> dict[str, Any]:
+        """Consume Ning's authorization and reopen via the normal graph preflight and rollup."""
+        if (actor != "muse" or authorized_by != _T704_RECOVERY_AUTHORIZED_BY
+                or authorization_quote != _T704_RECOVERY_AUTHORIZATION_QUOTE
+                or authorization_at != _T704_RECOVERY_AUTHORIZATION_AT
+                or authorization_id != _T704_RECOVERY_AUTHORIZATION_ID
+                or reason != _T704_RECOVERY_REASON):
+            raise EngineError("invalid T-704 authorization or risk acceptance", code="forbidden")
+        with self.db.transaction() as conn:
+            if conn.execute(
+                "SELECT 1 FROM graph_recovery_authorizations WHERE authorization_id=?",
+                (authorization_id,),
+            ).fetchone():
+                raise EngineError("authorization already consumed", code="authorization_replayed")
+            context, graph = self._t704_recovery_context_locked(
+                conn, task_id, failed_node_id, downstream_node_id,
+            )
+            if context["context_digest"] != expected_context_digest:
+                raise EngineError("T-704 graph context changed", code="context_mismatch")
+            self._require_t704_failure(context, graph)
+            conn.execute(
+                "INSERT INTO graph_recovery_authorizations(authorization_id,task_id,consumed_at) "
+                "VALUES (?,?,?)", (authorization_id, task_id, now_iso()),
+            )
+            result = self._request_requirement_graph_rework(
+                task_id, reason, actor=actor, node_id=failed_node_id,
+                authorized_review_id=downstream_node_id,
+            )
+            rework = result["graph_rework"]
+            if (rework["reset_review_node_ids"] != [downstream_node_id]
+                    or rework["task_status"] != "running" or rework["root_status"] != "running"):
+                raise EngineError("unexpected T-704 recovery result", code="state_conflict")
+            audit = {
+                "task_id": task_id, "failed_node_id": failed_node_id,
+                "downstream_node_id": downstream_node_id, "operator": actor,
+                "authorized_by": authorized_by, "authorization_quote": authorization_quote,
+                "authorization_at": authorization_at, "authorization_id": authorization_id,
+                "expected_context_digest": expected_context_digest,
+                "reason": reason, "residual_risk_accepted": True,
+                "old_status": {"task": "failed", "root": "failed", "failed_node": "failed",
+                               "downstream_node": "blocked"},
+                "new_status": {"task": "running", "root": "running", "failed_node": "pending",
+                               "downstream_node": "pending"},
+                "pending_dependency_node_ids": rework["reset_blocked_descendant_node_ids"],
+            }
+            self.db.add_event(
+                task_id, actor, EventType.REQUIREMENT_GRAPH_ONE_TIME_RECOVERY, reason, audit,
+            )
+            return audit
 
     def reroute_requirement_graph_node(
         self,
@@ -9509,6 +9740,7 @@ class TaskEngine(MergeQueueMixin):
         audit_payload: dict[str, Any] | None = None,
         delegated_root_acceptance: bool = False,
         delegated_side_effect_authorized: bool = False,
+        authorized_review_id: str | None = None,
     ) -> dict[str, Any]:
         """Reopen one terminal agent Node without changing enrollment or attempts."""
         if actor not in {"muse", "admin"}:
@@ -9638,34 +9870,52 @@ class TaskEngine(MergeQueueMixin):
                     "SELECT attempt_id,ordinal,outcome FROM attempt_history "
                     "WHERE node_id=? ORDER BY ordinal DESC LIMIT 1", (selected["node_id"],),
                 ).fetchone()
-                if (task["status"] == TaskStatus.FAILED.value
-                        and selected["status"] == "failed"):
+                failed_graph_recovery = (
+                    task["status"] == TaskStatus.FAILED.value
+                    and selected["status"] == "failed"
+                )
+                if failed_graph_recovery:
+                    # A prior verdict attempt can sit between the failed Node
+                    # and untouched blocked descendants. Walk every level in
+                    # frozen node order so that this history barrier does not
+                    # strand Nodes that have never started, while retaining the
+                    # established audit ordering.
                     frontier = {selected["node_id"]}
+                    visited: set[str] = set(frontier)
                     while frontier:
                         next_frontier: set[str] = set()
                         for descendant in nodes:
                             if (descendant["requirement_id"] != selected["requirement_id"]
-                                    or descendant["node_id"] in frontier
-                                    or descendant["node_id"] in reset_blocked_descendants
+                                    or descendant["node_id"] in visited
                                     or not any(dep in frontier for dep in descendant["depends_on"])):
                                 continue
+                            visited.add(descendant["node_id"])
                             prior_attempt = conn.execute(
-                                "SELECT 1 FROM attempt_history WHERE node_id=? LIMIT 1",
-                                (descendant["node_id"],),
+                                "SELECT 1 FROM attempt_history WHERE task_id=? AND node_id=? LIMIT 1",
+                                (task_id, descendant["node_id"]),
                             ).fetchone()
-                            if (descendant["status"] in {"pending", "ready"}
+                            if (descendant["status"] in {"blocked", "cancelled"}
                                     and prior_attempt is None):
-                                next_frontier.add(descendant["node_id"])
-                            elif (descendant["status"] in {"blocked", "cancelled"}
-                                  and prior_attempt is None):
                                 reset_blocked_descendants.append(descendant["node_id"])
-                                next_frontier.add(descendant["node_id"])
+                            next_frontier.add(descendant["node_id"])
                         frontier = next_frontier
                 downstream = [
                     descendant_id for descendant_id in downstream_by_node[selected["node_id"]]
                     if descendant_id not in reset_blocked_descendants
                 ]
                 if downstream:
+                    rework_target_ids = {selected["node_id"]}
+                    ancestor_frontier = list(selected.get("depends_on") or [])
+                    while ancestor_frontier:
+                        ancestor_id = ancestor_frontier.pop()
+                        if ancestor_id in rework_target_ids:
+                            continue
+                        ancestor = nodes_by_id.get(ancestor_id)
+                        if (ancestor is None
+                                or ancestor["requirement_id"] != selected["requirement_id"]):
+                            continue
+                        rework_target_ids.add(ancestor_id)
+                        ancestor_frontier.extend(ancestor.get("depends_on") or [])
                     for descendant_id in downstream:
                         descendant = nodes_by_id[descendant_id]
                         review_attempt = conn.execute(
@@ -9676,14 +9926,23 @@ class TaskEngine(MergeQueueMixin):
                             "SELECT 1 FROM attempt_history WHERE node_id=? AND outcome='running' LIMIT 1",
                             (descendant_id,),
                         ).fetchone()
-                        safe_verdict_permissions = self._graph_verdict_reopen_permissions_are_safe_locked(
-                            conn, task_id, descendant,
+                        permission_mode_allowed = (
+                            descendant["permission_mode"] == "readonly"
+                            or (failed_graph_recovery
+                                and descendant["permission_mode"] == "workspace-write")
+                        )
+                        safe_verdict_permissions = permission_mode_allowed and (
+                            self._graph_verdict_reopen_permissions_are_safe_locked(
+                                conn, task_id, descendant,
+                                allow_workspace_write=failed_graph_recovery,
+                                t704_exception=descendant_id == authorized_review_id,
+                            )
                         )
                         verdict_only = (
                             descendant["requirement_id"] == selected["requirement_id"]
                             and descendant["kind"] == "agent"
                             and descendant["require_verdict"]
-                            and descendant["permission_mode"] == "readonly"
+                            and descendant.get("on_reject") in rework_target_ids
                             and safe_verdict_permissions
                             and descendant["status"] in {"blocked", "in_review", "pending"}
                             and review_attempt is not None
@@ -9781,6 +10040,10 @@ class TaskEngine(MergeQueueMixin):
 
                 for candidate in nodes:
                     if candidate["node_id"] == selected["node_id"]:
+                        continue
+                    if candidate["node_id"] in {
+                        review["node_id"] for review in reset_reviews
+                    }:
                         continue
                     has_history = conn.execute(
                         "SELECT 1 FROM attempt_history WHERE task_id=? AND node_id=? LIMIT 1",
