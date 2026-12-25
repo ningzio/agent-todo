@@ -2612,7 +2612,7 @@ def _recovery_args(engine):
     }
 
 
-def _prepare_rejection_limit_fixture(stack):
+def _prepare_rejection_limit_fixture(stack, *, third_publication_proof=False):
     fixture = _prepare_failed_graph_rework_fixture(stack, t704=True)
     tid, ids = fixture["tid"], fixture["node_ids"]
     # The previous, already-consumed authorization covers a different failure.
@@ -2627,10 +2627,14 @@ def _prepare_rejection_limit_fixture(stack):
         tid, review_id, review["attempt_id"], review["fence"], "osaka-a1-01",
         AttachmentUpload(filename="round-3.txt", content_base64="cm91bmQgMw=="),
     )
+    review_ref = {"observed_head": delivery["commit_sha"], "no_code_changes_verified": True}
+    if third_publication_proof:
+        review_ref["published_branch"] = "agent/forged-review-publication"
+        review_ref["commit_sha"] = "f" * 40
     stack.engine.finish_requirement_graph_node(
         tid, review_id, review["attempt_id"], review["fence"], "osaka-a1-01",
         "rejection round 3", verdict="changes_requested",
-        session_ref={"observed_head": delivery["commit_sha"], "no_code_changes_verified": True},
+        session_ref=review_ref,
     )
     assert stack.db.get_task(tid)["status"] == "blocked"
     assert stack.db.query_one(
@@ -2650,6 +2654,114 @@ def test_generic_rework_still_rejects_t704_at_rejection_limit(stack):
     with pytest.raises(EngineError, match="downstream Node.*already started or succeeded"):
         stack.engine.request_rework("T-704", "retry", actor="muse", node_id=_T704_DEVELOP)
     assert list(stack.db._conn.iterdump()) == before
+
+
+def _rejection_limit_args(engine, **overrides):
+    context = engine.get_delegated_one_time_graph_recovery_context(
+        "T-704", _T704_DEVELOP, _T704_REVIEW,
+    )
+    args = {
+        "task_id": "T-704", "develop_node_id": _T704_DEVELOP,
+        "downstream_node_id": _T704_REVIEW, "authorized_by": "Ning",
+        "authorization_quote": "A，再给 develop 一轮返工",
+        "authorization_at": "2026-12-25T16:30:00+08:00",
+        "authorization_id": "T-704-develop-round3-20261225T1630+0800",
+        "expected_context_digest": context["context_digest"],
+        "feedback": "按批准稿坐标表修正标题与今天筛选器的位置，再提交完整浏览器矩阵。",
+    }
+    return {**args, **overrides}
+
+
+def test_t704_rejection_limit_authorization_reopens_once_and_preserves_gate(stack):
+    fixture = _prepare_rejection_limit_fixture(stack)
+    args = _rejection_limit_args(stack.engine)
+    before_history = [dict(row) for row in fixture["task_records"]("attempt_history")]
+    audit = stack.engine.delegated_rejection_limit_rework(**args)
+    assert audit["authorization_id"] == args["authorization_id"]
+    assert audit["authorization_quote"] == args["authorization_quote"]
+    assert audit["authorization_at"] == args["authorization_at"]
+    assert audit["rejection_round"] == 3 and audit["max_reject_rounds"] == 2
+    assert audit["host_side_effects_verified_absent"] is False
+    event = stack.db.query_one(
+        "SELECT actor,payload_json FROM task_events WHERE task_id='T-704' "
+        "AND event_type='requirement_graph_rejection_limit_rework'",
+    )
+    assert event["actor"] == "muse" and json.loads(event["payload_json"]) == audit
+    after_history = [dict(row) for row in fixture["task_records"]("attempt_history")]
+    assert after_history == before_history
+    nodes = {row["node_key"]: row for row in fixture["task_records"]("nodes")}
+    assert nodes["develop"]["status"] == "pending"
+    assert nodes["independent_test"]["status"] == "pending"
+    assert nodes["cue_verify"]["status"] == "pending"
+    assert nodes["ning_release_decision"]["status"] == "pending"
+    assert nodes["deploy"]["status"] == "pending"
+    assert stack.db.get_task("T-704")["status"] == "running"
+    after = list(stack.db._conn.iterdump())
+    with pytest.raises(EngineError, match="already consumed"):
+        stack.engine.delegated_rejection_limit_rework(**args)
+    assert list(stack.db._conn.iterdump()) == after
+
+
+@pytest.mark.parametrize(("field", "wrong"), [
+    ("task_id", "T-705"), ("develop_node_id", "node:T-704:prior"),
+    ("downstream_node_id", "node:T-704:ning_release_decision"),
+    ("authorized_by", "Wally"), ("authorization_quote", "A，再给 develop 一轮"),
+    ("authorization_at", "2026-12-25T16:31:00+08:00"),
+    ("authorization_id", "different-action"),
+    ("expected_context_digest", "0" * 64), ("feedback", " "),
+])
+def test_t704_rejection_limit_wrong_authorization_has_zero_mutation(stack, field, wrong):
+    _prepare_rejection_limit_fixture(stack)
+    args = _rejection_limit_args(stack.engine, **{field: wrong})
+    before = list(stack.db._conn.iterdump())
+    with pytest.raises(EngineError):
+        stack.engine.delegated_rejection_limit_rework(**args)
+    assert list(stack.db._conn.iterdump()) == before
+
+
+@pytest.mark.parametrize(("statement", "which"), [
+    ("UPDATE tasks SET status='running' WHERE id='T-704'", None),
+    ("UPDATE nodes SET status='succeeded' WHERE node_id=?", "independent_test"),
+    ("UPDATE nodes SET status='running' WHERE node_id=?", "independent_test"),
+    ("UPDATE nodes SET code_output='auto' WHERE node_id=?", "independent_test"),
+    ("UPDATE nodes SET status='succeeded' WHERE node_id=?", "ning_release_decision"),
+])
+def test_t704_rejection_limit_changed_state_fails_closed(stack, statement, which):
+    fixture = _prepare_rejection_limit_fixture(stack)
+    ids = fixture["node_ids"]
+    parameters = () if which is None else (ids[which],)
+    with stack.db.transaction() as conn:
+        conn.execute(statement, parameters)
+    args = _rejection_limit_args(stack.engine)
+    before = list(stack.db._conn.iterdump())
+    with pytest.raises(EngineError):
+        stack.engine.delegated_rejection_limit_rework(**args)
+    assert list(stack.db._conn.iterdump()) == before
+
+
+def test_t704_rejection_limit_publication_proof_fails_closed(stack):
+    _prepare_rejection_limit_fixture(stack, third_publication_proof=True)
+    args = _rejection_limit_args(stack.engine)
+    before = list(stack.db._conn.iterdump())
+    with pytest.raises(EngineError):
+        stack.engine.delegated_rejection_limit_rework(**args)
+    assert list(stack.db._conn.iterdump()) == before
+
+
+@pytest.mark.asyncio
+async def test_t704_rejection_limit_muse_only_tools_and_replay(stack):
+    from server.mcp_muse import create_muse_mcp
+
+    _prepare_rejection_limit_fixture(stack)
+    muse = create_muse_mcp(stack.engine, stack.db)
+    _, context = await muse.call_tool("get_t704_rejection_limit_context", {})
+    args = _rejection_limit_args(stack.engine)
+    assert context["context_digest"] == args["expected_context_digest"]
+    _, result = await muse.call_tool("delegated_t704_rejection_limit_rework", {
+        key: value for key, value in args.items()
+        if key not in {"task_id", "develop_node_id", "downstream_node_id"}
+    })
+    assert result["authorization_id"] == args["authorization_id"]
 
 
 def test_one_time_recovery_preserves_history_and_gates(stack):
