@@ -206,7 +206,8 @@ class Connection:
         reply = await self.request(method, params)
         check_policy(params, reply)
         self.turn.thread_id = reply["thread"]["id"]
-        if not self.turn.thread_id or self.turn.thread_id != params.get("threadId", self.turn.thread_id):
+        if (not isinstance(self.turn.thread_id, str) or not self.turn.thread_id
+                or self.turn.thread_id != params.get("threadId", self.turn.thread_id)):
             raise ProtocolError("unexpected thread id")
         self.turn.emit(f"codex session started ({self.turn.thread_id})", "lifecycle")
         self.starting = True
@@ -214,7 +215,7 @@ class Connection:
             "threadId": self.turn.thread_id, "input": [{"type": "text", "text": prompt}],
         })
         self.turn.turn_id = result["turn"]["id"]
-        if not self.turn.turn_id:
+        if not isinstance(self.turn.turn_id, str) or not self.turn.turn_id:
             raise ProtocolError("missing turn id")
         self.starting = False
         for event, data in self.early:
@@ -239,11 +240,13 @@ async def reap(proc: asyncio.subprocess.Process) -> None:
     """Own a separate Unix process group, including CLI wrappers and their children."""
     if proc.stdin:
         proc.stdin.close()
+
     async def drain() -> None:
         if proc.stdout:
             while await proc.stdout.read(65536):
                 pass
         await proc.wait()
+
     with suppress(ProcessLookupError):
         os.killpg(proc.pid, signal.SIGTERM)
     # Drain pipes even on an oversized/invalid frame so wait cannot deadlock.
@@ -255,7 +258,10 @@ async def reap(proc: asyncio.subprocess.Process) -> None:
     finally:
         with suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
-        await drain()
+        # An escaped descendant can keep stdout open after the leader exits.
+        with suppress(TimeoutError):
+            async with asyncio.timeout(2):
+                await drain()
 
 
 def check_policy(params: Json, reply: Json) -> None:
@@ -265,10 +271,13 @@ def check_policy(params: Json, reply: Json) -> None:
     sandbox = reply["sandbox"]
     mode = {"workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess",
             "read-only": "readOnly"}[params["sandbox"]]
-    if sandbox["type"] != mode or sandbox.get("networkAccess", False):
+    if sandbox["type"] != mode or sandbox.get("networkAccess", False) is not False:
         raise ProtocolError("app-server sandbox mismatch")
     if mode == "workspaceWrite":
         expected = params["config"]["sandbox_workspace_write"]
+        allowed = {params["cwd"], *expected["writable_roots"]}
+        if not set(reply.get("runtimeWorkspaceRoots", [])).issubset(allowed):
+            raise ProtocolError("app-server unexpected workspace roots")
         if (set(sandbox.get("writableRoots", [])) != set(expected["writable_roots"])
                 or sandbox.get("excludeSlashTmp", False) != expected["exclude_slash_tmp"]
                 or sandbox.get("excludeTmpdirEnvVar", False) != expected["exclude_tmpdir_env_var"]):

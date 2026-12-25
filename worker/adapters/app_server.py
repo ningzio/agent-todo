@@ -27,7 +27,8 @@ class CodexAppServerAdapter:
     def __init__(self, cli: CodexAdapter, home: Path):
         self.cli = cli
         self.home = home.resolve()
-        if not home.is_absolute() or self.home == (Path.home() / ".codex").resolve():
+        if (not home.is_absolute() or not self.home.is_dir()
+                or self.home == (Path.home() / ".codex").resolve()):
             raise ValueError("keyruo requires an isolated absolute Codex home")
 
     def command(self) -> list[str]:
@@ -80,7 +81,7 @@ class CodexAppServerAdapter:
         is_resume: bool, session_ref: dict[str, Any], on_progress: ProgressCallback | None = None,
     ) -> ExecutionResult:
         params = self.params(task, handle)
-        if task.get("model") not in (None, MODEL):
+        if task.get("model") != MODEL:
             return ExecutionResult(2, "keyruo requires gpt-6.3-astra")
         if is_resume:
             if (session_ref.get("provider") != "keyruo" or not session_ref.get("thread_id")
@@ -93,6 +94,9 @@ class CodexAppServerAdapter:
                                   "CODEX_HOME": str(self.home)},
             passthrough=self.cli.env_passthrough,
         )
+        if any(self.home.is_relative_to(path.resolve())
+               for path in (handle.workdir, handle.output_dir) if path):
+            return ExecutionResult(2, "pilot home must be outside task directories")
         started = time.monotonic()
         turn = Turn(on_progress)
         error = ""
@@ -141,3 +145,31 @@ class CodexAppServerAdapter:
     async def close(self) -> None:
         # WorkerDaemon cancels/awaits each run before closing the adapters.
         pass
+
+
+class CodexPilot:
+    """Keep one Codex claim pool. Never replay a failed attempt on another provider."""
+
+    name = "codex"
+
+    def __init__(self, app: CodexAppServerAdapter, task_ids: list[str]):
+        self.app = app
+        self.task_ids = frozenset(task_ids)
+
+    def selected(self, task: dict[str, Any]) -> bool:
+        return task["id"] in self.task_ids and task.get("model") == MODEL
+
+    async def run(
+        self, task: dict[str, Any], handle: WorktreeHandle, prompt: str, *,
+        is_resume: bool, session_ref: dict[str, Any], on_progress: ProgressCallback | None = None,
+    ) -> ExecutionResult:
+        selected = self.selected(task) and (
+            not is_resume or session_ref.get("provider") == "keyruo"
+        )
+        adapter = self.app if selected else self.app.cli
+        return await adapter.run(task, handle, prompt, is_resume=is_resume,
+                                 session_ref=session_ref, on_progress=on_progress)
+
+    async def close(self) -> None:
+        await self.app.close()
+        await self.app.cli.close()

@@ -1,6 +1,5 @@
 """Offline protocol and permission tests. Never contact the provider."""
 import asyncio
-import json
 import os
 import sys
 
@@ -13,7 +12,7 @@ from worker.worktree import WorktreeHandle
 
 
 def adapter(tmp_path, sandbox="workspace-write", binary="codex"):
-    home = tmp_path / "home"
+    home = tmp_path.parent / (tmp_path.name + "-home")
     home.mkdir(exist_ok=True)
     return CodexAppServerAdapter(CodexAdapter(
         codex_bin=str(binary), hub_url="http://127.0.0.1:1",
@@ -155,3 +154,65 @@ async def test_interrupt_and_reap(tmp_path, fake, action):
     assert (tmp_path / "interrupted").exists()
     with pytest.raises(ProcessLookupError):
         os.kill(int((tmp_path / "pid").read_text()), 0)
+
+
+async def test_pilot_routing_and_rollback(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from worker.config import WorkerConfig
+    from worker.main import build_adapters
+    from worker.adapters.base import ExecutionResult
+
+    base = dict(worker_id="local", hub_url="http://localhost", worker_token="fake",
+                agent_mcp_token="fake")
+    assert type(build_adapters(WorkerConfig(**base))["codex"]) is CodexAdapter
+    with pytest.raises(ValueError):
+        WorkerConfig(**base, codex_provider="keyruo")
+    config = WorkerConfig(**base, codex_provider="keyruo", keyruo_codex_home=tmp_path,
+                          keyruo_task_ids=[TASK["id"]])
+    pilot = build_adapters(config)["codex"]
+    app = AsyncMock(return_value=ExecutionResult(1, "denied"))
+    cli = AsyncMock(return_value=ExecutionResult(0, "exec"))
+    monkeypatch.setattr(pilot.app, "run", app)
+    monkeypatch.setattr(pilot.app.cli, "run", cli)
+    for t in (dict(TASK, id="elsewhere"), dict(TASK, model=None), dict(TASK, model="other")):
+        assert (await pilot.run(t, handle(tmp_path), "", is_resume=False, session_ref={})).summary == "exec"
+    assert (await pilot.run(TASK, handle(tmp_path), "", is_resume=False, session_ref={})).exit_code
+    assert cli.await_count == 3 and app.await_count == 1
+    config.codex_provider = "exec"
+    assert type(build_adapters(config)["codex"]) is CodexAdapter
+    print("default=exec allowlisted=app-server unlisted=exec incompatible=exec failure_replays=0 rollback=exec")
+
+
+async def test_version_mismatch_before_thread(tmp_path, fake):
+    from pathlib import Path
+    binary = Path(fake.cli.codex_bin)
+    binary.write_text(binary.read_text().replace("0.174.0", "0.174.01"))
+    r = await fake.run(TASK, handle(tmp_path), "ok", is_resume=False, session_ref={})
+    assert r.exit_code and "unsupported" in r.summary and "thread_id" not in r.session_ref
+
+
+@pytest.mark.parametrize("override", [
+    {"approvalPolicy": "on-request"}, {"modelProvider": "other"},
+    {"sandbox": {"type": "dangerFullAccess"}}, {"runtimeWorkspaceRoots": ["/"]},
+    {"sandbox": {"type": "workspaceWrite", "networkAccess": True}},
+    {"sandbox": {"type": "workspaceWrite", "writableRoots": ["/"]}},
+])
+def test_unexpected_effective_policy(tmp_path, override):
+    from worker.adapters.codex_rpc import ProtocolError, check_policy
+    params = adapter(tmp_path).params(TASK, handle(tmp_path))
+    reply = {**params, "sandbox": {"type": "workspaceWrite"}, **override}
+    with pytest.raises(ProtocolError):
+        check_policy(params, reply)
+
+
+async def test_cross_task_resume_and_wrong_model_refused(tmp_path, fake):
+    ref = dict(thread_id="th", provider="keyruo", task_id="other")
+    r = await fake.run(TASK, handle(tmp_path), "ok", is_resume=True, session_ref=ref)
+    assert r.exit_code and not (tmp_path / "pid").exists()
+    r = await fake.run(dict(TASK, model="other"), handle(tmp_path), "ok",
+                       is_resume=False, session_ref={})
+    assert r.exit_code and not (tmp_path / "pid").exists()
+    args = fake.command()
+    assert "synthetic" not in " ".join(args)
+    assert 'model_providers.keyruo.base_url="https://api.keyruo.com/v1"' in args
+    assert 'mcp_servers.agent_todo.url="http://127.0.0.1:1/mcp/agent"' in args

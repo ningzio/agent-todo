@@ -73,6 +73,9 @@ class WorkerConfig(BaseModel):
     auto_push_branch: bool = True
     auto_commit: bool = True
     codex_bin: str = "codex"
+    codex_provider: Literal["exec", "keyruo"] = "exec"
+    keyruo_codex_home: Path | None = None
+    keyruo_task_ids: list[str] = Field(default_factory=list)
     codex_write_sandbox: Literal["danger-full-access", "workspace-write", "bypass"] = (
         "danger-full-access"
     )
@@ -175,6 +178,11 @@ class WorkerConfig(BaseModel):
         self.worktree_root = str(Path(self.worktree_root).expanduser())
         self.scratch_root = str(Path(self.scratch_root).expanduser())
         self.cue_inflight_state_path = str(Path(self.cue_inflight_state_path).expanduser())
+        if self.codex_provider == "keyruo":
+            if not self.keyruo_codex_home or not self.keyruo_codex_home.is_absolute():
+                raise ValueError("keyruo requires an absolute keyruo_codex_home")
+            if not self.keyruo_task_ids or any(not t.strip() for t in self.keyruo_task_ids):
+                raise ValueError("keyruo pilot requires explicit keyruo_task_ids")
         caps = set(self.capabilities)
         if self.executor_concurrency:
             executors = caps & {"codex", "antigravity", "cue"}
