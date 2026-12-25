@@ -31,7 +31,8 @@ MUSE_TOOLS = {
     "reroute_requirement_graph_node",
     "edit_requirement_graph_draft", "seal_requirement_graph", "recover_requirement_graph_delivery",
     "preflight_requirement_graph_code_inputs", "repair_requirement_graph_code_inputs",
-    "decide_requirement_graph_approval",
+    "decide_requirement_graph_approval", "get_delegated_one_time_graph_recovery_context",
+    "delegated_one_time_graph_recovery",
 }
 AGENT_TOOLS = {
     "get_my_task", "report_progress", "request_clarification",
@@ -190,6 +191,7 @@ def test_tools_lists_are_role_separated(client):
             "create_requirement_graph_draft", "edit_requirement_graph_draft",
             "seal_requirement_graph", "get_requirement_graph_state", "recover_requirement_graph_delivery",
             "decide_requirement_graph_approval",
+            "get_delegated_one_time_graph_recovery_context", "delegated_one_time_graph_recovery",
             "preflight_requirement_graph_code_inputs", "repair_requirement_graph_code_inputs",
             "reroute_requirement_graph_node",
         )

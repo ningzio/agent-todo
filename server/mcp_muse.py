@@ -34,6 +34,9 @@ INSTRUCTIONS = (
     "AgentTodo orchestrator. Register tasks for local agents (Codex / Antigravity), "
     "inspect task and Requirement graph state, preflight code inputs, edit and seal Requirement plans, "
     "and repair a code-input-blocked graph in place. "
+    "The Muse-only delegated_one_time_graph_recovery tool is a single-use, exact-state exception "
+    "for the authorized T-704 independent_test recovery. It does not bypass approval Nodes or "
+    "the generic request_rework guard. "
     "For a custom multi-Node plan, create a fresh standalone non-research task with draft=true, "
     "create and edit its Requirement graph before approval, approve the proposal without plan "
     "overrides, then seal the queued graph. Approval leaves a planner-created graph unsealed. "
@@ -428,6 +431,47 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         """Read the graph and current per-visit approval_contexts for in-review approval Nodes."""
         return engine.get_requirement_graph_state(task_id)
 
+    @mcp.tool(annotations=READ_ONLY)
+    def get_delegated_one_time_graph_recovery_context(
+        task_id: str, failed_node_id: str, downstream_node_id: str,
+    ) -> dict[str, Any]:
+        """Read the exact current digest required by the T-704 one-time exception."""
+        return engine.get_delegated_one_time_graph_recovery_context(
+            task_id, failed_node_id, downstream_node_id,
+        )
+
+    @mcp.tool()
+    def delegated_one_time_graph_recovery(
+        task_id: str,
+        failed_node_id: str,
+        downstream_node_id: str,
+        authorized_by: Annotated[str, Field(min_length=1)],
+        authorization_quote: Annotated[str, Field(min_length=1)],
+        authorization_at: Annotated[str, Field(min_length=1)],
+        authorization_id: Annotated[str, Field(min_length=1, max_length=200)],
+        expected_context_digest: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")],
+        reason: Annotated[str, Field(min_length=1)],
+    ) -> dict[str, Any]:
+        """Consume the exact, single-use Ning authorization for T-704 recovery.
+
+        This tool exists only on the Muse MCP. It is bound to T-704's failed
+        develop Node and blocked independent_test verdict Node, records the
+        authorization and residual-risk acceptance in the task audit, and
+        returns later Nodes to dependency waiting without approving or deploying.
+        Use authorization_id="T-704-independent-test-20261225T123419+0800" and
+        reason="接受无法证明无宿主副作用的残余风险". Failed checks do not consume it.
+        """
+        return engine.delegated_one_time_graph_recovery(
+            task_id, failed_node_id, downstream_node_id,
+            authorized_by=authorized_by,
+            authorization_quote=authorization_quote,
+            authorization_at=authorization_at,
+            authorization_id=authorization_id,
+            expected_context_digest=expected_context_digest,
+            reason=reason,
+            actor="muse",
+        )
+
     @mcp.tool()
     def decide_requirement_graph_approval(
         task_id: str,
@@ -659,8 +703,9 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         fails closed if another Node failed, a child Requirement exists, or a cancelled
         Node has attempt history. A sole safe candidate may be selected automatically
         for other held graphs. Running Nodes and approval Nodes cannot be reopened. Started downstream
-        work blocks rework unless every started descendant is a held readonly verdict
-        review; those reviews are reset to pending with their history preserved. The
+        work blocks rework except for held readonly verdicts and, on failed graphs,
+        non-publishing workspace-write verdicts without server-ops. All historical
+        grants must fit the sealed ceiling. Reviews retain their history. The
         reset fails closed for Dot attempts because the historical `dot.create_task`
         OAuth scope is not frozen in AttemptHistory.
         """

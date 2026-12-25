@@ -90,6 +90,7 @@ class EventType(StrEnum):
     DESIGN_APPROVED = "design_approved"
     DESIGN_REWORK_REQUESTED = "design_rework_requested"
     REWORK_REQUESTED = "rework_requested"
+    REQUIREMENT_GRAPH_ONE_TIME_RECOVERY = "requirement_graph_one_time_recovery"
     LEASE_EXPIRED = "lease_expired"
     RETRY = "retry"
     FINALIZED = "finalized"
