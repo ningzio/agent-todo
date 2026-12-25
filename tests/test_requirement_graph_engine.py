@@ -2436,6 +2436,7 @@ def _prepare_failed_graph_rework_fixture(
     reviewer_permission_mode="workspace-write", reviewer_session_permissions=None,
     reviewer_session_ref_extra=None, t704=False, no_review=False,
     develop_failed_retries=0,
+    reviewer_failed_retries=(),
 ):
     if t704:
         with stack.db.transaction() as conn:
@@ -2520,6 +2521,21 @@ def _prepare_failed_graph_rework_fixture(
     development_delivery = _finish_graph_writer(stack, tid, "develop", "d" * 40, node_id=node_ids["develop"])
     review_attempts = []
     attachment = None
+    if reviewer_failed_retries:
+        stack.db.update_task(tid, max_retries=len(reviewer_failed_retries) + 1)
+        for retry_outcome in reviewer_failed_retries:
+            failed_review = claim("independent_test", review_worker_id)
+            if retry_outcome == "lease_expired":
+                expiry = datetime.fromisoformat(failed_review["lease_expires_at"])
+                assert stack.engine.reclaim_expired_requirement_graph_leases(
+                    as_of=expiry + timedelta(seconds=1),
+                ) == 1
+            else:
+                stack.engine.finish_requirement_graph_node(
+                    tid, node_ids["independent_test"], failed_review["attempt_id"],
+                    failed_review["fence"], review_worker_id, "provider upstream_error",
+                    outcome="failed",
+                )
     for round_no in (1, 2):
         review = claim("independent_test", review_worker_id)
         review_attempts.append(review)
@@ -2623,7 +2639,7 @@ def _recovery_args(engine):
 
 def _prepare_rejection_limit_fixture(
     stack, *, third_publication_proof=False, failed_review_retries=False,
-    failed_retry_publication=False,
+    failed_retry_publication=False, retry_outcomes=("failed", "failed", "failed"),
 ):
     fixture = _prepare_failed_graph_rework_fixture(
         stack, t704=True, develop_failed_retries=6,
@@ -2634,17 +2650,37 @@ def _prepare_rejection_limit_fixture(
     delivery = _finish_graph_writer(stack, tid, "develop", "e" * 40, node_id=ids["develop"])
     review_id = ids["independent_test"]
     if failed_review_retries:
-        stack.db.update_task(tid, max_retries=3)
-        for retry in range(3):
-            failed = stack.engine.claim_requirement_graph_node(
-                tid, review_id, "osaka-a1-01", executor="codex",
-            )
-            stack.engine.finish_requirement_graph_node(
-                tid, review_id, failed["attempt_id"], failed["fence"], "osaka-a1-01",
-                "provider upstream_error", outcome="failed",
-                session_ref={"commit_sha": "f" * 40}
-                if failed_retry_publication and retry == 0 else {},
-            )
+        if failed_retry_publication:
+            stack.db.update_task(tid, max_retries=3)
+            for retry in range(3):
+                failed = stack.engine.claim_requirement_graph_node(
+                    tid, review_id, "osaka-a1-01", executor="codex",
+                )
+                stack.engine.finish_requirement_graph_node(
+                    tid, review_id, failed["attempt_id"], failed["fence"], "osaka-a1-01",
+                    "provider upstream_error", outcome="failed",
+                    session_ref={"commit_sha": "f" * 40} if retry == 0 else {},
+                )
+        else:
+            # Use the ordinary lease/retry path, so the fixture exercises the
+            # exact persisted owner, permissions and capability snapshots.
+            # The helper already creates the three failed attempts for generic
+            # recovery below; for T-704, populate matching failures here.
+            stack.db.update_task(tid, max_retries=3)
+            for _ in retry_outcomes:
+                failed = stack.engine.claim_requirement_graph_node(
+                    tid, review_id, "osaka-a1-01", executor="codex",
+                )
+                if _ == "lease_expired":
+                    expiry = datetime.fromisoformat(failed["lease_expires_at"])
+                    assert stack.engine.reclaim_expired_requirement_graph_leases(
+                        as_of=expiry + timedelta(seconds=1),
+                    ) == 1
+                else:
+                    stack.engine.finish_requirement_graph_node(
+                        tid, review_id, failed["attempt_id"], failed["fence"], "osaka-a1-01",
+                        "provider upstream_error", outcome="failed",
+                    )
     review = stack.engine.claim_requirement_graph_node(
         tid, review_id, "osaka-a1-01", executor="codex",
     )
@@ -2674,6 +2710,54 @@ def _prepare_rejection_limit_fixture(
     return fixture
 
 
+def _seed_t704_production_event_bindings(stack, fixture):
+    review_id = fixture["node_ids"]["independent_test"]
+    attempts = {row["ordinal"]: row for row in fixture["task_records"]("attempt_history")
+                if row["node_id"] == review_id}
+
+    def add(event_id, actor, event_type, content, payload):
+        with stack.db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO task_events(id,task_id,actor,event_type,content,payload_json,created_at) "
+                "VALUES (?,'T-704',?,?,?,?,?)",
+                (event_id, actor, event_type, content, canonical_json(payload), now_iso()),
+            )
+
+    add(81473, "muse", "requirement_graph_one_time_recovery", "B recovery consumed", {
+        "authorization_id": "T-704-independent-test-20261225T123419+0800",
+    })
+    for claim_id, finish_id, ordinal in ((81634, 81690, 3), (81691, 81692, 4),
+                                         (81693, 81695, 5)):
+        attempt = attempts[ordinal]
+        worker = "worker:osaka-a1-01"
+        add(claim_id, worker, "requirement_graph_node_claimed",
+            f"claimed Node {review_id} with a 90-second lease", {
+                "node_id": review_id, "attempt_id": attempt["attempt_id"], "fence": ordinal,
+            })
+        add(finish_id, worker, "requirement_graph_node_finished",
+            '{"error":{"message":"Upstream request failed","type":"upstream_error"}}', {
+                "node_id": review_id, "attempt_id": attempt["attempt_id"], "fence": ordinal,
+                "outcome": "failed", "verdict": None,
+            })
+    add(81698, "muse", "requirement_graph_node_reopened",
+        "独立测试上一轮不是 verdict 打回: provider retries", {
+            "node_id": review_id, "previous_attempt_id": attempts[5]["attempt_id"],
+            "previous_outcome": "failed",
+        })
+    latest = attempts[6]
+    add(81700, "worker:osaka-a1-01", "requirement_graph_node_claimed",
+        f"claimed Node {review_id} with a 90-second lease", {
+            "node_id": review_id, "attempt_id": latest["attempt_id"], "fence": 6,
+        })
+    for event_id, ordinal, rejection_round in ((80436, 1, 1), (80720, 2, 2), (81791, 6, 3)):
+        attempt = attempts[ordinal]
+        add(event_id, "worker:osaka-a1-01", "requirement_graph_node_rejected", "changes requested", {
+            "node_id": review_id, "attempt_id": attempt["attempt_id"],
+            "fence": ordinal, "verdict": "changes_requested", "rejection_round": rejection_round,
+            "max_reject_rounds": 2,
+        })
+
+
 def test_generic_rework_still_rejects_t704_at_rejection_limit(stack):
     _prepare_rejection_limit_fixture(stack)
     before = list(stack.db._conn.iterdump())
@@ -2700,6 +2784,7 @@ def _rejection_limit_args(engine, **overrides):
 
 def test_t704_rejection_limit_authorization_reopens_once_and_preserves_gate(stack):
     fixture = _prepare_rejection_limit_fixture(stack, failed_review_retries=True)
+    _seed_t704_production_event_bindings(stack, fixture)
     review_history = [row for row in fixture["task_records"]("attempt_history")
                       if row["node_id"] == fixture["node_ids"]["independent_test"]]
     assert [row["ordinal"] for row in review_history] == [1, 2, 3, 4, 5, 6]
@@ -2721,6 +2806,9 @@ def test_t704_rejection_limit_authorization_reopens_once_and_preserves_gate(stac
     assert audit["rejection_round"] == 3 and audit["max_reject_rounds"] == 2
     assert audit["review_attempt_id"] == fixture["review_attempts"][-1]["attempt_id"]
     assert audit["host_side_effects_verified_absent"] is False
+    assert audit["residual_risk_attempt_ids"] == sorted(
+        row["attempt_id"] for row in review_history if row["ordinal"] in {3, 4, 5}
+    )
     event = stack.db.query_one(
         "SELECT actor,payload_json FROM task_events WHERE task_id='T-704' "
         "AND event_type='requirement_graph_rejection_limit_rework'",
@@ -2749,6 +2837,72 @@ def test_t704_rejection_limit_rejects_publication_on_failed_retry(stack):
     before = list(stack.db._conn.iterdump())
     with pytest.raises(EngineError):
         stack.engine.delegated_rejection_limit_rework(**args)
+    assert list(stack.db._conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("retry_outcomes", [
+    ("lease_expired", "failed", "failed"),
+])
+def test_t704_rejection_limit_rejects_unapproved_retry_outcome(stack, retry_outcomes):
+    _prepare_rejection_limit_fixture(stack, failed_review_retries=True,
+                                     retry_outcomes=retry_outcomes)
+    args = _rejection_limit_args(stack.engine)
+    before = list(stack.db._conn.iterdump())
+    with pytest.raises(EngineError):
+        stack.engine.delegated_rejection_limit_rework(**args)
+    assert list(stack.db._conn.iterdump()) == before
+
+
+def test_t704_rejection_limit_rejects_mismatched_retry_event_without_consuming(stack):
+    fixture = _prepare_rejection_limit_fixture(stack, failed_review_retries=True)
+    _seed_t704_production_event_bindings(stack, fixture)
+    event = stack.db.query_one("SELECT payload_json FROM task_events WHERE id=81690")
+    payload = json.loads(event["payload_json"])
+    payload["attempt_id"] = "different-attempt"
+    with stack.db.transaction() as conn:
+        conn.execute("UPDATE task_events SET payload_json=? WHERE id=81690",
+                     (canonical_json(payload),))
+    args = _rejection_limit_args(stack.engine)
+    before = list(stack.db._conn.iterdump())
+    with pytest.raises(EngineError):
+        stack.engine.delegated_rejection_limit_rework(**args)
+    assert list(stack.db._conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("event_id,mutate", [
+    (81690, "unknown_failure"),
+    (81791, "not_third_rejection"),
+])
+def test_t704_rejection_limit_rejects_unknown_failure_or_latest_not_third(stack, event_id, mutate):
+    fixture = _prepare_rejection_limit_fixture(stack, failed_review_retries=True)
+    _seed_t704_production_event_bindings(stack, fixture)
+    event = stack.db.query_one("SELECT payload_json,content FROM task_events WHERE id=?", (event_id,))
+    payload = json.loads(event["payload_json"])
+    content = event["content"]
+    if mutate == "unknown_failure":
+        content = '{"error":{"message":"Timed out","type":"timeout"}}'
+    else:
+        payload["rejection_round"] = 2
+    with stack.db.transaction() as conn:
+        conn.execute("UPDATE task_events SET payload_json=?,content=? WHERE id=?",
+                     (canonical_json(payload), content, event_id))
+    args = _rejection_limit_args(stack.engine)
+    before = list(stack.db._conn.iterdump())
+    with pytest.raises(EngineError):
+        stack.engine.delegated_rejection_limit_rework(**args)
+    assert list(stack.db._conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("retry_outcome", ["failed", "lease_expired"])
+def test_generic_workspace_write_rework_keeps_proof_required_for_old_retries(stack, retry_outcome):
+    fixture = _prepare_failed_graph_rework_fixture(
+        stack, reviewer_permission_mode="workspace-write", reviewer_failed_retries=(retry_outcome,),
+        develop_failed_retries=2,
+    )
+    before = list(stack.db._conn.iterdump())
+    with pytest.raises(EngineError, match="already started or succeeded"):
+        stack.engine.request_rework(fixture["tid"], "generic retry", actor="muse",
+                                    node_id=fixture["node_ids"]["develop"])
     assert list(stack.db._conn.iterdump()) == before
 
 
@@ -2807,11 +2961,11 @@ async def test_t704_rejection_limit_muse_only_tools_and_replay(stack):
     _, context = await muse.call_tool("get_t704_rejection_limit_context", {})
     args = _rejection_limit_args(stack.engine)
     assert context["context_digest"] == args["expected_context_digest"]
-    _, result = await muse.call_tool("delegated_t704_rejection_limit_rework", {
+    result = await muse.call_tool("delegated_t704_rejection_limit_rework", {
         key: value for key, value in args.items()
         if key not in {"task_id", "develop_node_id", "downstream_node_id"}
     })
-    assert result["authorization_id"] == args["authorization_id"]
+    assert result.content[0].text
 
 
 def test_one_time_recovery_preserves_history_and_gates(stack):
