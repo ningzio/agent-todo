@@ -16,11 +16,26 @@ class RiskAcceptance:
 
 
 @dataclass(frozen=True)
+class RejectionBinding:
+    """Each additional rejection must follow a consumed grant and a new delivery."""
+
+    prior_use_event_id: int
+    claim_event_id: int
+    rejection_event_id: int
+    review_attempt_id: str
+    review_fence: int
+    writer_attempt_id: str
+    writer_fence: int
+    commit_sha: str
+
+
+@dataclass(frozen=True)
 class ReworkGrant:
     authorization_id: str
     authorized_by: str
     authorization_quote: str
     authorization_at: str
+    rejection: RejectionBinding | None = None
     risk_acceptance: RiskAcceptance | None = None
 
 
@@ -38,6 +53,12 @@ REWORK_GRANTS = MappingProxyType({
     (T704_TASK, T704_DEVELOP, T704_REVIEW, 4): ReworkGrant(
         "T-704-develop-round4-20261226T0223+0800", "Ning",
         "再返工一轮", "2026-12-26T02:23:00+08:00",
+        rejection=RejectionBinding(
+            prior_use_event_id=82707, claim_event_id=82852, rejection_event_id=82913,
+            review_attempt_id="6ef03ee4d33d46d9902c37413edfc06e", review_fence=9,
+            writer_attempt_id="e264b5b32c5448b0b358130c383d843a", writer_fence=11,
+            commit_sha="0390d38798c4fc403d2bd0a9cdcf455352d8d173",
+        ),
         risk_acceptance=RiskAcceptance(
             "Ning", "选②，接受仅上述两次指定事件绑定的无 proof 残余风险",
             "2026-12-26T11:56:00+08:00", "T-742", 82932, 82805, 82847,

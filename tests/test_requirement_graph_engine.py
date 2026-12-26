@@ -2647,7 +2647,10 @@ def _prepare_rejection_limit_fixture(
     )
     tid, ids = fixture["tid"], fixture["node_ids"]
     stack.engine.delegated_one_time_graph_recovery(**_recovery_args(stack.engine))
-    delivery = _finish_graph_writer(stack, tid, "develop", "e" * 40, node_id=ids["develop"])
+    with patch("server.engine.uuid4", side_effect=[UUID("022b8b189ebb4525961624bb99da616d"), uuid4()]):
+        delivery = _finish_graph_writer(
+            stack, tid, "develop", "25b75127f643bbc859575ab211a05baff327098e", node_id=ids["develop"],
+        )
     review_id = ids["independent_test"]
     # Exhaust the two automatic retries, then explicitly reopen the failed review.
     stack.db.update_task(tid, max_retries=2)
@@ -2673,9 +2676,10 @@ def _prepare_rejection_limit_fixture(
         tid, "independent_test 上一轮不是 verdict 打回：重跑 independent_test",
         actor="muse", node_id=review_id,
     )
-    review = stack.engine.claim_requirement_graph_node(
-        tid, review_id, "osaka-a1-01", executor="codex",
-    )
+    with patch("server.engine.uuid4", return_value=UUID("3e5eea8a13604124b046b7e7e20e0cad")):
+        review = stack.engine.claim_requirement_graph_node(
+            tid, review_id, "osaka-a1-01", executor="codex",
+        )
     fixture["review_attempts"].append(review)
     attachment = stack.engine.upload_requirement_graph_node_evidence(
         tid, review_id, review["attempt_id"], review["fence"], "osaka-a1-01",
@@ -2970,7 +2974,8 @@ def test_t704_rejection_limit_round4_missing_event_is_atomic(stack, event_id):
 @pytest.mark.parametrize("event_id,field,value", [
     (82707, "authorized_by", "wrong"), (82707, "authorization_at", "wrong"),
     (82707, "authorization_id", "unrelated"), (82707, "authorization_quote", "forged"),
-    (82707, "host_side_effects_verified_absent", True),
+    (82707, "host_side_effects_verified_absent", True), (82707, "expected_context_digest", None),
+    (82707, "feedback", "unrelated"), (82707, "develop_node_id", _T704_REVIEW),
     (82707, "review_attempt_id", "wrong"), (82707, "rejection_round", 4),
     (82707, "residual_risk_attempt_ids", []), (82707, "delivery", {}),
     (82796, "actor", "executor"), (82796, "worker_id", "other"), (82796, "fence", 8),
@@ -3001,6 +3006,7 @@ def test_t704_rejection_limit_round4_bad_event_is_atomic(stack, event_id, field,
 
 @pytest.mark.parametrize("ordinal,path,value", [
     (6, "execution_session_ref.no_code_changes_verified", None),
+    (6, "execution_session_ref.observed_head", "b" * 40),
     (7, "published_branch", "agent/other"), (7, "worker_id", "wrong"),
     (7, "upstream_artifacts", []), (8, "upstream_artifacts", []),
     (8, "execution_session_ref.push_checkpoint", {}), (8, "execution_session_ref.host_operation", True),
@@ -3069,8 +3075,60 @@ def test_t704_rejection_limit_round4_missing_ninth_attempt_raises_engine_error(s
         reviews = [a for a in graph.attempt_history if a.node_id == _T704_REVIEW and a.ordinal < 9]
         before = list(conn.iterdump())
         with pytest.raises(EngineError, match="incomplete"):
-            stack.engine._t704_a_known_round4_risk_ids_locked(conn, _T704_REVIEW, reviews, frozenset())
+            stack.engine._t704_additional_rejections_locked(
+                conn, _T704_REVIEW, reviews, [a for a in reviews if a.outcome == "rejected"], frozenset(),
+            )
         assert list(conn.iterdump()) == before
+
+
+def test_t704_rejection_limit_next_round_requires_separate_registration(stack, monkeypatch):
+    from server.rework_authorizations import REWORK_GRANTS, RejectionBinding, ReworkGrant
+
+    fixture, _ = _prepare_round4_rejection_limit_fixture(stack)
+    engine, tid = stack.engine, fixture["tid"]
+    fourth = engine.delegated_rejection_limit_rework(**_round4_args(engine))
+    delivery = _finish_graph_writer(stack, tid, "develop", "a" * 40, node_id=_T704_DEVELOP)
+    review = engine.claim_requirement_graph_node(tid, _T704_REVIEW, "osaka-a1-01", executor="codex")
+    engine.finish_requirement_graph_node(
+        tid, _T704_REVIEW, review["attempt_id"], review["fence"], "osaka-a1-01",
+        "Synthetic fifth rejection.", verdict="changes_requested",
+        session_ref={"observed_head": delivery["commit_sha"], "no_code_changes_verified": True},
+    )
+    args = _rejection_limit_args(
+        engine, authorization_quote="Synthetic test only", authorization_id="test-grant",
+        authorization_at="2030-01-01T00:00:00+08:00",
+    )
+    _assert_rework_denied(stack, args, "forbidden")
+
+    def event_id(kind, node_id=None):
+        return stack.db.query_one(
+            "SELECT MAX(id) AS id FROM task_events WHERE task_id=? AND event_type=? "
+            "AND (? IS NULL OR json_extract(payload_json,'$.node_id')=?)", (tid, kind, node_id, node_id),
+        )["id"]
+
+    binding = RejectionBinding(
+        prior_use_event_id=event_id("requirement_graph_rejection_limit_rework"),
+        claim_event_id=event_id("requirement_graph_node_claimed", _T704_REVIEW),
+        rejection_event_id=event_id("requirement_graph_node_rejected", _T704_REVIEW),
+        review_attempt_id=review["attempt_id"], review_fence=review["fence"],
+        writer_attempt_id=delivery["attempt_id"], writer_fence=delivery["fence"], commit_sha=delivery["commit_sha"],
+    )
+    grant = ReworkGrant("test-grant", "Ning", "Synthetic test only", "2030-01-01T00:00:00+08:00", binding)
+    monkeypatch.setattr("server.engine.REWORK_GRANTS", {
+        **REWORK_GRANTS, (tid, _T704_DEVELOP, _T704_REVIEW, 5): grant,
+    })
+    with stack.db.transaction() as conn:
+        conn.execute("UPDATE task_events SET payload_json=json_remove(payload_json,'$.risk_acceptance') "
+                     "WHERE id=?", (binding.prior_use_event_id,))
+    _assert_rework_denied(stack, args, "state_conflict")
+    with stack.db.transaction() as conn:
+        conn.execute("UPDATE task_events SET payload_json=? WHERE id=?",
+                     (canonical_json(fourth), binding.prior_use_event_id))
+    audit = engine.delegated_rejection_limit_rework(**args)
+    assert audit["rejection_round"] == 5
+    assert audit["residual_risk_attempt_ids"] == fourth["residual_risk_attempt_ids"]
+    assert audit["host_side_effects_verified_absent"] is False
+    _assert_rework_denied(stack, args, "authorization_replayed")
 
 
 def test_t704_rejection_limit_round4_audit_failure_rolls_back(stack, monkeypatch):
