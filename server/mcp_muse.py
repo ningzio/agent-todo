@@ -492,9 +492,9 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         """Consume Ning's fresh single-use authorization for one extra T-704 develop round.
 
         Supply Ning's literal authorization quote, timezone-aware time, unique authorization_id,
-        the current context digest, and concrete feedback. The Hub records this self-reported
-        authorization in the audit event and rejects replay. This does not approve the release
-        gate or start Cue or deployment.
+        the current context digest, and concrete feedback. The Hub requires an exact match
+        to a registered grant for this rejection round and records its use once. This does
+        not approve the release gate or start Cue or deployment.
         """
         return engine.delegated_rejection_limit_rework(
             "T-704", "node:cb48eac050e441c0bb02dae9797424fc",
