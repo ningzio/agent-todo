@@ -1731,7 +1731,11 @@ def test_retry_review_action_records_event_and_returns_review_to_queue(client, a
     task = engine.create_task(TaskCreate(
         title="review retry", workflow_type=WorkflowType.DEV_REVIEW, max_retries=0,
     ))
-    engine.claim("codex", ["codex"])
+    dev = engine.claim("codex", ["codex"])
+    call(client, "/mcp/agent", "agent-tok", "submit_stage_result", {
+        "task_id": task["id"], "summary": "dev done",
+        "attempt_id": dev["session_refs"]["dev"]["claim_id"],
+    })
     engine.finalize_from_worker(task["id"], WorkerFinalizeRequest(
         worker_id="codex", stage="dev", exit_code=0, summary="dev done",
         session_ref={"executor": "codex", "thread_id": "dev-session"},

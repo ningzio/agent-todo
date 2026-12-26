@@ -216,3 +216,5 @@ async def test_cross_task_resume_and_wrong_model_refused(tmp_path, fake):
     assert "synthetic" not in " ".join(args)
     assert 'model_providers.keyruo.base_url="https://api.keyruo.com/v1"' in args
     assert 'mcp_servers.agent_todo.url="http://127.0.0.1:1/mcp/agent"' in args
+    assert 'mcp_servers.agent_todo.bearer_token_env_var="AGENT_TODO_MCP_TOKEN"' in args
+    assert 'mcp_servers.agent_todo.default_tools_approval_mode="approve"' in args

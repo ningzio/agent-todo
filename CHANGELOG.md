@@ -98,6 +98,7 @@
 
 ### 修复
 
+- Legacy Codex exec 与 app-server 在 `dev_review` 的 `dev -> review` 缺少明确阶段提交时进入可恢复阻塞，保留摘要与原因；仅显式 AgentTodo 阶段提交可开始评审。
 - Cue 派发需求图节点时使用认领的节点配置，避免自定义节点名不在任务 preset 中而触发 unknown stage；Webhook 同步传递节点执行提示、真实 attempt/fence 与节点指令读取路径，legacy Cue 派发保持兼容。此修复需更新并重启 Cue Worker 后生效。
 - Cue 图节点监控现在按 fenced node/attempt 状态收敛，根任务阶段不会提前结束节点；Cue 通过 fenced MCP 提交的 verdict 与证据由 worker 确认后持久化，重启恢复保留图身份并避免重复派发。
 - 修复需求图运行中 Dot 收不到后续评审节点通知的问题。已被误跳过的通知会在节点仍可认领时自动补发，沿用原派单，无需重跑已完成的步骤。
