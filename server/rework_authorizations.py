@@ -30,6 +30,21 @@ class RejectionBinding:
 
 
 @dataclass(frozen=True)
+class TimeoutRetryBinding:
+    """A retry continues one consumed round after a specific writer timeout."""
+
+    reopen_event_id: int
+    prior_use_event_id: int
+    initial_claim_event_id: int
+    initial_attempt_id: str
+    clarification_event_id: int
+    answer_event_id: int
+    claim_event_id: int
+    finish_event_id: int
+    timeout_seconds: int
+
+
+@dataclass(frozen=True)
 class ReworkGrant:
     authorization_id: str
     authorized_by: str
@@ -37,6 +52,7 @@ class ReworkGrant:
     authorization_at: str
     rejection: RejectionBinding | None = None
     risk_acceptance: RiskAcceptance | None = None
+    timeout: TimeoutRetryBinding | None = None
 
 
 T704_TASK = "T-704"
@@ -62,6 +78,21 @@ REWORK_GRANTS = MappingProxyType({
         risk_acceptance=RiskAcceptance(
             "Ning", "选②，接受仅上述两次指定事件绑定的无 proof 残余风险",
             "2026-12-26T11:56:00+08:00", "T-742", 82932, 82805, 82847,
+        ),
+    ),
+})
+
+# Distinct from a new rejection round. The original reviewed grant, delivery
+# and risk acceptance must still match its prior consumption in the ledger.
+TIMEOUT_RETRY_GRANTS = MappingProxyType({
+    (T704_TASK, T704_DEVELOP, T704_REVIEW, 4): ReworkGrant(
+        "T-704-develop-round4-retry-20261226T1819+0800", "Ning",
+        "授权重试", "2026-12-26T18:19:00+08:00",
+        timeout=TimeoutRetryBinding(
+            reopen_event_id=83302, prior_use_event_id=83304, initial_claim_event_id=83307,
+            initial_attempt_id="4c697ef2bab14ff0a2028bac3091b2b2",
+            clarification_event_id=83324, answer_event_id=83329,
+            claim_event_id=83330, finish_event_id=83547, timeout_seconds=3600,
         ),
     ),
 })

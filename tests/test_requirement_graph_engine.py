@@ -2766,11 +2766,14 @@ def _round4_args(engine):
     )
 
 
-def _prepare_round4_rejection_limit_fixture(stack):
+def _prepare_round4_rejection_limit_fixture(stack, *, require_delivery=False):
     fixture = _prepare_rejection_limit_fixture(stack)
     engine, tid, worker = stack.engine, fixture["tid"], "osaka-a1-01"
     prior = engine.delegated_rejection_limit_rework(**_rejection_limit_args(engine))
     assert prior["rejection_round"] == 3
+    if require_delivery:
+        with stack.db.transaction() as conn:
+            conn.execute("UPDATE nodes SET require_code_delivery=1 WHERE node_id=?", (_T704_DEVELOP,))
 
     # Use the production UUIDs when claiming, preserving every engine-generated
     # history link, delivery snapshot, outcome, actor and event payload.
@@ -2817,6 +2820,169 @@ def _prepare_round4_rejection_limit_fixture(stack):
             conn.execute("UPDATE task_events SET id=? WHERE id=?", (event_id, row["id"]))
     fixture["delivery"] = delivery
     return fixture, (clarified, failed)
+
+
+def _timeout_retry_args(engine):
+    return _rejection_limit_args(
+        engine, authorization_quote="授权重试",
+        authorization_at="2026-12-26T18:19:00+08:00",
+        authorization_id="T-704-develop-round4-retry-20261226T1819+0800",
+        feedback=f"从 {_ROUND4_HEAD} 继续修复移动端工具栏和首内容位置。",
+    )
+
+
+def _prepare_timeout_retry_fixture(stack, *, require_delivery=False):
+    fixture, _ = _prepare_round4_rejection_limit_fixture(stack, require_delivery=require_delivery)
+    engine, tid, worker = stack.engine, fixture["tid"], "osaka-a1-01"
+    fixture["prior_use"] = engine.delegated_rejection_limit_rework(**_round4_args(engine))
+    with patch("server.engine.uuid4", return_value=UUID("4c697ef2bab14ff0a2028bac3091b2b2")):
+        claim = engine.claim_requirement_graph_node(tid, _T704_DEVELOP, worker, executor="codex")
+    assert claim["fence"] == 12
+    engine.request_clarification(
+        tid, "Confirm the baseline.", node_id=_T704_DEVELOP, attempt_id=claim["attempt_id"], fence=12,
+    )
+    engine.answer_clarification(tid, f"Use {_ROUND4_HEAD}.", actor="muse")
+    retry = engine.claim_requirement_graph_node(tid, _T704_DEVELOP, worker, executor="codex")
+    assert retry["fence"] == 13
+    fixture["timeout"] = retry
+    engine.finish_requirement_graph_node(
+        tid, _T704_DEVELOP, retry["attempt_id"], retry["fence"], worker,
+        "graph Node timed out after 3600s", outcome="failed",
+    )
+    assert stack.db.get_task(tid)["status"] == "failed"
+    with stack.db.transaction() as conn:
+        rows = conn.execute(
+            "SELECT id FROM task_events WHERE task_id=? AND id>82913 AND event_type IN ("
+            "'requirement_graph_node_reopened','requirement_graph_rejection_limit_rework',"
+            "'requirement_graph_node_claimed','requirement_graph_clarification_requested',"
+            "'clarification_answered','requirement_graph_node_finished') ORDER BY id", (tid,),
+        ).fetchall()
+        for row, event_id in zip(rows, (83302, 83304, 83307, 83324, 83329, 83330, 83547), strict=True):
+            conn.execute("UPDATE task_events SET id=? WHERE id=?", (event_id, row["id"]))
+    return fixture
+
+
+@pytest.mark.parametrize("require_delivery", [False, True])
+def test_t704_rejection_limit_timeout_retry_preserves_delivery_and_gate(stack, require_delivery):
+    fixture = _prepare_timeout_retry_fixture(stack, require_delivery=require_delivery)
+    args = _timeout_retry_args(stack.engine)
+    records = fixture["task_records"]
+    history = {table: records(table) for table in (
+        "attempt_history", "result_summaries", "deliverables", "artifacts",
+    )}
+    audit = stack.engine.delegated_rejection_limit_rework(**args)
+    assert all(records(table) == rows for table, rows in history.items())
+    assert audit["delivery"] == fixture["delivery"]
+    assert audit["rejection_round"] == 4
+    assert audit["timeout_attempt_id"] == fixture["timeout"]["attempt_id"]
+    assert audit["timeout_fence"] == 13
+    assert audit["timeout_binding"]["finish_event_id"] == 83547
+    assert audit["prior_authorization_id"] == fixture["prior_use"]["authorization_id"]
+    assert audit["host_side_effects_verified_absent"] is False
+    for key in ("risk_acceptance", "residual_risk_attempt_ids", "review_attempt_id"):
+        assert audit[key] == fixture["prior_use"][key]
+    assert audit["old_status"] == {
+        "task": "failed", "root": "failed", "develop": "failed", "independent_test": "blocked",
+    }
+    assert audit["new_status"] == fixture["prior_use"]["new_status"]
+    assert all(audit[key] == value for key, value in args.items())
+    event = stack.db.query_one(
+        "SELECT payload_json FROM task_events WHERE event_type='requirement_graph_rejection_limit_rework' "
+        "ORDER BY id DESC LIMIT 1",
+    )
+    assert json.loads(event["payload_json"]) == audit
+    for replay in (args, _timeout_retry_args(stack.engine), _round4_args(stack.engine)):
+        _assert_rework_denied(stack, replay, "authorization_replayed")
+    _assert_resumed_graph_stops_at_release_gate(stack, fixture, "osaka-a1-01", feedback=args["feedback"])
+
+
+def test_t704_rejection_limit_timeout_retry_requires_exact_authority(stack):
+    _prepare_timeout_retry_fixture(stack)
+    args = _timeout_retry_args(stack.engine)
+    for field, value in (
+        ("task_id", "T-747"), ("develop_node_id", _T704_REVIEW), ("downstream_node_id", _T704_DEVELOP),
+        ("actor", "executor"), ("authorized_by", "ning"), ("authorization_quote", "不授权重试"),
+        ("authorization_quote", "再返工一轮"), ("authorization_at", "2026-12-26T18:20:00+08:00"),
+        ("authorization_id", "different-id"), ("feedback", "   "), ("expected_context_digest", "0" * 64),
+    ):
+        _assert_rework_denied(stack, {**args, field: value})
+    _assert_rework_denied(stack, _round4_args(stack.engine), "authorization_replayed")
+    before = list(stack.db._conn.iterdump())
+    with pytest.raises(EngineError, match="downstream Node"):
+        stack.engine.request_rework("T-704", "retry", actor="muse", node_id=_T704_DEVELOP)
+    with pytest.raises(EngineError):
+        stack.engine.delegated_one_time_graph_recovery(**_recovery_args(stack.engine))
+    assert list(stack.db._conn.iterdump()) == before
+    stack.db.update_task("T-704", needs_human=True)
+    _assert_rework_denied(stack, args, "context_mismatch")
+
+
+def test_t704_rejection_limit_timeout_retry_cannot_start_round(stack):
+    _prepare_round4_rejection_limit_fixture(stack)
+    _assert_rework_denied(stack, _timeout_retry_args(stack.engine), "forbidden")
+
+
+@pytest.mark.parametrize("event_id", [83302, 83304, 83307, 83324, 83329, 83330, 83547])
+def test_t704_rejection_limit_timeout_retry_requires_complete_chain(stack, event_id):
+    _prepare_timeout_retry_fixture(stack)
+    with stack.db.transaction() as conn:
+        assert conn.execute("DELETE FROM task_events WHERE id=?", (event_id,)).rowcount == 1
+    _assert_rework_denied(stack, _timeout_retry_args(stack.engine), "state_conflict")
+
+
+@pytest.mark.parametrize("event_id,field,value", [
+    (83302, "previous_attempt_id", "other"), (83302, "reset_reviews", []),
+    (83304, "authorization_id", "other"),
+    (83304, "delivery", {}), (83304, "host_side_effects_verified_absent", True),
+    (83304, "risk_acceptance", None), (83304, "residual_risk_attempt_ids", []),
+    (83307, "worker_id", "other"), (83324, "fence", 13), (83329, "node_ids", [_T704_REVIEW]),
+    (83330, "attempt_id", "other"), (83330, "fence", 13.0), (83330, "executor", "other"),
+    (83547, "node_id", _T704_REVIEW), (83547, "attempt_id", "other"), (83547, "fence", 12),
+    (83547, "outcome", "completed"), (83547, "verdict", "approved"),
+])
+def test_t704_rejection_limit_timeout_retry_rejects_event_drift(stack, event_id, field, value):
+    _prepare_timeout_retry_fixture(stack)
+    with stack.db.transaction() as conn:
+        assert conn.execute(
+            "UPDATE task_events SET payload_json=json_set(payload_json,?,json(?)) WHERE id=?",
+            ("$." + field, canonical_json(value), event_id),
+        ).rowcount == 1
+    _assert_rework_denied(stack, _timeout_retry_args(stack.engine), "state_conflict")
+
+
+@pytest.mark.parametrize("statement", [
+    "DELETE FROM graph_rework_authorization_uses WHERE authorization_id LIKE '%round4-%'",
+    "UPDATE task_events SET content='provider error' WHERE id=83547",
+    "UPDATE task_events SET actor='muse' WHERE id=83547",
+    "UPDATE nodes SET status='succeeded' WHERE node_key='develop'",
+    "UPDATE nodes SET instruction='changed' WHERE node_key='develop'",
+    "UPDATE nodes SET code_input_json=json_quote('task_base') WHERE node_key='independent_test'",
+    "UPDATE nodes SET status='running' WHERE node_key='independent_test'",
+    "UPDATE nodes SET status='succeeded' WHERE node_key='cue_verify'",
+    "UPDATE nodes SET status='succeeded' WHERE node_key='ning_release_decision'",
+    "UPDATE nodes SET status='running' WHERE node_key='deploy'",
+    "UPDATE nodes SET code_output='auto' WHERE node_key='independent_test'",
+])
+def test_t704_rejection_limit_timeout_retry_changed_state_is_atomic(stack, statement):
+    _prepare_timeout_retry_fixture(stack)
+    with stack.db.transaction() as conn:
+        assert conn.execute(statement).rowcount == 1
+    _assert_rework_denied(stack, _timeout_retry_args(stack.engine), "state_conflict")
+
+
+@pytest.mark.parametrize("ordinal,path,value", [
+    (11, "execution_session_ref.commit_sha", "a" * 40),
+    (11, "execution_session_ref.published_branch", "wrong"),
+    (12, "execution_session_ref.published_branch", "new"),
+    (13, "execution_session_ref.commit_sha", "a" * 40),
+    (13, "execution_session_ref.push_checkpoint", {}), (13, "worker_id", "other"),
+    (13, "fence", 12), (13, "rework_feedback.reason", "different"),
+    (13, "execution_session_ref", "invalid"), (13, "upstream_artifacts", [{"commit_sha": "a" * 40}]),
+])
+def test_t704_rejection_limit_timeout_retry_bad_writer(stack, ordinal, path, value):
+    _prepare_timeout_retry_fixture(stack)
+    _corrupt_attempt_ref(stack, _T704_DEVELOP, ordinal, path, value)
+    _assert_rework_denied(stack, _timeout_retry_args(stack.engine), "state_conflict")
 
 
 def test_t704_rejection_limit_authorization_reopens_once_and_preserves_gate(stack):
@@ -3016,6 +3182,11 @@ def test_t704_rejection_limit_round4_bad_event_is_atomic(stack, event_id, field,
 ])
 def test_t704_rejection_limit_round4_bad_session_is_atomic(stack, ordinal, path, value):
     _prepare_round4_rejection_limit_fixture(stack)
+    _corrupt_attempt_ref(stack, _T704_REVIEW, ordinal, path, value)
+    _assert_rework_denied(stack, _round4_args(stack.engine), "state_conflict")
+
+
+def _corrupt_attempt_ref(stack, node_id, ordinal, path, value):
     with stack.db.transaction() as conn:
         # Seed a corrupt historical snapshot only in this disposable SQLite
         # fixture. Restore the immutability trigger before exercising recovery.
@@ -3025,10 +3196,9 @@ def test_t704_rejection_limit_round4_bad_session_is_atomic(stack, ordinal, path,
         conn.execute("DROP TRIGGER attempt_history_no_update")
         assert conn.execute(
             "UPDATE attempt_history SET session_ref_json=json_set(session_ref_json,?,json(?)) "
-            "WHERE node_id=? AND ordinal=?", ("$." + path, canonical_json(value), _T704_REVIEW, ordinal),
+            "WHERE node_id=? AND ordinal=?", ("$." + path, canonical_json(value), node_id, ordinal),
         ).rowcount == 1
         conn.execute(trigger)
-    _assert_rework_denied(stack, _round4_args(stack.engine), "state_conflict")
 
 
 @pytest.mark.parametrize("node", ["cue_verify", "ning_release_decision", "deploy"])
@@ -3131,8 +3301,14 @@ def test_t704_rejection_limit_next_round_requires_separate_registration(stack, m
     _assert_rework_denied(stack, args, "authorization_replayed")
 
 
-def test_t704_rejection_limit_round4_audit_failure_rolls_back(stack, monkeypatch):
-    _prepare_round4_rejection_limit_fixture(stack)
+@pytest.mark.parametrize("timeout_retry", [False, True])
+def test_t704_rejection_limit_round4_audit_failure_rolls_back(stack, monkeypatch, timeout_retry):
+    if timeout_retry:
+        _prepare_timeout_retry_fixture(stack)
+        args = _timeout_retry_args(stack.engine)
+    else:
+        _prepare_round4_rejection_limit_fixture(stack)
+        args = _round4_args(stack.engine)
     original = stack.db.add_event
 
     def fail_audit(task_id, actor, event_type, *args, **kwargs):
@@ -3141,7 +3317,9 @@ def test_t704_rejection_limit_round4_audit_failure_rolls_back(stack, monkeypatch
         return original(task_id, actor, event_type, *args, **kwargs)
 
     monkeypatch.setattr(stack.db, "add_event", fail_audit)
-    _assert_rework_denied(stack, _round4_args(stack.engine), "audit_failed")
+    _assert_rework_denied(stack, args, "audit_failed")
+    monkeypatch.setattr(stack.db, "add_event", original)
+    assert stack.engine.delegated_rejection_limit_rework(**args)["authorization_id"] == args["authorization_id"]
 
 
 def test_t704_rejection_limit_rejects_previous_authorization_replay(stack):
@@ -3155,9 +3333,14 @@ def test_t704_rejection_limit_rejects_previous_authorization_replay(stack):
     assert list(stack.db._conn.iterdump()) == before
 
 
-def test_t704_rejection_limit_round4_concurrent_consumers_commit_once(stack):
-    _prepare_round4_rejection_limit_fixture(stack)
-    args = _round4_args(stack.engine)
+@pytest.mark.parametrize("timeout_retry", [False, True])
+def test_t704_rejection_limit_round4_concurrent_consumers_commit_once(stack, timeout_retry):
+    if timeout_retry:
+        _prepare_timeout_retry_fixture(stack)
+        args = _timeout_retry_args(stack.engine)
+    else:
+        _prepare_round4_rejection_limit_fixture(stack)
+        args = _round4_args(stack.engine)
 
     start = Barrier(2)
     other_db = Database(stack.db.path)
@@ -3315,13 +3498,18 @@ def test_t704_rejection_limit_publication_proof_fails_closed(stack):
 
 
 @pytest.mark.asyncio
-async def test_t704_rejection_limit_muse_only_tools_and_replay(stack):
+@pytest.mark.parametrize("timeout_retry", [False, True])
+async def test_t704_rejection_limit_muse_only_tools_and_replay(stack, timeout_retry):
     from server.mcp_muse import create_muse_mcp
 
-    _prepare_rejection_limit_fixture(stack)
+    if timeout_retry:
+        _prepare_timeout_retry_fixture(stack)
+        args = _timeout_retry_args(stack.engine)
+    else:
+        _prepare_rejection_limit_fixture(stack)
+        args = _rejection_limit_args(stack.engine)
     muse = create_muse_mcp(stack.engine, stack.db)
     _, context = await muse.call_tool("get_t704_rejection_limit_context", {})
-    args = _rejection_limit_args(stack.engine)
     assert context["context_digest"] == args["expected_context_digest"]
     tool_args = {
         key: value for key, value in args.items()
@@ -3637,13 +3825,16 @@ def test_failed_graph_rework_resets_workspace_write_verdict_and_blocked_tail(
     _assert_resumed_graph_stops_at_release_gate(stack, fixture, "mac-local")
 
 
-def _assert_resumed_graph_stops_at_release_gate(stack, fixture, reviewer):
+def _assert_resumed_graph_stops_at_release_gate(stack, fixture, reviewer, *, feedback=None):
     tid, node_ids = fixture["tid"], fixture["node_ids"]
     review_attempts = fixture["review_attempts"]
     resumed = stack.engine.claim_next_requirement_graph_node(
         "osaka-a1-01", available_executors=["codex"],
     )
     assert resumed["node_id"] == node_ids["develop"]
+    if feedback:
+        assert resumed["fence"] == 14
+        assert resumed["node"]["rework_feedback"]["reason"] == feedback
     resumed_delivery = {
         "published_branch": graph_attempt_branch(tid, resumed["node_id"], resumed["attempt_id"]),
         "commit_sha": "d" * 40,

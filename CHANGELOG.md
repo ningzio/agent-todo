@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Register a separate one-use Ning grant for the T-704 round-four develop timeout. Verify the prior authorization, reviewed delivery, clarification and timed-out attempt before reopening. Preserve the original review risk limits and release gate.
+
 - Match each T-704 rejection-limit rework to a registered, single-use Ning authorization for that round. Verify the prior ledger, delivery and review events before accepting the two proof gaps at 82805 and 82847. Audit both decisions, the graph digest and feedback, keep host-side-effect absence unverified and leave generic recovery, B recovery, approval, Cue, and deployment protections unchanged.
 - Count only completed `changes_requested` verdicts toward the T-704 rejection limit and verify each review fence against its claim event. Keep generic and B recovery proof requirements unchanged, and bind A's residual-risk exception to the exact failed retries recorded by the frozen T-704 event history.
 - Add a Muse-only, single-use, context-bound T-704 authorization to reopen develop after the third independent-test rejection. Preserve review history and feedback, reset only untouched downstream Nodes, and keep the release approval gate closed.

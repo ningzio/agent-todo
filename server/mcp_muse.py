@@ -489,12 +489,13 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         expected_context_digest: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")],
         feedback: Annotated[str, Field(min_length=1)],
     ) -> dict[str, Any]:
-        """Consume Ning's fresh single-use authorization for one extra T-704 develop round.
+        """Consume Ning's single-use authorization for a T-704 develop round or timeout retry.
 
         Supply Ning's literal authorization quote, timezone-aware time, unique authorization_id,
         the current context digest, and concrete feedback. The Hub requires an exact match
-        to a registered grant for this rejection round and records its use once. This does
-        not approve the release gate or start Cue or deployment.
+        to a registered grant for this rejection round. A failed develop timeout requires
+        its own grant, bound to the prior use and failed attempt. The Hub audits one use
+        and leaves Cue, release approval and deployment behind their existing dependencies.
         """
         return engine.delegated_rejection_limit_rework(
             "T-704", "node:cb48eac050e441c0bb02dae9797424fc",
