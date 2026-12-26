@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Accept fresh, Ning-attributed single-use authorizations for the next T-704 rejection-limit rework, with a per-authorization ledger and auditable quote, timestamp, digest, and feedback. Bind the two newly accepted proof gaps to T-704 events 82805 and 82847; keep host-side-effect absence unverified and leave generic recovery, B recovery, approval, Cue, and deployment protections unchanged.
 - Count only completed `changes_requested` verdicts toward the T-704 rejection limit and verify each review fence against its claim event. Keep generic and B recovery proof requirements unchanged, and bind A's residual-risk exception to the exact failed retries recorded by the frozen T-704 event history.
 - Add a Muse-only, single-use, context-bound T-704 authorization to reopen develop after the third independent-test rejection. Preserve review history and feedback, reset only untouched downstream Nodes, and keep the release approval gate closed.
 

@@ -2747,6 +2747,64 @@ def _rejection_limit_args(engine, **overrides):
     return {**args, **overrides}
 
 
+def _prepare_round4_rejection_limit_fixture(stack):
+    fixture = _prepare_rejection_limit_fixture(stack)
+    task_id = fixture["tid"]
+    review_id = fixture["node_ids"]["independent_test"]
+    template = dict(stack.db.query_one(
+        "SELECT * FROM attempt_history WHERE node_id=? AND ordinal=6", (review_id,),
+    ))
+    risk_ids = ("T-704-round4-clarified", "fe0c4f3b66744deba47cc64f6bdc0eb3")
+    with stack.db.transaction() as conn:
+        for ordinal, attempt_id, outcome, verdict in (
+            (7, risk_ids[0], "blocked", None),
+            (8, risk_ids[1], "failed", None),
+            (9, "T-704-round4-rejection", "rejected", "changes_requested"),
+        ):
+            row = {**template, "attempt_id": attempt_id, "ordinal": ordinal,
+                   "outcome": outcome, "verdict": verdict,
+                   "previous_attempt_id": risk_ids[0] if ordinal == 8 else (
+                       risk_ids[1] if ordinal == 9 else template["attempt_id"]
+                   )}
+            session = json.loads(row["session_ref_json"])
+            if ordinal in {7, 8}:
+                session.pop("no_code_changes_verified", None)
+                session["execution_session_ref"] = {}
+            row["session_ref_json"] = canonical_json(session)
+            columns = list(row)
+            conn.execute(
+                f"INSERT INTO attempt_history({','.join(columns)}) "
+                f"VALUES ({','.join('?' for _ in columns)})",
+                tuple(row[column] for column in columns),
+            )
+
+        def event(event_id, actor, event_type, content, payload):
+            conn.execute(
+                "INSERT INTO task_events(id,task_id,actor,event_type,content,payload_json,created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (event_id, task_id, actor, event_type, content, canonical_json(payload), now_iso()),
+            )
+
+        worker = "worker:osaka-a1-01"
+        event(82805, "executor", "requirement_graph_clarification_requested", "clarification",
+              {"node_id": review_id, "attempt_id": risk_ids[0], "fence": 7})
+        event(82819, worker, "requirement_graph_node_claimed", "claimed",
+              {"node_id": review_id, "attempt_id": risk_ids[1], "fence": 8})
+        event(82847, worker, "requirement_graph_node_finished", "provider failed",
+              {"node_id": review_id, "attempt_id": risk_ids[1], "fence": 8,
+               "outcome": "failed", "verdict": None})
+        event(82850, "muse", "requirement_graph_node_reopened", "retry after failed test",
+              {"node_id": review_id, "previous_attempt_id": risk_ids[1],
+               "previous_fence": 8, "previous_outcome": "failed"})
+        event(82852, worker, "requirement_graph_node_claimed", "claimed",
+              {"node_id": review_id, "attempt_id": "T-704-round4-rejection", "fence": 9})
+        event(82913, worker, "requirement_graph_node_rejected", "round 4 rejection",
+              {"node_id": review_id, "attempt_id": "T-704-round4-rejection",
+               "verdict": "changes_requested", "rejection_round": 4,
+               "max_reject_rounds": 2, "on_reject": fixture["node_ids"]["develop"]})
+    return fixture, risk_ids
+
+
 def test_t704_rejection_limit_authorization_reopens_once_and_preserves_gate(stack):
     fixture = _prepare_rejection_limit_fixture(stack)
     for event_id in (80436, 80720, 81791):
@@ -2795,6 +2853,93 @@ def test_t704_rejection_limit_authorization_reopens_once_and_preserves_gate(stac
         stack.engine.delegated_rejection_limit_rework(**args)
     assert list(stack.db._conn.iterdump()) == after
     _assert_resumed_graph_stops_at_release_gate(stack, fixture, "osaka-a1-01")
+
+
+def test_t704_rejection_limit_accepts_fresh_round4_authorization_and_audits_bounded_risk(stack):
+    fixture, risk_ids = _prepare_round4_rejection_limit_fixture(stack)
+    args = _rejection_limit_args(
+        stack.engine,
+        authorization_quote="再返工一轮",
+        authorization_at="2026-12-26T02:23:00+08:00",
+        authorization_id="T-704-develop-round4-20261226T0223+0800",
+        feedback="按第四轮独立测试反馈修正移动端 toolbar 与首内容纵向偏移。",
+    )
+    audit = stack.engine.delegated_rejection_limit_rework(**args)
+    assert audit["authorization_id"] == args["authorization_id"]
+    assert audit["authorization_quote"] == "再返工一轮"
+    assert audit["authorization_at"] == "2026-12-26T02:23:00+08:00"
+    assert audit["rejection_round"] == 4
+    assert audit["host_side_effects_verified_absent"] is False
+    assert audit["residual_risk_attempt_ids"] == sorted([
+        *(row["attempt_id"] for row in fixture["task_records"]("attempt_history")
+          if row["node_id"] == fixture["node_ids"]["independent_test"] and row["ordinal"] in {3, 4, 5}),
+        *risk_ids,
+    ])
+    event = stack.db.query_one(
+        "SELECT payload_json FROM task_events WHERE task_id='T-704' "
+        "AND event_type='requirement_graph_rejection_limit_rework'",
+    )
+    assert json.loads(event["payload_json"]) == audit
+    assert stack.db.query_one(
+        "SELECT task_id FROM graph_rework_authorization_uses WHERE authorization_id=?",
+        (args["authorization_id"],),
+    )["task_id"] == "T-704"
+    _assert_resumed_graph_stops_at_release_gate(stack, fixture, "osaka-a1-01")
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("authorization_quote", "different words"),
+    ("authorization_id", "different-unique-id"),
+    ("expected_context_digest", "0" * 64),
+])
+def test_t704_rejection_limit_round4_wrong_authorization_is_atomic(stack, field, value):
+    _prepare_round4_rejection_limit_fixture(stack)
+    args = _rejection_limit_args(
+        stack.engine,
+        authorization_quote="再返工一轮",
+        authorization_at="2026-12-26T02:23:00+08:00",
+        authorization_id="T-704-develop-round4-20261226T0223+0800",
+    )
+    before = list(stack.db._conn.iterdump())
+    with pytest.raises(EngineError):
+        stack.engine.delegated_rejection_limit_rework(**{**args, field: value})
+    assert list(stack.db._conn.iterdump()) == before
+
+
+def test_t704_rejection_limit_rejects_previous_authorization_replay(stack):
+    _prepare_rejection_limit_fixture(stack)
+    args = _rejection_limit_args(stack.engine)
+    stack.db.add_event("T-704", "muse", "requirement_graph_rejection_limit_rework", "old auth",
+                       {"authorization_id": args["authorization_id"]})
+    before = list(stack.db._conn.iterdump())
+    with pytest.raises(EngineError, match="already consumed"):
+        stack.engine.delegated_rejection_limit_rework(**args)
+    assert list(stack.db._conn.iterdump()) == before
+
+
+def test_t704_rejection_limit_round4_concurrent_consumers_commit_once(stack):
+    _prepare_round4_rejection_limit_fixture(stack)
+    args = _rejection_limit_args(
+        stack.engine,
+        authorization_quote="再返工一轮",
+        authorization_at="2026-12-26T02:23:00+08:00",
+        authorization_id="T-704-develop-round4-20261226T0223+0800",
+    )
+
+    def consume():
+        try:
+            return stack.engine.delegated_rejection_limit_rework(**args)
+        except EngineError as exc:
+            return exc.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(lambda _: consume(), range(2)))
+    assert sum(isinstance(result, dict) for result in outcomes) == 1
+    assert outcomes.count("authorization_replayed") == 1
+    assert stack.db.query_one(
+        "SELECT COUNT(*) AS count FROM graph_rework_authorization_uses WHERE authorization_id=?",
+        (args["authorization_id"],),
+    )["count"] == 1
 
 
 def test_t704_rejection_limit_rejects_publication_on_failed_retry(stack):
@@ -2876,8 +3021,8 @@ def test_generic_workspace_write_rework_keeps_proof_required_for_old_retries(sta
 @pytest.mark.parametrize(("field", "wrong"), [
     ("task_id", "T-705"), ("develop_node_id", "node:T-704:prior"),
     ("downstream_node_id", "node:T-704:ning_release_decision"),
-    ("authorized_by", "Wally"), ("authorization_quote", "A，再给 develop 一轮"),
-    ("authorization_at", "2026-12-25T16:31:00+08:00"),
+    ("authorized_by", "Wally"), ("authorization_quote", " "),
+    ("authorization_at", "2026-12-25T16:31:00"),
     ("authorization_id", "different-action"),
     ("expected_context_digest", "0" * 64), ("feedback", " "),
 ])
