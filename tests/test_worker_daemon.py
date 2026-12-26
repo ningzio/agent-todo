@@ -4,6 +4,7 @@ import asyncio
 import base64
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import httpx
@@ -11,10 +12,11 @@ import pytest
 
 from server.main import create_app
 from shared.models import TaskCreate, WorkflowType
+from worker.adapters.app_server import MODEL
 from worker.adapters.base import ExecutionResult
 from worker.config import WorkerConfig
 from worker.hub_client import HubClient
-from worker.main import WorkerDaemon
+from worker.main import WorkerDaemon, build_adapters
 from worker.worktree import WorktreeManager
 from shared.version import VersionInfo
 
@@ -159,6 +161,96 @@ def _make_repo(tmp_path: Path) -> Path:
     _git(repo, "remote", "add", "origin", str(origin))
     _git(repo, "push", "-u", "origin", "main")
     return repo
+
+
+@pytest.mark.parametrize("provider", ["exec", "keyruo"], ids=["exec", "app-server"])
+async def test_dev_exit_zero_without_submission_blocks_before_review(tmp_path, settings, provider):
+    repo = _make_repo(tmp_path)
+    # Exercise each actual adapter with a local process that emits a successful
+    # turn and a plain summary. No Codex provider receives a request.
+    binary = tmp_path / "fake-codex"
+    report = "Development paused pending an operator decision."
+    binary.write_text(f"#!{sys.executable}\n" + r"""
+import json
+import sys
+from pathlib import Path
+
+summary = "Development paused pending an operator decision."
+if sys.argv[1] == "exec":
+    Path(sys.argv[sys.argv.index("-o") + 1]).write_text(summary)
+    print(json.dumps({"type": "thread.started", "thread_id": "fixture-thread"}))
+else:
+    def read():
+        return json.loads(input())
+
+    def send(**frame):
+        print(json.dumps(frame), flush=True)
+
+    msg = read()
+    send(id=msg["id"], result={"userAgent": "agenttodo-worker/0.174.0 (fixture)"})
+    assert read()["method"] == "initialized"
+    msg = read()
+    p = msg["params"]
+    p["sandbox"] = {
+        "type": "workspaceWrite",
+        "writableRoots": p["config"]["sandbox_workspace_write"]["writable_roots"],
+    }
+    send(id=msg["id"], result=dict(p, thread={"id": "fixture-thread"}))
+    msg = read()
+    send(id=msg["id"], result={"turn": {"id": "turn"}})
+    send(method="item/completed", params={
+        "threadId": "fixture-thread", "turnId": "turn",
+        "item": {"type": "agentMessage", "id": "message", "text": summary},
+    })
+    send(method="turn/completed", params={
+        "threadId": "fixture-thread", "turn": {"id": "turn", "status": "completed"},
+    })
+""", encoding="utf-8")
+    binary.chmod(0o700)
+    home = tmp_path / "isolated-home"
+    home.mkdir()
+
+    async with open_hub(settings) as (app, hub, _):
+        engine = app.state.engine
+        task = engine.create_task(TaskCreate(
+            title="Development requires explicit submission", workflow_type=WorkflowType.DEV_REVIEW,
+            repo="app", base_branch="main", model=MODEL,
+        ))
+        tid = task["id"]
+        config = WorkerConfig(
+            worker_id="dev", hub_url="http://hub.test", worker_token=settings.worker_token,
+            agent_mcp_token=settings.agent_mcp_token, capabilities=["codex"],
+            codex_bin=str(binary), codex_write_sandbox="workspace-write", codex_provider=provider,
+            keyruo_codex_home=home, keyruo_task_ids=[tid],
+            repos={"app": str(repo)}, worktree_root=str(tmp_path / "wt"), scratch_root=str(tmp_path / "sc"),
+        )
+        daemon = WorkerDaemon(
+            config, hub, WorktreeManager(config.repos, config.worktree_root, config.scratch_root),
+            build_adapters(config),
+        )
+        assert await daemon.poll_once() is True
+        await asyncio.gather(*list(daemon._running.values()))
+        result = app.state.db.get_task(tid)
+        assert (result["status"], result["current_stage"]) == ("blocked", "dev")
+        assert result["needs_human"]
+        assert "without submitting an explicit AgentTodo stage result" in result["blocking_question"]
+        assert result["result_summary"] == report
+        assert result["review_round"] == result["retry_count"] == 0
+        assert result["locked_by_worker_id"] is None and result["lease_expires_at"] is None
+        assert result["artifacts"]
+        attempt = result["stage_history"][-1]
+        assert attempt["outcome"] == "blocked" and attempt["summary"] == report
+        assert attempt["session_ref"]["thread_id"] == "fixture-thread"
+        assert attempt["session_ref"].get("provider") == ("keyruo" if provider == "keyruo" else None)
+        events = app.state.db.list_events(tid)
+        assert any(e["event_type"] == "finalized" and "exit_code=0" in e["content"] for e in events)
+        assert not any(e["event_type"] == "stage_advanced" for e in events)
+        assert engine.claim("reviewer", ["antigravity"]) is None
+        block_event = next(e for e in events if e["event_type"] == "status_changed")
+        assert block_event["payload"]["reason"] == "missing_stage_result"
+        retried = engine.retry_stage(tid)
+        assert (retried["status"], retried["current_stage"]) == ("queued", "dev")
+        assert retried["stage_history"][-1] == attempt
 
 
 async def test_daemon_reads_referenced_mac_report_through_agent_mcp(tmp_path, settings):
@@ -819,7 +911,12 @@ async def test_daemon_review_retry_uses_published_dev_and_fresh_review_session(t
             async def run(self, task, handle, prompt, *, is_resume, session_ref, on_progress=None):
                 attempts["dev"] += 1
                 (handle.workdir / "feature.txt").write_text("published dev output\n")
-                # The worker publishes and advances through its normal fallback.
+                # The worker publishes and releases the explicit stage result.
+                submitted = await _mcp_call(async_client, settings.agent_mcp_token, "submit_stage_result", {
+                    "task_id": task["id"], "summary": "dev complete",
+                    "attempt_id": task["session_refs"]["dev"]["claim_id"],
+                })
+                assert not submitted.get("isError"), submitted
                 return ExecutionResult(exit_code=0, summary="dev complete", session_ref={
                     "executor": "codex", "thread_id": "keep-dev-session",
                 })

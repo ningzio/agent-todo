@@ -384,6 +384,29 @@ def test_finalize_success_without_mcp_advances(stack):
     assert out["status"] == "in_review" and out["result_summary"] == "did it"
 
 
+def test_explicit_dev_and_review_submissions_keep_the_normal_verdict_path(stack):
+    e = stack.engine
+    task = mk(e, workflow_type=WorkflowType.DEV_REVIEW)
+    developer = claim(e, "developer")
+    dev_attempt = developer["session_refs"]["dev"]["claim_id"]
+    e.submit_stage_result(task["id"], "implemented and tested", attempt_id=dev_attempt)
+    assert claim(e, "reviewer", ["antigravity"])["current_stage"] == "review"
+    review_attempt = e._get(task["id"])["session_refs"]["review"]["claim_id"]
+    reviewed = e.submit_stage_result(
+        task["id"], "review passed", verdict="approved", attempt_id=review_attempt,
+    )
+    assert reviewed["status"] == "in_review"
+    finalized = e.finalize_from_worker(task["id"], WorkerFinalizeRequest(
+        worker_id="reviewer", stage="review", stage_attempt_id=review_attempt,
+        exit_code=0, summary="review passed",
+    ))
+    assert finalized["status"] == "in_review"
+    assert finalized["stage_history"][-1]["outcome"] == "completed"
+    assert finalized["stage_history"][-1]["verdict"] == "approved"
+    assert not any(event["event_type"] == "stage_advanced" and "review ->" in event["content"]
+                   for event in stack.db.list_events(task["id"]))
+
+
 def test_finalize_review_without_verdict_is_flagged_not_approved(stack):
     e = stack.engine
     t = mk(e, workflow_type=WorkflowType.DEV_REVIEW)

@@ -8196,6 +8196,37 @@ class TaskEngine(MergeQueueMixin):
                 f"exit_code={req.exit_code}; agent did not report a final state",
                 {"summary": req.summary, "allow_fallback_advance": req.allow_fallback_advance},
             )
+            if (
+                req.exit_code == 0
+                and task["workflow_type"] == WorkflowType.DEV_REVIEW.value
+                and stage == "dev"
+                and (following_stage := next_task_stage(task)) is not None
+                and following_stage.name == "review"
+            ):
+                reason = (
+                    "dev exited with code 0 without submitting an explicit AgentTodo stage result; "
+                    "retry or reassign dev before starting review"
+                )
+                summary = req.summary or reason
+                self._finish_attempt(task, "blocked", summary, artifacts=req.artifacts)
+                task = self.db.update_task(task_id, result_summary=summary)
+                self._release(
+                    task,
+                    status=TaskStatus.BLOCKED.value,
+                    needs_human=True,
+                    blocking_question=reason,
+                )
+                self._transition_event(
+                    task_id,
+                    f"worker:{req.worker_id}",
+                    EventType.STATUS_CHANGED,
+                    reason,
+                    {"stage": stage, "attempt_id": expected, "reason": "missing_stage_result"},
+                    before=task,
+                )
+                self._notify(task_id, "blocked")
+                return self._get(task_id)
+
             fallback_allowed = (
                 req.allow_fallback_advance
                 and task.get("stage_executor") not in {"cue", "dot"}
