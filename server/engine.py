@@ -8,7 +8,9 @@ import json
 import logging
 import re
 import sqlite3
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import Any
 from uuid import uuid4
 
@@ -77,6 +79,13 @@ from .github import (
 )
 from .merge_queue import MergeQueueMixin, public_job
 from .notifier.dispatcher import NotificationDispatcher
+from .rework_authorizations import (
+    REWORK_GRANTS,
+    ReworkGrant,
+    T704_DEVELOP as _T704_RECOVERY_FAILED_NODE_ID,
+    T704_REVIEW as _T704_RECOVERY_DOWNSTREAM_NODE_ID,
+    T704_TASK as _T704_RECOVERY_TASK_ID,
+)
 from .task_eligibility import eligibility_snapshot
 from .workflow_config import WorkflowConfig
 
@@ -100,20 +109,12 @@ _VERDICT_REOPEN_PUBLICATION_KEYS = frozenset({
 # This is an intentionally narrow, non-configurable exception.  It is the
 # only family of recovery paths that may reopen the sealed T-704 workspace-write
 # verdict after the generic safety proof rejects its server-ops contract.
-_T704_RECOVERY_TASK_ID = "T-704"
-_T704_RECOVERY_FAILED_NODE_ID = "node:cb48eac050e441c0bb02dae9797424fc"
-_T704_RECOVERY_DOWNSTREAM_NODE_ID = "node:53c2890bb7ce4dcda2da897c73763f0a"
 _T704_RECOVERY_AUTHORIZATION_ID = "T-704-independent-test-20261225T123419+0800"
 _T704_RECOVERY_REASON = "接受无法证明无宿主副作用的残余风险"
 _T704_RECOVERY_AUTHORIZED_BY = "Ning"
 _T704_RECOVERY_AUTHORIZATION_QUOTE = "B，一次性例外救 T-704"
 _T704_RECOVERY_AUTHORIZATION_AT = "2026-12-25T12:34:19+08:00"
 
-# Independent of the earlier failed-writer authorization. The chat record
-# gives minute precision, so do not infer a more precise timestamp.
-_T704_LIMIT_QUOTE = "A，再给 develop 一轮返工"
-_T704_LIMIT_AT = "2026-12-25T16:30:00+08:00"
-_T704_LIMIT_ID = "T-704-develop-round3-20261225T1630+0800"
 _T704_A_B_RECOVERY_EVENT_ID = 81473
 # (claim event, rejection event, attempt ordinal, rejection round)
 _T704_A_REJECTION_EVENT_HISTORY = (
@@ -9608,17 +9609,24 @@ class TaskEngine(MergeQueueMixin):
             TaskEngine._t704_a_known_failed_retry_ids_locked(conn, review.node_id, reviews)
             if over_limit and conn is not None else frozenset()
         )
+        known_risk_ids = known_a_retry_ids
+        if over_limit and len(rejections) >= 4:
+            known_risk_ids |= TaskEngine._t704_additional_rejections_locked(
+                conn, review.node_id, reviews, rejections, known_a_retry_ids,
+            )
         # Provider/network failures consume attempts, not rejection rounds. T-704's
         # sixth review attempt is its third rejection after three failed retries.
         if (any(a.outcome == "running" or a.node_id in tail for a in graph.attempt_history)
-                or (over_limit and (len(rejections) != 3 or not known_a_retry_ids))
+                or (over_limit and (not known_a_retry_ids
+                                    or len(reviews) != len(rejections) + len(known_risk_ids)))
                 or (not over_limit and (len(rejections) != 2
                                         or [a.ordinal for a in reviews] != [1, 2]))
-                or (over_limit and [a.ordinal for a in reviews] != [1, 2, 3, 4, 5, 6])
-                or any(a.outcome not in ({"rejected", "failed"} if over_limit else {"rejected"})
+                or (over_limit and [a.ordinal for a in reviews] != list(range(1, len(reviews) + 1)))
+                or any(a.outcome not in ({"rejected", "failed", "blocked"}
+                                         if over_limit else {"rejected"})
                        or (a.outcome == "rejected" and a.verdict != "changes_requested")
                        or (a.outcome != "rejected" and
-                           (a.verdict is not None or a.attempt_id not in known_a_retry_ids))
+                           (a.verdict is not None or a.attempt_id not in known_risk_ids))
                        or a.executor != "codex"
                        or a.session_ref.get("permission_mode") != "workspace-write"
                        or a.session_ref.get("worker_id") != OSAKA_GRAPH_WORKER_ID
@@ -9634,15 +9642,159 @@ class TaskEngine(MergeQueueMixin):
             or any(TaskEngine._graph_session_ref_has_publication_or_side_effect(a.session_ref)
                    for a in reviews)
             or any(
-                a.outcome == "rejected"
-                and (a.session_ref.get("execution_session_ref") or {}).get("no_code_changes_verified")
-                is not True
+                not isinstance(a.session_ref.get("execution_session_ref"), dict)
+                or a.session_ref["execution_session_ref"].get("no_code_changes_verified") is not True
                 for a in rejections
             )
             or any(d.node_id in tail and d.code_delivery is not None for d in graph.deliverables)
         ):
             raise EngineError("unexpected rejection limit or delivery state", code="state_conflict")
-        return known_a_retry_ids
+        return known_risk_ids
+
+    @staticmethod
+    def _t704_event_locked(conn, event_id: int, actor: str, event_type: str):
+        row = conn.execute(
+            "SELECT content,payload_json FROM task_events "
+            "WHERE task_id=? AND id=? AND actor=? AND event_type=?",
+            (_T704_RECOVERY_TASK_ID, event_id, actor, event_type),
+        ).fetchone()
+        if row is None:
+            return {}, None
+        try:
+            payload = json.loads(row["payload_json"])
+        except (TypeError, json.JSONDecodeError):
+            return {}, None
+        return (payload, row["content"]) if isinstance(payload, dict) else ({}, None)
+
+    @staticmethod
+    def _require_t704_prior_use_locked(
+        conn, target: tuple[str, str, str], event_id: int, prior: ReworkGrant, number: int,
+        previous: GraphAttemptHistory, risks: frozenset[str],
+    ) -> None:
+        """Accept a prior use only if its audit and old or new ledger agree."""
+        audit, feedback = TaskEngine._t704_event_locked(
+            conn, event_id, "muse", "requirement_graph_rejection_limit_rework",
+        )
+        consumed = conn.execute(
+            "SELECT 1 FROM graph_rework_authorizations WHERE authorization_id=? AND task_id=? "
+            "UNION ALL SELECT 1 FROM graph_rework_authorization_uses WHERE authorization_id=? AND task_id=?",
+            (prior.authorization_id, target[0], prior.authorization_id, target[0]),
+        ).fetchone()
+        delivery = audit.get("delivery")
+        previous_execution = previous.session_ref.get("execution_session_ref")
+        digest = audit.get("expected_context_digest")
+        expected_risk = asdict(prior.risk_acceptance) if prior.risk_acceptance else None
+        if (not consumed or audit.get("operator") != "muse"
+                or audit.get("task_id") != target[0] or audit.get("develop_node_id") != target[1]
+                or audit.get("downstream_node_id") != target[2]
+                or audit.get("authorized_by") != prior.authorized_by
+                or audit.get("authorization_id") != prior.authorization_id
+                or audit.get("authorization_quote") != prior.authorization_quote
+                or audit.get("authorization_at") != prior.authorization_at
+                or not feedback or audit.get("feedback") != feedback
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or type(audit.get("rejection_round")) is not int or audit["rejection_round"] != number
+                or type(audit.get("max_reject_rounds")) is not int or audit["max_reject_rounds"] != 2
+                or audit.get("review_attempt_id") != previous.attempt_id
+                or audit.get("host_side_effects_verified_absent") is not False
+                or audit.get("residual_risk_attempt_ids") != sorted(risks)
+                or audit.get("risk_acceptance") != expected_risk
+                or not isinstance(delivery, dict) or delivery.get("node_id") != target[1]
+                or previous.session_ref.get("upstream_artifacts") != [delivery]
+                or not isinstance(previous_execution, dict)
+                or previous_execution.get("observed_head") != delivery.get("commit_sha")):
+            raise EngineError("invalid prior T-704 rework consumption", code="state_conflict")
+
+    @staticmethod
+    def _t704_additional_rejections_locked(
+        conn, review_node_id: str, reviews: list[GraphAttemptHistory],
+        rejections: list[GraphAttemptHistory], prior_risks: frozenset[str],
+    ) -> frozenset[str]:
+        """Check the chain of consumed grants. Only round four has two extra proof gaps."""
+        target = (_T704_RECOVERY_TASK_ID, _T704_RECOVERY_FAILED_NODE_ID, review_node_id)
+        if (conn is None or len(reviews) < 9 or len(rejections) < 4
+                or [a.ordinal for a in reviews] != list(range(1, len(reviews) + 1))):
+            raise EngineError("incomplete T-704 review history", code="state_conflict")
+        read_event = partial(TaskEngine._t704_event_locked, conn)
+        worker = f"worker:{OSAKA_GRAPH_WORKER_ID}"
+
+        def bound(payload: dict[str, Any], attempt: GraphAttemptHistory, *, optional_fence=False) -> bool:
+            return (payload.get("node_id") == review_node_id
+                    and payload.get("attempt_id") == attempt.attempt_id
+                    and ((optional_fence and "fence" not in payload)
+                         or (type(payload.get("fence")) is int and payload["fence"] == attempt.ordinal)))
+
+        def require_claim(attempt: GraphAttemptHistory, event_id: int, attempt_id: str, outcome: str):
+            claim, _ = read_event(event_id, worker, "requirement_graph_node_claimed")
+            if (attempt.attempt_id != attempt_id or attempt.outcome != outcome
+                    or type(attempt.session_ref.get("fence")) is not int
+                    or attempt.session_ref["fence"] != attempt.ordinal
+                    or not bound(claim, attempt) or claim.get("worker_id") != OSAKA_GRAPH_WORKER_ID
+                    or claim.get("executor") != attempt.executor
+                    or claim.get("agent_id") != attempt.owner_id):
+                raise EngineError("invalid T-704 review claim", code="state_conflict")
+
+        extra_risks = frozenset()
+        for number, current in enumerate(rejections[3:], start=4):
+            previous = rejections[number - 2]
+            prior = REWORK_GRANTS.get((*target, number - 1))
+            grant = REWORK_GRANTS.get((*target, number))
+            if prior is None or grant is None or grant.rejection is None:
+                raise EngineError("missing T-704 rejection binding", code="state_conflict")
+            binding = grant.rejection
+            TaskEngine._require_t704_prior_use_locked(
+                conn, target, binding.prior_use_event_id, prior, number - 1, previous, prior_risks | extra_risks,
+            )
+            require_claim(current, binding.claim_event_id, binding.review_attempt_id, "rejected")
+            rejection, _ = read_event(binding.rejection_event_id, worker, "requirement_graph_node_rejected")
+            upstream = current.session_ref.get("upstream_artifacts")
+            execution = current.session_ref.get("execution_session_ref")
+            if (current.ordinal != binding.review_fence or not bound(rejection, current, optional_fence=True)
+                    or rejection.get("verdict") != "changes_requested"
+                    or type(rejection.get("rejection_round")) is not int or rejection["rejection_round"] != number
+                    or type(rejection.get("max_reject_rounds")) is not int or rejection["max_reject_rounds"] != 2
+                    or rejection.get("on_reject") != target[1]
+                    or not isinstance(upstream, list) or len(upstream) != 1 or not isinstance(upstream[0], dict)
+                    or upstream[0].get("node_id") != target[1]
+                    or upstream[0].get("attempt_id") != binding.writer_attempt_id
+                    or type(upstream[0].get("fence")) is not int or upstream[0]["fence"] != binding.writer_fence
+                    or upstream[0].get("commit_sha") != binding.commit_sha
+                    or not isinstance(execution, dict) or execution.get("observed_head") != binding.commit_sha):
+                raise EngineError("invalid T-704 rejection or delivery", code="state_conflict")
+
+            if number != 4:
+                if grant.risk_acceptance is not None or current.ordinal != previous.ordinal + 1:
+                    raise EngineError("unexpected additional T-704 retry", code="state_conflict")
+                continue
+
+            risk = grant.risk_acceptance
+            if risk is None or current.ordinal != 9 or previous.ordinal != 6:
+                raise EngineError("missing T-704 round 4 risk acceptance", code="state_conflict")
+            clarified, failed = reviews[6:8]
+            require_claim(clarified, 82796, "1861ab000bbe494d801a575e79cad261", "blocked")
+            require_claim(failed, 82819, "fe0c4f3b66744deba47cc64f6bdc0eb3", "failed")
+            clarification, _ = read_event(
+                risk.clarification_event_id, "executor", "requirement_graph_clarification_requested",
+            )
+            answer, _ = read_event(82818, "muse", "clarification_answered")
+            finish, _ = read_event(risk.failed_finish_event_id, worker, "requirement_graph_node_finished")
+            reopened, _ = read_event(82850, "muse", "requirement_graph_node_reopened")
+            if (clarified.session_ref.get("upstream_artifacts") != upstream
+                    or failed.session_ref.get("upstream_artifacts") != upstream
+                    or not bound(clarification, clarified)
+                    or clarification.get("worker_id") != OSAKA_GRAPH_WORKER_ID
+                    or clarification.get("execution_owner") != "requirement_graph"
+                    or answer.get("execution_owner") != "requirement_graph"
+                    or answer.get("node_ids") != [review_node_id]
+                    or not bound(finish, failed) or finish.get("outcome") != "failed"
+                    or "verdict" not in finish or finish["verdict"] is not None
+                    or reopened.get("node_id") != review_node_id
+                    or reopened.get("previous_attempt_id") != failed.attempt_id
+                    or type(reopened.get("previous_fence")) is not int or reopened["previous_fence"] != 8
+                    or reopened.get("previous_outcome") != "failed"):
+                raise EngineError("invalid T-704 round 4 event history", code="state_conflict")
+            extra_risks = frozenset({clarified.attempt_id, failed.attempt_id})
+        return extra_risks
 
     @staticmethod
     def _t704_a_known_failed_retry_ids_locked(
@@ -9652,20 +9804,7 @@ class TaskEngine(MergeQueueMixin):
         if conn is None or review_node_id != _T704_RECOVERY_DOWNSTREAM_NODE_ID:
             return frozenset()
 
-        def read_event(event_id: int, actor: str, event_type: str):
-            row = conn.execute(
-                "SELECT content,payload_json FROM task_events "
-                "WHERE task_id=? AND id=? AND actor=? AND event_type=?",
-                (_T704_RECOVERY_TASK_ID, event_id, actor, event_type),
-            ).fetchone()
-            if row is None:
-                return {}, None
-            try:
-                payload = json.loads(row["payload_json"])
-            except (TypeError, json.JSONDecodeError):
-                return {}, None
-            return (payload, row["content"]) if isinstance(payload, dict) else ({}, None)
-
+        read_event = partial(TaskEngine._t704_event_locked, conn)
         b_payload, _ = read_event(
             _T704_A_B_RECOVERY_EVENT_ID, "muse", "requirement_graph_one_time_recovery",
         )
@@ -9792,17 +9931,19 @@ class TaskEngine(MergeQueueMixin):
         authorized_by: str, authorization_quote: str, authorization_at: str,
         authorization_id: str, expected_context_digest: str, feedback: str, actor: str = "muse",
     ) -> dict[str, Any]:
-        """Allow exactly one extra develop round for the third T-704 rejection."""
-        if (actor != "muse" or authorized_by != "Ning" or authorization_quote != _T704_LIMIT_QUOTE
-                or authorization_at != _T704_LIMIT_AT or authorization_id != _T704_LIMIT_ID):
+        """Consume a fresh Ning authorization for one extra T-704 develop round."""
+        if actor != "muse" or not isinstance(authorization_id, str) or not authorization_id.strip():
             raise EngineError("invalid rejection limit authorization", code="forbidden")
         if not isinstance(feedback, str) or not feedback.strip():
             raise EngineError("feedback is required", code="invalid_arguments", field="feedback")
         with self.db.transaction() as conn:
             if conn.execute(
                 "SELECT 1 FROM graph_rework_authorizations WHERE authorization_id=? "
-                "UNION ALL SELECT 1 FROM task_events WHERE json_extract(payload_json,"
-                "'$.authorization_id')=? LIMIT 1", (authorization_id, authorization_id),
+                "UNION ALL SELECT 1 FROM graph_rework_authorization_uses WHERE authorization_id=? "
+                "UNION ALL SELECT 1 FROM task_events WHERE CASE WHEN json_valid(payload_json) "
+                "THEN json_extract(payload_json,'$.authorization_id')=? "
+                "ELSE task_id='T-704' AND event_type='requirement_graph_rejection_limit_rework' END LIMIT 1",
+                (authorization_id, authorization_id, authorization_id),
             ).fetchone():
                 raise EngineError("authorization already consumed", code="authorization_replayed")
             context, graph = self._t704_recovery_context_locked(
@@ -9810,16 +9951,19 @@ class TaskEngine(MergeQueueMixin):
             )
             if context["context_digest"] != expected_context_digest:
                 raise EngineError("T-704 graph context changed", code="context_mismatch")
-            known_a_retry_ids = self._require_t704_recovery_state(
-                context, graph, over_limit=True, conn=conn,
-            )
+            rejections = [
+                a for a in graph.attempt_history if a.node_id == downstream_node_id
+                and a.outcome == "rejected" and a.verdict == "changes_requested"
+            ]
+            grant = REWORK_GRANTS.get((task_id, develop_node_id, downstream_node_id, len(rejections)))
+            if (grant is None or authorization_id != grant.authorization_id
+                    or authorized_by != grant.authorized_by
+                    or authorization_quote != grant.authorization_quote
+                    or authorization_at != grant.authorization_at):
+                raise EngineError("invalid rejection limit authorization", code="forbidden")
+            risk_ids = self._require_t704_recovery_state(context, graph, over_limit=True, conn=conn)
             review = next(n for n in graph.nodes if n.node_id == downstream_node_id)
-            latest = max(
-                (a for a in graph.attempt_history
-                 if a.node_id == downstream_node_id and a.outcome == "rejected"
-                 and a.verdict == "changes_requested"),
-                key=lambda a: a.ordinal,
-            )
+            latest = max(rejections, key=lambda a: a.ordinal)
             deliveries = self._resolve_graph_deliveries_locked(
                 conn, self._get(task_id), review.model_dump(mode="json"),
             )
@@ -9827,15 +9971,15 @@ class TaskEngine(MergeQueueMixin):
                     or latest.session_ref.get("upstream_artifacts") != deliveries
                     or latest.session_ref.get("execution_session_ref", {}).get("observed_head")
                     != deliveries[0]["commit_sha"]):
-                raise EngineError("third rejection must match current delivery", code="state_conflict")
+                raise EngineError("latest rejection must match current delivery", code="state_conflict")
             conn.execute(
-                "INSERT INTO graph_rework_authorizations(authorization_id,task_id,consumed_at) "
+                "INSERT INTO graph_rework_authorization_uses(authorization_id,task_id,consumed_at) "
                 "VALUES (?,?,?)", (authorization_id, task_id, now_iso()),
             )
             rework = self._request_requirement_graph_rework(
                 task_id, feedback, actor=actor, node_id=develop_node_id,
                 authorized_review_id=downstream_node_id,
-                t704_a_retry_attempt_ids=known_a_retry_ids,
+                t704_a_retry_attempt_ids=risk_ids,
             )["graph_rework"]
             tail = {n.node_id for n in graph.nodes if n.node_key in {
                 "cue_verify", "ning_release_decision", "deploy",
@@ -9847,25 +9991,28 @@ class TaskEngine(MergeQueueMixin):
                     or rework["task_status"] != "running" or rework["root_status"] != "running"):
                 raise EngineError("unexpected T-704 rework result", code="state_conflict")
             rejection = rework["reset_reviews"][0]
-            if (rejection["verdict"] != "changes_requested" or rejection["rejection_round"] != 3
+            if (rejection["verdict"] != "changes_requested"
+                    or rejection["rejection_round"] != len(rejections)
                     or rejection["max_reject_rounds"] != 2):
-                raise EngineError("missing third rejection event", code="state_conflict")
+                raise EngineError("missing matching rejection event", code="state_conflict")
             audit = {
                 "task_id": task_id, "develop_node_id": develop_node_id,
                 "downstream_node_id": downstream_node_id, "operator": actor,
                 "authorized_by": authorized_by, "authorization_quote": authorization_quote,
                 "authorization_at": authorization_at, "authorization_id": authorization_id,
                 "expected_context_digest": expected_context_digest, "feedback": feedback,
-                "rejection_round": 3, "max_reject_rounds": 2,
+                "rejection_round": rejection["rejection_round"], "max_reject_rounds": 2,
                 "review_attempt_id": latest.attempt_id, "delivery": deliveries[0],
                 "host_side_effects_verified_absent": False,
-                "residual_risk_attempt_ids": sorted(known_a_retry_ids),
+                "residual_risk_attempt_ids": sorted(risk_ids),
                 "old_status": {"task": "blocked", "root": "needs_review", "develop": "succeeded",
                                "independent_test": "blocked"},
                 "new_status": {"task": "running", "root": "running", "develop": "pending",
                                "independent_test": "pending"},
                 "pending_dependency_node_ids": rework["reset_blocked_descendant_node_ids"],
             }
+            if grant.risk_acceptance:
+                audit["risk_acceptance"] = asdict(grant.risk_acceptance)
             self.db.add_event(
                 task_id, actor, "requirement_graph_rejection_limit_rework", feedback, audit,
             )

@@ -375,6 +375,15 @@ class Database:
                 "consumed_at TEXT NOT NULL)"
             )
             c.execute(
+                "CREATE TABLE IF NOT EXISTS graph_rework_authorization_uses ("
+                "authorization_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),"
+                "consumed_at TEXT NOT NULL)"
+            )
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_graph_rework_authorization_uses_task "
+                "ON graph_rework_authorization_uses(task_id, consumed_at)"
+            )
+            c.execute(
                 "CREATE TABLE IF NOT EXISTS task_attachments ("
                 "id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),"
                 "name TEXT NOT NULL, media_type TEXT NOT NULL, size_bytes INTEGER NOT NULL,"

@@ -474,7 +474,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
     @mcp.tool(annotations=READ_ONLY)
     def get_t704_rejection_limit_context() -> dict[str, Any]:
-        """Read the current graph digest for the single-use T-704 round-limit override."""
+        """Read the fresh graph digest for a single-use T-704 round-limit authorization."""
         return engine.get_delegated_one_time_graph_recovery_context(
             "T-704", "node:cb48eac050e441c0bb02dae9797424fc",
             "node:53c2890bb7ce4dcda2da897c73763f0a",
@@ -489,7 +489,13 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         expected_context_digest: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")],
         feedback: Annotated[str, Field(min_length=1)],
     ) -> dict[str, Any]:
-        """Consume Ning's single-use authorization for T-704's third rejection."""
+        """Consume Ning's fresh single-use authorization for one extra T-704 develop round.
+
+        Supply Ning's literal authorization quote, timezone-aware time, unique authorization_id,
+        the current context digest, and concrete feedback. The Hub requires an exact match
+        to a registered grant for this rejection round and records its use once. This does
+        not approve the release gate or start Cue or deployment.
+        """
         return engine.delegated_rejection_limit_rework(
             "T-704", "node:cb48eac050e441c0bb02dae9797424fc",
             "node:53c2890bb7ce4dcda2da897c73763f0a",
