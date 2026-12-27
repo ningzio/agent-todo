@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from types import MappingProxyType
 
+from shared.requirement_graph import graph_attempt_branch
+
 
 @dataclass(frozen=True)
 class RiskAcceptance:
@@ -45,6 +47,33 @@ class TimeoutRetryBinding:
 
 
 @dataclass(frozen=True)
+class CheckpointRetryBinding:
+    """A reported checkpoint is a candidate, never a completed code delivery."""
+
+    reopen_event_id: int
+    prior_use_event_id: int
+    claim_event_id: int
+    progress_event_id: int
+    finish_event_id: int
+    timeout_seconds: int
+    attempt_id: str
+    fence: int
+    checkpoint_sha: str
+
+    @property
+    def feedback(self) -> str:
+        branch = graph_attempt_branch(T704_TASK, T704_DEVELOP, self.attempt_id)
+        return (
+            f"只转正检查点 {self.checkpoint_sha}。核对远端 {branch} 的 tip、当前工作树干净、"
+            "HEAD 为目标祖先且相对 0390d38798c4fc403d2bd0a9cdcf455352d8d173 的 diff 只动 toolbar。"
+            "仅在当前 attempt 分支 "
+            "ff-only 到该检查点，已在目标则跳过。任一不符停下澄清，禁止追加改动、改写历史或强推。"
+            "只做定向测试，复用上次 N6 证据，核对移动端 toolbar bottom y=152、首内容 y≤156。"
+            "先交核心结论和 SHA 防超时，禁止全量 pytest 或全矩阵。禁止合并、部署或绕过上线审批。"
+        )
+
+
+@dataclass(frozen=True)
 class ReworkGrant:
     authorization_id: str
     authorized_by: str
@@ -52,7 +81,7 @@ class ReworkGrant:
     authorization_at: str
     rejection: RejectionBinding | None = None
     risk_acceptance: RiskAcceptance | None = None
-    timeout: TimeoutRetryBinding | None = None
+    timeout: TimeoutRetryBinding | CheckpointRetryBinding | None = None
 
 
 T704_TASK = "T-704"
@@ -88,11 +117,26 @@ TIMEOUT_RETRY_GRANTS = MappingProxyType({
     (T704_TASK, T704_DEVELOP, T704_REVIEW, 4): ReworkGrant(
         "T-704-develop-round4-retry-20261226T1819+0800", "Ning",
         "授权重试", "2026-12-26T18:19:00+08:00",
+        risk_acceptance=REWORK_GRANTS[(T704_TASK, T704_DEVELOP, T704_REVIEW, 4)].risk_acceptance,
         timeout=TimeoutRetryBinding(
             reopen_event_id=83302, prior_use_event_id=83304, initial_claim_event_id=83307,
             initial_attempt_id="4c697ef2bab14ff0a2028bac3091b2b2",
             clarification_event_id=83324, answer_event_id=83329,
             claim_event_id=83330, finish_event_id=83547, timeout_seconds=3600,
+        ),
+    ),
+})
+
+# A second timeout in the same round needs a distinct reviewed decision.
+CHECKPOINT_RETRY_GRANTS = MappingProxyType({
+    (T704_TASK, T704_DEVELOP, T704_REVIEW, 4): ReworkGrant(
+        "T-704-develop-split-20261227T1327+0800", "Ning",
+        "先重开，之后补上节点自行决定子dag的能力", "2026-12-27T13:27:44+08:00",
+        timeout=CheckpointRetryBinding(
+            reopen_event_id=83819, prior_use_event_id=83821, claim_event_id=83822,
+            progress_event_id=83952, finish_event_id=84011, timeout_seconds=3600,
+            attempt_id="ceab7850cac74100b579d10e62788d4f", fence=14,
+            checkpoint_sha="aa88bf0a9a5da208675c285be237bb575fb637fd",
         ),
     ),
 })
