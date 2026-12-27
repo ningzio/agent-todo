@@ -474,11 +474,8 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
     @mcp.tool(annotations=READ_ONLY)
     def get_t704_rejection_limit_context() -> dict[str, Any]:
-        """Read the fresh graph digest for a single-use T-704 round-limit authorization."""
-        return engine.get_delegated_one_time_graph_recovery_context(
-            "T-704", "node:cb48eac050e441c0bb02dae9797424fc",
-            "node:53c2890bb7ce4dcda2da897c73763f0a",
-        )
+        """Read the fresh T-704 graph digest and any required_feedback for this attempt."""
+        return engine.get_t704_rejection_limit_context()
 
     @mcp.tool()
     def delegated_t704_rejection_limit_rework(
@@ -494,7 +491,8 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         Supply Ning's literal authorization quote, timezone-aware time, unique authorization_id,
         the current context digest, and concrete feedback. The Hub requires an exact match
         to a registered grant for this rejection round. A failed develop timeout requires
-        its own grant, bound to the prior use and failed attempt. The Hub audits one use
+        its own grant, bound to the prior use and failed attempt. When the context returns
+        required_feedback, pass that exact string as feedback. The Hub audits one use
         and leaves Cue, release approval and deployment behind their existing dependencies.
         """
         return engine.delegated_rejection_limit_rework(

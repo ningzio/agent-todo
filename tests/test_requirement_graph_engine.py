@@ -2985,6 +2985,163 @@ def test_t704_rejection_limit_timeout_retry_bad_writer(stack, ordinal, path, val
     _assert_rework_denied(stack, _timeout_retry_args(stack.engine), "state_conflict")
 
 
+_SPLIT_ATTEMPT = "ceab7850cac74100b579d10e62788d4f"
+_SPLIT_HEAD = "aa88bf0a9a5da208675c285be237bb575fb637fd"
+
+
+def _split_args(engine):
+    return _rejection_limit_args(
+        engine, authorization_quote="先重开，之后补上节点自行决定子dag的能力",
+        authorization_at="2026-12-27T13:27:44+08:00",
+        authorization_id="T-704-develop-split-20261227T1327+0800",
+        feedback=engine.get_t704_rejection_limit_context().get("required_feedback", "retry"),
+    )
+
+
+def _prepare_split_fixture(stack, *, attempt_id=_SPLIT_ATTEMPT):
+    fixture = _prepare_timeout_retry_fixture(stack, require_delivery=True)
+    engine, tid, worker = stack.engine, fixture["tid"], "osaka-a1-01"
+    fixture["retry_use"] = engine.delegated_rejection_limit_rework(**_timeout_retry_args(engine))
+    with patch("server.engine.uuid4", return_value=UUID(attempt_id)):
+        claim = engine.claim_requirement_graph_node(tid, _T704_DEVELOP, worker, executor="codex")
+    assert claim["fence"] == 14
+    engine.report_requirement_graph_progress(
+        tid, _T704_DEVELOP, attempt_id, 14, worker, f"检查点已普通推送并读回 {_SPLIT_HEAD}。Chromium 24 格通过。",
+    )
+    fixture["evidence"] = engine.upload_requirement_graph_node_evidence(
+        tid, _T704_DEVELOP, attempt_id, 14, worker,
+        AttachmentUpload(filename="N6-header.json", content_base64="e30="),
+    )
+    engine.finish_requirement_graph_node(
+        tid, _T704_DEVELOP, attempt_id, 14, worker, "graph Node timed out after 3600s", outcome="failed",
+    )
+    assert stack.db.get_task(tid)["status"] == "failed"
+    with stack.db.transaction() as conn:
+        rows = conn.execute(
+            "SELECT id FROM task_events WHERE task_id=? AND id>83547 AND event_type IN ("
+            "'requirement_graph_node_reopened','requirement_graph_rejection_limit_rework',"
+            "'requirement_graph_node_claimed','progress','requirement_graph_node_finished') ORDER BY id", (tid,),
+        ).fetchall()
+        for row, event_id in zip(rows, (83819, 83821, 83822, 83952, 84011), strict=True):
+            conn.execute("UPDATE task_events SET id=? WHERE id=?", (event_id, row["id"]))
+    return fixture
+
+
+def test_t704_split_retry_preserves_delivery_evidence_and_gate(stack):
+    fixture = _prepare_split_fixture(stack)
+    args = _split_args(stack.engine)
+    records = fixture["task_records"]
+    history = {table: records(table) for table in (
+        "attempt_history", "result_summaries", "deliverables", "artifacts",
+    )}
+    audit = stack.engine.delegated_rejection_limit_rework(**args)
+    assert all(records(table) == rows for table, rows in history.items())
+    assert audit["delivery"] == fixture["delivery"]
+    assert audit["delivery"]["commit_sha"] == _ROUND4_HEAD
+    assert audit["timeout_attempt_id"] == _SPLIT_ATTEMPT
+    assert audit["timeout_fence"] == 14
+    assert audit["timeout_binding"]["finish_event_id"] == 84011
+    assert audit["timeout_binding"]["checkpoint_sha"] == _SPLIT_HEAD
+    assert audit["prior_authorization_id"] == fixture["retry_use"]["authorization_id"]
+    assert audit["host_side_effects_verified_absent"] is False
+    for key in ("risk_acceptance", "residual_risk_attempt_ids", "review_attempt_id",
+                "rejection_round", "old_status", "new_status"):
+        assert audit[key] == fixture["retry_use"][key]
+    assert all(audit[key] == value for key, value in args.items())
+    event = stack.db.query_one(
+        "SELECT payload_json FROM task_events WHERE event_type='requirement_graph_rejection_limit_rework' "
+        "ORDER BY id DESC LIMIT 1",
+    )
+    assert json.loads(event["payload_json"]) == audit
+    for replay in (args, _split_args(stack.engine), _timeout_retry_args(stack.engine)):
+        _assert_rework_denied(stack, replay, "authorization_replayed")
+    _assert_resumed_graph_stops_at_release_gate(stack, fixture, "osaka-a1-01", feedback=args["feedback"])
+
+
+def test_t704_split_retry_requires_exact_authority_and_scope(stack):
+    _prepare_split_fixture(stack)
+    args = _split_args(stack.engine)
+    assert all(term in args["feedback"] for term in (
+        _SPLIT_HEAD, _ROUND4_HEAD, graph_attempt_branch("T-704", _T704_DEVELOP, _SPLIT_ATTEMPT),
+        "ff-only", "只动 toolbar", "定向测试", "复用", "先交核心结论", "禁止全量 pytest 或全矩阵",
+    ))
+    for field, value in (
+        ("actor", "executor"), ("authorized_by", "Wally"), ("authorization_quote", "先重开"),
+        ("authorization_at", "2026-12-27T13:27:00+08:00"), ("authorization_id", "different-id"),
+        ("feedback", args["feedback"] + "再做全量测试"), ("feedback", "只转正其他检查点"),
+        ("expected_context_digest", "0" * 64), ("develop_node_id", _T704_REVIEW),
+    ):
+        _assert_rework_denied(stack, {**args, field: value})
+    before = list(stack.db._conn.iterdump())
+    with pytest.raises(EngineError, match="downstream Node"):
+        stack.engine.request_rework("T-704", "retry", actor="muse", node_id=_T704_DEVELOP)
+    with pytest.raises(EngineError):
+        stack.engine.delegated_one_time_graph_recovery(**_recovery_args(stack.engine))
+    assert list(stack.db._conn.iterdump()) == before
+    stack.db.update_task("T-704", needs_human=True)
+    _assert_rework_denied(stack, args, "context_mismatch")
+
+
+def test_t704_split_retry_cannot_replace_first_timeout_grant(stack):
+    _prepare_timeout_retry_fixture(stack)
+    assert "required_feedback" not in stack.engine.get_t704_rejection_limit_context()
+    _assert_rework_denied(stack, _split_args(stack.engine), "forbidden")
+
+
+def test_t704_split_retry_cannot_follow_another_attempt(stack):
+    _prepare_split_fixture(stack, attempt_id=uuid4().hex)
+    assert "required_feedback" not in stack.engine.get_t704_rejection_limit_context()
+    _assert_rework_denied(stack, _split_args(stack.engine), "forbidden")
+
+
+@pytest.mark.parametrize("statement", [
+    "DELETE FROM graph_rework_authorization_uses WHERE authorization_id LIKE '%round4-retry-%'",
+    "DELETE FROM task_events WHERE id=83304",
+    "DELETE FROM task_events WHERE id=83547",
+    "UPDATE task_events SET actor='executor' WHERE id=83819",
+    "UPDATE task_events SET content='other' WHERE id=83821",
+    "UPDATE task_events SET actor='worker:other' WHERE id=83822",
+    "UPDATE task_events SET content='different checkpoint' WHERE id=83952",
+    "UPDATE task_events SET content='provider error' WHERE id=84011",
+    "UPDATE nodes SET status='succeeded' WHERE node_key='ning_release_decision'",
+])
+def test_t704_split_retry_incomplete_history_is_atomic(stack, statement):
+    _prepare_split_fixture(stack)
+    with stack.db.transaction() as conn:
+        assert conn.execute(statement).rowcount == 1
+    _assert_rework_denied(stack, _split_args(stack.engine), "state_conflict")
+
+
+@pytest.mark.parametrize("event_id,field,value", [
+    (83819, "previous_attempt_id", "other"), (83819, "previous_outcome", "completed"),
+    (83821, "prior_authorization_id", "other"), (83821, "timeout_binding", {}),
+    (83821, "timeout_attempt_id", "other"), (83821, "timeout_fence", 13.0),
+    (83821, "risk_acceptance", None), (83821, "host_side_effects_verified_absent", True),
+    (83822, "attempt_id", "other"), (83822, "fence", 13), (83822, "worker_id", "other"),
+    (83952, "attempt_id", "other"), (83952, "execution_owner", "legacy"),
+    (84011, "fence", 14.0), (84011, "outcome", "completed"), (84011, "verdict", "approved"),
+    (84011, "evidence_artifact_ids", []),
+])
+def test_t704_split_retry_rejects_event_drift(stack, event_id, field, value):
+    _prepare_split_fixture(stack)
+    with stack.db.transaction() as conn:
+        assert conn.execute(
+            "UPDATE task_events SET payload_json=json_set(payload_json,?,json(?)) WHERE id=?",
+            ("$." + field, canonical_json(value), event_id),
+        ).rowcount == 1
+    _assert_rework_denied(stack, _split_args(stack.engine), "state_conflict")
+
+
+@pytest.mark.parametrize("path,value", [
+    ("execution_session_ref.commit_sha", _SPLIT_HEAD), ("execution_session_ref.push_checkpoint", {}),
+    ("rework_feedback.reason", "other"), ("worker_id", "other"), ("fence", 13),
+])
+def test_t704_split_retry_rejects_changed_writer(stack, path, value):
+    _prepare_split_fixture(stack)
+    _corrupt_attempt_ref(stack, _T704_DEVELOP, 14, path, value)
+    _assert_rework_denied(stack, _split_args(stack.engine), "state_conflict")
+
+
 def test_t704_rejection_limit_authorization_reopens_once_and_preserves_gate(stack):
     fixture = _prepare_rejection_limit_fixture(stack)
     for event_id in (80436, 80720, 81791):
@@ -3301,9 +3458,12 @@ def test_t704_rejection_limit_next_round_requires_separate_registration(stack, m
     _assert_rework_denied(stack, args, "authorization_replayed")
 
 
-@pytest.mark.parametrize("timeout_retry", [False, True])
-def test_t704_rejection_limit_round4_audit_failure_rolls_back(stack, monkeypatch, timeout_retry):
-    if timeout_retry:
+@pytest.mark.parametrize("retry", ["none", "timeout", "split"])
+def test_t704_rejection_limit_round4_audit_failure_rolls_back(stack, monkeypatch, retry):
+    if retry == "split":
+        _prepare_split_fixture(stack)
+        args = _split_args(stack.engine)
+    elif retry == "timeout":
         _prepare_timeout_retry_fixture(stack)
         args = _timeout_retry_args(stack.engine)
     else:
@@ -3333,9 +3493,12 @@ def test_t704_rejection_limit_rejects_previous_authorization_replay(stack):
     assert list(stack.db._conn.iterdump()) == before
 
 
-@pytest.mark.parametrize("timeout_retry", [False, True])
-def test_t704_rejection_limit_round4_concurrent_consumers_commit_once(stack, timeout_retry):
-    if timeout_retry:
+@pytest.mark.parametrize("retry", ["none", "timeout", "split"])
+def test_t704_rejection_limit_round4_concurrent_consumers_commit_once(stack, retry):
+    if retry == "split":
+        _prepare_split_fixture(stack)
+        args = _split_args(stack.engine)
+    elif retry == "timeout":
         _prepare_timeout_retry_fixture(stack)
         args = _timeout_retry_args(stack.engine)
     else:
@@ -3498,11 +3661,14 @@ def test_t704_rejection_limit_publication_proof_fails_closed(stack):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("timeout_retry", [False, True])
-async def test_t704_rejection_limit_muse_only_tools_and_replay(stack, timeout_retry):
+@pytest.mark.parametrize("retry", ["none", "timeout", "split"])
+async def test_t704_rejection_limit_muse_only_tools_and_replay(stack, retry):
     from server.mcp_muse import create_muse_mcp
 
-    if timeout_retry:
+    if retry == "split":
+        _prepare_split_fixture(stack)
+        args = _split_args(stack.engine)
+    elif retry == "timeout":
         _prepare_timeout_retry_fixture(stack)
         args = _timeout_retry_args(stack.engine)
     else:
@@ -3511,6 +3677,10 @@ async def test_t704_rejection_limit_muse_only_tools_and_replay(stack, timeout_re
     muse = create_muse_mcp(stack.engine, stack.db)
     _, context = await muse.call_tool("get_t704_rejection_limit_context", {})
     assert context["context_digest"] == args["expected_context_digest"]
+    if retry == "split":
+        assert context["required_feedback"] == args["feedback"]
+    else:
+        assert "required_feedback" not in context
     tool_args = {
         key: value for key, value in args.items()
         if key not in {"task_id", "develop_node_id", "downstream_node_id"}
@@ -3833,11 +4003,15 @@ def _assert_resumed_graph_stops_at_release_gate(stack, fixture, reviewer, *, fee
     )
     assert resumed["node_id"] == node_ids["develop"]
     if feedback:
-        assert resumed["fence"] == 14
-        assert resumed["node"]["rework_feedback"]["reason"] == feedback
+        assert resumed["fence"] == (15 if "retry_use" in fixture else 14)
+        rework = resumed["node"]["rework_feedback"]
+        assert rework["reason"] == feedback
+        if "retry_use" in fixture:
+            assert rework["previous_attempt_id"] == _SPLIT_ATTEMPT
+            assert rework["rejected_artifacts"][0]["id"] == fixture["evidence"]["id"]
     resumed_delivery = {
         "published_branch": graph_attempt_branch(tid, resumed["node_id"], resumed["attempt_id"]),
-        "commit_sha": "d" * 40,
+        "commit_sha": _SPLIT_HEAD if "retry_use" in fixture else "d" * 40,
     }
     stack.engine.finish_requirement_graph_node(
         tid, resumed["node_id"], resumed["attempt_id"], resumed["fence"],
@@ -3848,11 +4022,12 @@ def _assert_resumed_graph_stops_at_release_gate(stack, fixture, reviewer, *, fee
         tid, node_ids["independent_test"], reviewer, executor="codex",
     )
     assert resumed_review["node_id"] == node_ids["independent_test"]
+    assert resumed_review["upstream_artifacts"][0]["commit_sha"] == resumed_delivery["commit_sha"]
     assert resumed_review["fence"] > review_attempts[-1]["fence"]
     stack.engine.finish_requirement_graph_node(
         tid, resumed_review["node_id"], resumed_review["attempt_id"], resumed_review["fence"],
         resumed_review["worker_id"], "independent test approved", verdict="approved",
-        session_ref={"observed_head": "d" * 40, "no_code_changes_verified": True},
+        session_ref={"observed_head": resumed_delivery["commit_sha"], "no_code_changes_verified": True},
     )
     resumed_cue = stack.engine.claim_next_requirement_graph_node(
         "osaka-a1-01", available_executors=["codex"],
@@ -3861,7 +4036,7 @@ def _assert_resumed_graph_stops_at_release_gate(stack, fixture, reviewer, *, fee
     stack.engine.finish_requirement_graph_node(
         tid, resumed_cue["node_id"], resumed_cue["attempt_id"], resumed_cue["fence"],
         resumed_cue["worker_id"], "Cue verification passed",
-        session_ref={"observed_head": "d" * 40},
+        session_ref={"observed_head": resumed_delivery["commit_sha"]},
     )
     assert stack.db.query_one(
         "SELECT status FROM nodes WHERE task_id=? AND node_id=?", (tid, node_ids["ning_release_decision"]),

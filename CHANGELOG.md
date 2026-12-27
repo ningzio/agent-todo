@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Register one T-704 develop retry for the second round-four timeout. Bind it to the failed attempt, prior grant use and reported toolbar checkpoint. Return the required feedback to Muse and preserve the reviewed delivery, risk audit and release gate.
+
 - Register a separate one-use Ning grant for the T-704 round-four develop timeout. Verify the prior authorization, reviewed delivery, clarification and timed-out attempt before reopening. Preserve the original review risk limits and release gate.
 
 - Match each T-704 rejection-limit rework to a registered, single-use Ning authorization for that round. Verify the prior ledger, delivery and review events before accepting the two proof gaps at 82805 and 82847. Audit both decisions, the graph digest and feedback, keep host-side-effect absence unverified and leave generic recovery, B recovery, approval, Cue, and deployment protections unchanged.
