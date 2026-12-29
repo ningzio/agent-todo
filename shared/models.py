@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
@@ -220,7 +221,71 @@ class BugUITriage(BaseModel):
     code_verified: bool = False
 
 
+_RELEASE_ENVIRONMENT_ALIASES = {
+    "prod": "production",
+    "production": "production",
+    "生产": "production",
+    "staging": "staging",
+    "预发": "staging",
+    "测试环境": "staging",
+    "大阪生产": "osaka-production",
+    "osaka-production": "osaka-production",
+}
+
+
+def canonical_release_environment(value: Any) -> str | None:
+    """Return a stable environment ID while preserving extensible slug IDs."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("environment must be a stable environment ID")
+    normalized = value.strip().casefold()
+    alias = _RELEASE_ENVIRONMENT_ALIASES.get(normalized)
+    if alias:
+        return alias
+    if not re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", normalized):
+        raise ValueError("environment must be a stable environment ID")
+    return normalized
+
+
+def release_environment_evidence_labels(environment: str) -> tuple[str, ...]:
+    """Evidence labels accepted for a canonical environment ID."""
+    return {
+        "production": ("production", "生产"),
+        "staging": ("staging", "预发", "测试环境"),
+        "osaka-production": ("大阪生产",),
+    }.get(environment, (environment,))
+
+
+class ReleaseIntent(BaseModel):
+    """Frozen scope. A merge targets a branch, a deployment an environment."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    node_key: str = Field(min_length=1)
+    operation: Literal["execute", "approve", "verify"]
+    target_branch: str | None = Field(default=None, min_length=1, max_length=512)
+    environment: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator("environment", mode="before")
+    @classmethod
+    def normalize_environment(cls, value: Any) -> str | None:
+        return canonical_release_environment(value)
+
+    @model_validator(mode="after")
+    def require_target(self) -> "ReleaseIntent":
+        if not self.target_branch and not self.environment:
+            raise ValueError("a release declaration requires target_branch or environment")
+        return self
+
+    @property
+    def permissions(self) -> set[str]:
+        if self.operation != "execute":
+            return set()
+        return ({"pr.merge"} if self.target_branch else set()) | ({"deploy"} if self.environment else set())
+
+
 class TaskCreate(BaseModel):
+    release: ReleaseIntent | None = None
     title: str
     description: str = ""
     acceptance_criteria: str = ""

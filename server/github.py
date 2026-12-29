@@ -165,6 +165,28 @@ class GitHubClient:
     def get(self, repo: str, number: int, head: str, base: str) -> PullRequest:
         return self._pull(self._request("GET", f"/repos/{repo}/pulls/{number}"), repo, head, base, number)
 
+    def verify_release(
+        self, repo: str, number: int, head: str, base: str, head_sha: str,
+        merge_sha: str, deployed_sha: str | None,
+    ) -> PullRequest:
+        """Read a merged PR and, for a separate version bump, prove ancestry."""
+        data = self._request("GET", f"/repos/{repo}/pulls/{number}")
+        pr = self._pull(data, repo, head, base, number)
+        if (data["state"] != "closed" or data.get("merged") is not True
+                or pr.head_sha != head_sha or data.get("merge_commit_sha") != merge_sha):
+            raise GitHubError("PR was not merged at the attested head and merge commits")
+        if deployed_sha and deployed_sha != merge_sha:
+            comparison = self._request("GET", f"/repos/{repo}/compare/{merge_sha}...{deployed_sha}",
+                                       params={"per_page": 1})
+            try:
+                if (comparison["base_commit"]["sha"] != merge_sha
+                        or comparison["merge_base_commit"]["sha"] != merge_sha
+                        or comparison["status"] != "ahead"):
+                    raise ValueError
+            except (KeyError, TypeError, ValueError):
+                raise GitHubError("deployed commit does not descend from the merge") from None
+        return pr
+
     def compare_branches(self, repo: str, base: str, head: str) -> BranchComparison:
         """Read current remote Git trees and ancestry, never executor claims.
 

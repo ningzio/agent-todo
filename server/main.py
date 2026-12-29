@@ -62,6 +62,7 @@ from .engine import EngineError, TaskEngine, WorkerBusyError, summarize
 from .event_bus import ConnectionLimit, EventBus, EventStreamResponse, event_page
 from .mcp_agent import create_agent_mcp
 from .mcp_muse import create_muse_mcp
+from .release import ExternalReleaseRecord
 from .notifier.dispatcher import NotificationDispatcher
 from .notifier.factory import create_email_provider
 
@@ -464,6 +465,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             engine.agent_shadow_report(),
             headers={"Cache-Control": "no-store"},
         )
+
+    @app.get("/api/admin/tasks/{task_id}/requirement-graph/external-release", dependencies=task_admin)
+    def external_release_context(task_id: str, node_id: str) -> Response:
+        return JSONResponse(engine.external_release_context(task_id, node_id),
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/tasks/{task_id}/requirement-graph/external-release", dependencies=task_admin)
+    def attest_external_release(task_id: str, body: ExternalReleaseRecord) -> dict[str, Any]:
+        """Attest to verified external evidence and authorize this exact final decision."""
+        return engine.attest_external_release(task_id, body, actor="admin")
 
     @app.get("/api/admin/tasks/{task_id}/requirement-graph/shadow", dependencies=admin)
     def requirement_graph_shadow(task_id: str) -> Response:

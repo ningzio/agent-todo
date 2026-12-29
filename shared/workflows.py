@@ -198,10 +198,12 @@ def route_stage(stage: StageDef, values: dict[str, Any]) -> StageDef:
         )
         if "required_capabilities" not in values:
             fields["required_capabilities"] = []
-        if "required_permissions" not in values:
+        # Only a switch from a worker needs a fresh human permission profile.
+        # Re-reading an existing gate must preserve its frozen release contract.
+        if not stage.human_gate and "required_permissions" not in values:
             fields["required_permissions"] = human_permissions
-        if "session_permissions_max" not in values:
-            fields["session_permissions_max"] = list(fields["required_permissions"])
+            if "session_permissions_max" not in values:
+                fields["session_permissions_max"] = list(human_permissions)
     return StageDef.model_validate(fields)
 
 
@@ -267,6 +269,7 @@ def build_plan(data: TaskCreate, catalog: WorkflowCatalog | None = None) -> dict
     if any(s["on_reject"] and s["on_reject"] != "block_human" and s["on_reject"] not in enabled_names for s in stages):
         raise ValueError("cannot disable a rejection target")
     return {"version": 1, "workflow_type": workflow, "stages": stages,
+            **({"release": data.release.model_dump()} if data.release else {}),
             "preset_stages": preset_stages, "skipped_stages": skipped,
             "triage": triage.model_dump() if triage else None}
 

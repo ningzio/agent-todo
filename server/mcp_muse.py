@@ -15,13 +15,14 @@ from mcp.types import CallToolResult, ContentBlock, TextContent, Tool, ToolAnnot
 from pydantic import Field, ValidationError
 
 from shared.models import (
-    BugUITriage, NotifyPolicy, Priority, StageCreateOverride, StageRouteOverride, TaskCreate, TaskStatus,
+    BugUITriage, NotifyPolicy, Priority, ReleaseIntent, StageCreateOverride, StageRouteOverride, TaskCreate, TaskStatus,
 )
 from shared.requirement_graph import RequirementGraphNodeCodeInputUpdate, RequirementNodeSpec
 from shared.workflows import task_stage
 
 from .db import Database
 from .engine import EngineError, TaskEngine, summarize
+from .release import release_hint
 from .task_queries import TaskQueries
 
 log = logging.getLogger(__name__)
@@ -43,6 +44,9 @@ INSTRUCTIONS = (
     "Unplanned tasks keep their normal default route. Read-only research stays on legacy dispatch "
     "except where existing rollout gates explicitly admit it. "
     "You can also answer clarification questions and retry or reassign failed legacy stages with retry_stage. "
+    "For externally completed releases, an authenticated admin first attests the current graph "
+    "and release report. Call close_external_release with that attestation ID. The Hub checks "
+    "GitHub and attachment bytes and rejects stale or changed evidence. "
     "Use request_rework for legacy workflow rework or to reopen a terminal agent Node on an "
     "in_review Requirement graph task. For a graph, provide feedback and pass node_id when "
     "more than one agent Node can be reopened. For a failed graph that needs a model change, "
@@ -207,6 +211,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         stage_overrides: dict[str, StageCreateOverride] | None = None,
         bug_ui_triage: BugUITriage | None = None,
         acceptance_executor: str = "human",
+        release: ReleaseIntent | None = None,
     ) -> dict[str, Any]:
         """Register a task from a configured preset (list_workflow_presets lists them).
         (dev_review = Codex develops on branch agent/<id>, Antigravity reviews,
@@ -232,6 +237,15 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         stage_options and stage_overrides can only refer to stages in the preset.
         bug_ui_triage={trivial:true} or {user_screenshot:true,code_verified:true}
         skips qc_repro automatically; otherwise pre-confirmation runs first.
+        Declare release scope with release={node_key,operation,target_branch,environment}.
+        Use the exact stage or graph key. Every execute merge/deploy permission needs
+        its matching target_branch/environment. Environment is a stable lowercase ID
+        such as production, staging or osaka-production. Execute requires human
+        pr.merge/deploy. Approve and verify never grant execution.
+        For a standalone deployment, use executor="human", stage_overrides execute
+        required_permissions=["deploy"], and release with node_key execute,
+        operation execute, environment production. Wally performs that operation
+        outside an automatic worker and attaches the verified release report.
         Put the brief in description (not brief); unknown arguments are errors.
         Returns saved description/acceptance_criteria previews (500 characters,
         with total_chars/truncated), effective first-stage routing and advisory
@@ -244,6 +258,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         task = engine.create_task(
             TaskCreate(
                 title=title,
+                release=release,
                 description=description,
                 acceptance_criteria=acceptance_criteria,
                 repo=repo,
@@ -269,6 +284,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
             actor="muse",
         )
         receipt = summarize(task)
+        receipt.update(release_hint(task))
         for field in ("description", "acceptance_criteria"):
             text = task[field] or ""
             receipt.update({field: text[:500], f"{field}_total_chars": len(text),
@@ -591,7 +607,10 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
         Every edit requires the current Requirement revision. Stale revisions fail with
         revision_conflict and report the current_revision so the caller can reread state.
-        required_gate Nodes cannot be removed or cleared.
+        required_gate Nodes cannot be removed or cleared. For external merge/deploy, use
+        one terminal agent Node with execution_mode=interactive, workspace_policy=none,
+        permission_mode=readonly and required_permissions containing pr.merge and/or deploy.
+        Never grant release work to an automatic worker.
         """
         return engine.edit_requirement_graph_draft(
             task_id, expected_revision, nodes, actor="muse",
@@ -603,6 +622,21 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
     ) -> dict[str, Any]:
         """Seal and activate a queued graph using expected_revision compare-and-swap."""
         return engine.seal_requirement_graph(task_id, expected_revision, actor="muse")
+
+    @mcp.tool()
+    def close_external_release(
+        task_id: str, attestation_id: Annotated[int, Field(gt=0, strict=True)],
+    ) -> dict[str, Any]:
+        """Settle an idle release leaf using the latest authenticated admin attestation ID.
+
+        Admin GET /api/admin/tasks/{task_id}/requirement-graph/external-release?node_id=...
+        supplies context_digest. Admin POST to the same path binds that digest, decision,
+        PR and a completed Node's UTF-8 report containing the canonical PR URL, full head
+        and merge SHAs and, for deployments, the deployed SHA and version. The Hub checks
+        GitHub at closure. Accept requires all other Nodes to have succeeded. Supersede
+        cancels the graph without approving outstanding gates.
+        """
+        return engine.close_external_release(task_id, attestation_id, actor="muse")
 
     @mcp.tool()
     def answer_clarification(task_id: str, answer: str) -> dict[str, Any]:
