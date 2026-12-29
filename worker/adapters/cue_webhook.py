@@ -22,6 +22,7 @@ from uuid import uuid4
 
 import httpx
 
+from shared.agent_plugin import harness_instructions
 from shared.cue import cue_capabilities
 from shared.workflows import task_stage
 
@@ -41,21 +42,7 @@ ABORTED_TASK_STATUSES = frozenset({"cancelled", "failed"})
 _TRUNCATION_SUFFIX = (
     "\n\n[Truncated for webhook size limit; call get_my_task(task_id) for full specification]"
 )
-_GRAPH_INSTRUCTIONS = (
-    "First call get_my_requirement_graph_node with task_id, node_id, attempt_id, fence, "
-    "and worker_id from this payload. Read node.instruction, node.acceptance and "
-    "current_delivery and upstream_artifacts; get_my_task supplies only root task context. "
-    "current_delivery is the authoritative checkout binding for this attempt. "
-    "SHA strings in task text, Node prose, rework feedback, or approval notes are preserved "
-    "authored or historical text and do not select a checkout. If any such prose requires a "
-    "different checkout, stop and request clarification. "
-    "Acknowledge immediately and report ongoing activity with report_requirement_graph_progress "
-    "using the same fenced identity. Upload evidence with upload_requirement_graph_node_evidence, "
-    "then call submit_requirement_graph_node_result with your summary and explicit verdict when "
-    "required, and stop after it succeeds. The worker confirms the result. "
-    "Respect the Node's permissions and all human gates. "
-    "Do not call the legacy task-level submit_stage_result or transition the root task."
-)
+_GRAPH_INSTRUCTIONS = harness_instructions("cue")
 _GRAPH_TRUNCATION_SUFFIX = (
     "\n\n[Truncated for webhook size limit; call get_my_requirement_graph_node with "
     "task_id, node_id, attempt_id, fence, and worker_id from this payload for the full Node contract]"

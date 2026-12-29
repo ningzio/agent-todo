@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 
+from shared.agent_plugin import VERSION as PLUGIN_VERSION
 from shared.models import PushCheckpoint
 
 from .adapters.antigravity import AntigravityAdapter, AntigravityCliAdapter
@@ -314,7 +315,10 @@ class WorkerDaemon:
             running_task_ids=[tid for tid in running_task_ids if tid not in self._graph_claims],
             executor_concurrency=self.config.executor_concurrency,
             running_by_executor=self.running_by_executor(),
-            metadata={"platform": platform.system().lower(), "disk": disk_report(self.config)},
+            metadata={
+                "platform": platform.system().lower(), "disk": disk_report(self.config),
+                "plugin_version": PLUGIN_VERSION,
+            },
             draining=drain_started_at is not None,
             drain_started_at=drain_started_at,
             drain_timed_out=bool(running_task_ids)

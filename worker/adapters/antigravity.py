@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from shared.agent_plugin import HARNESSES, MCP, mcp_url
+
 from ..progress import iter_stream_lines
 from ..worktree import WorktreeHandle, is_strictly_readonly
 from .base import (
@@ -212,10 +214,10 @@ class AntigravityCliAdapter:
                 data = {}
 
         servers = dict(data.get("mcpServers") or {})
-        servers["agent_todo"] = {
+        servers[MCP["name"]] = {
             "disabled": False,
             "headers": {"Authorization": f"Bearer {self.agent_mcp_token}"},
-            "serverUrl": f"{self.hub_url}/mcp/agent",
+            HARNESSES["antigravity"]["cli_url_key"]: mcp_url(self.hub_url),
         }
         data["mcpServers"] = servers
 
@@ -263,7 +265,7 @@ class AntigravityCliAdapter:
                 cwd=str(handle.workdir),
                 env=build_adapter_environment(
                     os.environ,
-                    injected={"AGENT_TODO_MCP_TOKEN": self.agent_mcp_token},
+                    injected={MCP["bearer_token_env_var"]: self.agent_mcp_token},
                     passthrough=self.env_passthrough,
                 ),
                 stdout=asyncio.subprocess.PIPE,
@@ -476,16 +478,16 @@ class AntigravityAdapter:
         model: str,
     ) -> Any:
         _check_graph_access(task)
-        mcp_url = f"{self.hub_url}/mcp/agent"
+        url = mcp_url(self.hub_url)
         headers = {"Authorization": f"Bearer {self.agent_mcp_token}"}
         http_cls = sdk.get("McpStreamableHttpServer")
         if http_cls is not None:
-            mcp_server = http_cls(name="agent_todo", url=mcp_url, headers=headers)
+            mcp_server = http_cls(name=MCP["name"], url=url, headers=headers)
         else:
             mcp_server = {
-                "type": "streamable_http",
-                "name": "agent_todo",
-                "url": mcp_url,
+                "type": MCP["transport"],
+                "name": MCP["name"],
+                "url": url,
                 "headers": headers,
             }
 
@@ -504,7 +506,7 @@ class AntigravityAdapter:
             "system_instructions": (
                 "You are an AgentTodo worker agent. Follow the prompt and use "
                 "the `agent_todo` MCP tools to inspect the task, ask questions if "
-                "blocked, and submit your stage result when done."
+                "blocked, and follow the completion protocol for this assignment."
             ),
         }
         caps_cls = sdk.get("CapabilitiesConfig")

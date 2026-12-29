@@ -1,0 +1,5 @@
+# Separate read-only protocol, never inherits the worker bearer.
+auth = "external"
+path = "/mcp/dot"
+completion = "submit_stage_result"
+instructions = "dot"

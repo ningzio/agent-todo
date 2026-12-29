@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from shared.agent_plugin import HARNESSES, INSTRUCTIONS, SKILLS, VERSION
 from shared.workflows import task_stage
 
 from .worktree import (
@@ -11,12 +12,6 @@ from .worktree import (
     has_isolated_graph_output,
     is_readonly_graph_repo,
     is_strictly_readonly,
-)
-
-REFERENCE_GUIDANCE = (
-    "When the brief references other task IDs, first read their details and results with "
-    "`agent_todo.get_task_detail(task_id=\"T-…\")`; follow result.next_offset as result_offset "
-    "until null for the full result, and use `agent_todo.search_tasks` to discover related tasks."
 )
 
 
@@ -33,36 +28,17 @@ def build_prompt(
         if policy.requires_verdict:
             role_guidance += " Submit verdict=approved or changes_requested; process exit alone cannot approve this stage."
         role_guidance += " Read stage_history and artifacts in get_my_task for prior attempts and upstream reports/evidence."
-    if task.get("workflow_type") == "design_first":
-        if stage == "design":
-            stage_guidance = (
-                "Design stage only: produce UI mockups/static files in output_dir without modifying repository files. "
-                "Upload the design previews as task attachments and describe the proposal in summary. "
-                "Stop after submitting the design; human approval is required before development."
-            )
-        elif stage == "develop":
-            stage_guidance = (
-                "Implement the approved design from get_my_task.design (approval snapshot, summary and attachment_ids). "
-                "Retrieve the approved design attachments with agent_todo.get_attachment before implementing."
-            )
+    if task.get("workflow_type") == "design_first" and stage in {"design", "develop"}:
+        stage_guidance = INSTRUCTIONS[stage]
 
     if is_resume:
-        return (
-            f"Resume AgentTodo task {tid} (stage: {stage}).\n"
-            f"First call MCP tool `agent_todo.get_my_task(task_id=\"{tid}\")` to read "
-            "the latest clarification answer or review feedback.\n"
-            f"{REFERENCE_GUIDANCE}\n"
-            "Then address the feedback/requirements and finish by calling "
-            "`agent_todo.submit_stage_result` (review requires verdict approved/changes_requested). "
-            "Put reports/verification notes in summary; save screenshots/logs in output_dir, "
-            "register output_files and upload bytes as attachments; never commit task evidence. "
-            "For missing info/decisions, unclear acceptance, secret/redaction/security boundaries, "
-            "unauthorized destructive operations or unexpected baseline conflicts, call "
-            "`request_clarification` and STOP immediately; never bypass boundaries or guess."
-            + (f" Writable scratch output directory: {handle.output_dir}" if handle.output_dir else "")
-            + (f"\n{stage_guidance}" if stage_guidance else "")
-            + (f"\n{role_guidance}" if role_guidance else "")
-        )
+        lines = [
+            INSTRUCTIONS["resume"].format(tid=tid, stage=stage, references=INSTRUCTIONS["references"]),
+        ]
+        if handle.output_dir:
+            lines.append(f"Writable scratch output directory: {handle.output_dir}")
+        lines.extend([SKILLS["credentials"], stage_guidance, role_guidance])
+        return "\n".join(filter(None, lines))
 
     readonly = is_strictly_readonly(task, handle)
     if readonly:
@@ -96,61 +72,24 @@ def build_prompt(
         refs = "\n".join(f"- {r}" for r in task["context_refs"])
         lines += ["", "Context references:", refs]
 
-    lines += [
-        "",
-        "Instructions (use the `agent_todo` MCP tools):",
-        f"1. Call `get_my_task(task_id=\"{tid}\")` to inspect full task context and any prior history. "
-        "Read the complete spec, acceptance criteria and clarification/review feedback before editing; "
-        f"do not rely on the launch excerpt alone. {REFERENCE_GUIDANCE}",
-        "2. Report brief milestones via `report_progress` only when meaningful. "
-        "Describe concrete completed progress; avoid routine pings.",
-        "3. For missing info/decisions, unclear acceptance, secret/redaction/security boundaries, "
-        "unauthorized destructive operations or unexpected baseline conflicts, call "
-        "`request_clarification(task_id, question)` and STOP immediately. Never bypass boundaries or guess. "
-        "Do not work around denied permissions, expose secrets, choose redactions yourself, or continue "
-        "editing/testing/publishing while waiting for an answer.",
-        "4. Put reports/conclusions/verification notes in `submit_stage_result.summary`. Save screenshots/logs "
-        "and deliverable files in output_dir and register absolute paths in `output_files`. Never commit task "
-        "reports, evidence screenshots, review notes or temporary artifacts unless acceptance explicitly "
-        "requires repository documentation. Upload screenshot/log bytes via `upload_attachment` or "
-        "`submit_stage_result.attachments`; `output_files` are local references, not uploads. "
-        "output_dir is the writable output directory above (the working directory for non-repo tasks). "
-        "Keep deliverables outside the repository even when they document code verification.",
-        f"5. Repository writes only on `agent/{tid}`; never switch to or modify main/master, never force-push. "
-        "Readonly/research stages must not modify tracked repository files. Inspect the current branch "
-        "before edits; preserve existing work and verify recent commits match the assigned base.",
-    ]
-
-    contract = (
-        "6. Keep scope narrow; use `propose_followup_task` for unrelated work (draft). "
-        "Always finish with `submit_stage_result` (`summary`; review requires `verdict`). "
-        "Explain verification methods/results for each acceptance criterion, including limitations, "
-        "in the summary so the next reviewer can check the evidence. "
-    )
     if stage == "review":
-        base = task.get("base_branch") or "main"
-        contract += (
-            f"Review against `{base}` (`git diff`), run relevant checks/tests, verify acceptance criteria "
-            "including no stray reports/screenshots in git, and submit `verdict=\"approved\"` or "
-            "`verdict=\"changes_requested\"` with concrete feedback."
-        )
-    elif not handle.is_git or (task.get("permission_mode") == "readonly" and handle.output_dir is not None) or stage == "research":
-        out_dir = handle.output_dir or handle.workdir
-        contract += (
-            f"Write report/output files into `{out_dir}` without modifying repository files. "
-            "Submit the complete report in `summary` and created paths in `output_files`."
-        )
+        delivery = INSTRUCTIONS["legacy-review"].format(base=task.get("base_branch") or "main")
+    elif (
+        not handle.is_git or stage == "research"
+        or (task.get("permission_mode") == "readonly" and handle.output_dir is not None)
+    ):
+        delivery = INSTRUCTIONS["legacy-report"].format(out_dir=handle.output_dir or handle.workdir)
     elif readonly:
-        contract += "Stay strictly read-only; submit a clear summary."
+        delivery = INSTRUCTIONS["legacy-read"]
     else:
-        contract += (
-            "First check `git status` and recent commits against the expected baseline. "
-            "Commit only clean code changes and required repo documentation on this feature branch and run tests. "
-            "Save artifacts in output_dir; submit `branch_name`, `commit_sha`, `changed_files`, "
-            "`test_summary` and `output_files`. After submitting, finish your session so the worker "
-            "can verify the remote branch and finalize; the task may remain running until then."
-        )
-    lines.append(contract)
+        delivery = INSTRUCTIONS["legacy-write"]
+    lines.extend([
+        "",
+        INSTRUCTIONS["legacy"].format(
+            tid=tid, references=INSTRUCTIONS["references"], delivery=delivery,
+        ),
+        SKILLS["credentials"],
+    ])
     if stage_guidance:
         lines += ["", stage_guidance]
     if role_guidance:
@@ -183,6 +122,9 @@ def build_graph_prompt(
         f"Stage {stage} | Permission {permission_label}",
         f"Worker ID {worker_id}",
         f"Attempt {attempt_id} | Fence {fence}",
+        f"AgentTodo plugin {VERSION}",
+        SKILLS["attempt"],
+        SKILLS["credentials"],
     ]
     current_delivery = (task.get("_graph_execution") or {}).get("current_delivery")
     lines.extend(["", "CURRENT CODE INPUT (authoritative for this attempt)"])
@@ -199,36 +141,17 @@ def build_graph_prompt(
     else:
         lines.append("No upstream code delivery is bound to this attempt.")
     child_requirement = (task.get("_graph_execution") or {}).get("child_requirement")
-    lines.append(
-        "Use report_requirement_graph_progress for meaningful checkpoints during long work. "
-        "Heartbeats renew the lease but silent attempts can be held for review."
-    )
+    lines.append(SKILLS["worktree"])
     if node.get("can_expand") and not child_requirement:
-        lines.extend([
-            "You may use expand_plan once. Get root_revision from get_my_requirement_graph_node. "
-            "Give each child a self-contained instruction and acceptance criteria. Use at most "
-            "eight children including at most one writer. Never delegate release actions.",
-            (
-                "Route each read-only child to Cue or Dot with an explicit supported executor "
-                "in legacy_stage_config or the frozen stage route. Codex and ordinary Antigravity "
-                "cannot enforce graph read-only isolation, so an unsupported plan is rejected "
-                "before this parent yields. Dot direct Nodes cannot expand in this release."
-            ),
-            "After expansion succeeds, stop immediately. The parent will receive a fresh attempt.",
-        ])
+        lines.extend([SKILLS["dispatch"], SKILLS["brief"]])
         if handle.is_git and permission == "workspace-write" and node.get("code_output") != "none":
-            lines.append(
-                "Before expanding, publish the clean checkpoint to your assigned attempt branch "
-                "when authorized and provide its full HEAD as parent_commit_sha."
-            )
+            lines.append(INSTRUCTIONS["checkpoint"])
     if child_requirement:
         lines.extend([
             "",
             "SETTLED CHILD REQUIREMENT RESULTS",
             f"Requirement {child_requirement.get('requirement_id')} is {child_requirement.get('status')}.",
-            "Verify the child results before publishing the integrated parent branch. "
-            "Use request_child_rework to return a child with feedback and then stop, "
-            "or request_clarification to escalate. Child reports and artifacts belong to their recorded attempts.",
+            SKILLS["integrate"],
         ])
         for child in child_requirement.get("nodes", []):
             attempt = child.get("attempt_id") or "no attempt"
@@ -244,15 +167,6 @@ def build_graph_prompt(
                     f"  Artifact {artifact.get('name')} | attachment {artifact.get('id')} | "
                     f"sha256 {artifact.get('sha256')}"
                 )
-    lines.extend([
-        "This structured binding alone selects the checkout for this attempt.",
-        (
-            "Task descriptions, authored Node text, rework feedback, and approval notes "
-            "are preserved authored or historical prose. SHA strings in that prose, including abbreviated "
-            "SHAs, do not select a checkout."
-        ),
-        "If any prose requires a different checkout than this binding, stop and request clarification.",
-    ])
     rework_feedback = node.get("rework_feedback")
     if rework_feedback:
         previous_attempt = rework_feedback.get("previous_attempt_id") or "unknown"
@@ -395,48 +309,17 @@ def build_graph_prompt(
     )
     lines.extend([
         "",
-        "Work only within this Node's contract and workspace. Do not call the legacy task-level "
-        "submit_stage_result or transition the root task. The worker records your returned summary "
-        "against this attempt and its fencing token.",
-        "Never open a child PR, merge to main/master, or deploy on behalf of a parent. "
-        "Respect the Node's permissions and all human gates. Do not read .env or credential files, "
-        "search for token variable names or access credential endpoints. Do not scan the filesystem "
-        "or internal networks.",
-        (
-            "Use host commands and Docker only as authorized by the brief. Use public network "
-            "access only for fetches and smoke checks. Fetch only from the checkout's configured "
-            "origin and push only the assigned attempt branch when authorized. Use existing Git "
-            "authentication helpers. Never force-push or change main/master."
-            if server_ops else
-            "No host operations, Docker access or privilege escalation are authorized for this Node."
-        ),
-        "If get_my_requirement_graph_node returns stale_attempt, retry once with the same task_id, node_id, "
-        "attempt_id, and fence while omitting worker_id. The Hub will use the worker identity stored on "
-        "that claim. If it still returns stale_attempt, stop and report the assignment. Retry decisions "
-        "belong to scheduler policy. Do not guess identifiers or re-arm a batch.",
+        INSTRUCTIONS["host" if server_ops else "confined"],
         f"If you need a human decision, call request_clarification with task_id={task['id']}, "
         f"node_id={node['node_id']}, attempt_id={attempt_id}, fence={fence}, and your question. "
         "Stop after the clarification request succeeds.",
-        "Keep task reports and verification evidence in the writable output directory when one is provided. "
-        "Upload report/log files with `upload_requirement_graph_node_evidence`, using this task_id, node_id, "
-        "attempt_id and fence. The upload stores structured, Hub-visible evidence on this Node attempt. "
-        "When the Node acceptance asks for evidence, a satisfied marker is held for review until a "
-        "structured evidence attachment is present.",
+        SKILLS["evidence"],
     ])
+    harness = HARNESSES.get(task.get("stage_executor"), HARNESSES["codex"])
+    if harness["completion"] == "worker":
+        lines.append(INSTRUCTIONS["worker"])
     if node.get("require_verdict"):
-        if node.get("acceptance"):
-            lines.append(
-                "This Node also requires an explicit approved or changes_requested verdict. Include "
-                "exactly one machine-readable line, `AgentTodo verdict: approved` or "
-                "`AgentTodo verdict: changes_requested`, before the final Node acceptance marker. "
-                "The worker forwards this verdict separately."
-            )
-        else:
-            lines.append(
-                "This Node requires an explicit approved or changes_requested verdict. End your response "
-                "with exactly one machine-readable line, `AgentTodo verdict: approved` or "
-                "`AgentTodo verdict: changes_requested`. The worker forwards only that explicit marker to the Hub."
-            )
+        lines.append(INSTRUCTIONS["verdict" if node.get("acceptance") else "verdict-final"])
     if node.get("acceptance"):
         lines.extend([
             "",
@@ -444,12 +327,6 @@ def build_graph_prompt(
             "Node acceptance criteria (verbatim)",
             node["acceptance"],
             "",
-            "Check every criterion against the evidence in your result. Do not claim completion "
-            "unless all criteria are satisfied.",
-            "Required final line of your result",
-            "If every criterion is satisfied, end with exactly `AgentTodo acceptance: satisfied`.",
-            "If any criterion is unmet, explain what remains before ending with exactly "
-            "`AgentTodo acceptance: incomplete`.",
-            "Use exactly one acceptance marker. The marker must be the final line, with no text after it.",
+            INSTRUCTIONS["acceptance"],
         ])
     return "\n".join(lines)

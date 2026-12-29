@@ -1,0 +1,1 @@
+Review against `{base}` (`git diff`), run relevant checks/tests, verify acceptance criteria including no stray reports/screenshots in git, and submit `verdict="approved"` or `verdict="changes_requested"` with concrete feedback.

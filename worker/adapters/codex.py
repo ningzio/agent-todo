@@ -10,6 +10,8 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+from shared.agent_plugin import MCP, codex_settings
+
 from ..progress import iter_stream_lines, one_line
 from ..worktree import WorktreeHandle, is_strictly_readonly
 from .base import (
@@ -193,7 +195,6 @@ class CodexAdapter:
         is_resume: bool,
         thread_id: str | None,
     ) -> list[str]:
-        mcp_url = f"{self.hub_url}/mcp/agent"
         execution = task.get("_graph_execution")
         if "_graph_execution" in task and task.get("permission_mode") != "workspace-write":
             # Both built-in restricted modes still allow reads outside the checkout.
@@ -230,13 +231,9 @@ class CodexAdapter:
             "--skip-git-repo-check",
             "--trust",
             *policy_flags,
-            "-c",
-            f"mcp_servers.agent_todo.url={json.dumps(mcp_url)}",
-            "-c",
-            'mcp_servers.agent_todo.bearer_token_env_var="AGENT_TODO_MCP_TOKEN"',
-            "-c",
-            'mcp_servers.agent_todo.default_tools_approval_mode="approve"',
         ]
+        for key, value in codex_settings(self.hub_url).items():
+            shared_flags.extend(["-c", f"{key}={json.dumps(value)}"])
         if task.get("model"):
             shared_flags.extend(["-m", str(task["model"])])
 
@@ -300,7 +297,7 @@ class CodexAdapter:
             )
             env = build_adapter_environment(
                 os.environ,
-                injected={"AGENT_TODO_MCP_TOKEN": self.agent_mcp_token},
+                injected={MCP["bearer_token_env_var"]: self.agent_mcp_token},
                 passthrough=self.env_passthrough,
             )
             proc = await asyncio.create_subprocess_exec(

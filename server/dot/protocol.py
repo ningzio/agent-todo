@@ -21,6 +21,7 @@ from server.auth import tokens_equal
 from server.db import iso, now_dt
 from server.engine import EngineError
 from server.task_queries import TaskQueries
+from shared.agent_plugin import harness_instructions
 from shared.models import Priority, StageCreateOverride, TaskCreate
 from shared.workflows import pending_human_gate, next_task_stage
 from shared.version import get_runtime_version
@@ -28,6 +29,9 @@ from shared.version import get_runtime_version
 from .store import EVENTS
 from .oauth_store import CREATE_TASK_SCOPE, DotOAuthStore, issuer
 from .webhook import DotWebhookClient, WebhookError, decode_signing_secret, validate_callback_url
+
+
+DOT_INSTRUCTIONS = harness_instructions("dot")
 
 
 class Arguments(BaseModel):
@@ -354,7 +358,7 @@ def create_dot_router(engine) -> APIRouter:
             if method == "initialize":
                 return rpc_result(rid, {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}, "events": {}},
                                         "serverInfo": {"name": "agent-todo-dot", "version": get_runtime_version().package_version},
-                                        "instructions": "Readonly adviser. Event callbacks contain task references; use list_assigned_tasks and fetch_assigned_task to read an assignment."})
+                                        "instructions": DOT_INSTRUCTIONS})
             if method == "ping":
                 return rpc_result(rid, {})
             if method == "events/list":

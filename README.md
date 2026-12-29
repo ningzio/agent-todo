@@ -19,6 +19,8 @@ uv run pytest -v
 
 ### 2. Worker Daemon (Mac / 大板鲫)
 
+The [AgentTodo plugin](docs/agent-plugin.md) ships with the worker. It supplies the executor MCP connection definition and assignment-specific instructions. The Hub reports each worker’s loaded plugin version.
+
 ```bash
 cp worker/config.example.toml ~/.config/agent-todo/worker.toml
 # Antigravity defaults to `antigravity_mode = "cli"` (uses `agy` CLI + your Google subscription).

@@ -1,0 +1,4 @@
+# Both CLI exec/resume and app-server use the same per-process settings.
+auth = "environment"
+default_tools_approval_mode = "approve"
+completion = "worker"

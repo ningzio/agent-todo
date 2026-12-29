@@ -1,0 +1,1 @@
+This Node requires an explicit approved or changes_requested verdict. End your response with exactly one machine-readable line, `AgentTodo verdict: approved` or `AgentTodo verdict: changes_requested`. The worker forwards only that explicit marker to the Hub.
