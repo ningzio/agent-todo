@@ -1368,13 +1368,18 @@ class TaskEngine(MergeQueueMixin):
             )
 
     @staticmethod
-    def _node_cue_missing(node: dict[str, Any], routing: dict[str, Any]) -> list[str]:
+    def _node_cue_missing(
+        task: dict[str, Any], node: dict[str, Any], routing: dict[str, Any],
+    ) -> list[str]:
         # A custom graph's root brief can describe work assigned to a sibling.
         config = node.get("legacy_stage_config") or {}
-        return cue_missing(
-            routing["required_capabilities"], node["instruction"], node["acceptance"],
-            str(config.get("prompt_contract") or ""),
-        )
+        fields = [node["instruction"], node["acceptance"], str(config.get("prompt_contract") or "")]
+        # The legacy mapper omits the title and can replace the description
+        # with a stage prompt. Preserve the brief on mapped stages only.
+        if (config.get("name") == node["node_key"]
+                and node["node_id"] == f"node:{task['id']}:{node['node_key']}"):
+            fields.extend([task["title"], task.get("description") or "", str(config.get("label") or "")])
+        return cue_missing(routing["required_capabilities"], *fields)
 
     def _preflight_dispatch(
         self, task: dict[str, Any], nodes: list[GraphNode] | None = None, *,
@@ -1396,7 +1401,7 @@ class TaskEngine(MergeQueueMixin):
             data = node.model_dump()
             routing = self._graph_node_routing(task, data)
             if routing["executor"] == "cue" or routing["pinned_agent_id"] == "cue":
-                self._require_cue_controls(node.node_key, self._node_cue_missing(data, routing))
+                self._require_cue_controls(node.node_key, self._node_cue_missing(task, data, routing))
 
     def _preflight_release(
         self, task: dict[str, Any], nodes: list[GraphNode] | None = None, *,
@@ -3733,7 +3738,7 @@ class TaskEngine(MergeQueueMixin):
         if routing["executor"] not in {None, "auto", executor}:
             return None
         # Already running attempts must still be able to renew and report.
-        if executor == "cue" and node["status"] != "running" and self._node_cue_missing(node, routing):
+        if executor == "cue" and node["status"] != "running" and self._node_cue_missing(task, node, routing):
             return None
         required_permissions = set(node["required_permissions"])
         session_ceiling = set(node["session_permissions_max"])
@@ -3971,7 +3976,9 @@ class TaskEngine(MergeQueueMixin):
                 "execution_mode": node.execution_mode,
                 **contract,
             }
-            if node.kind == "approval" or node.required_gate or node.execution_mode == "interactive":
+            cue_agent = configured_executor == "cue" or routing["pinned_agent_id"] == "cue"
+            if (node.kind == "approval" or node.execution_mode == "interactive"
+                    or (node.required_gate and not cue_agent)):
                 nodes.append({
                     **base,
                     "reachable": True,
@@ -3982,9 +3989,9 @@ class TaskEngine(MergeQueueMixin):
                 })
                 continue
 
-            if configured_executor == "cue" or routing["pinned_agent_id"] == "cue":
+            if cue_agent:
                 base["agent_capabilities"] = cue_capabilities()
-                missing = self._node_cue_missing(node.model_dump(), routing)
+                missing = self._node_cue_missing(task, node.model_dump(), routing)
                 if missing:
                     report = {
                         **base, "reachable": False, "availability": "unreachable",
@@ -5231,7 +5238,7 @@ class TaskEngine(MergeQueueMixin):
                 if executor == "cue":
                     routing = self._graph_node_routing(task, node)
                     if routing["executor"] in {None, "auto"}:
-                        self._require_cue_controls(node["node_key"], self._node_cue_missing(node, routing))
+                        self._require_cue_controls(node["node_key"], self._node_cue_missing(task, node, routing))
                 ready_ids = {item["node_id"] for item in self._graph_ready_nodes_locked(
                     conn, task_id, runtime["root_requirement_id"],
                 )}

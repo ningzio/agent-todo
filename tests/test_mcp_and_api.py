@@ -2444,3 +2444,25 @@ def test_legacy_cue_claim_skips_incompatible_queue_entry(stack):
     ))
     assert engine.claim("mac-local", ["cue"])["id"] == compatible["id"]
     assert engine._get(old["id"])["stage_history"] == []
+
+
+def test_cue_mapped_graph_preserves_title_requirement(stack):
+    engine = stack.engine
+    tid = engine.create_task(TaskCreate(
+        title="四格验收", description="验证登录流程", stage_executor="cue", draft=True, repo="agent-todo",
+    ))["id"]
+    engine.create_requirement_graph_draft(tid)
+    with pytest.raises(EngineError, match="Cue.*theme.*viewport"):
+        engine.approve_proposal(tid)
+
+
+def test_cue_automatic_verdict_gate_reports_capability_conflict(client):
+    engine = client.app.state.engine
+    tid = engine.create_task(TaskCreate(title="QC", repo="agent-todo"))["id"]
+    insert_direct_graph_draft(client, tid, [{
+        "node_key": "qc", "instruction": "四格矩阵", "required_gate": True,
+        "require_verdict": True, "legacy_stage_config": {"default_executor": "cue"},
+    }])
+    report = engine.dry_run_requirement_graph_reachability(tid)
+    assert not report["ok"]
+    assert report["conflicts"][0]["rejections"][0]["missing_capabilities"] == ["theme", "viewport"]
