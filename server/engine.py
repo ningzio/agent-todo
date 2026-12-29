@@ -6558,27 +6558,47 @@ class TaskEngine(MergeQueueMixin):
         return reclaimed
 
     def _verify_external_release_ancestor_inputs_locked(
-        self, conn, task: dict[str, Any], release_node_id: str,
+        self, conn, task: dict[str, Any], graph: RequirementGraph, release: GraphNode,
     ) -> None:
-        """Re-resolve each successful code consumer feeding an external release."""
-        nodes = self._graph_nodes(conn, task["id"])
-        by_id = {node["node_id"]: node for node in nodes}
-        ancestors: set[str] = set()
-        frontier = list(by_id[release_node_id]["depends_on"])
-        while frontier:
-            node_id = frontier.pop()
-            if node_id in ancestors:
+        """Compare each consumer's own frozen input to its live writer attempts."""
+        by_id = {node.node_id: node for node in graph.nodes}
+        latest: dict[str, GraphAttemptHistory] = {}
+        for attempt in graph.attempt_history:
+            prior = latest.get(attempt.node_id)
+            if prior is None or prior.ordinal < attempt.ordinal:
+                latest[attempt.node_id] = attempt
+
+        # A release without a checkout still depends on both sides of a join.
+        visited: set[str] = set()
+        pending = list(release.depends_on)
+        while pending:
+            node_id = pending.pop()
+            if node_id in visited:
                 continue
-            node = by_id.get(node_id)
-            if node is None:
-                raise EngineError("release graph has a missing ancestor", code="invalid_graph")
-            ancestors.add(node_id)
-            frontier.extend(node["depends_on"])
-        for node in nodes:
-            if node["node_id"] not in ancestors or node["status"] != "succeeded":
-                continue
-            if node["kind"] == "approval" or node["depends_on"]:
-                self._resolve_graph_deliveries_locked(conn, task, node)
+            visited.add(node_id)
+            node = by_id[node_id]
+            pending.extend(node.depends_on)
+            attempt = latest.get(node_id)
+            if (not attempt or attempt.outcome != "completed"
+                    or ((node.kind == "approval" or node.require_verdict) and attempt.verdict != "approved")):
+                raise EngineError(f"missing successful attempt for {node.node_key}", code="missing_code_input")
+            contract = node.model_dump(mode="json")
+            expected = self._resolve_graph_deliveries_locked(conn, task, contract)
+            ref = attempt.session_ref
+            if (ref.get("upstream_artifacts", []) != expected
+                    or ("current_delivery" in ref
+                        and ref["current_delivery"] != self._graph_current_delivery(expected))):
+                raise EngineError(f"stale or missing delivery binding for {node.node_key}",
+                                  code="stale_code_input")
+            execution = ref.get("execution_session_ref")
+            if expected and node.kind == "agent" and (
+                not isinstance(execution, dict)
+                or self._graph_checkout_error(contract, ref, "completed", execution, "")
+            ):
+                raise EngineError(f"missing checkout verification for {node.node_key}",
+                                  code="stale_code_input")
+        if any(n.publishes_code and n.node_id not in visited for n in graph.nodes):
+            raise EngineError("release must depend on the code producer", code="missing_code_input")
 
     def _release_context_locked(self, conn, task_id: str, node_id: str) -> dict[str, Any]:
         task, runtime = self._require_graph_runtime(conn, task_id)
@@ -6600,13 +6620,26 @@ class TaskEngine(MergeQueueMixin):
         actions = set(node.required_permissions) & RELEASE_PERMISSIONS
         plan_intent = task.get("plan", {}).get("release")
         intent = ReleaseIntent.model_validate(plan_intent) if plan_intent else None
-        if intent and intent.node_key == node.node_key and intent.operation == "execute":
-            actions |= intent.permissions
-        # The only inferred historical graph is T-704's frozen, reviewed map.
-        if historical_release_leaf(task_id, graph, node.node_id):
+        historical = historical_release_leaf(task_id, graph, node_id)
+        if historical:
             actions.add("deploy")
-        if not actions:
+        elif (not actions or node.execution_mode != "interactive" or node.workspace_policy != "none"
+              or node.permission_mode != "readonly"):
             raise EngineError("not a declared or reviewed release Node", code="forbidden")
+        if intent and (intent.node_key != node.node_key or intent.operation != "execute"
+                       or intent.permissions != actions
+                       or (intent.target_branch and intent.target_branch != target_base(task))):
+            raise EngineError("release scope changed", code="state_conflict")
+        blocker = None
+        if (any(n.node_id != node_id and n.status != "succeeded" for n in graph.nodes)
+                or any(d.required and d.status != "satisfied" for d in graph.deliverables)):
+            blocker = "state_conflict"
+        else:
+            try:
+                self._verify_external_release_ancestor_inputs_locked(conn, task, graph, node)
+            except EngineError as exc:
+                # Supersession remains possible without claiming successful acceptance.
+                blocker = exc.code
         repo = self.github.repository(task["repo"])
         base = target_base(task)
         snapshot = {
@@ -6614,7 +6647,7 @@ class TaskEngine(MergeQueueMixin):
             "repository": repo, "base": base, "node_id": node_id,
             "task": {k: task.get(k) for k in (
                 "id", "repo", "title", "description", "acceptance_criteria", "integration_branch",
-                "status_revision", "status", "blocking_question", "updated_at", "result_summary",
+                "status_revision", "status", "blocking_question", "updated_at", "result_summary", "plan",
             )},
         }
         return {
@@ -6622,10 +6655,8 @@ class TaskEngine(MergeQueueMixin):
             "context_digest": manifest_digest(snapshot), "repository": repo, "base": base,
             "actions": sorted(actions), "task_status": task["status"], "root_status": root.status,
             "node_statuses": {n.node_id: n.status for n in graph.nodes},
-            "can_accept": (
-                not any(n.node_id != node_id and n.status != "succeeded" for n in graph.nodes)
-                and not any(d.required and d.status != "satisfied" for d in graph.deliverables)
-            ),
+            "can_accept": blocker is None, "accept_blocker": blocker,
+            "environment": intent.environment if intent else None,
         }
 
     def external_release_context(self, task_id: str, node_id: str) -> dict[str, Any]:
@@ -6638,26 +6669,26 @@ class TaskEngine(MergeQueueMixin):
         context = self._release_context_locked(conn, task_id, record.node_id)
         if context["context_digest"] != record.context_digest:
             raise EngineError("stale release context", code="state_conflict")
-        release_node = next(n for n in self._load_requirement_graph(conn, task_id).nodes
-                            if n.node_id == record.node_id)
-        raw_intent = self._get(task_id).get("plan", {}).get("release")
-        intent = ReleaseIntent.model_validate(raw_intent) if raw_intent else None
         if "deploy" in context["actions"]:
             if not record.deployed_sha or not record.environment or not record.deployment_version:
                 raise EngineError("deployment environment and commit evidence required", code="invalid_arguments")
-            if intent and intent.node_key == release_node.node_key and intent.environment != record.environment:
+            if context["environment"] and context["environment"] != record.environment:
                 raise EngineError("deployment environment does not match declaration", code="invalid_evidence")
         task = self._get(task_id)
         branches = {f"agent/{task_id}", f"agent/{task_id}-integration"}
         if record.decision == "accept":
             if not context["can_accept"]:
-                raise EngineError("unsettled work or gates prevent acceptance", code="state_conflict")
-            self._verify_external_release_ancestor_inputs_locked(conn, task, record.node_id)
+                raise EngineError("unsettled work or stale inputs prevent acceptance", code=context["accept_blocker"])
             deliveries = self._current_graph_code_deliveries_locked(conn, task)
             if deliveries:
                 if len(deliveries) != 1 or deliveries[0]["commit_sha"] != record.head_sha:
                     raise EngineError("release does not match current delivery", code="state_conflict")
                 branches = {deliveries[0]["branch_name"]}
+        elif record.head_branch not in branches:
+            branches = {
+                item["branch_name"] for item in self._current_graph_code_deliveries_locked(conn, task)
+                if item["commit_sha"] == record.head_sha
+            }
         if record.head_branch not in branches or record.head_branch == context["base"]:
             raise EngineError("PR head is not owned by this task", code="forbidden")
         # An attachment is evidence only in conjunction with the independent
@@ -10941,6 +10972,8 @@ class TaskEngine(MergeQueueMixin):
                             continue
                         rework_target_ids.add(ancestor_id)
                         ancestor_frontier.extend(ancestor.get("depends_on") or [])
+                    plan_release = task.get("plan", {}).get("release")
+                    release_intent = ReleaseIntent.model_validate(plan_release) if plan_release else None
                     for descendant_id in downstream:
                         descendant = nodes_by_id[descendant_id]
                         review_attempt = conn.execute(
@@ -10968,11 +11001,12 @@ class TaskEngine(MergeQueueMixin):
                                 ),
                             )
                         )
-                        plan_release = task.get("plan", {}).get("release")
-                        release_intent = ReleaseIntent.model_validate(plan_release) if plan_release else None
                         release_tail = bool(
                             release_intent and release_intent.node_key == descendant["node_key"]
-                            and release_intent.operation == "execute" and release_intent.permissions
+                            and release_intent.operation == "execute"
+                            and release_intent.permissions == set(descendant["required_permissions"]) & RELEASE_PERMISSIONS
+                            and descendant["requirement_id"] == runtime["root_requirement_id"]
+                            and not any(descendant_id in n["depends_on"] for n in nodes)
                             and descendant["kind"] == "agent"
                             and descendant["execution_mode"] == "interactive"
                             and descendant["permission_mode"] == "readonly"

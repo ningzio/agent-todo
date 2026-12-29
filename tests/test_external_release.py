@@ -1,6 +1,7 @@
 """Admission and externally verified graph settlement across the real MCP/API boundary."""
 
 import base64
+from types import SimpleNamespace
 
 import pytest
 
@@ -130,7 +131,7 @@ def _release_fixture(client, monkeypatch, *, gate=None, merge_only=False):
     claim = engine.claim_requirement_graph_node(source, source_node, worker, executor="codex")
     args = source, source_node, claim["attempt_id"], claim["fence"], worker
     report = (f"https://github.com/ningzio/agent-todo/pull/116 head {'a' * 40} "
-              f"merged {'b' * 40} deployed {'c' * 40} version 20261229.001")
+              f"merged {'b' * 40} deployed {'c' * 40} production version 20261229.001")
     upload = engine.upload_requirement_graph_node_evidence(
         *args, AttachmentUpload(filename="release.md", content_base64=base64.b64encode(report.encode()).decode()),
     )
@@ -161,11 +162,11 @@ def _release_fixture(client, monkeypatch, *, gate=None, merge_only=False):
         "decision": "accept", "reason": "Checked production health and authorized closure",
         "pr_number": 116, "head_branch": f"agent/{tid}-integration",
         "head_sha": "a" * 40, "merge_sha": "b" * 40,
-        "deployed_sha": "c" * 40, "deployment_version": "20261229.001",
+        "environment": "production", "deployed_sha": "c" * 40, "deployment_version": "20261229.001",
         "evidence_task_id": source, "attachment_id": upload["id"], "attachment_sha256": upload["sha256"],
     }
     if merge_only:
-        del body["deployment_version"], body["deployed_sha"]
+        del body["deployment_version"], body["deployed_sha"], body["environment"]
     repo = {"full_name": "ningzio/agent-todo"}
     pr = {
         "number": 116, "state": "closed", "merged": True, "merge_commit_sha": body["merge_sha"],
@@ -301,30 +302,18 @@ def test_dispatch_refuses_stale_release_brief_without_assigning_a_worker(stack):
     assert assignment["candidates"][0]["missing_permissions"] == ["deploy", "pr.merge"]
 
 
-def test_historical_blocked_deploy_can_be_superseded_with_a_different_tasks_report(client, monkeypatch):
-    from types import SimpleNamespace
-
+@pytest.mark.parametrize("key", ["deploy", "deploy_verify", "merge", "verify_deploy"])
+def test_historical_key_never_authorizes_external_closure(stack, key):
     from test_requirement_graph_engine import _root_graph
 
-    engine = client.app.state.engine
-    _, _, record, pr, _ = _release_fixture(client, monkeypatch)
-    task, _ = _root_graph(SimpleNamespace(engine=engine, db=engine.db), nodes=[
+    task, _ = _root_graph(stack, nodes=[
         {"key": "gate", "kind": "approval", "execution_mode": "interactive", "required_gate": True},
-        {"key": "deploy", "dependencies": ("@gate",), "permission_mode": "workspace-write"},
+        {"key": key, "dependencies": ("@gate",), "permission_mode": "workspace-write"},
     ])
     tid = task["id"]
-    engine.decide_requirement_graph_approval(tid, f"node:{tid}:gate", approved=False, note="changes needed")
-    node_id = f"node:{tid}:deploy"
-    context = engine.external_release_context(tid, node_id)
-    assert context["task_status"] == "blocked" and not context["can_accept"]
-    assert context["actions"] == ["deploy"]
-    url = f"/api/admin/tasks/{tid}/requirement-graph/external-release"
-    pr["head"]["ref"] = f"agent/{tid}-integration"
-    record.update(node_id=node_id, context_digest=context["context_digest"],
-                  decision="supersede", head_branch=pr["head"]["ref"])
-    result = _close(client, tid, _attest(client, url, record))
-    assert result["node_statuses"][node_id] == "skipped"
-    assert result["root_status"] == result["task_status"] == "cancelled"
+    stack.engine.decide_requirement_graph_approval(tid, f"node:{tid}:gate", approved=False, note="changes needed")
+    with pytest.raises(EngineError, match="declared or reviewed"):
+        stack.engine.external_release_context(tid, f"node:{tid}:{key}")
 
 
 def test_seal_rechecks_current_task_intent(client):
@@ -419,3 +408,159 @@ def test_historical_release_instruction_does_not_freeze_independent_work(stack):
     with pytest.raises(EngineError, match="deploy"):
         stack.engine.claim_requirement_graph_node(tid, f"node:{tid}:ops", "osaka-a1-01")
     assert stack.engine.claim_requirement_graph_node(tid, f"node:{tid}:execute", "osaka-a1-01")
+
+
+def _two_round_release(client, monkeypatch):
+    from test_requirement_graph_engine import _finish_graph_writer
+
+    engine = client.app.state.engine
+    stack = SimpleNamespace(engine=engine, db=engine.db)
+    _, _, record, pr, _ = _release_fixture(client, monkeypatch)
+    task = engine.create_task(TaskCreate(
+        title="ship", repo="agent-todo", draft=True,
+        release={"node_key": "ship", "operation": "execute", "target_branch": "main",
+                 "environment": "production"},
+    ))
+    tid = task["id"]
+    engine.create_requirement_graph_draft(tid)
+    permissions = ["code.read", "task.claim", "task.submit"]
+    engine.edit_requirement_graph_draft(tid, 0, [
+        {"node_key": "writer", "permission_mode": "workspace-write", "require_code_delivery": True,
+         "required_permissions": [*permissions, "code.write"], "required_capabilities": ["server-ops"]},
+        {"node_key": "test", "depends_on": ["writer"], "code_input": "inherit",
+         "required_permissions": permissions, "required_capabilities": ["server-ops"]},
+        {"node_key": "gate", "kind": "approval", "required_gate": True, "execution_mode": "interactive",
+         "depends_on": ["writer"], "workspace_policy": "none", "code_input": "none",
+         "require_verdict": True, "on_reject": "writer"},
+        {"node_key": "ship", "execution_mode": "interactive", "workspace_policy": "none",
+         "code_input": "none", "depends_on": ["test", "gate"], "required_permissions": ["deploy", "pr.merge"]},
+    ])
+    engine.approve_proposal(tid)
+    state = engine.seal_requirement_graph(tid, 1)
+    ids = {n["node_key"]: n["node_id"] for n in state["graph"]["nodes"]}
+
+    def run_test(delivery):
+        claim = engine.claim_requirement_graph_node(tid, ids["test"], "osaka-a1-01")
+        assert claim["upstream_artifacts"] == [delivery]
+        engine.finish_requirement_graph_node(
+            tid, ids["test"], claim["attempt_id"], claim["fence"], "osaka-a1-01", "tests passed",
+            session_ref={"observed_head": delivery["commit_sha"]},
+        )
+
+    first = _finish_graph_writer(stack, tid, "writer", "d" * 40, node_id=ids["writer"])
+    run_test(first)
+    engine.decide_requirement_graph_approval(tid, ids["gate"], approved=False, note="fix it")
+    second = _finish_graph_writer(stack, tid, "writer", record["head_sha"], node_id=ids["writer"])
+    assert second["fence"] > first["fence"]
+    engine.decide_requirement_graph_approval(tid, ids["gate"], approved=True, note="current build checked")
+    pr["head"]["ref"] = second["branch_name"]
+    record.update(node_id=ids["ship"], head_branch=second["branch_name"])
+    url = f"/api/admin/tasks/{tid}/requirement-graph/external-release"
+    return tid, ids, record, url, lambda: run_test(second)
+
+
+def test_external_accept_needs_both_branches_on_current_attempt(client, monkeypatch):
+    engine = client.app.state.engine
+    tid, ids, record, url, rerun = _two_round_release(client, monkeypatch)
+    context = engine.external_release_context(tid, ids["ship"])
+    assert context["node_statuses"][ids["test"]] == context["node_statuses"][ids["gate"]] == "succeeded"
+    record["context_digest"] = context["context_digest"]
+    assert client.post(url, headers=ADMIN, json=record).status_code >= 400
+    assert not context["can_accept"]
+    assert engine._get(tid)["status"] == "in_review"
+    engine.request_rework(tid, "Recheck current writer", actor="muse", node_id=ids["test"])
+    rerun()
+    fresh = engine.external_release_context(tid, ids["ship"])
+    assert fresh["can_accept"] and fresh["context_digest"] != record["context_digest"]
+    record["context_digest"] = fresh["context_digest"]
+    assert _close(client, tid, _attest(client, url, record))["task_status"] == "done"
+
+
+def test_stale_branch_can_only_be_superseded(client, monkeypatch):
+    engine = client.app.state.engine
+    tid, ids, record, url, _ = _two_round_release(client, monkeypatch)
+    record.update(context_digest=engine.external_release_context(tid, ids["ship"])["context_digest"],
+                  decision="supersede")
+    result = _close(client, tid, _attest(client, url, record))
+    assert result["task_status"] == "cancelled" and result["node_statuses"][ids["ship"]] == "skipped"
+    assert not engine.get_requirement_graph_state(tid)["root_acceptance"]["accepted"]
+
+
+@pytest.mark.parametrize(("key", "field"), [
+    ("test", "attempt_id"), ("test", "fence"), ("test", "commit_sha"),
+    ("test", "observed_head"), ("gate", "upstream_artifacts"), ("gate", "current_delivery"),
+])
+def test_external_accept_rejects_missing_or_mismatched_snapshots(client, monkeypatch, key, field):
+    engine = client.app.state.engine
+    tid, ids, record, url, rerun = _two_round_release(client, monkeypatch)
+    engine.request_rework(tid, "Retest B", actor="muse", node_id=ids["test"])
+    rerun()
+    assert engine.external_release_context(tid, ids["ship"])["can_accept"]
+    from test_requirement_graph_engine import _corrupt_attempt_ref
+
+    path = {
+        "upstream_artifacts": "upstream_artifacts",
+        "current_delivery": "current_delivery.commit_sha",
+        "observed_head": "execution_session_ref.observed_head",
+    }.get(field, "upstream_artifacts[0]." + field)
+    value = {"fence": 1, "upstream_artifacts": [], "observed_head": None}.get(field, "d" * 40)
+    _corrupt_attempt_ref(SimpleNamespace(db=engine.db), ids[key], 2, path, value)
+    context = engine.external_release_context(tid, ids["ship"])
+    assert not context["can_accept"] and context["accept_blocker"] == "stale_code_input"
+    record["context_digest"] = context["context_digest"]
+    assert client.post(url, headers=ADMIN, json=record).status_code >= 400
+    assert engine._get(tid)["status"] == "in_review"
+
+
+def test_approval_binding_rechecked_after_github_request(client, monkeypatch):
+    engine = client.app.state.engine
+    tid, ids, record, url, rerun = _two_round_release(client, monkeypatch)
+    engine.request_rework(tid, "Retest current code", actor="muse", node_id=ids["test"])
+    rerun()
+    record["context_digest"] = engine.external_release_context(tid, ids["ship"])["context_digest"]
+    event = _attest(client, url, record)
+    request = engine.github._request
+
+    def changed(method, path, **kwargs):
+        if "/compare/" in path:
+            from test_requirement_graph_engine import _corrupt_attempt_ref
+
+            _corrupt_attempt_ref(SimpleNamespace(db=engine.db), ids["gate"], 2, "upstream_artifacts", [])
+        return request(method, path, **kwargs)
+
+    monkeypatch.setattr(engine.github, "_request", changed)
+    with pytest.raises(EngineError, match="stale release context"):
+        engine.close_external_release(tid, event, actor="muse")
+    assert engine._get(tid)["status"] == "in_review"
+
+
+def test_recheck_expired_human_attestation(client, monkeypatch):
+    engine = client.app.state.engine
+    tid, url, body, _, _ = _release_fixture(client, monkeypatch)
+    event = _attest(client, url, body)
+    with engine.db.transaction() as conn:
+        conn.execute("UPDATE task_events SET created_at='2000-01-01T00:00:00+00:00' WHERE id=?", (event,))
+    with pytest.raises(EngineError, match="expired"):
+        engine.close_external_release(tid, event, actor="muse")
+    assert _close(client, tid, _attest(client, url, body))["task_status"] == "done"
+
+
+def test_reviewed_historical_graph_preserves_rejections_on_supersession(client, monkeypatch):
+    from test_requirement_graph_engine import _prepare_rejection_limit_fixture
+
+    engine = client.app.state.engine
+    fixture = _prepare_rejection_limit_fixture(SimpleNamespace(engine=engine, db=engine.db))
+    tid = fixture["tid"]
+    node_id = fixture["node_ids"]["deploy"]
+    _, _, record, pr, _ = _release_fixture(client, monkeypatch)
+    context = engine.external_release_context(tid, node_id)
+    assert context["actions"] == ["deploy"] and not context["can_accept"]
+    url = f"/api/admin/tasks/{tid}/requirement-graph/external-release"
+    pr["head"]["ref"] = f"agent/{tid}-integration"
+    record.update(node_id=node_id, context_digest=context["context_digest"], head_branch=pr["head"]["ref"])
+    assert client.post(url, headers=ADMIN, json=record).status_code >= 400
+    before = engine.get_requirement_graph_state(tid)["graph"]["attempt_history"]
+    result = _close(client, tid, _attest(client, url, {**record, "decision": "supersede"}))
+    assert result["node_statuses"][node_id] == "skipped"
+    assert result["task_status"] == result["root_status"] == "cancelled"
+    assert engine.get_requirement_graph_state(tid)["graph"]["attempt_history"] == before
