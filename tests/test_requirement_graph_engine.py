@@ -152,6 +152,8 @@ def _root_graph(
             permissions=spec.get("permissions"),
             session_permissions=spec.get("session_permissions"),
             capabilities=spec.get("capabilities"),
+            instruction=spec.get("instruction", ""),
+            acceptance=spec.get("acceptance", ""),
             legacy_stage_config=spec.get("legacy_stage_config"),
         )
     _activate(stack.engine, task, root)
@@ -1557,6 +1559,120 @@ def test_graph_freezes_writer_identity_through_readonly_and_approval(stack):
                 "UPDATE attempt_history SET session_ref_json='{}' WHERE attempt_id=?",
                 (deploy["attempt_id"],),
             )
+
+
+def test_downstream_claim_refreshes_superseded_delivery_text_after_second_delivery(stack):
+    first_sha = "a" * 40
+    second_sha = "b" * 40
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "writer", "permission_mode": "workspace-write", "require_code_delivery": True},
+        {
+            "key": "independent_test", "dependencies": ("@writer",),
+            "instruction": f"Test the currently delivered source at {first_sha}.",
+            "acceptance": f"Report the verified commit {first_sha}.",
+            "require_verdict": True, "on_reject": "@writer",
+        },
+        {
+            "key": "cue_verify", "dependencies": ("@writer",),
+            "instruction": f"Verify the delivered source at {first_sha}.",
+            "acceptance": f"Confirm the checked-out commit is {first_sha}.",
+        },
+    ])
+    task_id = task["id"]
+    test_id = f"node:{task_id}:independent_test"
+    cue_id = f"node:{task_id}:cue_verify"
+
+    first_delivery = _finish_graph_writer(stack, task_id, "writer", first_sha)
+    first_test = stack.engine.claim_requirement_graph_node(
+        task_id, test_id, "osaka-a1-01",
+    )
+    assert first_test["upstream_artifacts"] == [first_delivery]
+    stack.engine.finish_requirement_graph_node(
+        task_id, test_id, first_test["attempt_id"], first_test["fence"],
+        "osaka-a1-01", f"Revise the work because the test used {first_sha}.",
+        verdict="changes_requested",
+        session_ref={"observed_head": first_sha},
+    )
+
+    second_delivery = _finish_graph_writer(stack, task_id, "writer", second_sha)
+    assert second_delivery["commit_sha"] == second_sha
+
+    # Preserve a prior rework instruction as historical audit data. The next
+    # claim must project it against the newest successful writer delivery.
+    stale_feedback = f"The previous test was pinned to {first_sha}; rerun it."
+    stack.db.add_event(
+        task_id, "muse", "requirement_graph_node_reopened", stale_feedback,
+        {
+            "source": "manual_override",
+            "node_id": test_id,
+            "reason": stale_feedback,
+            "previous_status": "pending",
+            "previous_attempt_id": first_test["attempt_id"],
+            "previous_fence": first_test["fence"],
+            "previous_outcome": "rejected",
+            "rejection_round": None,
+            "max_reject_rounds": 2,
+            "rejected_artifacts": [],
+            "reset_reviews": [{"node_id": "review-history", "reason": stale_feedback}],
+        },
+    )
+
+    refreshed = stack.engine.claim_requirement_graph_node(
+        task_id, test_id, "osaka-a1-01",
+    )
+    assert refreshed["node_id"] == test_id
+    assert refreshed["upstream_artifacts"] == [second_delivery]
+    assert second_sha in refreshed["node_input"]["instruction"]
+    assert first_sha not in refreshed["node_input"]["instruction"]
+    assert second_sha in refreshed["node_input"]["acceptance"]
+    assert first_sha not in refreshed["node_input"]["acceptance"]
+    feedback = refreshed["rework_feedback"]
+    assert second_sha in feedback["reason"]
+    assert first_sha not in feedback["reason"]
+    assert second_sha in feedback["reset_reviews"][0]["reason"]
+    assert first_sha not in feedback["reset_reviews"][0]["reason"]
+    refreshed_view = stack.engine.get_my_requirement_graph_node(
+        task_id, test_id, refreshed["attempt_id"], refreshed["fence"], "osaka-a1-01",
+    )
+    assert refreshed_view["node"]["instruction"] == refreshed["node_input"]["instruction"]
+    assert refreshed_view["node"]["rework_feedback"] == feedback
+
+    # A downstream Node with no prior attempt also binds only the new delivery.
+    cue = stack.engine.claim_requirement_graph_node(task_id, cue_id, "osaka-a1-01")
+    cue_view = stack.engine.get_my_requirement_graph_node(
+        task_id, cue_id, cue["attempt_id"], cue["fence"], "osaka-a1-01",
+    )
+    assert cue["upstream_artifacts"] == [second_delivery]
+    assert second_sha in cue_view["node"]["instruction"]
+    assert first_sha not in cue_view["node"]["instruction"]
+    assert second_sha in cue_view["node"]["acceptance"]
+    assert first_sha not in cue_view["node"]["acceptance"]
+
+    stored_attempt = stack.db.query_one(
+        "SELECT session_ref_json,input_digest FROM attempt_history WHERE attempt_id=?",
+        (refreshed["attempt_id"],),
+    )
+    stored = json.loads(stored_attempt["session_ref_json"])
+    assert stored["upstream_artifacts"] == [second_delivery]
+    assert stored["node_input"]["instruction"] == refreshed["node_input"]["instruction"]
+    assert second_sha in stored["rework_feedback"]["reason"]
+    assert first_sha not in stored["rework_feedback"]["reason"]
+    assert stored_attempt["input_digest"] == refreshed["input_digest"]
+    graph = stack.engine.get_requirement_graph_state(task_id)["graph"]
+    manifest_sha = graph["requirements"][0]["manifest_sha256"]
+    expected_digest = TaskEngine._graph_node_input_digest(
+        manifest_sha, refreshed_view["node"], feedback, [second_delivery],
+        refreshed_view["upstream_approval_conditions"],
+    )
+    assert stored_attempt["input_digest"] == expected_digest
+
+    # Rebinding is a runtime view. The immutable historical event stays exact.
+    event = stack.db.query_one(
+        "SELECT content FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_node_reopened' ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    )
+    assert event["content"] == stale_feedback
 
 
 def test_delegated_graph_approval_audit_unlocks_downstream_with_frozen_condition(stack):

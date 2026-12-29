@@ -4914,6 +4914,61 @@ class TaskEngine(MergeQueueMixin):
                 return candidate
         return None
 
+    @staticmethod
+    def _graph_delivery_text_replacements_locked(
+        conn, task: dict[str, Any], upstream_artifacts: list[dict[str, Any]],
+    ) -> dict[str, str]:
+        """Map superseded ancestor delivery SHAs to the latest claimed delivery."""
+        replacements: dict[str, str] = {}
+        for current in upstream_artifacts:
+            node_id = current.get("node_id")
+            current_sha = current.get("commit_sha")
+            if not isinstance(node_id, str) or not isinstance(current_sha, str):
+                continue
+            attempts = conn.execute(
+                "SELECT attempt_id,ordinal,session_ref_json FROM attempt_history "
+                "WHERE task_id=? AND node_id=? AND outcome='completed' ORDER BY ordinal",
+                (task["id"], node_id),
+            ).fetchall()
+            for attempt in attempts:
+                try:
+                    ref = json.loads(attempt["session_ref_json"] or "{}")
+                    delivery = GraphCodeDelivery.from_attempt(
+                        task["id"], task.get("repo"), node_id, attempt["attempt_id"],
+                        attempt["ordinal"], ref,
+                    )
+                except (TypeError, ValueError):
+                    continue
+                if delivery.commit_sha != current_sha:
+                    replacements[delivery.commit_sha] = current_sha
+        return replacements
+
+    @staticmethod
+    def _rebind_graph_delivery_text(
+        value: Any, replacements: dict[str, str], *, field: str = "",
+    ) -> Any:
+        """Refresh prose references while leaving immutable IDs and artifact digests intact."""
+        if isinstance(value, str) and field in {
+            "acceptance", "description", "instruction", "note", "previous_reason",
+            "reason", "summary",
+        }:
+            for stale_sha, current_sha in sorted(
+                replacements.items(), key=lambda item: len(item[0]), reverse=True,
+            ):
+                value = re.sub(
+                    rf"(?<![0-9a-f]){re.escape(stale_sha)}(?![0-9a-f])",
+                    current_sha, value, flags=re.IGNORECASE,
+                )
+            return value
+        if isinstance(value, dict):
+            return {
+                key: TaskEngine._rebind_graph_delivery_text(item, replacements, field=key)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [TaskEngine._rebind_graph_delivery_text(item, replacements, field=field) for item in value]
+        return value
+
     def claim_requirement_graph_node(
         self,
         task_id: str,
@@ -5034,6 +5089,15 @@ class TaskEngine(MergeQueueMixin):
                     self._rollup_requirement_graph_locked(conn, task, runtime["root_requirement_id"])
                     denied, denied_code = str(exc), exc.code
             if denied is None:
+                delivery_replacements = self._graph_delivery_text_replacements_locked(
+                    conn, task, upstream,
+                )
+                node_input = {}
+                for field in ("instruction", "acceptance"):
+                    node_input[field] = self._rebind_graph_delivery_text(
+                        node.get(field) or "", delivery_replacements, field=field,
+                    )
+                claim_node = {**node, **node_input}
                 prior = conn.execute(
                     "SELECT attempt_id,ordinal FROM attempt_history WHERE node_id=? "
                     "ORDER BY ordinal DESC LIMIT 1", (node_id,),
@@ -5048,11 +5112,18 @@ class TaskEngine(MergeQueueMixin):
                 rework_feedback = self._latest_graph_node_rework_feedback_locked(
                     conn, task_id, node_id,
                 )
+                if rework_feedback is not None:
+                    rework_feedback = self._rebind_graph_delivery_text(
+                        rework_feedback, delivery_replacements,
+                    )
                 approval_conditions = self._graph_upstream_approval_conditions_locked(
                     conn, task_id, node,
                 )
+                approval_conditions = self._rebind_graph_delivery_text(
+                    approval_conditions, delivery_replacements,
+                )
                 input_digest = self._graph_node_input_digest(
-                    requirement["manifest_sha256"], node, rework_feedback, upstream,
+                    requirement["manifest_sha256"], claim_node, rework_feedback, upstream,
                     approval_conditions,
                 )
                 session_ref = {
@@ -5063,6 +5134,7 @@ class TaskEngine(MergeQueueMixin):
                     "fence": ordinal,
                     "permission_mode": node["permission_mode"],
                     "model": (node.get("legacy_stage_config") or {}).get("model"),
+                    "node_input": node_input,
                 }
                 if rework_feedback is not None:
                     # Keep the exact context paired with the digest so recovery
@@ -5125,6 +5197,7 @@ class TaskEngine(MergeQueueMixin):
                     "permissions": candidate["permissions_snapshot"],
                     "capabilities": candidate["capabilities_snapshot"],
                     "rework_feedback": rework_feedback,
+                    "node_input": node_input,
                     "upstream_approval_conditions": approval_conditions,
                 }
         if denied:
@@ -5203,6 +5276,7 @@ class TaskEngine(MergeQueueMixin):
                     "SELECT * FROM nodes WHERE task_id=? AND node_id=?", (task_id, node_id),
                 )
                 node = self._graph_node_with_dependencies(self.db._conn, row)
+            node.update(claim.get("node_input") or {})
             rework_feedback = claim.pop("rework_feedback", None)
             if rework_feedback is not None:
                 node["rework_feedback"] = rework_feedback
@@ -5409,6 +5483,7 @@ class TaskEngine(MergeQueueMixin):
                 attempt.pop("capabilities_snapshot_json") or "[]"
             )
             rework_feedback = attempt["session_ref"].get("rework_feedback")
+            node.update(attempt["session_ref"].get("node_input") or {})
             if rework_feedback is not None:
                 node["rework_feedback"] = rework_feedback
             return {
