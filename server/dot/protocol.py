@@ -279,7 +279,9 @@ def create_dot_router(engine) -> APIRouter:
                 # bytes. The engine then enforces task_id + attachment_id binding.
                 q._get(args.task_id)
                 try:
-                    return engine.get_attachment(args.task_id, args.attachment_id, args.offset, args.length)
+                    return engine.get_attachment(
+                        args.task_id, args.attachment_id, args.offset, args.length, allow_past_eof=True,
+                    )
                 except ValueError as exc:
                     raise EngineError(str(exc)) from exc
             if name == "search_tasks":

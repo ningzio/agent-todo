@@ -2429,3 +2429,18 @@ def test_cue_preflight_scopes_graph_work_and_rechecks_old_claims(client):
     with pytest.raises(EngineError, match="Cue.*reroute"):
         engine.claim_requirement_graph_node(tid, node_id, "mac-local", executor="cue")
     assert not engine.get_requirement_graph_state(tid)["graph"]["attempt_history"]
+
+
+def test_legacy_cue_claim_skips_incompatible_queue_entry(stack):
+    engine = stack.engine
+    old = engine.create_task(TaskCreate(title="Existing order", stage_executor="cue"))
+    with stack.db.transaction():
+        stack.db.update_task(old["id"], acceptance_criteria="四格矩阵")
+    with pytest.raises(EngineError, match="Cue.*reroute"):
+        engine.claim("mac-local", ["cue"])
+    compatible = engine.create_task(TaskCreate(
+        title="检查当前视口，无需四格", description="分块读取 358933 bytes，attachment-max=12288",
+        stage_executor="cue",
+    ))
+    assert engine.claim("mac-local", ["cue"])["id"] == compatible["id"]
+    assert engine._get(old["id"])["stage_history"] == []

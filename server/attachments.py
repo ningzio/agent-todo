@@ -278,8 +278,10 @@ class AttachmentStore:
                 size = record["size_bytes"]
                 if verify and os.fstat(stream.fileno()).st_size != size:
                     raise ValueError("attachment size differs from stored size_bytes")
-                if verify and offset > size:
-                    raise ValueError(f"offset exceeds attachment size ({size} bytes)")
+                if verify:
+                    # Dot permits an empty terminal page past EOF. The engine
+                    # checks the requested offset against this same record.
+                    offset = min(offset, size)
                 stream.seek(offset)
                 data = stream.read(size if length is None else length)
                 if verify:

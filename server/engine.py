@@ -11681,7 +11681,7 @@ class TaskEngine(MergeQueueMixin):
     def get_attachment(
         self, task_id: str, attachment_id: str, offset: int = 0,
         length: int = DEFAULT_ATTACHMENT_CHUNK, *, expected_size: int | None = None,
-        expected_sha256: str | None = None,
+        expected_sha256: str | None = None, allow_past_eof: bool = False,
     ) -> dict[str, Any]:
         if offset < 0 or not 1 <= length <= MAX_ATTACHMENT_CHUNK:
             raise EngineError(f"offset must be nonnegative; length must be 1..{MAX_ATTACHMENT_CHUNK} bytes")
@@ -11691,6 +11691,8 @@ class TaskEngine(MergeQueueMixin):
                 record, data = self.attachments.read(task_id, attachment_id, offset, length, verify=True)
             except ValueError as exc:
                 raise EngineError(str(exc), code="attachment_read_error") from exc
+            if offset > record["size_bytes"] and not allow_past_eof:
+                raise EngineError(f"offset exceeds attachment size ({record['size_bytes']} bytes)")
             if expected_size is not None and expected_size != record["size_bytes"]:
                 raise EngineError("attachment size does not match expected_size")
             if expected_sha256 is not None and expected_sha256.lower() != record["sha256"]:

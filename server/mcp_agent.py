@@ -147,7 +147,9 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
             events_cursor=events_cursor,
             events_offset=events_offset,
         )
-        detail["attachment_content"]["max_chunk_bytes"] = attachment_max()
+        detail["attachment_content"].update(
+            default_chunk_bytes=DEFAULT_ATTACHMENT_CHUNK, max_chunk_bytes=attachment_max(),
+        )
         return detail
 
     @mcp.tool(annotations=READ_ONLY)
