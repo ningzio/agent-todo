@@ -28,7 +28,9 @@ INSTRUCTIONS = (
     "submit_stage_result. Use get_task_detail to read referenced tasks and search_tasks "
     "to find related tasks; these tools are read-only. Continue result.next_offset "
     "until null to read a complete result. Use get_my_requirement_graph_node with your "
-    "current attempt fence to read your live Requirement Node. Upload Node reports and "
+    "current attempt fence to read your live Requirement Node. Expand an eligible Node "
+    "with expand_plan, then stop the parent execution while its child Requirement runs. "
+    "Upload Node reports and "
     "logs with upload_requirement_graph_node_evidence so they are attached to the live "
     "Node attempt and visible for Hub review. You may only *propose* follow-up work "
     "(it becomes a draft)."
@@ -290,6 +292,33 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         )
 
     @mcp.tool()
+    def expand_plan(
+        task_id: str,
+        node_id: str,
+        attempt_id: str,
+        fence: Annotated[int, Field(gt=0)],
+        worker_id: str,
+        expected_revision: Annotated[int, Field(ge=0)],
+        manifest: dict[str, Any],
+        nodes: list[RequirementNodeSpec],
+        summary: str = "",
+        parent_commit_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """Yield a live expandable Node and create its single child Requirement.
+
+        The attempt fence and root expected_revision are both checked in one transaction.
+        Plans contain at most eight Nodes. Child permissions remain under the parent
+        ceiling, the plan can contain at most one writer, and child instructions and
+        acceptance criteria must be self-contained. Child dependencies and rejection
+        targets use sibling node_key values. A repository writer first publishes its
+        own attempt branch and supplies its full HEAD as parent_commit_sha. This tool cannot approve or accept the root.
+        """
+        return engine.expand_requirement_graph(
+            task_id, node_id, attempt_id, fence, worker_id, expected_revision,
+            manifest, nodes, summary, actor=current_agent_actor.get(), parent_commit_sha=parent_commit_sha,
+        )
+
+    @mcp.tool()
     def expand_requirement_graph(
         task_id: str,
         node_id: str,
@@ -300,17 +329,24 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         manifest: dict[str, Any],
         nodes: list[RequirementNodeSpec],
         summary: str = "",
+        parent_commit_sha: str | None = None,
     ) -> dict[str, Any]:
-        """Yield a live expandable Node and create its single sealed child Requirement.
-
-        The attempt fence and root expected_revision are both checked in one transaction.
-        Child permission ceilings inherit the parent Node ceiling. Child dependencies and
-        rejection targets use sibling node_key values. This tool cannot approve or reject
-        a gate or accept the root task.
-        """
-        return engine.expand_requirement_graph(
+        """Compatibility alias for expand_plan."""
+        return expand_plan(
             task_id, node_id, attempt_id, fence, worker_id, expected_revision,
-            manifest, nodes, summary, actor=current_agent_actor.get(),
+            manifest, nodes, summary, parent_commit_sha,
+        )
+
+    @mcp.tool()
+    def request_child_rework(
+        task_id: str, node_id: str, attempt_id: str,
+        fence: Annotated[int, Field(gt=0)], worker_id: str,
+        child_node_id: str, feedback: str,
+    ) -> dict[str, Any]:
+        """Return a succeeded child for revision, yield the parent and stop."""
+        return engine.request_child_rework(
+            task_id, node_id, attempt_id, fence, worker_id, child_node_id, feedback,
+            actor=current_agent_actor.get(),
         )
 
     @mcp.tool()

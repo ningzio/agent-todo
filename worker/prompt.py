@@ -198,6 +198,46 @@ def build_graph_prompt(
             )
     else:
         lines.append("No upstream code delivery is bound to this attempt.")
+    child_requirement = (task.get("_graph_execution") or {}).get("child_requirement")
+    lines.append(
+        "Use report_requirement_graph_progress for meaningful checkpoints during long work. "
+        "Heartbeats renew the lease but silent attempts can be held for review."
+    )
+    if node.get("can_expand") and not child_requirement:
+        lines.extend([
+            "You may use expand_plan once. Get root_revision from get_my_requirement_graph_node. "
+            "Give each child a self-contained instruction and acceptance criteria. Use at most "
+            "eight children including at most one writer. Never delegate release actions.",
+            "After expansion succeeds, stop immediately. The parent will receive a fresh attempt.",
+        ])
+        if handle.is_git and permission == "workspace-write" and node.get("code_output") != "none":
+            lines.append(
+                "Before expanding, publish the clean checkpoint to your assigned attempt branch "
+                "when authorized and provide its full HEAD as parent_commit_sha."
+            )
+    if child_requirement:
+        lines.extend([
+            "",
+            "SETTLED CHILD REQUIREMENT RESULTS",
+            f"Requirement {child_requirement.get('requirement_id')} is {child_requirement.get('status')}.",
+            "Verify the child results before publishing the integrated parent branch. "
+            "Use request_child_rework to return a child with feedback and then stop, "
+            "or request_clarification to escalate. Child reports and artifacts belong to their recorded attempts.",
+        ])
+        for child in child_requirement.get("nodes", []):
+            attempt = child.get("attempt_id") or "no attempt"
+            lines.append(
+                f"- {child.get('node_key')} ({child.get('status')}, attempt {attempt}, "
+                f"outcome {child.get('attempt_outcome') or 'unknown'})"
+            )
+            if child.get("summary"):
+                summary = str(child["summary"])
+                lines.append(summary[:2000] + (" [truncated]" if len(summary) > 2000 else ""))
+            for artifact in child.get("artifacts", []):
+                lines.append(
+                    f"  Artifact {artifact.get('name')} | attachment {artifact.get('id')} | "
+                    f"sha256 {artifact.get('sha256')}"
+                )
     lines.extend([
         "This structured binding alone selects the checkout for this attempt.",
         (
@@ -239,9 +279,10 @@ def build_graph_prompt(
             )
         if rework_feedback.get("source") == "on_reject":
             round_no = rework_feedback.get("rejection_round") or "unknown"
-            max_rounds = rework_feedback.get("max_reject_rounds") or "unknown"
+            max_rounds = rework_feedback.get("max_reject_rounds")
             lines.extend([
-                f"Rework round {round_no} of {max_rounds}.",
+                (f"Rework round {round_no} of {max_rounds}." if max_rounds is not None
+                 else f"Rework round {round_no}. There is no automatic rejection limit."),
                 "Do not resubmit or restore the previous delivery unchanged. Make substantive changes that address this verdict.",
                 "Rejected delivery attachment references (id / SHA-256):",
             ])
@@ -351,6 +392,7 @@ def build_graph_prompt(
         "Work only within this Node's contract and workspace. Do not call the legacy task-level "
         "submit_stage_result or transition the root task. The worker records your returned summary "
         "against this attempt and its fencing token.",
+        "Never open a child PR, merge to main/master, or deploy on behalf of a parent. "
         "Respect the Node's permissions and all human gates. Do not read .env or credential files, "
         "search for token variable names or access credential endpoints. Do not scan the filesystem "
         "or internal networks.",

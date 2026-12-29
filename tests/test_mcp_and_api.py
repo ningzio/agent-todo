@@ -43,7 +43,7 @@ AGENT_TOOLS = {
     "get_task_detail", "get_task_event", "search_tasks",
     "get_my_requirement_graph_node", "upload_requirement_graph_node_evidence",
     "report_requirement_graph_progress", "submit_requirement_graph_node_result",
-    "expand_requirement_graph",
+    "expand_plan", "expand_requirement_graph", "request_child_rework",
 }
 
 
@@ -182,7 +182,7 @@ def test_tools_lists_are_role_separated(client):
     denied_calls = [
         ("/mcp/muse", "muse-tok", name) for name in (
             "approve_design", "approve_gate", "reject_gate",
-            "skip_node", "expand_requirement_graph",
+            "skip_node", "expand_plan", "expand_requirement_graph", "request_child_rework",
             "get_my_requirement_graph_node",
         )
     ] + [
@@ -1660,7 +1660,7 @@ def test_agent_mcp_expansion_checks_revision_and_permission_ceiling(client):
     assert len(unchanged["graph"]["requirements"]) == 1
     assert unchanged["graph"]["nodes"][0]["status"] == "running"
 
-    expanded = call(client, "/mcp/agent", "agent-tok", "expand_requirement_graph", expansion_args)
+    expanded = call(client, "/mcp/agent", "agent-tok", "expand_plan", expansion_args)
     assert expanded["ok"] is True
     assert expanded["root_revision"] == sealed["revision"] + 1
     assert expanded["node_status"] == "waiting_children"

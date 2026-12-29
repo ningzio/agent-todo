@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Enable `expand_plan` by default on ordinary root agent Nodes, including read-only work. Set `can_expand=false` to opt out. A fenced parent yields its session to one sealed child plan of up to eight Nodes, with one writer at most and 60 Nodes across both levels. Children inherit a restricted permission ceiling and cannot merge or deploy. Repository writers supply the published parent attempt HEAD as `parent_commit_sha`. Workers check the pinned branch and commit before starting. The parent receives the child results and evidence, can return work with `request_child_rework`, and owns the integrated delivery.
+- Limit execution retries to two on new graphs. Rejection rounds have separate history and no automatic cutoff. Preserve existing sealed retry policies. Graph workers use renewable leases without an overall run deadline. Report progress with `report_requirement_graph_progress`. The Hub warns after 900 seconds of inactivity and holds the attempt with its last checkpoint after 3600 seconds. Configure these intervals with `REQUIREMENT_GRAPH_PROGRESS_WARNING_SECONDS` and `REQUIREMENT_GRAPH_PROGRESS_BLOCK_SECONDS`.
+
 - Read attachments in 12 KiB pages by default on both MCP endpoints. Resume at raw byte offsets, pin file size and SHA-256, and verify each decoded page and the completed file. Named Cue requests above 12 KiB return an explicit limit error.
 - Publish Cue’s viewport, theme, network-count and per-page attachment limits. Reject incompatible legacy and graph assignments with missing capabilities and rerouting guidance before a webhook is sent.
 

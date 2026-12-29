@@ -133,6 +133,7 @@ async def _background_loop(app: FastAPI) -> None:
             app.state.engine.reconcile_worker_liveness()
             app.state.engine.reclaim_expired_leases()
             app.state.engine.reclaim_expired_requirement_graph_leases()
+            app.state.engine.detect_stalled_requirement_graph_attempts()
             app.state.engine.auto_assign_queued()
             await app.state.notifier.process_outbox_once()
             await app.state.dot_dispatcher.tick()

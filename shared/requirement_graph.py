@@ -108,6 +108,9 @@ NodeState = Literal[
     "succeeded", "failed", "cancelled", "skipped",
 ]
 
+MAX_CHILD_REQUIREMENT_NODES = 8
+MAX_REQUIREMENT_GRAPH_NODES = 60
+
 
 class Requirement(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -168,6 +171,8 @@ class Node(BaseModel):
     # Either the target sibling Node ID or the special needs_human action.
     on_reject: str | None = None
     max_reject_rounds: int = Field(default=2, ge=0, le=2)
+    # False preserves the retry and rejection limits of pre-expansion sealed graphs.
+    split_retry_policy: bool = False
     legacy_stage_config: dict[str, Any] = Field(default_factory=dict)
 
     @property
@@ -239,7 +244,7 @@ class RequirementNodeSpec(BaseModel):
     kind: Literal["agent", "approval"] = "agent"
     execution_mode: Literal["auto", "interactive"] = "auto"
     depends_on: list[str] = Field(default_factory=list)
-    can_expand: bool = False
+    can_expand: bool | None = None
     permission_mode: Literal["readonly", "workspace-write"] = "readonly"
     workspace_policy: WorkspacePolicy = "auto"
     code_input: CodeInput = "auto"

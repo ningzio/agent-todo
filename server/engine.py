@@ -37,6 +37,9 @@ from shared.requirement_graph import (
     Deliverable as GraphDeliverable,
     DependencyEdge as GraphDependencyEdge,
     GraphCodeDelivery,
+    graph_attempt_branch,
+    MAX_CHILD_REQUIREMENT_NODES,
+    MAX_REQUIREMENT_GRAPH_NODES,
     Node as GraphNode,
     Requirement as GraphRequirement,
     RequirementGraphNodeCodeInputUpdate,
@@ -1455,7 +1458,7 @@ class TaskEngine(MergeQueueMixin):
                         self._require_release_scope(stage.name, required_actions, intent)
                 covered.update(declared)
         else:
-            if intent and not dispatch and not any(node.node_key == intent.node_key for node in nodes):
+            if intent and not child and not dispatch and not any(node.node_key == intent.node_key for node in nodes):
                 raise EngineError("unknown release Node", code="invalid_arguments")
             for node in nodes:
                 scoped = intent if intent and intent.node_key == node.node_key else None
@@ -2316,13 +2319,13 @@ class TaskEngine(MergeQueueMixin):
         node = graph.nodes[0]
         expected_template = "quick_fix"
         if (root.depth != 0 or root.template_key != expected_template
-                or node.kind != "agent" or node.execution_mode != "auto" or node.can_expand
+                or node.kind != "agent" or node.execution_mode != "auto"
                 or node.require_code_delivery or node.require_verdict or node.required_gate
                 or node.depends_on or node.node_key != task["current_stage"]
                 or node.instruction != str(task.get("description") or "")
                 or node.acceptance != str(task.get("acceptance_criteria") or "")):
             raise EngineError(
-                "default graph route must remain one automatic, non-expandable agent Node",
+                "default graph route must start with one automatic agent Node",
                 code="graph_default_not_safe",
             )
         if task["workflow_type"] == "research":
@@ -2462,8 +2465,8 @@ class TaskEngine(MergeQueueMixin):
             "INSERT INTO nodes(node_id,task_id,requirement_id,node_key,instruction,acceptance,"
             "kind,execution_mode,status,can_expand,permission_mode,workspace_policy,code_input_json,code_output,"
             "required_permissions_json,required_capabilities_json,session_permissions_max_json,require_code_delivery,"
-            "require_verdict,required_gate,on_reject,max_reject_rounds,legacy_stage_config_json) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "require_verdict,required_gate,on_reject,max_reject_rounds,split_retry_policy,legacy_stage_config_json) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (node.node_id, node.task_id, node.requirement_id, node.node_key,
              node.instruction, node.acceptance, node.kind, node.execution_mode,
              node.status, int(node.can_expand), node.permission_mode,
@@ -2473,7 +2476,8 @@ class TaskEngine(MergeQueueMixin):
              canonical_json(node.required_capabilities),
              canonical_json(node.session_permissions_max), int(node.require_code_delivery),
              int(node.require_verdict), int(node.required_gate), node.on_reject,
-             node.max_reject_rounds, canonical_json(node.legacy_stage_config)),
+             node.max_reject_rounds, int(node.split_retry_policy),
+             canonical_json(node.legacy_stage_config)),
         )
 
     @staticmethod
@@ -2497,8 +2501,8 @@ class TaskEngine(MergeQueueMixin):
     ) -> tuple[list[GraphNode], list[GraphDependencyEdge]]:
         if not specifications:
             raise EngineError("a Requirement must contain at least one Node", code="invalid_graph")
-        if len(specifications) > (20 if depth == 1 else 100):
-            limit = 20 if depth == 1 else 100
+        limit = MAX_CHILD_REQUIREMENT_NODES if depth == 1 else MAX_REQUIREMENT_GRAPH_NODES
+        if len(specifications) > limit:
             raise EngineError(f"a Requirement may contain at most {limit} Nodes", code="invalid_graph")
         try:
             specs = [
@@ -2539,7 +2543,12 @@ class TaskEngine(MergeQueueMixin):
                 kind=spec.kind, execution_mode=spec.execution_mode,
                 status="pending",
                 depends_on=[ids_by_key[key] for key in spec.depends_on],
-                can_expand=spec.can_expand, permission_mode=spec.permission_mode,
+                can_expand=(
+                    spec.can_expand if spec.can_expand is not None
+                    else (depth == 0 and spec.kind == "agent"
+                          and not RELEASE_PERMISSIONS.intersection(spec.required_permissions))
+                ),
+                permission_mode=spec.permission_mode,
                 workspace_policy=spec.workspace_policy, code_input=spec.code_input,
                 code_output=spec.code_output,
                 required_permissions=spec.required_permissions,
@@ -2550,6 +2559,7 @@ class TaskEngine(MergeQueueMixin):
                 on_reject=(ids_by_key.get(spec.on_reject, spec.on_reject)
                            if spec.on_reject else None),
                 max_reject_rounds=spec.max_reject_rounds,
+                split_retry_policy=True,
                 legacy_stage_config=spec.legacy_stage_config,
             )
             nodes.append(node)
@@ -3036,7 +3046,13 @@ class TaskEngine(MergeQueueMixin):
                 "sealed_at": None,
                 "created_by": actor,
             })
-            nodes = [node.model_copy(update={"status": "pending"}) for node in shadow.nodes]
+            # Keep shadow comparisons and restricted single-Node rollouts unchanged.
+            nodes = [node.model_copy(update={
+                "status": "pending",
+                "can_expand": (rollout_mode in {"custom", "default"} and node.kind == "agent"
+                               and not RELEASE_PERMISSIONS.intersection(node.required_permissions)),
+                "split_retry_policy": rollout_mode in {"custom", "default"},
+            }) for node in shadow.nodes]
             graph = RequirementGraph.model_validate({
                 "requirements": [root], "nodes": nodes,
                 "dependencies": shadow.dependencies,
@@ -3629,7 +3645,10 @@ class TaskEngine(MergeQueueMixin):
         node["required_capabilities"] = json.loads(node.pop("required_capabilities_json") or "[]")
         node["session_permissions_max"] = json.loads(node.pop("session_permissions_max_json") or "[]")
         node["legacy_stage_config"] = json.loads(node.pop("legacy_stage_config_json") or "{}")
-        for key in ("can_expand", "require_code_delivery", "require_verdict", "required_gate"):
+        for key in (
+            "can_expand", "require_code_delivery", "require_verdict", "required_gate",
+            "split_retry_policy",
+        ):
             node[key] = bool(node[key])
         return node
 
@@ -4842,6 +4861,76 @@ class TaskEngine(MergeQueueMixin):
             for row in rows
         ]
 
+    def _graph_child_requirement_snapshot_locked(
+        self, conn, task: dict[str, Any], parent_node: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Freeze the settled child results and owned artifacts for a resumed parent."""
+        child = conn.execute(
+            "SELECT requirement_id,manifest_sha256,status,manifest_json FROM requirements "
+            "WHERE task_id=? AND depth=1 AND parent_node_id=?",
+            (task["id"], parent_node["node_id"]),
+        ).fetchone()
+        if child is None or child["status"] != "succeeded":
+            return None
+        manifest = json.loads(child["manifest_json"])
+        children: list[dict[str, Any]] = []
+        for node in self._graph_nodes(conn, task["id"], child["requirement_id"]):
+            attempt = conn.execute(
+                "SELECT attempt_id,ordinal,outcome,verdict,session_ref_json FROM attempt_history "
+                "WHERE task_id=? AND node_id=? ORDER BY ordinal DESC LIMIT 1",
+                (task["id"], node["node_id"]),
+            ).fetchone()
+            summary = ""
+            code_delivery = None
+            artifacts: list[dict[str, Any]] = []
+            if attempt is not None:
+                result = conn.execute(
+                    "SELECT summary FROM result_summaries WHERE task_id=? AND node_id=? "
+                    "AND source_attempt_id=? ORDER BY created_at DESC,summary_id DESC LIMIT 1",
+                    (task["id"], node["node_id"], attempt["attempt_id"]),
+                ).fetchone()
+                summary = result["summary"] if result else ""
+                artifacts = self._graph_attempt_artifact_refs_locked(
+                    conn, task["id"], node["node_id"], attempt["attempt_id"],
+                )
+                if GraphNode.model_validate(node).publishes_code and node["status"] == "succeeded":
+                    if attempt["outcome"] != "completed" or not conn.execute(
+                        "SELECT 1 FROM deliverables WHERE task_id=? AND node_id=? "
+                        "AND code_attempt_id=? AND status='satisfied'",
+                        (task["id"], node["node_id"], attempt["attempt_id"]),
+                    ).fetchone():
+                        raise EngineError("missing registered child delivery", code="missing_code_input")
+                    try:
+                        ref = json.loads(attempt["session_ref_json"] or "{}")
+                        code_delivery = GraphCodeDelivery.from_attempt(
+                            task["id"], task.get("repo"), node["node_id"],
+                            attempt["attempt_id"], attempt["ordinal"], ref,
+                        ).model_dump(mode="json")
+                    except (TypeError, ValueError) as exc:
+                        raise EngineError(
+                            f"child writer {node['node_key']} has no verified code delivery",
+                            code="missing_code_input",
+                        ) from exc
+            children.append({
+                "node_id": node["node_id"],
+                "node_key": node["node_key"],
+                "status": node["status"],
+                "attempt_id": attempt["attempt_id"] if attempt else None,
+                "attempt_outcome": attempt["outcome"] if attempt else None,
+                "verdict": attempt["verdict"] if attempt else None,
+                "summary": summary,
+                "artifacts": artifacts,
+                "code_delivery": code_delivery,
+            })
+        return {
+            "requirement_id": child["requirement_id"],
+            "parent_inputs": manifest.get("parent_inputs", []),
+            "parent_base": manifest.get("parent_base", []),
+            "manifest_sha256": child["manifest_sha256"],
+            "status": child["status"],
+            "nodes": children,
+        }
+
     @staticmethod
     def _graph_rework_target_snapshot_locked(
         conn, task_id: str, target_node_id: str, review_node_id: str,
@@ -4877,6 +4966,27 @@ class TaskEngine(MergeQueueMixin):
         source = node["code_input"]
         if source == "none" and node["kind"] != "approval":
             return []
+        upstream = self._resolve_graph_sibling_deliveries_locked(conn, task, node)
+        child = self._graph_child_requirement_snapshot_locked(conn, task, node)
+        if child:
+            if child["parent_inputs"] != upstream:
+                raise EngineError("parent inputs changed since expansion", code="stale_code_input")
+            deliveries = [item["code_delivery"] for item in child["nodes"] if item["code_delivery"]]
+            return deliveries or child["parent_base"] or upstream
+        if upstream:
+            return upstream
+        # A child with no sibling producer inherits the yielding parent's
+        # checkpoint. Never fall back to a moving task base when one was frozen.
+        row = conn.execute(
+            "SELECT manifest_json FROM requirements WHERE requirement_id=? AND depth=1",
+            (node["requirement_id"],),
+        ).fetchone()
+        return json.loads(row["manifest_json"]).get("parent_base", []) if row else []
+
+    def _resolve_graph_sibling_deliveries_locked(
+        self, conn, task: dict[str, Any], node: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        source = node["code_input"]
         requires_delivery = source == "inherit" or isinstance(source, dict)
         if not task.get("repo"):
             if requires_delivery or source == "task_base" or node["workspace_policy"] == "isolated_checkout":
@@ -4956,6 +5066,13 @@ class TaskEngine(MergeQueueMixin):
         if len({item["commit_sha"] for item in deliveries}) > 1:
             raise EngineError("upstream writers delivered different commits, integrate them first",
                               code="ambiguous_code_input")
+        if consumed and not deliveries:
+            row = conn.execute(
+                "SELECT manifest_json FROM requirements WHERE requirement_id=? AND depth=1",
+                (node["requirement_id"],),
+            ).fetchone()
+            if row:
+                deliveries = json.loads(row["manifest_json"]).get("parent_base", [])
         if any(item not in deliveries for item in consumed):
             raise EngineError("upstream review or approval refers to a superseded delivery",
                               code="stale_code_input")
@@ -5000,6 +5117,7 @@ class TaskEngine(MergeQueueMixin):
         upstream_approval_conditions: list[dict[str, Any]] | None = None,
         approval_context_digest: str | None = None,
         current_delivery: dict[str, Any] | None = None,
+        child_requirement: dict[str, Any] | None = None,
     ) -> str:
         contract = {
             key: node.get(key)
@@ -5012,6 +5130,8 @@ class TaskEngine(MergeQueueMixin):
                 "max_reject_rounds", "legacy_stage_config",
             )
         }
+        if node.get("split_retry_policy"):
+            contract["split_retry_policy"] = True
         if node.get("code_output", "auto") != "auto":
             contract["code_output"] = node["code_output"]
         digest_material = {
@@ -5024,6 +5144,8 @@ class TaskEngine(MergeQueueMixin):
             digest_material["upstream_artifacts"] = upstream_artifacts
         if current_delivery is not None:
             digest_material["current_delivery"] = current_delivery
+        if child_requirement is not None:
+            digest_material["child_requirement"] = child_requirement
         if upstream_approval_conditions:
             digest_material["upstream_approval_conditions"] = upstream_approval_conditions
         if approval_context_digest is not None:
@@ -5286,6 +5408,9 @@ class TaskEngine(MergeQueueMixin):
             if denied is None:
                 try:
                     upstream = self._resolve_graph_deliveries_locked(conn, task, node)
+                    child_requirement = self._graph_child_requirement_snapshot_locked(
+                        conn, task, node,
+                    )
                 except EngineError as exc:
                     self._block_graph_code_input_locked(conn, node, exc)
                     self._rollup_requirement_graph_locked(conn, task, runtime["root_requirement_id"])
@@ -5317,6 +5442,7 @@ class TaskEngine(MergeQueueMixin):
                 input_digest = self._graph_node_input_digest(
                     requirement["manifest_sha256"], claim_node, rework_feedback, upstream,
                     approval_conditions, current_delivery=current_delivery,
+                    child_requirement=child_requirement,
                 )
                 session_ref = {
                     "worker_id": worker_id,
@@ -5339,6 +5465,8 @@ class TaskEngine(MergeQueueMixin):
                     session_ref["code_output"] = node["code_output"]
                 if upstream:
                     session_ref["upstream_artifacts"] = upstream
+                if child_requirement is not None:
+                    session_ref["child_requirement"] = child_requirement
                 if approval_conditions:
                     session_ref["upstream_approval_conditions"] = approval_conditions
                 conn.execute(
@@ -5393,6 +5521,7 @@ class TaskEngine(MergeQueueMixin):
                     "node_input": node_input,
                     "current_delivery": current_delivery,
                     "upstream_approval_conditions": approval_conditions,
+                    "child_requirement": child_requirement,
                 }
         if denied:
             code = denied_code or (
@@ -5696,6 +5825,7 @@ class TaskEngine(MergeQueueMixin):
                 "upstream_approval_conditions": attempt["session_ref"].get(
                     "upstream_approval_conditions", [],
                 ),
+                "child_requirement": attempt["session_ref"].get("child_requirement"),
                 "requirement": {
                     "requirement_id": requirement["requirement_id"],
                     "parent_requirement_id": requirement["parent_requirement_id"],
@@ -5918,6 +6048,7 @@ class TaskEngine(MergeQueueMixin):
         rows = conn.execute(
             "SELECT node.node_key,result.outcome,result.summary,result.created_at,result.summary_id "
             "FROM result_summaries AS result JOIN nodes AS node ON node.node_id=result.node_id "
+            "JOIN requirements AS req ON req.requirement_id=node.requirement_id AND req.depth=0 "
             "WHERE result.task_id=? AND NOT EXISTS ("
             "SELECT 1 FROM result_summaries AS newer WHERE newer.node_id=result.node_id AND ("
             "newer.created_at>result.created_at OR (newer.created_at=result.created_at "
@@ -5937,7 +6068,7 @@ class TaskEngine(MergeQueueMixin):
         fence: int, ref: dict[str, Any], *, actor: str,
     ) -> GraphCodeDelivery | None:
         """Link one satisfied deliverable to its append-only publication proof."""
-        if not node.require_code_delivery or not node.publishes_code:
+        if not node.publishes_code or not (node.require_code_delivery or ref.get("child_requirement")):
             return None
         try:
             delivery = GraphCodeDelivery.from_attempt(
@@ -6009,6 +6140,11 @@ class TaskEngine(MergeQueueMixin):
             rolled = self._rollup_requirement_graph_locked(conn, task, runtime["root_requirement_id"])
             return {"node_status": "succeeded", "attempt_id": attempt_id,
                     "code_delivery": delivery.model_dump(), **refreshed, **rolled}
+
+    @staticmethod
+    def _graph_retry_limit(task: dict[str, Any], node: dict[str, Any]) -> int:
+        limit = max(0, int(task.get("max_retries", 2)))
+        return min(2, limit) if node["split_retry_policy"] else limit
 
     def finish_requirement_graph_node(
         self,
@@ -6188,7 +6324,7 @@ class TaskEngine(MergeQueueMixin):
                     if rollout_id:
                         node_status = "failed"
                     else:
-                        task_retry_limit = max(0, int(task.get("max_retries", 2)))
+                        task_retry_limit = self._graph_retry_limit(task, node)
                         node_status = "pending" if failures <= task_retry_limit else "failed"
                     conn.execute("UPDATE nodes SET status=? WHERE node_id=?", (node_status, node_id))
                 elif settled_outcome == "rejected":
@@ -6199,7 +6335,8 @@ class TaskEngine(MergeQueueMixin):
                     target_id = node.get("on_reject")
                     rework_snapshot: dict[str, Any] = {}
                     if (not target_id or target_id == "needs_human"
-                            or rejections > node["max_reject_rounds"]):
+                            or (not node.get("split_retry_policy")
+                                and rejections > node["max_reject_rounds"])):
                         conn.execute("UPDATE nodes SET status='blocked' WHERE node_id=?", (node_id,))
                     elif target_id == node_id:
                         rework_snapshot = self._graph_rework_target_snapshot_locked(
@@ -6226,7 +6363,7 @@ class TaskEngine(MergeQueueMixin):
                         summary or f"Node {node_id} rejected",
                         {"node_id": node_id, "attempt_id": attempt_id,
                          "verdict": verdict, "rejection_round": rejections,
-                         "max_reject_rounds": node["max_reject_rounds"],
+                         "max_reject_rounds": None if node["split_retry_policy"] else node["max_reject_rounds"],
                          "on_reject": target_id, **rework_snapshot},
                     )
                 elif settled_outcome == "blocked":
@@ -6250,7 +6387,10 @@ class TaskEngine(MergeQueueMixin):
                          "verdict": verdict,
                          "evidence_artifact_ids": evidence_ids},
                     )
-                elif node["require_code_delivery"]:
+                elif node["require_code_delivery"] or (
+                    attempt["session_ref"].get("child_requirement")
+                    and GraphNode.model_validate(node).publishes_code
+                ):
                     delivery = self._register_graph_delivery_locked(
                         conn, task, GraphNode.model_validate(node), attempt_id, fence,
                         attempt["session_ref"], actor=f"worker:{worker_id}",
@@ -6416,6 +6556,7 @@ class TaskEngine(MergeQueueMixin):
         summary: str = "",
         *,
         actor: str = "executor",
+        parent_commit_sha: str | None = None,
     ) -> dict[str, Any]:
         """Create and seal one child Requirement while yielding a fenced parent attempt."""
         now = now_iso()
@@ -6425,8 +6566,22 @@ class TaskEngine(MergeQueueMixin):
                      for item in specifications]
         except (TypeError, ValueError) as exc:
             raise EngineError(f"invalid child Node contract: {exc}", code="invalid_graph") from exc
-        if not specs or len(specs) > 20:
-            raise EngineError("a child Requirement must contain 1..20 Nodes", code="invalid_graph")
+        if not specs or len(specs) > MAX_CHILD_REQUIREMENT_NODES:
+            raise EngineError(
+                f"a child Requirement must contain 1..{MAX_CHILD_REQUIREMENT_NODES} Nodes",
+                code="invalid_graph",
+            )
+        # Reject reference-only briefs. The content's accuracy still needs parent review.
+        reference_only = re.compile(
+            r"(?:see (?:above|parent|task T-\d+)|as above|same as (?:above|parent)|"
+            r"T-\d+|同上|见上文|见父(?:节点|任务)|参见 ?T-\d+|TBD|TODO)[.。]?", re.I,
+        )
+        if any(not text.strip() or reference_only.fullmatch(text.strip())
+               for spec in specs for text in (spec.instruction, spec.acceptance)):
+            raise EngineError(
+                "each child Node needs a self-contained instruction and acceptance",
+                code="invalid_graph",
+            )
         child_requirement_id = f"requirement:{uuid4().hex}"
         with self.db.transaction() as conn:
             task, runtime = self._require_graph_runtime(conn, task_id)
@@ -6452,18 +6607,77 @@ class TaskEngine(MergeQueueMixin):
                 raise EngineError("expandable Node already owns a child Requirement",
                                   code="state_conflict")
             current_nodes = self._graph_nodes(conn, task_id)
-            if len(current_nodes) + len(specs) > 100:
-                raise EngineError("a task may contain at most 100 Nodes", code="invalid_graph")
-            inherited_ceiling = set(node["session_permissions_max"])
+            if len(current_nodes) + len(specs) > MAX_REQUIREMENT_GRAPH_NODES:
+                raise EngineError(
+                    f"a task may contain at most {MAX_REQUIREMENT_GRAPH_NODES} Nodes",
+                    code="invalid_graph",
+                )
+            inherited_ceiling = (
+                set(node["session_permissions_max"])
+                & set(json.loads(attempt["permissions_snapshot_json"]))
+            ) - RELEASE_PERMISSIONS
             for spec in specs:
                 if not set(spec.session_permissions_max or []) <= inherited_ceiling:
                     raise EngineError(
                         "child Node session permissions cannot exceed the parent Node ceiling",
                         code="invalid_graph",
                     )
+                child_permissions = set(spec.session_permissions_max or [])
+                if spec.permission_mode == "readonly" and child_permissions & {"code.write", "code.push"}:
+                    raise EngineError(
+                        "readonly child Nodes cannot receive code.write or code.push permissions",
+                        code="invalid_graph",
+                    )
+            # A writing child always owes a registered publication, even when
+            # the caller omitted the optional delivery flag on its Node spec.
+            specs = [
+                spec.model_copy(update={"require_code_delivery": True})
+                if spec.permission_mode == "workspace-write" and spec.code_output != "none"
+                else spec for spec in specs
+            ]
             child_nodes, child_edges = self._compile_requirement_node_specs(
                 task_id, child_requirement_id, specs, depth=1,
             )
+            write_nodes = [child for child in child_nodes if child.permission_mode == "workspace-write"]
+            if len(write_nodes) > 1:
+                raise EngineError(
+                    "a child plan may contain at most one workspace-write Node",
+                    code="invalid_graph",
+                )
+            if write_nodes and not GraphNode.model_validate(node).publishes_code:
+                raise EngineError(
+                    "the parent integration Node must publish code when its child plan writes code",
+                    code="invalid_graph",
+                )
+            if any(not child.publishes_code for child in write_nodes):
+                raise EngineError("a child writer needs a repository checkout and code output",
+                                  code="invalid_graph")
+            for child in child_nodes:
+                routing = self._graph_node_routing(task, child.model_dump())
+                if ("server-ops" in routing["required_capabilities"]
+                        and "server-ops" not in self._graph_node_routing(task, node)["required_capabilities"]):
+                    raise EngineError("child cannot acquire server-ops", code="invalid_graph")
+            # Only the Hub chooses the branch. The worker fetches this exact
+            # attempt ref and verifies its SHA before running any child code.
+            parent_inputs = attempt["session_ref"].get("upstream_artifacts", [])
+            parent_base = parent_inputs
+            if task.get("repo") and GraphNode.model_validate(node).publishes_code:
+                try:
+                    base = GraphCodeDelivery(
+                        repo=task["repo"], node_id=node_id, attempt_id=attempt_id, fence=fence,
+                        branch_name=graph_attempt_branch(task_id, node_id, attempt_id),
+                        commit_sha=parent_commit_sha,
+                    )
+                    if not base.commit_sha.strip("0"):
+                        raise ValueError("null object")
+                except ValueError as exc:
+                    raise EngineError("publish the parent attempt branch and supply its parent_commit_sha",
+                                      code="invalid_graph") from exc
+                parent_base = [base.model_dump()]
+            elif write_nodes or parent_commit_sha is not None:
+                raise EngineError("a parent checkpoint requires a repository writer", code="invalid_graph")
+            if parent_base and any(child.code_input == "task_base" for child in child_nodes):
+                raise EngineError("child task_base cannot replace the parent checkpoint", code="invalid_graph")
             identity = self._graph_identity_candidate(
                 task, node, worker_id, attempt["executor"], now=now,
             )
@@ -6485,6 +6699,8 @@ class TaskEngine(MergeQueueMixin):
                     "parent_node_id": node_id,
                     "parent_attempt_id": attempt_id,
                     "parent_revision": expected_revision,
+                    "parent_base": parent_base,
+                    "parent_inputs": parent_inputs,
                     "input": manifest,
                     "nodes": [spec.model_dump(mode="json") for spec in specs],
                 }
@@ -6500,24 +6716,25 @@ class TaskEngine(MergeQueueMixin):
                     revision=1,
                     status="sealed",
                     sealed_at=now,
-                    permission_ceiling_snapshot=node["session_permissions_max"],
+                    permission_ceiling_snapshot=sorted(inherited_ceiling),
                     created_by=actor,
                     created_at=now,
                 )
+                current_graph = self._load_requirement_graph(conn, task_id)
                 expanded_graph = RequirementGraph.model_validate({
                     "requirements": [
-                        *self._load_requirement_graph(conn, task_id).requirements,
+                        *current_graph.requirements,
                         child_requirement,
                     ],
                     "nodes": [*current_nodes, *child_nodes],
                     "dependencies": [
-                        *self._load_requirement_graph(conn, task_id).dependencies,
+                        *current_graph.dependencies,
                         *child_edges,
                     ],
-                    "attempt_history": self._load_requirement_graph(conn, task_id).attempt_history,
-                    "result_summaries": self._load_requirement_graph(conn, task_id).result_summaries,
-                    "deliverables": self._load_requirement_graph(conn, task_id).deliverables,
-                    "artifacts": self._load_requirement_graph(conn, task_id).artifacts,
+                    "attempt_history": current_graph.attempt_history,
+                    "result_summaries": current_graph.result_summaries,
+                    "deliverables": current_graph.deliverables,
+                    "artifacts": current_graph.artifacts,
                 })
                 self._require_graph_code_input_preflight(expanded_graph)
                 self._preflight_dispatch(task, child_nodes, child=True)
@@ -6576,6 +6793,63 @@ class TaskEngine(MergeQueueMixin):
                 "unlocked_nodes": refreshed["unlocked_nodes"],
                 **rolled,
             }
+
+    def request_child_rework(
+        self, task_id: str, node_id: str, attempt_id: str, fence: int, worker_id: str,
+        child_node_id: str, feedback: str, *, actor: str = "executor",
+    ) -> dict[str, Any]:
+        """Return a settled child and invalidate only its dependent results."""
+        if not feedback.strip():
+            raise EngineError("child rework requires feedback", code="invalid_arguments")
+        with self.db.transaction() as conn:
+            context = self.get_my_requirement_graph_node(
+                task_id, node_id, attempt_id, fence, worker_id, actor=actor,
+            )
+            child = context["child_requirement"]
+            target = next((item for item in (child or {}).get("nodes", [])
+                           if item["node_id"] == child_node_id), None)
+            if not target or target["status"] != "succeeded" or not target["attempt_id"]:
+                raise EngineError("expected a succeeded child owned by this parent", code="invalid_graph")
+            scoped = self._graph_nodes(conn, task_id, child["requirement_id"])
+            reset = {child_node_id}
+            while additions := {n["node_id"] for n in scoped
+                                if reset.intersection(n["depends_on"])} - reset:
+                reset.update(additions)
+            if (any(n["kind"] != "agent" or n["status"] != "succeeded"
+                    for n in scoped if n["node_id"] in reset)
+                    or child != self._graph_child_requirement_snapshot_locked(
+                        conn, self._get(task_id), context["node"],
+                    )):
+                raise EngineError("child changed or rework would affect a gate", code="state_conflict")
+            now = now_iso()
+            self._finish_graph_attempt_locked(
+                conn, task_id, context["node"], context["attempt"], outcome="yielded",
+                summary=feedback, verdict=None, finished_at=now,
+            )
+            conn.execute("UPDATE nodes SET status='waiting_children' WHERE node_id=?", (node_id,))
+            conn.execute("UPDATE requirements SET status='running' WHERE requirement_id=?",
+                         (child["requirement_id"],))
+            conn.executemany("UPDATE nodes SET status='pending' WHERE node_id=?",
+                             [(key,) for key in sorted(reset)])
+            round_no = 1 + conn.execute(
+                "SELECT COUNT(*) FROM task_events WHERE task_id=? "
+                "AND event_type='requirement_graph_node_reopened' "
+                "AND json_extract(payload_json,'$.source')='parent_rework' "
+                "AND json_extract(payload_json,'$.node_id')=?",
+                (task_id, child_node_id),
+            ).fetchone()[0]
+            self.db.add_event(
+                task_id, actor, "requirement_graph_node_reopened", feedback,
+                {"source": "parent_rework", "node_id": child_node_id,
+                 "previous_attempt_id": target["attempt_id"], "previous_status": target["status"],
+                 "parent_node_id": node_id, "parent_attempt_id": attempt_id,
+                 "rejection_round": round_no, "reset_node_ids": sorted(reset)},
+            )
+            root_id = context["root_requirement_id"]
+            self._sync_requirement_graph_task_result_locked(conn, task_id)
+            self._refresh_requirement_graph_locked(conn, task_id, root_id)
+            rolled = self._rollup_requirement_graph_locked(conn, self._get(task_id), root_id)
+            return {"ok": True, "node_status": "waiting_children", "rejection_round": round_no, **rolled}
 
     def reclaim_expired_requirement_graph_leases(self, *, as_of=None) -> int:
         """Fence timed-out graph attempts, append their outcome, and retry within task limits."""
@@ -6641,7 +6915,7 @@ class TaskEngine(MergeQueueMixin):
                     row["task_id"], conn=conn,
                 )
                 next_status = "failed" if rollout_id else (
-                    "pending" if failures <= max(0, int(task.get("max_retries", 2))) else "failed"
+                    "pending" if failures <= self._graph_retry_limit(task, node) else "failed"
                 )
                 if rollout_id:
                     self._trip_requirement_graph_batch_locked(
@@ -6659,6 +6933,115 @@ class TaskEngine(MergeQueueMixin):
                 self._rollup_requirement_graph_locked(conn, self._get(row["task_id"]), root_id)
                 reclaimed += 1
         return reclaimed
+
+    def detect_stalled_requirement_graph_attempts(self, *, as_of=None) -> dict[str, int]:
+        """Warn on silent live attempts, then hold them with a durable progress checkpoint."""
+        now_value = as_of or now_dt()
+        now = iso(now_value) if isinstance(now_value, datetime) else str(now_value)
+        warning_after = self.settings.requirement_graph_progress_warning_seconds
+        block_after = self.settings.requirement_graph_progress_block_seconds
+        warned = 0
+        blocked = 0
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT attempt.*,node.status AS node_status FROM attempt_history AS attempt "
+                "JOIN nodes AS node ON node.node_id=attempt.node_id "
+                "JOIN requirement_graph_runtime AS runtime ON runtime.task_id=attempt.task_id "
+                "WHERE attempt.outcome='running' AND attempt.lease_expires_at>? "
+                "AND node.status='running' ORDER BY attempt.started_at,attempt.attempt_id",
+                (now,),
+            ).fetchall()
+            for row in rows:
+                if not row["started_at"]:
+                    continue
+                latest = conn.execute(
+                    "SELECT id,created_at,content FROM task_events WHERE task_id=? "
+                    "AND event_type=? AND json_extract(payload_json,'$.execution_owner')=? "
+                    "AND json_extract(payload_json,'$.node_id')=? "
+                    "AND json_extract(payload_json,'$.attempt_id')=? "
+                    "ORDER BY created_at DESC,id DESC LIMIT 1",
+                    (row["task_id"], EventType.PROGRESS.value, "requirement_graph",
+                     row["node_id"], row["attempt_id"]),
+                ).fetchone()
+                checkpoint_at = latest["created_at"] if latest else row["started_at"]
+                try:
+                    last_activity = datetime.fromisoformat(checkpoint_at.replace("Z", "+00:00"))
+                    current = datetime.fromisoformat(now.replace("Z", "+00:00"))
+                except (TypeError, ValueError):
+                    continue
+                idle_seconds = max(0.0, (current - last_activity).total_seconds())
+                checkpoint = {
+                    "attempt_id": row["attempt_id"],
+                    "fence": row["ordinal"],
+                    "started_at": row["started_at"],
+                    "last_progress_at": latest["created_at"] if latest else None,
+                    "last_progress_message": latest["content"] if latest else None,
+                    "idle_seconds": int(idle_seconds),
+                }
+                warning_exists = conn.execute(
+                    "SELECT 1 FROM task_events WHERE task_id=? "
+                    "AND event_type='requirement_graph_node_stall_warning' "
+                    "AND json_extract(payload_json,'$.attempt_id')=? LIMIT 1",
+                    (row["task_id"], row["attempt_id"]),
+                ).fetchone()
+                if idle_seconds >= warning_after and warning_exists is None:
+                    self.db.add_event(
+                        row["task_id"], "system", "requirement_graph_node_stall_warning",
+                        f"Node {row['node_id']} has made no reported progress for {int(idle_seconds)} seconds",
+                        {"node_id": row["node_id"], **checkpoint,
+                         "warning_after_seconds": warning_after},
+                        created_at=now,
+                    )
+                    warned += 1
+                if idle_seconds < block_after:
+                    continue
+                attempt = dict(row)
+                attempt["session_ref"] = json.loads(attempt.pop("session_ref_json") or "{}")
+                node_row = conn.execute(
+                    "SELECT * FROM nodes WHERE task_id=? AND node_id=?",
+                    (row["task_id"], row["node_id"]),
+                ).fetchone()
+                if node_row is None:
+                    continue
+                node = self._decode_graph_node(node_row)
+                summary = (
+                    f"No progress was reported for {int(idle_seconds)} seconds. "
+                    "Execution is held for a human decision.\n"
+                    f"Checkpoint: last progress at {checkpoint['last_progress_at'] or 'attempt start'}.\n"
+                    f"Last progress: {checkpoint['last_progress_message'] or '[no progress report]'}"
+                )
+                self._finish_graph_attempt_locked(
+                    conn, row["task_id"], node, attempt, outcome="blocked",
+                    summary=summary, verdict="blocked", finished_at=now,
+                )
+                conn.execute(
+                    "UPDATE nodes SET status='in_review' WHERE task_id=? AND node_id=? "
+                    "AND status='running'",
+                    (row["task_id"], row["node_id"]),
+                )
+                question = (
+                    f"Node {row['node_id']} stopped after {int(idle_seconds)} seconds without "
+                    "reported progress. The last progress checkpoint is available in the Node result."
+                )
+                self.db.update_task(
+                    row["task_id"], blocking_question=question, needs_human=True,
+                )
+                self.db.add_event(
+                    row["task_id"], "system", "requirement_graph_node_stall_blocked",
+                    question,
+                    {"node_id": row["node_id"], **checkpoint,
+                     "block_after_seconds": block_after},
+                    created_at=now,
+                )
+                root_id = conn.execute(
+                    "SELECT root_requirement_id FROM requirement_graph_runtime WHERE task_id=?",
+                    (row["task_id"],),
+                ).fetchone()["root_requirement_id"]
+                self._sync_requirement_graph_task_result_locked(conn, row["task_id"])
+                self._refresh_requirement_graph_locked(conn, row["task_id"], root_id)
+                self._rollup_requirement_graph_locked(conn, self._get(row["task_id"]), root_id)
+                blocked += 1
+        return {"warned": warned, "blocked": blocked}
 
     def _verify_external_release_ancestor_inputs_locked(
         self, conn, task: dict[str, Any], graph: RequirementGraph, release: GraphNode,
@@ -7131,7 +7514,7 @@ class TaskEngine(MergeQueueMixin):
                 target_id = node.get("on_reject")
                 rework_snapshot: dict[str, Any] = {}
                 if (not target_id or target_id == "needs_human"
-                        or rejections > node["max_reject_rounds"]):
+                        or (not node.get("split_retry_policy") and rejections > node["max_reject_rounds"])):
                     conn.execute("UPDATE nodes SET status='blocked' WHERE node_id=?", (node_id,))
                 elif target_id == node_id:
                     rework_snapshot = self._graph_rework_target_snapshot_locked(
@@ -7160,7 +7543,7 @@ class TaskEngine(MergeQueueMixin):
                 "node_id": node_id, "attempt_id": attempt_id, "verdict": verdict,
                 "upstream_artifacts": upstream, "input_digest": attempt["input_digest"],
                 "rejection_round": None if approved else rejections,
-                "max_reject_rounds": None if approved else node["max_reject_rounds"],
+                "max_reject_rounds": None if approved or node["split_retry_policy"] else node["max_reject_rounds"],
                 **({} if approved else rework_snapshot),
                 "on_reject": None if approved else node.get("on_reject"),
             }
@@ -9150,6 +9533,9 @@ class TaskEngine(MergeQueueMixin):
     def _current_graph_code_deliveries_locked(self, conn, task: dict[str, Any]) -> list[dict[str, Any]]:
         """Return only publications from each writer's current successful attempt."""
         graph = self._load_requirement_graph(conn, task["id"])
+        root_requirement_id = next(
+            item.requirement_id for item in graph.requirements if item.depth == 0
+        )
         latest_by_node: dict[str, GraphAttemptHistory] = {}
         for attempt in graph.attempt_history:
             current = latest_by_node.get(attempt.node_id)
@@ -9157,7 +9543,8 @@ class TaskEngine(MergeQueueMixin):
                 latest_by_node[attempt.node_id] = attempt
         deliveries: list[dict[str, Any]] = []
         for node in graph.nodes:
-            if node.kind != "agent" or not node.publishes_code:
+            if (node.requirement_id != root_requirement_id
+                    or node.kind != "agent" or not node.publishes_code):
                 continue
             if node.status == "skipped":
                 continue
@@ -10050,7 +10437,10 @@ class TaskEngine(MergeQueueMixin):
                 or not ceiling <= historical_permissions
                 or not required <= ceiling):
             return False
-        if node.get("can_expand") or node.get("require_code_delivery"):
+        if node.get("require_code_delivery") or conn.execute(
+            "SELECT 1 FROM requirements WHERE task_id=? AND parent_node_id=?",
+            (task_id, node["node_id"]),
+        ).fetchone():
             return False
 
         attempts = conn.execute(
@@ -11268,9 +11658,15 @@ class TaskEngine(MergeQueueMixin):
                         code="state_conflict",
                         context={"node_id": candidate["node_id"], "status": candidate["status"]},
                     )
+            waiting_parent = conn.execute(
+                "SELECT parent_node_id FROM requirements WHERE requirement_id=? AND depth=1",
+                (selected["requirement_id"],),
+            ).fetchone()
             other_held = [
                 node["node_id"] for node in nodes
-                if node["node_id"] != selected["node_id"]
+                if not (waiting_parent and node["node_id"] == waiting_parent["parent_node_id"]
+                        and node["status"] == "waiting_children")
+                and node["node_id"] != selected["node_id"]
                 and node["node_id"] not in {item["node_id"] for item in reset_reviews}
                 and node["node_id"] not in reset_unstarted_release_tails
                 and node["node_id"] not in reset_blocked_descendants
