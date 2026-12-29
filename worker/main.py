@@ -1365,7 +1365,7 @@ class WorkerDaemon:
         pl = asyncio.create_task(self._poll_loop(stop_event))
         precheck = asyncio.create_task(self._merge_loop("precheck", stop_event))
         merge = asyncio.create_task(self._merge_loop("merge", stop_event))
-        cleanup = (asyncio.create_task(self.cleaner.run_loop(stop_event, self._running))
+        cleanup = (asyncio.create_task(self.cleaner.run_loop(stop_event, self._running, self._graph_claims))
                    if self.config.terminal_cleanup_enabled else None)
         try:
             await stop_event.wait()

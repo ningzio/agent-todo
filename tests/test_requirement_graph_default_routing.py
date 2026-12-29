@@ -216,3 +216,24 @@ def test_activation_validation_failure_rolls_back_graph_and_falls_back(stack, mo
         "AND event_type='requirement_graph_default_route_fallback'",
         (task["id"],),
     ) is not None
+
+
+def test_graph_cleanup_discovers_only_terminal_owner_and_keeps_cleaned_state(stack):
+    stack.settings.requirement_graph_default_routing_enabled = True
+    engine = stack.engine
+    task = _task(engine, "simple")
+    _heartbeat(engine)
+    worker = "osaka-a1-01"
+    tid = task["id"]
+    node = engine.get_requirement_graph_state(tid)["graph"]["nodes"][0]
+    engine.claim_requirement_graph_node(tid, node["node_id"], worker, executor="codex")
+    assert not engine.cleanup.lifecycle_candidates(worker)["tasks"]
+    # Simulate a graph workspace created before the lifecycle fix.
+    with stack.db.transaction() as conn:
+        conn.execute("DELETE FROM worker_workspaces WHERE task_id=?", (tid,))
+    engine.cancel_task(tid)
+    assert not engine.cleanup.lifecycle_candidates("other")["tasks"]
+    assert [r["id"] for r in engine.cleanup.lifecycle_candidates(worker)["tasks"]] == [tid]
+    with stack.db.transaction() as conn:
+        conn.execute("UPDATE worker_workspaces SET status='cleaned' WHERE task_id=?", (tid,))
+    assert not engine.cleanup.lifecycle_candidates(worker)["tasks"]

@@ -113,6 +113,7 @@ async def test_never_delete_nonterminal_or_locally_running_task(tmp_path, settin
         assert handle.workdir.exists()
         app.state.db.update_task(task["id"], status="done")
         assert await cleaner.run_once({task["id"]}) == []
+        assert await cleaner.run_once({"graph:abc"}, {"graph:abc": {"task_id": task["id"]}}) == []
         assert handle.workdir.exists()
 
 

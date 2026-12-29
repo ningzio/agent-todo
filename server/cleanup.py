@@ -64,6 +64,15 @@ class ArtifactCleanup:
 
     def lifecycle_candidates(self, worker_id: str) -> dict[str, Any]:
         with self.db.transaction() as c:
+            # Graph claims record the physical worker in the immutable top-level
+            # session ref. The owner_id is an agent, and a task may have run on
+            # several workers. Never infer ownership from adapter-supplied refs.
+            graph_tasks = {
+                row["task_id"] for row in c.execute(
+                    "SELECT DISTINCT task_id FROM attempt_history WHERE owner_kind='agent' "
+                    "AND json_extract(session_ref_json,'$.worker_id')=?", (worker_id,),
+                )
+            }
             # Event hooks only register tasks that pass through a worker after
             # the lifecycle cleaner is deployed. Discover legacy terminal workspaces
             # from immutable ownership history so the periodic owner loop can
@@ -82,7 +91,7 @@ class ArtifactCleanup:
                     if isinstance(ref, dict)
                 )
                 owners.add(task.get("locked_by_worker_id"))
-                if worker_id not in owners:
+                if worker_id not in owners and task["id"] not in graph_tasks:
                     continue
                 c.execute(
                     "INSERT OR IGNORE INTO worker_workspaces(task_id,worker_id,status,updated_at) "

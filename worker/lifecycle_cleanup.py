@@ -258,7 +258,8 @@ class TerminalArtifactCleaner(WorkerArtifactCleaner):
                                       **{k: report[k] for k in ("removed", "errors", "released_bytes", "disk")})
         return report
 
-    async def run_once(self, running: dict | set[str]) -> list[dict[str, Any]]:
+    async def run_once(self, running: dict | set[str],
+                       graph_claims: dict[str, dict[str, Any]] | None = None) -> list[dict[str, Any]]:
         with self.host_lock() as acquired:
             if not acquired:
                 return []
@@ -267,7 +268,11 @@ class TerminalArtifactCleaner(WorkerArtifactCleaner):
             for task in candidates["tasks"]:
                 if len(results) >= self.config.cleanup_batch_size:
                     break
-                if task["id"] in running:
+                # Graph executions are keyed by attempt, not task. A cancelled
+                # task can still have a local process winding down.
+                if task["id"] in running or any(
+                    claim["task_id"] == task["id"] for claim in (graph_claims or {}).values()
+                ):
                     continue
                 try:
                     results.append(await self.clean_task(task))
@@ -275,10 +280,11 @@ class TerminalArtifactCleaner(WorkerArtifactCleaner):
                     log.exception("cleanup reservation/report failed for %s; files remain retryable", task["id"])
             return results
 
-    async def run_loop(self, stop: asyncio.Event, running: dict) -> None:
+    async def run_loop(self, stop: asyncio.Event, running: dict,
+                       graph_claims: dict[str, dict[str, Any]] | None = None) -> None:
         while not stop.is_set():
             try:
-                await self.run_once(running)
+                await self.run_once(running, graph_claims)
             except Exception:
                 log.exception("terminal cleanup loop failed; retrying next cycle")
             try:
