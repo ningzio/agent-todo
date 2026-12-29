@@ -80,7 +80,7 @@ from .github import (
 )
 from .merge_queue import MergeQueueMixin, public_job
 from .notifier.dispatcher import NotificationDispatcher
-from .release import RELEASE_PERMISSIONS, ExternalReleaseRecord, release_actions
+from .release import RELEASE_PERMISSIONS, ExternalReleaseRecord, historical_release_leaf, release_actions, release_hint
 from .rework_authorizations import (
     CHECKPOINT_RETRY_GRANTS,
     REWORK_GRANTS,
@@ -1349,12 +1349,16 @@ class TaskEngine(MergeQueueMixin):
             raise EngineError("release target_branch must match the task PR base", code="invalid_arguments")
         # A historical graph can contain a held release tail. Never apply that
         # tail's instructions to a sibling, or the whole brief to a reviewer.
-        single_execute = (
-            nodes[0].node_key == "execute" if nodes else
-            task.get("current_stage") == "execute" and len(plan.get("stages", [])) == 1
-        )
+        check_brief = not dispatch
+        if dispatch and nodes is None:
+            check_brief = task.get("current_stage") == "execute" and len(plan.get("stages", [])) == 1
+        elif dispatch and nodes and nodes[0].node_key == "execute":
+            check_brief = not self.db.query_one(
+                "SELECT 1 FROM nodes WHERE task_id=? AND node_id<>? LIMIT 1",
+                (task["id"], nodes[0].node_id),
+            )
         brief = set()
-        if not child and (not dispatch or single_execute):
+        if not child and check_brief:
             brief = release_actions(task["title"], task.get("description"), task.get("acceptance_criteria"))
         covered: set[str] = set()
         if nodes is None:
@@ -1367,6 +1371,8 @@ class TaskEngine(MergeQueueMixin):
                 declared = set(stage.required_permissions) & RELEASE_PERMISSIONS
                 actions = release_actions(stage.label, stage.prompt_contract)
                 if intent and intent.node_key == stage.name:
+                    if declared - intent.permissions:
+                        raise EngineError("stage permissions exceed release scope", code="release_permission_conflict")
                     actions |= intent.permissions
                     if intent.operation == "approve" and not stage.human_gate:
                         raise EngineError("release approval requires a human gate", code="invalid_arguments")
@@ -1386,15 +1392,21 @@ class TaskEngine(MergeQueueMixin):
                 if node.kind == "approval":
                     continue
                 declared = set(node.required_permissions) & RELEASE_PERMISSIONS
-                actions = declared | release_actions(node.instruction, node.acceptance)
-                if dispatch and historical_release_leaf(task["id"], self._load_requirement_graph(
-                    self.db._conn, task["id"],
-                ), node.node_id):
+                actions = declared | release_actions(
+                    node.instruction, node.acceptance,
+                    key=node.node_key if (check_keys or child) and not scoped else "",
+                )
+                if (dispatch and task["id"] == _T704_RECOVERY_TASK_ID
+                        and historical_release_leaf(task["id"], self._load_requirement_graph(
+                            self.db._conn, task["id"],
+                        ), node.node_id)):
                     raise EngineError(
                         "historical release work requires external human operation and attestation",
                         code="release_permission_conflict",
                     )
                 if scoped:
+                    if declared - scoped.permissions:
+                        raise EngineError("Node permissions exceed release scope", code="release_permission_conflict")
                     actions |= scoped.permissions
                 if not actions:
                     continue
@@ -1731,7 +1743,6 @@ class TaskEngine(MergeQueueMixin):
                 "notify_policy",
                 "stage_executor",
                 "include_review",
-                "release",
             }
             for k, v in overrides.items():
                 if k in allowed and v is not None:
@@ -1754,15 +1765,6 @@ class TaskEngine(MergeQueueMixin):
                 task = {**task, "workflow_type": wf, "plan": plan, "stage_routes": {},
                         "current_stage": plan["stages"][0]["name"]}
                 fields.update(workflow_type=wf, plan=plan, stage_routes={}, current_stage=task["current_stage"])
-            elif overrides.get("release") is not None:
-                plan = {**task["plan"], "release": overrides["release"]}
-                task = {**task, "plan": plan}
-                fields["plan"] = plan
-            elif overrides.get("release") is not None:
-                declaration = ReleaseIntent.model_validate(overrides["release"])
-                plan = {**task["plan"], "release": declaration.model_dump()}
-                task = {**task, "plan": plan}
-                fields["plan"] = plan
             elif overrides.get("include_review") is not None and task["workflow_type"] == "design_first":
                 plan = dict(task["plan"])
                 available = plan.get("preset_stages", plan["stages"])
@@ -3127,6 +3129,7 @@ class TaskEngine(MergeQueueMixin):
                     "requirement_status": root.status,
                 },
                 "approval_contexts": approval_contexts,
+                **release_hint(task, graph.nodes),
                 "graph": graph.model_dump(mode="json"),
             }
 
@@ -5133,13 +5136,7 @@ class TaskEngine(MergeQueueMixin):
                 denied = f"Node {node_id} not found"
             if denied is None:
                 node = self._graph_node_with_dependencies(conn, row)
-                from .release import historical_release_leaf
-                current_graph = self._load_requirement_graph(conn, task_id)
-                if historical_release_leaf(task_id, current_graph, node_id):
-                    denied = "historical release work requires external human operation and attestation"
-                    denied_code = "release_permission_conflict"
-                else:
-                    self._preflight_release(task, [GraphNode.model_validate(node)], dispatch=True)
+                self._preflight_release(task, [GraphNode.model_validate(node)], dispatch=True)
                 ready_ids = {item["node_id"] for item in self._graph_ready_nodes_locked(
                     conn, task_id, runtime["root_requirement_id"],
                 )}
@@ -6606,7 +6603,6 @@ class TaskEngine(MergeQueueMixin):
         if intent and intent.node_key == node.node_key and intent.operation == "execute":
             actions |= intent.permissions
         # The only inferred historical graph is T-704's frozen, reviewed map.
-        from .release import historical_release_leaf
         if historical_release_leaf(task_id, graph, node.node_id):
             actions.add("deploy")
         if not actions:

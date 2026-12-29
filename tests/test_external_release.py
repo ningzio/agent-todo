@@ -336,3 +336,86 @@ def test_seal_rechecks_current_task_intent(client):
         engine.seal_requirement_graph(tid, 0)
     assert exc.value.code == "release_permission_conflict"
     assert not engine.get_requirement_graph_state(tid)["active"]
+
+
+@pytest.mark.parametrize("description", [
+    "已上线20261229.001。只合main不部署，部署等Wally。合并/部署节点权限与图状态收尾",
+    "pr.merge/deploy不下放，子以父分支为base父验收串行合并，最终只父交付。只合main不部署。",
+    "只读核验已合并 PR，检查部署状态。Verify deploy to production.",
+])
+def test_development_policy_does_not_block_dispatch(stack, description):
+    _exercise_dev_routes(stack, "Development", description, "")
+
+
+def _exercise_dev_routes(stack, title, description, acceptance):
+    engine = stack.engine
+    worker = "osaka-a1-01"
+    caps = ["codex", "linux", "server-ops"]
+    engine.heartbeat(WorkerHeartbeatRequest(worker_id=worker, capabilities=caps, max_concurrency=5))
+    args = dict(title=title, description=description, acceptance_criteria=acceptance,
+                workflow_type="dev_review", repo="agent-todo", required_capabilities=["server-ops"])
+    task = engine.create_task(TaskCreate(**args))
+    assert engine.claim(worker, caps)["id"] == task["id"]
+    draft = engine.create_task(TaskCreate(**args, draft=True))
+    assert engine.approve_proposal(draft["id"])["status"] == "queued"
+    stack.db.auto_assignment.set_project_enabled("agent-todo", True)
+    assert engine.auto_assign_queued()["assigned"] == 1
+    assert engine.claim(worker, caps)["id"] == draft["id"]
+    tid = engine.create_task(TaskCreate(**args, draft=True))["id"]
+    engine.create_requirement_graph_draft(tid)
+    engine.edit_requirement_graph_draft(tid, 0, [
+        {"node_key": "dev", "instruction": description, "required_capabilities": ["server-ops"],
+         "required_permissions": ["code.read", "task.claim", "task.submit"]},
+        {"node_key": "review", "depends_on": ["dev"], "required_gate": True,
+         "require_verdict": True, "on_reject": "dev"},
+    ])
+    engine.approve_proposal(tid)
+    state = engine.seal_requirement_graph(tid, 1)
+    node_id = next(n["node_id"] for n in state["graph"]["nodes"] if n["node_key"] == "dev")
+    assert engine.claim_requirement_graph_node(tid, node_id, worker)["node_id"] == node_id
+
+
+def test_deployment_migration_requires_explicit_human_route(client):
+    engine = client.app.state.engine
+    args = {"title": "部署漫读翻译修复到生产", "repo": "agent-todo",
+            "required_capabilities": ["server-ops"],
+            "release": {"node_key": "execute", "operation": "execute", "environment": "production"}}
+    with pytest.raises(EngineError, match="deploy"):
+        engine.create_task(TaskCreate(**args))
+    args["stage_overrides"] = {"execute": {"required_permissions": ["deploy"]}}
+    with pytest.raises(EngineError, match="human-only"):
+        engine.create_task(TaskCreate(**args))
+    receipt = call(client, "/mcp/muse", "muse-tok", "create_task", {**args, "executor": "human"})
+    task = engine._get(receipt["id"])
+    assert task["status"] == "in_review" and task_stage(task).human_gate
+    assert task_stage(task).required_permissions == ["deploy"]
+    assert task["plan"]["release"]["environment"] == "production"
+
+
+def test_scoped_verification_is_not_an_execution_grant(client):
+    receipt = call(client, "/mcp/muse", "muse-tok", "create_task", {"title": "Release readiness"})
+    assert "release_advisory" in receipt
+    engine = client.app.state.engine
+    intent = {"node_key": "deploy", "operation": "verify", "environment": "production"}
+    tid = engine.create_task(TaskCreate(title="check rollout", draft=True, repo="agent-todo",
+                                       release=intent))["id"]
+    engine.create_requirement_graph_draft(tid)
+    with pytest.raises(EngineError, match="exceed"):
+        engine.edit_requirement_graph_draft(tid, 0, [{"node_key": "deploy", "required_permissions": ["deploy"]}])
+    engine.edit_requirement_graph_draft(tid, 0, [{"node_key": "deploy", "instruction": "核验部署状态"}])
+    engine.approve_proposal(tid)
+    assert engine.seal_requirement_graph(tid, 1)["active"]
+
+
+def test_historical_release_instruction_does_not_freeze_independent_work(stack):
+    from test_requirement_graph_engine import _root_graph
+
+    task, _ = _root_graph(stack, nodes=[{"key": "execute"}, {"key": "ops"}])
+    tid = task["id"]
+    stack.db.update_task(tid, description="Merge PR #42 and deploy to production")
+    with stack.db.transaction() as conn:
+        conn.execute("UPDATE nodes SET instruction=? WHERE task_id=? AND node_key='ops'",
+                     ("Deploy to production", tid))
+    with pytest.raises(EngineError, match="deploy"):
+        stack.engine.claim_requirement_graph_node(tid, f"node:{tid}:ops", "osaka-a1-01")
+    assert stack.engine.claim_requirement_graph_node(tid, f"node:{tid}:execute", "osaka-a1-01")

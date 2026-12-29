@@ -22,6 +22,7 @@ from shared.workflows import task_stage
 
 from .db import Database
 from .engine import EngineError, TaskEngine, summarize
+from .release import release_hint
 from .task_queries import TaskQueries
 
 log = logging.getLogger(__name__)
@@ -281,6 +282,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
             actor="muse",
         )
         receipt = summarize(task)
+        receipt.update(release_hint(task))
         for field in ("description", "acceptance_criteria"):
             text = task[field] or ""
             receipt.update({field: text[:500], f"{field}_total_chars": len(text),

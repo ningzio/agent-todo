@@ -8,6 +8,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from shared.permissions import PERMISSION_GROUPS
+from shared.requirement_graph import Node, RequirementGraph
 
 RELEASE_PERMISSIONS = frozenset(PERMISSION_GROUPS["sensitive"])
 
@@ -64,9 +65,21 @@ def release_actions(*texts: str | None, key: str = "") -> set[str]:
     return actions
 
 
-def historical_release_leaf(task_id: str, graph, node_id: str) -> bool:
+def release_hint(task: dict, nodes: tuple[Node, ...] | list[Node] = ()) -> dict:
+    """Surface ambiguous language at planning time without changing eligibility."""
+    if (task.get("plan") or {}).get("release"):
+        return {}
+    texts = [task.get(field) or "" for field in ("title", "description", "acceptance_criteria")]
+    texts.extend(f"{n.node_key} {n.instruction} {n.acceptance}" for n in nodes)
+    if any(re.search(r"merge|deploy|release|合并|合\s*main|部署|上线", text, re.I) for text in texts):
+        return {"release_advisory": "Confirm scope before dispatch. Declare release.node_key, operation "
+                "and target_branch or environment for release work. Text grants no permissions."}
+    return {}
+
+
+def historical_release_leaf(task_id: str, graph: RequirementGraph, node_id: str) -> bool:
     """Name only the frozen release leaf from a reviewed T-704 mapping."""
-    from .rework_authorizations import T704_TASK, T704_DEVELOP
+    from .rework_authorizations import T704_DEVELOP, T704_REVIEW, T704_TASK
 
     if task_id != T704_TASK:
         return False
@@ -74,7 +87,10 @@ def historical_release_leaf(task_id: str, graph, node_id: str) -> bool:
     chain = ("develop", "independent_test", "cue_verify", "ning_release_decision", "deploy")
     if len(graph.requirements) != 1 or len(graph.nodes) != 10 or not set(chain) <= by_key.keys():
         return False
-    if by_key["develop"].node_id != T704_DEVELOP:
+    if (by_key["develop"].node_id != T704_DEVELOP
+            or by_key["independent_test"].node_id != T704_REVIEW
+            or by_key["ning_release_decision"].kind != "approval"
+            or not by_key["ning_release_decision"].required_gate):
         return False
     deploy = by_key["deploy"]
     return bool(
