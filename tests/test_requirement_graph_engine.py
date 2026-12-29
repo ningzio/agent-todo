@@ -37,6 +37,13 @@ def _new_task(stack, *, max_retries: int = 2):
     return task
 
 
+def _register_cue_worker(stack):
+    stack.engine.heartbeat(WorkerHeartbeatRequest(
+        worker_id="mac-local", name="Cue", capabilities=["cue", "macos"],
+        max_concurrency=3,
+    ))
+
+
 def _insert_requirement(
     db, task_id: str, requirement_id: str, *, status: str = "sealed",
     depth: int = 0, parent_requirement_id: str | None = None,
@@ -158,6 +165,71 @@ def _root_graph(
         )
     _activate(stack.engine, task, root)
     return task, root
+
+
+def _expandable_writer_graph(stack, *, root_node_count: int = 1):
+    _register_cue_worker(stack)
+    root_nodes = [{
+        "key": "parent",
+        "can_expand": True,
+        "permission_mode": "workspace-write",
+        "require_code_delivery": True,
+    }]
+    root_nodes.extend({"key": f"root-{index}"} for index in range(root_node_count - 1))
+    task, root = _root_graph(stack, nodes=root_nodes)
+    parent_id = f"node:{task['id']}:parent"
+    attempt = stack.engine.claim_requirement_graph_node(
+        task["id"], parent_id, "osaka-a1-01",
+    )
+    return task, root, parent_id, attempt
+
+
+def _child_spec(key: str, *, permission_mode: str = "readonly", **overrides):
+    if permission_mode == "readonly" and "legacy_stage_config" not in overrides:
+        overrides["legacy_stage_config"] = {"name": key, "default_executor": "cue"}
+    return {
+        "node_key": key,
+        "instruction": f"Complete the standalone work for {key}.",
+        "acceptance": f"Verify the expected {key} result.",
+        "permission_mode": permission_mode,
+        "required_permissions": [
+            "code.read", "task.claim", "task.submit",
+            *(["code.write"] if permission_mode == "workspace-write" else []),
+        ],
+        **overrides,
+    }
+
+
+def test_expandability_defaults_on_for_root_agent_nodes_only(stack):
+    root_nodes, _ = stack.engine._compile_requirement_node_specs(
+        "T-expand-default", "requirement:root", [{"node_key": "default"}],
+    )
+    child_nodes, _ = stack.engine._compile_requirement_node_specs(
+        "T-expand-default", "requirement:child", [{"node_key": "child"}], depth=1,
+    )
+    closed_nodes, _ = stack.engine._compile_requirement_node_specs(
+        "T-expand-default", "requirement:root-closed", [
+            {"node_key": "closed", "can_expand": False},
+        ],
+    )
+    dot_nodes, _ = stack.engine._compile_requirement_node_specs(
+        "T-expand-default", "requirement:root-dot", [
+            {"node_key": "dot", "legacy_stage_config": {"default_executor": "dot"}},
+        ],
+    )
+    assert root_nodes[0].can_expand is True
+    assert child_nodes[0].can_expand is False
+    assert closed_nodes[0].can_expand is False
+    assert dot_nodes[0].can_expand is False
+
+
+def test_dot_parent_expansion_is_rejected_before_graph_activation(stack):
+    with pytest.raises(EngineError, match="Dot's current protocol does not expose expand_plan"):
+        _root_graph(
+            stack,
+            stage_routes={"parent": {"executor": "dot"}},
+            nodes=[{"key": "parent", "can_expand": True}],
+        )
 
 
 def test_failed_graph_model_reroute_then_rework_uses_new_model_and_preserves_contracts(stack):
@@ -410,6 +482,7 @@ def test_failed_parallel_rework_restores_unattempted_cancelled_sibling_and_finis
 def test_failed_graph_rework_fails_closed_without_partial_mutation(stack, blocker):
     if blocker == "child_requirement":
         task = _new_task(stack, max_retries=0)
+        _register_cue_worker(stack)
         root = f"req:{task['id']}"
         failed_id = f"node:{task['id']}:failed-work"
         parent_id = f"node:{task['id']}:expand"
@@ -423,7 +496,13 @@ def test_failed_graph_rework_fails_closed_without_partial_mutation(stack, blocke
             parent_requirement_id=root, parent_node_id=parent_id,
             permission_ceiling=_PERMISSIONS,
         )
-        _insert_node(stack.db, task["id"], child_id, child_node_id, key="work")
+        _insert_node(
+            stack.db, task["id"], child_id, child_node_id, key="work",
+            capabilities=[],
+            instruction="Inspect the completed implementation.",
+            acceptance="Confirm the implementation passes the stated checks.",
+            legacy_stage_config={"default_executor": "cue"},
+        )
         _activate(stack.engine, task, root)
         failed = stack.engine.claim_requirement_graph_node(
             task["id"], failed_id, "osaka-a1-01", executor="codex",
@@ -5205,6 +5284,7 @@ def test_rejection_rework_is_local_bounded_and_notification_is_deduplicated(stac
 
 def test_child_requirement_waits_for_yield_then_wakes_parent_for_fresh_attempt(stack):
     task = _new_task(stack)
+    _register_cue_worker(stack)
     root = f"req:{task['id']}"
     parent_id = f"node:{task['id']}:expand"
     child_id = f"req:{task['id']}:child"
@@ -5216,7 +5296,13 @@ def test_child_requirement_waits_for_yield_then_wakes_parent_for_fresh_attempt(s
         parent_requirement_id=root, parent_node_id=parent_id,
         permission_ceiling=_PERMISSIONS,
     )
-    _insert_node(stack.db, task["id"], child_id, child_node_id, key="work")
+    _insert_node(
+        stack.db, task["id"], child_id, child_node_id, key="work",
+        capabilities=[],
+        instruction="Inspect the parent checkpoint.",
+        acceptance="Confirm the checkpoint is usable.",
+        legacy_stage_config={"default_executor": "cue"},
+    )
     _activate(stack.engine, task, root)
     assert [item["node_id"] for item in stack.engine.list_ready_requirement_nodes(task["id"])] == [parent_id]
 
@@ -5227,10 +5313,10 @@ def test_child_requirement_waits_for_yield_then_wakes_parent_for_fresh_attempt(s
     )
     assert yielded["ok"] is True
     assert [item["node_id"] for item in stack.engine.list_ready_requirement_nodes(task["id"])] == [child_node_id]
-    child_attempt = stack.engine.claim_requirement_graph_node(task["id"], child_node_id, "osaka-a1-01")
+    child_attempt = stack.engine.claim_requirement_graph_node(task["id"], child_node_id, "mac-local")
     stack.engine.finish_requirement_graph_node(
         task["id"], child_node_id, child_attempt["attempt_id"], child_attempt["fence"],
-        "osaka-a1-01", "child complete",
+        "mac-local", "child complete\nAgentTodo acceptance: satisfied",
     )
     parent = stack.db.query_one("SELECT status FROM nodes WHERE node_id=?", (parent_id,))
     assert parent["status"] == "ready"
@@ -5249,6 +5335,547 @@ def test_child_requirement_waits_for_yield_then_wakes_parent_for_fresh_attempt(s
     assert stack.db.query_one(
         "SELECT status FROM requirements WHERE requirement_id=?", (root,),
     )["status"] == "succeeded"
+
+
+def test_expand_plan_runs_one_writer_with_parallel_readonly_and_parent_integrates_delivery(stack):
+    task, root, parent_id, parent_attempt = _expandable_writer_graph(stack)
+    expanded = stack.engine.expand_requirement_graph(
+        task["id"], parent_id, parent_attempt["attempt_id"], parent_attempt["fence"],
+        "osaka-a1-01", 0, {"goal": "parent-owned integration"},
+        [
+            _child_spec("write", permission_mode="workspace-write", require_code_delivery=True),
+            _child_spec("review", required_permissions=["code.read", "task.claim", "task.submit"]),
+        ],
+        "Split implementation and independent review.", parent_commit_sha="c" * 40,
+    )
+    child_id = expanded["child_requirement_id"]
+    assert expanded["node_status"] == "waiting_children"
+    assert stack.db.query_one(
+        "SELECT outcome FROM attempt_history WHERE attempt_id=?",
+        (parent_attempt["attempt_id"],),
+    )["outcome"] == "yielded"
+    assert stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM attempt_history WHERE node_id=? AND outcome='running'",
+        (parent_id,),
+    )["n"] == 0
+
+    ready = stack.engine.list_ready_requirement_nodes(task["id"])
+    assert {item["node_key"] for item in ready} == {"write", "review"}
+    child_nodes = {item["node_key"]: item["node_id"] for item in ready}
+    writer = stack.engine.claim_requirement_graph_node(
+        task["id"], child_nodes["write"], "osaka-a1-01",
+    )
+    reviewer = stack.engine.claim_requirement_graph_node(
+        task["id"], child_nodes["review"], "mac-local",
+    )
+    assert writer["current_delivery"]["commit_sha"] == reviewer["current_delivery"]["commit_sha"] == "c" * 40
+    report = stack.engine.upload_requirement_graph_node_evidence(
+        task["id"], child_nodes["review"], reviewer["attempt_id"], reviewer["fence"],
+        "mac-local",
+        AttachmentUpload(
+            filename="review.md",
+            content_base64=base64.b64encode(b"independent child review").decode("ascii"),
+            media_type="text/markdown",
+        ),
+    )
+    delivery_sha = "a" * 40
+    writer_branch = graph_attempt_branch(task["id"], child_nodes["write"], writer["attempt_id"])
+    stack.engine.finish_requirement_graph_node(
+        task["id"], child_nodes["write"], writer["attempt_id"], writer["fence"],
+        "osaka-a1-01", "implementation completed\nAgentTodo acceptance: satisfied",
+        session_ref={"observed_head": "c" * 40, "published_branch": writer_branch, "commit_sha": delivery_sha},
+    )
+    stack.engine.finish_requirement_graph_node(
+        task["id"], child_nodes["review"], reviewer["attempt_id"], reviewer["fence"],
+        "mac-local", "independent review completed\nAgentTodo acceptance: satisfied",
+        session_ref={"observed_head": "c" * 40},
+    )
+    assert stack.db.query_one(
+        "SELECT requirement_id,node_id,attempt_id FROM artifacts WHERE artifact_id=?",
+        (report["id"],),
+    ) == {
+        "requirement_id": child_id,
+        "node_id": child_nodes["review"],
+        "attempt_id": reviewer["attempt_id"],
+    }
+    child_statuses = {
+        row["node_key"]: row["status"]
+        for row in stack.db.query_all(
+            "SELECT node_key,status FROM nodes WHERE requirement_id=?", (child_id,),
+        )
+    }
+    assert child_statuses == {"write": "succeeded", "review": "succeeded"}
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (parent_id,),
+    )["status"] == "ready"
+
+    resumed = stack.engine.claim_requirement_graph_node(
+        task["id"], parent_id, "osaka-a1-01",
+    )
+    assert resumed["fence"] == 2
+    assert resumed["current_delivery"]["commit_sha"] == delivery_sha
+    assert resumed["child_requirement"]["requirement_id"] == child_id
+    child_reports = {item["node_key"]: item for item in resumed["child_requirement"]["nodes"]}
+    assert child_reports["review"]["artifacts"][0]["id"] == report["id"]
+    assert child_reports["write"]["code_delivery"]["commit_sha"] == delivery_sha
+
+    parent_branch = graph_attempt_branch(task["id"], parent_id, resumed["attempt_id"])
+    final_sha = "b" * 40
+    stack.engine.finish_requirement_graph_node(
+        task["id"], parent_id, resumed["attempt_id"], resumed["fence"],
+        "osaka-a1-01", "integrated child delivery",
+        session_ref={
+            "observed_head": delivery_sha,
+            "published_branch": parent_branch,
+            "commit_sha": final_sha,
+        },
+    )
+    state = stack.engine.get_requirement_graph_state(task["id"])
+    root_deliveries = [
+        item for item in state["graph"]["deliverables"]
+        if item["requirement_id"] == root and item["code_delivery"]
+    ]
+    assert len(root_deliveries) == 1
+    assert root_deliveries[0]["code_delivery"]["attempt_id"] == resumed["attempt_id"]
+    accepted = stack.engine.accept_requirement_graph(task["id"], "parent integrated child output", actor="admin")
+    assert accepted["status"] == "done"
+
+
+def test_expand_plan_rejects_invalid_child_mechanics_without_yielding_parent(stack):
+    task, _root, parent_id, attempt = _expandable_writer_graph(stack)
+    good_writer = _child_spec(
+        "write", permission_mode="workspace-write", require_code_delivery=True,
+    )
+    valid_read = _child_spec("read")
+    too_many = [_child_spec(f"node-{index}") for index in range(9)]
+    incomplete = {**valid_read, "acceptance": " "}
+    cycle = [
+        _child_spec("left", depends_on=["right"]),
+        _child_spec("right", depends_on=["left"]),
+    ]
+    multiple_writers = [
+        good_writer,
+        _child_spec("write-2", permission_mode="workspace-write", require_code_delivery=True),
+    ]
+    over_permission = _child_spec(
+        "over-permission",
+        required_permissions=["code.read", "task.claim", "task.submit", "project.view"],
+        session_permissions_max=["code.read", "task.claim", "task.submit", "project.view"],
+    )
+    forbidden_release = _child_spec(
+        "release", required_permissions=["code.read", "task.claim", "task.submit", "pr.merge"],
+        session_permissions_max=["code.read", "task.claim", "task.submit", "pr.merge"],
+    )
+    unsafe_readonly_route = _child_spec(
+        "codex-readonly",
+        legacy_stage_config={"name": "codex-readonly", "default_executor": "codex"},
+    )
+    unsafe_antigravity_route = _child_spec(
+        "agy-readonly",
+        legacy_stage_config={"name": "agy-readonly", "default_executor": "antigravity"},
+    )
+    unsafe_auto_route = _child_spec(
+        "auto-readonly",
+        legacy_stage_config={"name": "auto-readonly", "default_executor": "auto"},
+    )
+    for nodes, match in (
+        (too_many, "1..8 Nodes"),
+        ([incomplete], "self-contained instruction and acceptance"),
+        ([_child_spec("reference", instruction="见父任务")], "self-contained"),
+        ([_child_spec("nested", can_expand=True)], "depth-1"),
+        ([_child_spec("deploy", required_permissions=["deploy"])],
+         "parent's current authorization|parent Node ceiling"),
+        ([_child_spec("read", session_permissions_max=[*_PERMISSIONS, "code.write"])], "readonly"),
+        ([_child_spec("bad", depends_on=["unknown"])], "unknown sibling"),
+        ([valid_read, valid_read], "unique"),
+        ([], "1..8"),
+        (cycle, "dependency cycle"),
+        (multiple_writers, "at most one workspace-write Node"),
+        ([over_permission], "parent's current authorization|parent Node ceiling"),
+        ([forbidden_release], "parent's current authorization|parent Node ceiling|pr.merge and deploy"),
+        ([unsafe_readonly_route], "Codex cannot prove read-only isolation"),
+        ([unsafe_antigravity_route], "Antigravity graph execution requires"),
+        ([unsafe_auto_route], "unreachable child Node"),
+    ):
+        with pytest.raises(EngineError, match=match):
+            stack.engine.expand_requirement_graph(
+                task["id"], parent_id, attempt["attempt_id"], attempt["fence"],
+                "osaka-a1-01", 0, {"goal": "invalid plan"}, nodes, parent_commit_sha="c" * 40,
+            )
+        assert stack.db.query_one(
+            "SELECT status FROM nodes WHERE node_id=?", (parent_id,),
+        )["status"] == "running"
+        assert stack.db.query_one(
+            "SELECT COUNT(*) AS n FROM requirements WHERE task_id=? AND depth=1",
+            (task["id"],),
+        )["n"] == 0
+
+
+@pytest.mark.parametrize("require_verdict", [False, True])
+def test_expand_plan_required_gate_auto_routes_still_preflight_child_candidates(
+    stack, require_verdict,
+):
+    task, _root, parent_id, attempt = _expandable_writer_graph(stack)
+    invalid_auto = _child_spec(
+        "auto-required-gate",
+        legacy_stage_config={"name": "auto-required-gate", "default_executor": "auto"},
+        required_gate=True,
+        require_verdict=require_verdict,
+    )
+    invalid_dot = _child_spec(
+        "unauthorized-dot-gate",
+        legacy_stage_config={"name": "unauthorized-dot-gate", "default_executor": "dot"},
+        required_gate=True,
+        require_verdict=require_verdict,
+    )
+    invalid_dot_writer = _child_spec(
+        "dot-writer-gate",
+        permission_mode="workspace-write",
+        legacy_stage_config={"name": "dot-writer-gate", "default_executor": "dot"},
+        required_gate=True,
+        require_verdict=require_verdict,
+    )
+
+    for child in (invalid_auto, invalid_dot, invalid_dot_writer):
+        with pytest.raises(EngineError, match="unreachable child Node"):
+            stack.engine.expand_requirement_graph(
+                task["id"], parent_id, attempt["attempt_id"], attempt["fence"],
+                "osaka-a1-01", 0, {"goal": "reject an automatic gate without an executable route"},
+                [child], parent_commit_sha="c" * 40,
+            )
+        assert stack.db.query_one(
+            "SELECT status FROM nodes WHERE node_id=?", (parent_id,),
+        )["status"] == "running"
+        assert stack.db.query_one(
+            "SELECT COUNT(*) AS n FROM requirements WHERE task_id=? AND depth=1",
+            (task["id"],),
+        )["n"] == 0
+
+
+def test_expand_plan_required_gate_auto_cue_keeps_automatic_verdict_route(stack):
+    task, _root, parent_id, attempt = _expandable_writer_graph(stack)
+    child = _child_spec(
+        "cue-verdict-gate",
+        legacy_stage_config={"name": "cue-verdict-gate", "default_executor": "cue"},
+        required_gate=True,
+        require_verdict=True,
+    )
+    expanded = stack.engine.expand_requirement_graph(
+        task["id"], parent_id, attempt["attempt_id"], attempt["fence"],
+        "osaka-a1-01", 0, {"goal": "cue performs the automatic verdict"},
+        [child], parent_commit_sha="c" * 40,
+    )
+    child_id = stack.engine.list_ready_requirement_nodes(task["id"])[0]["node_id"]
+    assert expanded["node_status"] == "waiting_children"
+    claim = stack.engine.claim_requirement_graph_node(task["id"], child_id, "mac-local")
+    assert claim["executor"] == "cue"
+    claimed_node = next(
+        item for item in stack.engine.get_requirement_graph_state(task["id"])["graph"]["nodes"]
+        if item["node_id"] == child_id
+    )
+    assert claimed_node["required_gate"] is True
+    assert claimed_node["require_verdict"] is True
+
+
+def test_expand_plan_rejects_total_node_overflow(stack):
+    task, _root, parent_id, attempt = _expandable_writer_graph(stack, root_node_count=53)
+    with pytest.raises(EngineError, match="at most 60 Nodes"):
+        stack.engine.expand_requirement_graph(
+            task["id"], parent_id, attempt["attempt_id"], attempt["fence"],
+            "osaka-a1-01", 0, {"goal": "too many nodes"},
+            [_child_spec(f"child-{index}") for index in range(8)],
+        )
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (parent_id,),
+    )["status"] == "running"
+
+
+def test_expand_plan_cannot_delegate_permissions_removed_from_live_parent_grant(stack):
+    write_permissions = [*_PERMISSIONS, "code.write"]
+    task, _ = _root_graph(stack, nodes=[{
+        "key": "parent", "can_expand": True, "permission_mode": "workspace-write",
+        "require_code_delivery": True, "permissions": write_permissions,
+        "session_permissions": [*write_permissions, "project.view"],
+    }])
+    parent_id = f"node:{task['id']}:parent"
+    parent_attempt = stack.engine.claim_requirement_graph_node(
+        task["id"], parent_id, "osaka-a1-01",
+    )
+    parent_agent_id = parent_attempt["agent_id"]
+    parent_grant = stack.db.query_one(
+        "SELECT id,permissions_json FROM project_agent_grants "
+        "WHERE project_id='agent-todo' AND agent_id=? AND enabled=1",
+        (parent_agent_id,),
+    )
+    original_grant = set(json.loads(parent_grant["permissions_json"]))
+    assert "project.view" in original_grant
+
+    other_permissions = sorted({*write_permissions, "project.view"})
+    timestamp = now_iso()
+    with stack.db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO agents(id,agent_type,display_name,deployment_kind,status,permissions_json,"
+            "capabilities_json,max_concurrency,user_id,workspace_id,created_at,updated_at) "
+            "VALUES ('independent-codex','codex','Independent Codex','local','active',?,?,2,"
+            "'ning','default',?,?)",
+            (canonical_json(other_permissions), canonical_json(["codex", "linux", "server-ops"]),
+             timestamp, timestamp),
+        )
+        conn.execute(
+            "INSERT INTO agent_instances(id,agent_id,instance_name,worker_id,executor,deployment_kind,"
+            "status,identity_source,max_concurrency,user_id,workspace_id,created_at,updated_at) "
+            "VALUES ('instance:independent-codex','independent-codex','Independent Codex',"
+            "'osaka-a2-02','codex','local','active','legacy_self_reported',2,'ning','default',?,?)",
+            (timestamp, timestamp),
+        )
+        conn.execute(
+            "INSERT INTO project_agent_grants(id,project_id,agent_id,permissions_json,enabled,user_id,"
+            "workspace_id,created_at,updated_at) VALUES ('grant:agent-todo:independent-codex',"
+            "'agent-todo','independent-codex',?,1,'ning','default',?,?)",
+            (canonical_json(other_permissions), timestamp, timestamp),
+        )
+    stack.engine.heartbeat(WorkerHeartbeatRequest(
+        worker_id="osaka-a2-02", name="Independent Codex",
+        capabilities=["codex", "linux", "server-ops"], max_concurrency=2,
+    ))
+
+    reduced_grant = sorted(original_grant - {"project.view"})
+    with stack.db.transaction() as conn:
+        conn.execute(
+            "UPDATE project_agent_grants SET permissions_json=? WHERE id=?",
+            (canonical_json(reduced_grant), parent_grant["id"]),
+        )
+    child = _child_spec(
+        "project-reader", permission_mode="workspace-write",
+        required_permissions=[*_PERMISSIONS, "project.view", "code.write"],
+        session_permissions_max=[*_PERMISSIONS, "project.view", "code.write"],
+    )
+    with pytest.raises(EngineError, match="parent's current authorization"):
+        stack.engine.expand_requirement_graph(
+            task["id"], parent_id, parent_attempt["attempt_id"], parent_attempt["fence"],
+            "osaka-a1-01", 0, {"goal": "delegate within current grant"}, [child],
+            parent_commit_sha="c" * 40,
+        )
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (parent_id,),
+    )["status"] == "running"
+    assert stack.db.query_one(
+        "SELECT COUNT(*) AS n FROM requirements WHERE task_id=? AND depth=1", (task["id"],),
+    )["n"] == 0
+
+    with stack.db.transaction() as conn:
+        conn.execute(
+            "UPDATE project_agent_grants SET permissions_json=? WHERE id=?",
+            (canonical_json(sorted(original_grant)), parent_grant["id"]),
+        )
+    expanded = stack.engine.expand_requirement_graph(
+        task["id"], parent_id, parent_attempt["attempt_id"], parent_attempt["fence"],
+        "osaka-a1-01", 0, {"goal": "delegate within current grant"}, [child],
+        parent_commit_sha="c" * 40,
+    )
+    child_node, = stack.engine.list_ready_requirement_nodes(task["id"])
+    claimed = stack.engine.claim_requirement_graph_node(
+        task["id"], child_node["node_id"], "osaka-a2-02",
+    )
+    assert expanded["node_status"] == "waiting_children"
+    assert claimed["agent_id"] == "independent-codex"
+
+
+def test_draft_child_yield_rechecks_parent_live_permission_ceiling(stack):
+    write_permissions = [*_PERMISSIONS, "code.write"]
+    task, root = _root_graph(stack, nodes=[{
+        "key": "parent", "can_expand": True, "permission_mode": "workspace-write",
+        "require_code_delivery": True, "permissions": write_permissions,
+        "session_permissions": [*write_permissions, "project.view"],
+    }])
+    parent_id = f"node:{task['id']}:parent"
+    parent_attempt = stack.engine.claim_requirement_graph_node(
+        task["id"], parent_id, "osaka-a1-01",
+    )
+    parent_grant = stack.db.query_one(
+        "SELECT id,permissions_json FROM project_agent_grants "
+        "WHERE project_id='agent-todo' AND agent_id=? AND enabled=1",
+        (parent_attempt["agent_id"],),
+    )
+    original_grant = set(json.loads(parent_grant["permissions_json"]))
+    child_id = f"child:{task['id']}"
+    child_node_id = f"node:{task['id']}:child-write"
+    _insert_requirement(
+        stack.db, task["id"], child_id, status="draft", depth=1,
+        parent_requirement_id=root, parent_node_id=parent_id,
+        permission_ceiling=[*write_permissions, "project.view"],
+    )
+    _insert_node(
+        stack.db, task["id"], child_id, child_node_id, key="child-write",
+        permission_mode="workspace-write", require_code_delivery=True,
+        permissions=[*_PERMISSIONS, "project.view", "code.write"],
+        session_permissions=[*_PERMISSIONS, "project.view", "code.write"],
+        instruction="Implement the requested project reader.",
+        acceptance="Confirm the reader returns the requested project data.",
+    )
+    with stack.db.transaction() as conn:
+        conn.execute(
+            "UPDATE project_agent_grants SET permissions_json=? WHERE id=?",
+            (canonical_json(sorted(original_grant - {"project.view"})), parent_grant["id"]),
+        )
+    with pytest.raises(EngineError, match="parent's current authorization"):
+        stack.engine.yield_requirement_graph_node_for_children(
+            task["id"], parent_id, parent_attempt["attempt_id"], parent_attempt["fence"],
+            "osaka-a1-01", child_id, "delegate a previously drafted child",
+        )
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (parent_id,),
+    )["status"] == "running"
+    assert stack.db.query_one(
+        "SELECT status FROM requirements WHERE requirement_id=?", (child_id,),
+    )["status"] == "draft"
+
+
+@pytest.mark.parametrize(("writer_keys", "message"), [
+    (("write-a", "write-b"), "at most one workspace-write Node"),
+    (("write-a",), "pre-drafted child writer needs a parent checkpoint"),
+])
+def test_draft_child_yield_rechecks_writer_contract_before_parent_wait(stack, writer_keys, message):
+    write_permissions = [*_PERMISSIONS, "code.write"]
+    task, root = _root_graph(stack, nodes=[{
+        "key": "parent", "can_expand": True, "permission_mode": "workspace-write",
+        "require_code_delivery": True, "permissions": write_permissions,
+    }])
+    parent_id = f"node:{task['id']}:parent"
+    child_id = f"child:{task['id']}"
+    _insert_requirement(
+        stack.db, task["id"], child_id, status="draft", depth=1,
+        parent_requirement_id=root, parent_node_id=parent_id,
+        permission_ceiling=write_permissions,
+    )
+    for key in writer_keys:
+        _insert_node(
+            stack.db, task["id"], child_id, f"node:{task['id']}:{key}", key=key,
+            permission_mode="workspace-write", require_code_delivery=True,
+            permissions=write_permissions, session_permissions=write_permissions,
+            instruction=f"Implement {key}.", acceptance=f"Verify {key}.",
+        )
+    _activate(stack.engine, task, root)
+    parent_attempt = stack.engine.claim_requirement_graph_node(
+        task["id"], parent_id, "osaka-a1-01",
+    )
+    with pytest.raises(EngineError, match=message):
+        stack.engine.yield_requirement_graph_node_for_children(
+            task["id"], parent_id, parent_attempt["attempt_id"], parent_attempt["fence"],
+            "osaka-a1-01", child_id, "pre-drafted two-writer child plan",
+        )
+    assert stack.db.query_one(
+        "SELECT status FROM nodes WHERE node_id=?", (parent_id,),
+    )["status"] == "running"
+    assert stack.db.query_one(
+        "SELECT status FROM requirements WHERE requirement_id=?", (child_id,),
+    )["status"] == "draft"
+
+
+def test_split_retry_policy_does_not_consume_execution_retry_budget(stack):
+    _register_cue_worker(stack)
+    task, _ = _root_graph(stack, max_retries=8, nodes=[{"key": "parent", "can_expand": True}])
+    tid = task["id"]
+    parent = f"node:{tid}:parent"
+    worker = "osaka-a1-01"
+    attempt = stack.engine.claim_requirement_graph_node(tid, parent, worker)
+    stack.engine.expand_requirement_graph(
+        tid, parent, attempt["attempt_id"], attempt["fence"], worker, 0, {},
+        [_child_spec("review", require_verdict=True, on_reject="review")],
+    )
+    child = stack.engine.list_ready_requirement_nodes(tid)[0]["node_id"]
+    for index in range(6):
+        current = stack.engine.claim_requirement_graph_node(tid, child, "mac-local")
+        result = stack.engine.finish_requirement_graph_node(
+            tid, child, current["attempt_id"], current["fence"], "mac-local",
+            "revise" if index < 3 else "execution failed",
+            verdict="changes_requested" if index < 3 else None,
+            outcome="completed" if index < 3 else "failed",
+        )
+        assert result["node_status"] == ("ready" if index < 5 else "failed")
+    assert [row["outcome"] for row in stack.db.query_all(
+        "SELECT outcome FROM attempt_history WHERE node_id=? ORDER BY ordinal", (child,),
+    )] == ["rejected"] * 3 + ["failed"] * 3
+
+
+def test_parent_can_return_child_repeatedly_with_feedback_and_fresh_fences(stack):
+    _register_cue_worker(stack)
+    task, _ = _root_graph(stack, max_retries=0, nodes=[{"key": "parent", "can_expand": True}])
+    tid = task["id"]
+    parent = f"node:{tid}:parent"
+    worker = "osaka-a1-01"
+    attempt = stack.engine.claim_requirement_graph_node(tid, parent, worker)
+    stack.engine.expand_requirement_graph(
+        tid, parent, attempt["attempt_id"], attempt["fence"], worker, 0, {},
+        [_child_spec("draft"), _child_spec("check", depends_on=["draft"])],
+    )
+    target = stack.engine.list_ready_requirement_nodes(tid)[0]["node_id"]
+    for round_no in range(4):
+        for key in ("draft", "check"):
+            ready, = stack.engine.list_ready_requirement_nodes(tid)
+            assert ready["node_key"] == key
+            current = stack.engine.claim_requirement_graph_node(tid, ready["node_id"], "mac-local")
+            if round_no and key == "draft":
+                assert current["rework_feedback"]["reason"] == f"revise {round_no}"
+                assert current["rework_feedback"]["rejection_round"] == round_no
+            stack.engine.finish_requirement_graph_node(
+                tid, ready["node_id"], current["attempt_id"], current["fence"], "mac-local",
+                f"{key} pass {round_no}\nAgentTodo acceptance: satisfied",
+            )
+        resumed = stack.engine.claim_requirement_graph_node(tid, parent, worker)
+        args = (tid, parent, resumed["attempt_id"], resumed["fence"], worker)
+        assert resumed["fence"] == round_no + 2
+        if round_no == 3:
+            assert stack.engine.finish_requirement_graph_node(*args, "accepted")["root_status"] == "awaiting_acceptance"
+            break
+        with pytest.raises(EngineError, match="owned by this parent"):
+            stack.engine.request_child_rework(*args, parent, "wrong target")
+        result = stack.engine.request_child_rework(*args, target, f"revise {round_no + 1}")
+        assert result["rejection_round"] == round_no + 1
+        with pytest.raises(EngineError, match="stale"):
+            stack.engine.request_child_rework(*args, target, "late")
+
+
+def test_graph_no_progress_warns_then_blocks_with_last_checkpoint(stack):
+    settings = stack.settings.model_copy(update={
+        "requirement_graph_progress_warning_seconds": 5,
+        "requirement_graph_progress_block_seconds": 10,
+    })
+    stack.engine.settings = settings
+    task, root = _root_graph(stack)
+    node_id = f"node:{task['id']}:only"
+    attempt = stack.engine.claim_requirement_graph_node(task["id"], node_id, "osaka-a1-01")
+    started = datetime.fromisoformat(attempt["lease_expires_at"]) - timedelta(seconds=90)
+    warning = stack.engine.detect_stalled_requirement_graph_attempts(
+        as_of=started + timedelta(seconds=6),
+    )
+    assert warning == {"warned": 1, "blocked": 0}
+    assert stack.db.get_task(task["id"])["status"] == "running"
+    assert stack.engine.detect_stalled_requirement_graph_attempts(
+        as_of=started + timedelta(seconds=7),
+    ) == {"warned": 0, "blocked": 0}
+
+    stack.engine.report_requirement_graph_progress(
+        task["id"], node_id, attempt["attempt_id"], attempt["fence"],
+        "osaka-a1-01", "checkpoint: tests are running",
+    )
+    checkpoint_at = datetime.fromisoformat(now_iso())
+    blocked = stack.engine.detect_stalled_requirement_graph_attempts(
+        as_of=checkpoint_at + timedelta(seconds=11),
+    )
+    assert blocked == {"warned": 1, "blocked": 1}
+    node = stack.db.query_one("SELECT status FROM nodes WHERE node_id=?", (node_id,))
+    assert node["status"] == "in_review"
+    result = stack.db.query_one(
+        "SELECT outcome,summary FROM result_summaries WHERE source_attempt_id=?",
+        (attempt["attempt_id"],),
+    )
+    assert result["outcome"] == "blocked"
+    assert "checkpoint: tests are running" in result["summary"]
+    assert stack.db.get_task(task["id"])["blocking_question"]
+    assert stack.db.query_one(
+        "SELECT status FROM requirements WHERE requirement_id=?", (root,),
+    )["status"] == "needs_review"
 
 
 def test_rework_route_deadlock_and_corrupt_cycle_fail_closed(stack):

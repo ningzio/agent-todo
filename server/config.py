@@ -52,6 +52,10 @@ class Settings(BaseSettings):
     requirement_graph_batch_enabled: bool = False
     requirement_graph_batch_rollout_id: str = ""
     requirement_graph_batch_task_ids: str = ""
+    # Graph attempts have no wall-clock execution deadline. These values only
+    # drive a visible no-progress reminder and a later checkpointed human hold.
+    requirement_graph_progress_warning_seconds: int = Field(default=900, gt=0)
+    requirement_graph_progress_block_seconds: int = Field(default=3600, gt=0)
 
     @model_validator(mode="after")
     def independent_dot_credential(self):
@@ -128,6 +132,15 @@ class Settings(BaseSettings):
                 raise ValueError("canary and batch Requirement graph gates cannot be enabled together")
             if self.requirement_graph_canary_task_id in task_ids:
                 raise ValueError("canary and batch Requirement graph task allowlists cannot overlap")
+        return self
+
+    @model_validator(mode="after")
+    def validate_requirement_graph_progress_policy(self):
+        if self.requirement_graph_progress_block_seconds <= self.requirement_graph_progress_warning_seconds:
+            raise ValueError(
+                "REQUIREMENT_GRAPH_PROGRESS_BLOCK_SECONDS must exceed "
+                "REQUIREMENT_GRAPH_PROGRESS_WARNING_SECONDS"
+            )
         return self
 
     @property

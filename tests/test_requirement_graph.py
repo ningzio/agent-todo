@@ -248,7 +248,7 @@ def _node(task_id: str, requirement_id: str, key: str, *, depends_on=(),
     )
 
 
-def _graph_with_counts(root_count: int, child_count: int) -> RequirementGraph:
+def _graph_with_counts(root_count: int, child_count: int, *, stored=False) -> RequirementGraph:
     task_id = "T-counts"
     root_id = "requirement:root"
     parent = _node(task_id, root_id, "expand", can_expand=True)
@@ -277,7 +277,10 @@ def _graph_with_counts(root_count: int, child_count: int) -> RequirementGraph:
         for node in nodes
         for dependency in node.depends_on
     ]
-    return RequirementGraph(requirements=requirements, nodes=nodes, dependencies=dependencies)
+    return RequirementGraph.model_validate(
+        dict(requirements=requirements, nodes=nodes, dependencies=dependencies),
+        context={"stored_graph": stored},
+    )
 
 
 def test_permission_mode_requires_matching_node_permissions() -> None:
@@ -308,11 +311,12 @@ def test_permission_mode_requires_matching_node_permissions() -> None:
 
 
 def test_depth_zero_one_child_limit_and_total_node_limit() -> None:
-    assert len(_graph_with_counts(80, 20).nodes) == 100
-    with pytest.raises(ValidationError, match="at most 20 Nodes"):
-        _graph_with_counts(1, 21)
-    with pytest.raises(ValidationError, match="at most 100 Nodes"):
-        _graph_with_counts(81, 20)
+    assert len(_graph_with_counts(80, 20, stored=True).nodes) == 100
+    assert len(_graph_with_counts(52, 8).nodes) == 60
+    with pytest.raises(ValidationError, match="at most 8 Nodes"):
+        _graph_with_counts(1, 9)
+    with pytest.raises(ValidationError, match="at most 60 Nodes"):
+        _graph_with_counts(53, 8)
 
 
 def test_cycle_detection_is_scoped_to_sibling_nodes() -> None:
@@ -569,7 +573,7 @@ def test_sqlite_sibling_cycle_trigger_and_shared_node_limit(stack) -> None:
     task = stack.engine.create_task(TaskCreate(title="sql graph guards", draft=True))
     root_id = "sql-requirement-root"
     _insert_requirement(stack, task_id=task["id"], requirement_id=root_id)
-    node_ids = [f"sql-node-{index}" for index in range(100)]
+    node_ids = [f"sql-node-{index}" for index in range(60)]
     for index, node_id in enumerate(node_ids):
         _insert_node(
             stack,
@@ -597,7 +601,7 @@ def test_sqlite_sibling_cycle_trigger_and_shared_node_limit(stack) -> None:
                 "VALUES (?, ?, ?, ?)",
                 (root_id, node_ids[0], node_ids[2], "2026-12-17T00:00:00+00:00"),
             )
-    with pytest.raises(sqlite3.IntegrityError, match="at most 100 Nodes"):
+    with pytest.raises(sqlite3.IntegrityError, match="at most 60 Nodes"):
         _insert_node(
             stack, task_id=task["id"], requirement_id=root_id,
             node_id="sql-node-over-limit", node_key="over-limit",
@@ -635,7 +639,7 @@ def test_sqlite_child_requirement_limit_and_parent_guards(stack) -> None:
         parent_node_id=parent_id,
         depth=1,
     )
-    for index in range(20):
+    for index in range(8):
         _insert_node(
             stack,
             task_id=task["id"],
@@ -644,7 +648,7 @@ def test_sqlite_child_requirement_limit_and_parent_guards(stack) -> None:
             node_key=f"child-{index}",
             depth=1,
         )
-    with pytest.raises(sqlite3.IntegrityError, match="at most 20 Nodes"):
+    with pytest.raises(sqlite3.IntegrityError, match="at most 8 Nodes"):
         _insert_node(
             stack,
             task_id=task["id"],

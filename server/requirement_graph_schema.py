@@ -133,8 +133,8 @@ _STATEMENTS = (
             THEN RAISE(ABORT, 'depth-1 Nodes cannot expand another Requirement') END;
         SELECT CASE WHEN NEW.depth = 1 AND (
             SELECT COUNT(*) FROM nodes WHERE requirement_id = NEW.requirement_id
-        ) > 20
-            THEN RAISE(ABORT, 'a child Requirement may contain at most 20 Nodes') END;
+        ) > 8
+            THEN RAISE(ABORT, 'a child Requirement may contain at most 8 Nodes') END;
     END
     """,
     """
@@ -161,6 +161,7 @@ _STATEMENTS = (
         required_gate INTEGER NOT NULL DEFAULT 0 CHECK(required_gate IN (0,1)),
         on_reject TEXT,
         max_reject_rounds INTEGER NOT NULL DEFAULT 2 CHECK(max_reject_rounds BETWEEN 0 AND 2),
+        split_retry_policy INTEGER NOT NULL DEFAULT 0 CHECK(split_retry_policy IN (0,1)),
         legacy_stage_config_json TEXT NOT NULL DEFAULT '{}',
         UNIQUE(requirement_id, node_key),
         UNIQUE(requirement_id, node_id),
@@ -182,10 +183,10 @@ _STATEMENTS = (
             AND NOT (NEW.kind = 'agent' AND (SELECT depth FROM requirements WHERE requirement_id = NEW.requirement_id) = 0)
             THEN RAISE(ABORT, 'only root agent Nodes can expand a child Requirement') END;
         SELECT CASE WHEN (SELECT depth FROM requirements WHERE requirement_id = NEW.requirement_id) = 1
-            AND (SELECT COUNT(*) FROM nodes WHERE requirement_id = NEW.requirement_id) >= 20
-            THEN RAISE(ABORT, 'a child Requirement may contain at most 20 Nodes') END;
-        SELECT CASE WHEN (SELECT COUNT(*) FROM nodes WHERE task_id = NEW.task_id) >= 100
-            THEN RAISE(ABORT, 'a task may contain at most 100 Nodes') END;
+            AND (SELECT COUNT(*) FROM nodes WHERE requirement_id = NEW.requirement_id) >= 8
+            THEN RAISE(ABORT, 'a child Requirement may contain at most 8 Nodes') END;
+        SELECT CASE WHEN (SELECT COUNT(*) FROM nodes WHERE task_id = NEW.task_id) >= 60
+            THEN RAISE(ABORT, 'a task may contain at most 60 Nodes') END;
     END
     """,
     """
@@ -202,13 +203,13 @@ _STATEMENTS = (
             AND (
                 SELECT COUNT(*) FROM nodes
                 WHERE requirement_id = NEW.requirement_id AND node_id != OLD.node_id
-            ) >= 20
-            THEN RAISE(ABORT, 'a child Requirement may contain at most 20 Nodes') END;
+            ) >= 8
+            THEN RAISE(ABORT, 'a child Requirement may contain at most 8 Nodes') END;
         SELECT CASE WHEN (
             SELECT COUNT(*) FROM nodes
             WHERE task_id = NEW.task_id AND node_id != OLD.node_id
-        ) >= 100
-            THEN RAISE(ABORT, 'a task may contain at most 100 Nodes') END;
+        ) >= 60
+            THEN RAISE(ABORT, 'a task may contain at most 60 Nodes') END;
     END
     """,
     """
@@ -465,11 +466,25 @@ _STATEMENTS = (
 
 def initialize_requirement_graph_schema(conn: sqlite3.Connection) -> None:
     """Install additive v2 graph tables without reading or rewriting task rows."""
+    # Refresh these bounded admission triggers on upgraded databases. Their
+    # checks apply to new writes and leave already persisted graph snapshots
+    # readable under the broader compatibility model limits.
+    for trigger in (
+        "requirements_validate_depth_update",
+        "nodes_validate_depth_and_limits",
+        "nodes_validate_depth_and_limits_update",
+    ):
+        conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
     for statement in _STATEMENTS:
         conn.execute(statement)
     # Old sealed graphs retain their manifests and attempt history. Auto infers
     # the input from the dependency graph for future claims, including old rows.
     node_columns = {row[1] for row in conn.execute("PRAGMA table_info(nodes)")}
+    if "split_retry_policy" not in node_columns:
+        conn.execute(
+            "ALTER TABLE nodes ADD COLUMN split_retry_policy INTEGER NOT NULL DEFAULT 0 "
+            "CHECK(split_retry_policy IN (0,1))"
+        )
     if "workspace_policy" not in node_columns:
         conn.execute("ALTER TABLE nodes ADD COLUMN workspace_policy TEXT NOT NULL DEFAULT 'auto' "
                      "CHECK(workspace_policy IN ('auto','isolated_checkout','none'))")

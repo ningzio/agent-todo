@@ -78,7 +78,10 @@ m = read()
 p = m["params"]
 assert m["method"] == ("thread/resume" if "threadId" in p else "thread/start")
 assert p.get("threadId","th") == "th"
-p["sandbox"] = dict(type="workspaceWrite", writableRoots=[])
+workspace = p["config"]["sandbox_workspace_write"]
+p["sandbox"] = dict(type="workspaceWrite", writableRoots=[],
+                    excludeSlashTmp=workspace["exclude_slash_tmp"],
+                    excludeTmpdirEnvVar=workspace["exclude_tmpdir_env_var"])
 send(id=m["id"], result=dict(p,thread=dict(id="th")))
 m = read()
 action = m["params"]["input"][0]["text"]
@@ -118,6 +121,12 @@ def fake(tmp_path):
     binary.write_text("#!" + sys.executable + "\n" + STUB)
     binary.chmod(0o700)
     return adapter(tmp_path, binary=binary)
+
+
+async def test_graph_app_server_ignores_legacy_deadline(tmp_path, fake):
+    task = dict(TASK, _graph_execution={"server_ops": False}, timeout_sec=0.001)
+    result = await fake.run(task, handle(tmp_path), "ok", is_resume=False, session_ref={})
+    assert result.exit_code == 0 and result.summary == "42"
 
 
 async def test_events_failure_and_resume(tmp_path, fake):

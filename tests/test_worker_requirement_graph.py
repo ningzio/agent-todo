@@ -14,6 +14,7 @@ from server.main import create_app
 from shared.models import TaskCreate, WorkerHeartbeatRequest
 from shared.requirement_graph import Requirement, canonical_json, graph_attempt_branch, manifest_digest
 from worker.adapters.base import ExecutionResult
+from worker.adapters.cue_webhook import CueWebhookAdapter
 from worker.config import WorkerConfig
 from worker.graph_attempt_journal import GraphAttemptJournal
 from worker.hub_client import HubClient
@@ -1202,7 +1203,7 @@ async def test_worker_fails_closed_when_required_node_verdict_is_missing(tmp_pat
             assert node["status"] == "ready"
 
 
-def _create_code_handoff_chain(engine, db):
+def _create_code_handoff_chain(engine, db, *, parent_only=False):
     task = engine.create_task(TaskCreate(title="immutable handoff", repo="agent-todo"))
     tid = task["id"]
     root = f"req:{tid}"
@@ -1218,6 +1219,8 @@ def _create_code_handoff_chain(engine, db):
         {"node_key": "deploy", "depends_on": ["human"], "permission_mode": "workspace-write",
          "required_permissions": write, "code_input": {"from_node": "dev"}},
     ]
+    if parent_only:
+        specs = [{**specs[0], "session_permissions_max": [*write, "code.push"]}]
     manifest = {"nodes": specs}
     nodes, edges = engine._compile_requirement_node_specs(tid, root, specs)
     with db.transaction() as conn:
@@ -1353,3 +1356,208 @@ async def test_worker_handoff_through_readonly_test_and_human_gate(tmp_path, set
                     assert ref["observed_head"] == sha
             assert head(origin, "main") == base
             assert not daemon.graph_journal.load()
+
+
+@pytest.mark.asyncio
+async def test_graph_node_runs_past_task_timeout_when_worker_lease_is_live(tmp_path, settings):
+    repo = _make_repo(tmp_path)
+    app = create_app(settings)
+
+    class SlowAdapter:
+        name = "codex"
+        external_execution = False
+
+        async def run(self, task, handle, prompt, *, is_resume, session_ref, on_progress):
+            assert task["timeout_sec"] == 0.01
+            await asyncio.sleep(0.04)
+            return ExecutionResult(
+                exit_code=0,
+                summary="long-running node completed\nAgentTodo acceptance: satisfied",
+            )
+
+        async def close(self):
+            return None
+
+    config = WorkerConfig(
+        worker_id="osaka-a1-01", hub_url="http://hub.test",
+        worker_token=settings.worker_token, agent_mcp_token=settings.agent_mcp_token,
+        capabilities=["codex", "linux", "server-ops"], concurrency_limit=1,
+        worktree_root=str(tmp_path / "worktrees"), scratch_root=str(tmp_path / "scratch"),
+        repos={"agent-todo": str(repo)},
+    )
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url=config.hub_url) as client:
+            hub = HubClient(config.hub_url, config.worker_token, client=client)
+            task, node_ids = _create_graph(
+                app.state.engine, app.state.db, node_permissions=("readonly",),
+            )
+            app.state.db.update_task(task["id"], timeout_sec=0.01)
+            daemon = WorkerDaemon(
+                config, hub,
+                WorktreeManager(config.repos, config.worktree_root, config.scratch_root),
+                {"codex": SlowAdapter()},
+            )
+            await daemon.heartbeat_once()
+            assert await daemon.poll_once()
+            await asyncio.gather(*daemon._running.values())
+            latest = app.state.db.query_one(
+                "SELECT outcome FROM attempt_history WHERE node_id=?", (node_ids[0],),
+            )
+            assert latest["outcome"] == "completed"
+
+
+async def test_expand_plan_real_parent_branch_parallel_children_and_integration(tmp_path, settings):
+    """Exercise real MCP, lease and Git paths with a scripted writer and Cue route."""
+    app = create_app(settings)
+    repo = _make_repo(tmp_path)
+    remote = tmp_path / "origin.git"
+
+    def head(path, ref="HEAD"):
+        return subprocess.check_output(["git", "rev-parse", ref], cwd=path, text=True).strip()
+
+    base = head(remote, "main")
+    config = WorkerConfig(
+        worker_id="osaka-a1-01", hub_url="http://hub.test",
+        worker_token=settings.worker_token, agent_mcp_token=settings.agent_mcp_token,
+        capabilities=["codex", "linux", "server-ops"], concurrency_limit=3,
+        worktree_root=str(tmp_path / "worktrees"), scratch_root=str(tmp_path / "scratch"),
+        repos={"agent-todo": str(repo)},
+    )
+    cue_config = WorkerConfig(
+        worker_id="mac-local", hub_url=config.hub_url,
+        worker_token=settings.worker_token, agent_mcp_token=settings.agent_mcp_token,
+        capabilities=["cue", "macos"], concurrency_limit=1,
+        worktree_root=str(tmp_path / "cue-worktrees"), scratch_root=str(tmp_path / "cue-scratch"),
+        repos={"agent-todo": str(repo)}, cue_webhook_url="https://cue.test/hook",
+    )
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url=config.hub_url) as client:
+            hub = HubClient(config.hub_url, config.worker_token, client=client)
+            engine, db = app.state.engine, app.state.db
+            tid, ids = _create_code_handoff_chain(engine, db, parent_only=True)
+            checkouts = {}
+            branches = {}
+            cue_dispatch_started = asyncio.Event()
+            cue_tasks = set()
+
+            async def submit_cue_result(data):
+                args = {
+                    "task_id": tid,
+                    "node_id": data["node_id"],
+                    "attempt_id": data["attempt_id"],
+                    "fence": data["fence"],
+                    "worker_id": data["worker_id"],
+                    "summary": "inspect verified\nAgentTodo acceptance: satisfied",
+                }
+                response = await client.post("/mcp/agent", headers={
+                    "Accept": "application/json, text/event-stream",
+                    "Authorization": f"Bearer {settings.agent_mcp_token}",
+                }, json={"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                         "params": {"name": "submit_requirement_graph_node_result", "arguments": args}})
+                result = response.json()["result"]
+                assert not result.get("isError"), result
+
+            def receive_cue(request):
+                payload = json.loads(request.content)
+                data = payload["data"]
+                assert data["stage"] == "inspect"
+                assert data["permission_mode"] == "readonly"
+                assert data["current_delivery"]["commit_sha"] == branches["checkpoint_sha"]
+                inspect_workdir = Path(data["workdir"])
+                assert (inspect_workdir / "parent.txt").read_text(encoding="utf-8") == "checkpoint"
+                checkouts["inspect"] = head(inspect_workdir)
+                cue_dispatch_started.set()
+                cue_tasks.add(asyncio.create_task(submit_cue_result(data)))
+                return httpx.Response(202)
+
+            cue_http = httpx.AsyncClient(transport=httpx.MockTransport(receive_cue))
+            cue_adapter = CueWebhookAdapter(
+                hub=hub, worker_id="mac-local", webhook_url=cue_config.cue_webhook_url,
+                inflight_state_path=tmp_path / "cue-inflight.json", http_client=cue_http,
+            )
+            cue_daemon = WorkerDaemon(
+                cue_config, hub,
+                WorktreeManager(cue_config.repos, cue_config.worktree_root, cue_config.scratch_root),
+                {"cue": cue_adapter},
+            )
+
+            class Adapter:
+                name = "codex"
+
+                async def run(self, task, handle, prompt, **kwargs):
+                    graph = task["_graph_execution"]
+                    key = task["current_stage"]
+                    if key == "dev" and graph["fence"] == 1:
+                        assert "expand_plan" in prompt
+                        (handle.workdir / "parent.txt").write_text("checkpoint")
+                        _git(handle.workdir, "add", "parent.txt")
+                        _git(handle.workdir, "commit", "-m", "parent checkpoint")
+                        _git(handle.workdir, "push", "origin", handle.branch_name)
+                        branches["checkpoint"] = handle.branch_name
+                        branches["checkpoint_sha"] = head(handle.workdir)
+                        read = ["task.claim", "task.submit", "code.read"]
+                        args = {k: graph[k] for k in ("node_id", "attempt_id", "worker_id", "fence")}
+                        args.update(task_id=tid, expected_revision=0, parent_commit_sha=head(handle.workdir),
+                                    manifest={"goal": "implement and independently inspect"}, nodes=[
+                            {"node_key": "implement", "instruction": "Add the implementation file.",
+                             "acceptance": "The file contains the new feature.",
+                             "permission_mode": "workspace-write", "required_permissions": [*read, "code.write"]},
+                            {"node_key": "inspect", "instruction": "Check the checkpoint file.",
+                             "acceptance": "The file contains the expected text.",
+                             "required_permissions": read,
+                             "legacy_stage_config": {"name": "inspect", "role": "reviewer",
+                                                     "default_executor": "cue"}},
+                        ])
+                        response = await client.post("/mcp/agent", headers={
+                            "Accept": "application/json, text/event-stream",
+                            "Authorization": f"Bearer {settings.agent_mcp_token}",
+                        }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                 "params": {"name": "expand_plan", "arguments": args}})
+                        result = response.json()["result"]
+                        assert not result.get("isError"), result
+                        assert result["structuredContent"]["node_status"] == "waiting_children"
+                        return ExecutionResult(exit_code=0, summary="yielded")
+                    branches[key] = handle.branch_name
+                    checkouts[key] = head(handle.workdir)
+                    assert (handle.workdir / "parent.txt").read_text() == "checkpoint"
+                    if key == "dev":
+                        assert "SETTLED CHILD REQUIREMENT RESULTS" in prompt
+                        assert "inspect verified" in prompt
+                        assert (handle.workdir / "feature.txt").read_text() == "implemented"
+                        (handle.workdir / "integrated.txt").write_text("accepted")
+                    else:
+                        assert key == "implement"
+                        await asyncio.wait_for(cue_dispatch_started.wait(), timeout=10)
+                        (handle.workdir / "feature.txt").write_text("implemented")
+                    return ExecutionResult(exit_code=0, summary=f"{key} verified\nAgentTodo acceptance: satisfied")
+
+            daemon = WorkerDaemon(
+                config, hub, WorktreeManager(config.repos, config.worktree_root, config.scratch_root),
+                {"codex": Adapter()},
+            )
+            await daemon.heartbeat_once()
+            await cue_daemon.heartbeat_once()
+            assert await daemon.poll_once()
+            await asyncio.gather(*daemon._running.values())
+            assert not daemon._graph_claims and not daemon.graph_journal.load()
+            assert db.query_one("SELECT status FROM nodes WHERE node_id=?", (ids["dev"],))["status"] == "waiting_children"
+            assert await daemon.poll_once()
+            assert await cue_daemon.poll_once()
+            await asyncio.gather(*daemon._running.values(), *cue_daemon._running.values())
+            await asyncio.gather(*cue_tasks)
+            assert checkouts["inspect"] == checkouts["implement"] == head(remote, branches["checkpoint"]) != base
+            assert await daemon.poll_once()
+            await asyncio.gather(*daemon._running.values())
+            assert checkouts["dev"] == head(remote, branches["implement"])
+            final = head(remote, branches["dev"])
+            _git(remote, "merge-base", "--is-ancestor", checkouts["dev"], final)
+            assert final != checkouts["dev"] and head(remote, "main") == base
+            with db.read_snapshot():
+                deliveries = engine._current_graph_code_deliveries_locked(db._conn, db.get_task(tid))
+            assert [delivery["commit_sha"] for delivery in deliveries] == [final]
+            assert "inspect verified" not in db.get_task(tid)["result_summary"]
+            assert engine.accept_requirement_graph(tid, "Integrated", actor="admin")["status"] == "done"
+            await cue_adapter.close()
+            await cue_http.aclose()

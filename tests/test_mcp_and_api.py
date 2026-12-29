@@ -43,7 +43,7 @@ AGENT_TOOLS = {
     "get_task_detail", "get_task_event", "search_tasks",
     "get_my_requirement_graph_node", "upload_requirement_graph_node_evidence",
     "report_requirement_graph_progress", "submit_requirement_graph_node_result",
-    "expand_requirement_graph",
+    "expand_plan", "expand_requirement_graph", "request_child_rework",
 }
 
 
@@ -182,7 +182,7 @@ def test_tools_lists_are_role_separated(client):
     denied_calls = [
         ("/mcp/muse", "muse-tok", name) for name in (
             "approve_design", "approve_gate", "reject_gate",
-            "skip_node", "expand_requirement_graph",
+            "skip_node", "expand_plan", "expand_requirement_graph", "request_child_rework",
             "get_my_requirement_graph_node",
         )
     ] + [
@@ -1609,7 +1609,11 @@ def test_agent_mcp_expansion_checks_revision_and_permission_ceiling(client):
         "permission_mode": "readonly",
         "required_permissions": ["code.read"],
         "session_permissions_max": ["code.read"],
+        "legacy_stage_config": {"name": "child-work", "default_executor": "cue"},
     }]
+    client.app.state.engine.heartbeat(WorkerHeartbeatRequest(
+        worker_id="mac-local", name="Cue", capabilities=["cue", "macos"], max_concurrency=2,
+    ))
     expansion_args = {
         "task_id": task_id,
         "node_id": parent["node_id"],
@@ -1652,7 +1656,7 @@ def test_agent_mcp_expansion_checks_revision_and_permission_ceiling(client):
         "arguments": {**expansion_args, "nodes": [over_ceiling_node]},
     }).json()["result"]
     assert over_ceiling["isError"] is True
-    assert over_ceiling["structuredContent"]["error"]["code"] == "invalid_graph"
+    assert over_ceiling["structuredContent"]["error"]["code"] == "forbidden"
     assert "permission" in over_ceiling["structuredContent"]["error"]["message"]
     unchanged = call(client, "/mcp/muse", "muse-tok", "get_requirement_graph_state",
                      {"task_id": task_id})
@@ -1660,7 +1664,7 @@ def test_agent_mcp_expansion_checks_revision_and_permission_ceiling(client):
     assert len(unchanged["graph"]["requirements"]) == 1
     assert unchanged["graph"]["nodes"][0]["status"] == "running"
 
-    expanded = call(client, "/mcp/agent", "agent-tok", "expand_requirement_graph", expansion_args)
+    expanded = call(client, "/mcp/agent", "agent-tok", "expand_plan", expansion_args)
     assert expanded["ok"] is True
     assert expanded["root_revision"] == sealed["revision"] + 1
     assert expanded["node_status"] == "waiting_children"
@@ -1679,7 +1683,7 @@ def test_agent_mcp_expansion_checks_revision_and_permission_ceiling(client):
 
     engine = client.app.state.engine
     child_claim = engine.claim_requirement_graph_node(
-        task_id, child["node_id"], "osaka-a1-01",
+        task_id, child["node_id"], "mac-local",
     )
     clarification = call(client, "/mcp/agent", "agent-tok", "request_clarification", {
         "task_id": task_id,
@@ -1697,7 +1701,7 @@ def test_agent_mcp_expansion_checks_revision_and_permission_ceiling(client):
     assert next(item for item in held_state["graph"]["nodes"] if item["node_id"] == child["node_id"])["status"] == "in_review"
     resumed = engine.answer_clarification(task_id, "Use Markdown with file and line references.")
     assert resumed["status"] == "running"
-    retry_claim = engine.claim_requirement_graph_node(task_id, child["node_id"], "osaka-a1-01")
+    retry_claim = engine.claim_requirement_graph_node(task_id, child["node_id"], "mac-local")
     assert retry_claim["fence"] == child_claim["fence"] + 1
 
 

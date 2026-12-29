@@ -267,7 +267,9 @@ class WorktreeManager:
                 raise WorktreeError("missing frozen upstream code delivery")
             if (refs or workspace_policy == "isolated_checkout") and not repo_name:
                 raise WorktreeError("code input requires a repository")
-            if refs and code_input in ("none", "task_base"):
+            if refs and (code_input == "none" or (
+                code_input == "task_base" and not graph_execution.get("child_requirement")
+            )):
                 raise WorktreeError("frozen code delivery conflicts with the Node's input policy")
             if workspace_policy == "none" or code_input == "none":
                 repo_name = None
@@ -520,6 +522,14 @@ class WorktreeManager:
                 ), {**artifacts, "auto_committed": auto_committed, "pushed": False})
             return {**artifacts, "auto_committed": auto_committed}
 
+        graph = task.get("_graph_execution") or {}
+        if graph.get("observed_head"):
+            rc, _, _ = await self._git(
+                handle.workdir, "merge-base", "--is-ancestor", graph["observed_head"], sha,
+                check=False,
+            )
+            if rc:
+                raise WorktreeError("publication discarded the pinned graph input")
         changed_files: list[str] = []
         rc_diff, diff_out, _ = await self._git(
             handle.workdir,

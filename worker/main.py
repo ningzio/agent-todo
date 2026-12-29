@@ -11,6 +11,8 @@ from datetime import UTC, datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from shared.models import PushCheckpoint
 
 from .adapters.antigravity import AntigravityAdapter, AntigravityCliAdapter
@@ -688,6 +690,7 @@ class WorkerDaemon:
                         "upstream_approval_conditions": graph_claim.get(
                             "upstream_approval_conditions", [],
                         ),
+                        "child_requirement": graph_claim.get("child_requirement"),
                     },
                 })
                 for field in ("model", "effort", "timeout_sec", "max_turns"):
@@ -849,9 +852,11 @@ class WorkerDaemon:
             task, node, handle, attempt_id=claim["attempt_id"], fence=claim["fence"],
             worker_id=claim["worker_id"],
         )
-        result = await asyncio.wait_for(
-            adapter.run(task, handle, prompt, is_resume=False, session_ref={}, on_progress=None),
-            timeout=float(task.get("timeout_sec") or 3600),
+        # Graph Nodes remain live while their worker lease is renewed. A wall-clock
+        # timeout would discard a healthy long-running session, so the Hub's
+        # no-progress watchdog owns reminders and checkpointed human holds.
+        result = await adapter.run(
+            task, handle, prompt, is_resume=False, session_ref={}, on_progress=None,
         )
         return result, handle, observed_head
 
@@ -879,12 +884,7 @@ class WorkerDaemon:
             adapter = self._pick_adapter(claim["executor"])
             if recovered_entry is not None:
                 observed_head = recovered_entry.get("observed_head")
-                dispatched_dt = _parse_iso_utc(recovered_entry.get("dispatched_at"))
-                elapsed = max(0.0, (datetime.now(timezone.utc) - dispatched_dt).total_seconds()) if dispatched_dt else 0.0
-                result = await asyncio.wait_for(
-                    adapter.monitor_recovered(recovered_entry),
-                    timeout=max(0.01, float(task.get("timeout_sec") or 3600) - elapsed),
-                )
+                result = await adapter.monitor_recovered(recovered_entry)
             else:
                 result, handle, observed_head = await self._run_graph_adapter(claim, task, adapter, session_ref)
             exit_code = result.exit_code
@@ -916,10 +916,19 @@ class WorkerDaemon:
                 exit_code = 1
                 summary = summary or "Graph Nodes must finalize through the worker attempt fence."
             if exit_code == 0 and handle is not None and not getattr(adapter, "external_execution", False):
-                lease = await self.hub.heartbeat_requirement_graph_node(
-                    task_id, node_id, worker_id=self.config.worker_id,
-                    attempt_id=attempt_id, fence=fence,
-                )
+                try:
+                    lease = await self.hub.heartbeat_requirement_graph_node(
+                        task_id, node_id, worker_id=self.config.worker_id,
+                        attempt_id=attempt_id, fence=fence,
+                    )
+                except httpx.HTTPStatusError as exc:
+                    # expand_plan and parent rework settle the attempt in MCP.
+                    # Never publish or journal a second result for a yielded fence.
+                    if exc.response.status_code != 400 or (
+                        exc.response.json().get("error", {}).get("code") != "stale_attempt"
+                    ):
+                        raise
+                    lease = {"ok": False}
                 if not lease.get("ok"):
                     skip_result = True
                     self._remotely_aborted.add(execution_id)
@@ -942,7 +951,7 @@ class WorkerDaemon:
             log.warning("graph attempt %s cannot use its checkout: %s", attempt_id, summary)
         except asyncio.TimeoutError:
             exit_code = 124
-            summary = f"graph Node timed out after {task.get('timeout_sec')}s"
+            summary = "graph adapter operation timed out"
             log.warning("graph attempt %s timed out", attempt_id)
         except asyncio.CancelledError:
             if execution_id in self._remotely_aborted:

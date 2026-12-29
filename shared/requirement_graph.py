@@ -13,7 +13,7 @@ import json
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 from shared.permissions import validate_permissions
 from shared.requirement_templates import RequirementTemplateKey
@@ -108,6 +108,9 @@ NodeState = Literal[
     "succeeded", "failed", "cancelled", "skipped",
 ]
 
+MAX_CHILD_REQUIREMENT_NODES = 8
+MAX_REQUIREMENT_GRAPH_NODES = 60
+
 
 class Requirement(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -168,6 +171,8 @@ class Node(BaseModel):
     # Either the target sibling Node ID or the special needs_human action.
     on_reject: str | None = None
     max_reject_rounds: int = Field(default=2, ge=0, le=2)
+    # False preserves the retry and rejection limits of pre-expansion sealed graphs.
+    split_retry_policy: bool = False
     legacy_stage_config: dict[str, Any] = Field(default_factory=dict)
 
     @property
@@ -239,7 +244,7 @@ class RequirementNodeSpec(BaseModel):
     kind: Literal["agent", "approval"] = "agent"
     execution_mode: Literal["auto", "interactive"] = "auto"
     depends_on: list[str] = Field(default_factory=list)
-    can_expand: bool = False
+    can_expand: bool | None = None
     permission_mode: Literal["readonly", "workspace-write"] = "readonly"
     workspace_policy: WorkspacePolicy = "auto"
     code_input: CodeInput = "auto"
@@ -446,7 +451,11 @@ class RequirementGraph(BaseModel):
     mapping_warnings: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def validate_graph(self) -> "RequirementGraph":
+    def validate_graph(self, info: ValidationInfo) -> "RequirementGraph":
+        # Previously sealed snapshots remain readable, without widening admission.
+        stored = (info.context or {}).get("stored_graph", False)
+        total_limit = 100 if stored else MAX_REQUIREMENT_GRAPH_NODES
+        child_limit = 20 if stored else MAX_CHILD_REQUIREMENT_NODES
         requirements = {item.requirement_id: item for item in self.requirements}
         if len(requirements) != len(self.requirements):
             raise ValueError("Requirement IDs must be unique")
@@ -486,8 +495,8 @@ class RequirementGraph(BaseModel):
             if node.can_expand and (requirement.depth != 0 or node.kind != "agent"):
                 raise ValueError("only a root-level agent Node can expand a child Requirement")
 
-        if len(self.nodes) > 100:
-            raise ValueError("a task may contain at most 100 Nodes")
+        if len(self.nodes) > total_limit:
+            raise ValueError(f"a task may contain at most {total_limit} Nodes")
         for requirement in self.requirements:
             scoped_nodes = nodes_by_requirement[requirement.requirement_id]
             if not scoped_nodes:
@@ -500,8 +509,8 @@ class RequirementGraph(BaseModel):
                     raise ValueError("child Requirement parent Node must belong to the root")
                 if parent.kind != "agent" or not parent.can_expand:
                     raise ValueError("child Requirement parent must be an expandable agent Node")
-                if len(scoped_nodes) > 20:
-                    raise ValueError("a child Requirement may contain at most 20 Nodes")
+                if len(scoped_nodes) > child_limit:
+                    raise ValueError(f"a child Requirement may contain at most {child_limit} Nodes")
                 parent_ceiling = set(parent.session_permissions_max)
                 if not set(requirement.permission_ceiling_snapshot) <= parent_ceiling:
                     raise ValueError("child Requirement cannot exceed its parent Node permission ceiling")
@@ -511,8 +520,6 @@ class RequirementGraph(BaseModel):
                         raise ValueError(
                             "child Node session permissions cannot exceed its Requirement ceiling"
                         )
-        if len(self.requirements) > 1 and len(self.nodes) > 100:
-            raise ValueError("a task may contain at most 100 Nodes across child Requirements")
 
         expected_edges: set[tuple[str, str, str]] = set()
         for node in self.nodes:

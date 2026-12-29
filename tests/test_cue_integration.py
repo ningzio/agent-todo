@@ -662,11 +662,12 @@ async def test_graph_cue_monitor_does_not_settle_on_root_stage(stack, tmp_path):
 
 async def _live_cue_graph(
     app, hub, settings, tmp_path, *, human_gate=False, require_verdict=True,
-    ack_timeout_sec=5.0, max_retries=2,
+    ack_timeout_sec=5.0, idle_timeout_sec=5.0, max_retries=2,
 ):
     daemon, adapter, config = _make_cue_daemon(
         tmp_path, hub, "https://cue.test/hook", worker_id="mac-local", webhook_token=None,
         ack_timeout_sec=ack_timeout_sec,
+        idle_timeout_sec=idle_timeout_sec,
     )
     config.capabilities.append("macos")
     config.drain_marker_path = str(tmp_path / "worker.drain")
@@ -872,11 +873,11 @@ async def test_graph_cue_blocked_result_holds_without_retry_and_preserves_eviden
 
 @pytest.mark.parametrize("silent", [False, True])
 @pytest.mark.parametrize("read_timeout_mode", [False, True])
-async def test_graph_cue_default_ack_waits_for_attempt_activity_but_still_times_out(
+async def test_graph_cue_monitor_ignores_local_ack_and_idle_deadlines(
     tmp_path, silent, read_timeout_mode,
 ):
     graph = {"node_id": "qc", "attempt_id": "cue-attempt", "fence": 1, "worker_id": "cue-test"}
-    times = iter([0.0, 121.0, 299.0, 300.0] if silent else [0.0, 121.0, 180.0, 400.0])
+    times = iter([0.0, 121.0, 299.0, 400.0] if silent else [0.0, 121.0, 180.0, 400.0])
     observed = []
     current = 0.0
 
@@ -887,7 +888,7 @@ async def test_graph_cue_default_ack_waits_for_attempt_activity_but_still_times_
         state = {**graph, "outcome": "running", "node_status": "running", "is_current": True}
         if not silent and current >= 180:
             state["last_agent_activity_at"] = "2026-12-22T18:03:00Z"
-        if not silent and current == 400:
+        if current == 400:
             state["pending_result"] = {"exit_code": 0, "summary": "QC complete", "verdict": "approved"}
         return state
 
@@ -896,45 +897,48 @@ async def test_graph_cue_default_ack_waits_for_attempt_activity_but_still_times_
     adapter = CueWebhookAdapter(
         hub=hub, worker_id=graph["worker_id"], webhook_url="https://cue.test/hook",
         inflight_state_path=str(tmp_path / "ack.json"), state_poll_interval_sec=0.01,
-        clock=lambda: current,
+        ack_timeout_sec=1.0, idle_timeout_sec=0.2, clock=lambda: current,
     )
     try:
-        assert adapter.ack_timeout_sec == 300.0
+        assert adapter.ack_timeout_sec == 1.0
         result = await adapter._monitor_until_settled(
             task_id="cue-task", stage="qc", claim_id=graph["attempt_id"], dispatch_id="dispatch",
             elapsed_before_start=0, read_timeout_mode=read_timeout_mode, graph=graph,
         )
-        assert len(observed) == 4  # No early failure at the old 120s threshold.
-        assert result.exit_code == (124 if silent else 0)
-        assert result.summary == ("cue did not acknowledge within ack_timeout (300s)" if silent else "QC complete")
+        assert len(observed) == 4  # It waited past the configured local deadlines.
+        assert result.exit_code == 0
+        assert result.summary == "QC complete"
         assert not result.allow_fallback_advance
         hub.get_task_state.assert_not_awaited()
     finally:
         await adapter.close()
 
 
-async def test_graph_cue_silent_ack_timeout_retries_then_fails_within_configured_window(tmp_path, settings):
+async def test_graph_cue_silent_attempt_waits_for_hub_owned_progress_hold(tmp_path, settings):
     async with open_hub(settings) as (app, hub, client):
         task, daemon, adapter, _ = await _live_cue_graph(
-            app, hub, settings, tmp_path, ack_timeout_sec=0.12, max_retries=1,
+            app, hub, settings, tmp_path, ack_timeout_sec=0.12,
+            idle_timeout_sec=0.12, max_retries=1,
         )
         try:
-            claims = []
-            for expected in ("ready", "failed"):
-                graph = await _graph_cue_identity(daemon)
-                claims.append(graph)
-                await daemon.heartbeat_once()  # Worker liveness is not a Cue ack.
-                await asyncio.wait_for(asyncio.gather(*list(daemon._running.values())), timeout=3)
-                state = await hub.get_requirement_graph_attempt_state(
-                    task["id"], graph["node_id"],
-                    **{key: graph[key] for key in ("worker_id", "attempt_id", "fence")},
-                )
-                assert state["outcome"] == "failed" and state["node_status"] == expected
-                assert "ack_timeout (0.12s)" in state["summary"]
-            assert claims[1]["fence"] == claims[0]["fence"] + 1
-            failed = app.state.db.get_task(task["id"])
-            assert failed["status"] == "failed" and failed["needs_human"]
-            assert adapter._dispatch_webhook.await_count == 2
+            graph = await _graph_cue_identity(daemon)
+            await asyncio.sleep(0.25)  # Exceed both configured Cue-local deadlines.
+            state = await hub.get_requirement_graph_attempt_state(
+                task["id"], graph["node_id"],
+                **{key: graph[key] for key in ("worker_id", "attempt_id", "fence")},
+            )
+            assert state["outcome"] == "running"
+            await _submit_cue_mcp(client, settings, task["id"], graph)
+            await asyncio.wait_for(
+                asyncio.gather(*list(daemon._running.values())), timeout=3,
+            )
+            state = await hub.get_requirement_graph_attempt_state(
+                task["id"], graph["node_id"],
+                **{key: graph[key] for key in ("worker_id", "attempt_id", "fence")},
+            )
+            assert state["outcome"] == "completed" and state["node_status"] == "succeeded"
+            assert state["fence"] == graph["fence"]
+            assert adapter._dispatch_webhook.await_count == 1
             assert not await daemon.poll_once()
         finally:
             await adapter.close()
