@@ -684,6 +684,7 @@ class WorkerDaemon:
                         "legacy_stage_config": stage_config,
                         "require_verdict": node.get("require_verdict", False),
                         "upstream_artifacts": graph_claim.get("upstream_artifacts", []),
+                        "current_delivery": graph_claim.get("current_delivery"),
                         "upstream_approval_conditions": graph_claim.get(
                             "upstream_approval_conditions", [],
                         ),
@@ -795,15 +796,37 @@ class WorkerDaemon:
     ) -> tuple[ExecutionResult, WorktreeHandle, str | None]:
         task["_graph_execution"]["server_ops"] = _graph_server_ops_allowed(claim, self.config)
         upstream = claim.get("upstream_artifacts")
+        current_delivery = claim.get("current_delivery")
         node = claim["node"]
         observed_head = None
+        expected_sources = [
+            {key: delivery.get(key) for key in ("node_id", "attempt_id", "fence")}
+            for delivery in upstream or []
+        ]
+        requires_delivery = node.get("code_input") == "inherit" or isinstance(
+            node.get("code_input"), dict,
+        )
         try:
             if (node.get("depends_on") and task.get("repo")
-                    and (upstream is None or not claim.get("input_digest"))):
+                    and (upstream is None or "current_delivery" not in claim
+                         or not claim.get("input_digest"))):
                 raise WorktreeError("Hub did not provide a frozen graph input contract")
+            if requires_delivery and not upstream:
+                raise WorktreeError("Hub is missing frozen upstream delivery required by the Node")
+            if upstream and (
+                not isinstance(current_delivery, dict)
+                or current_delivery.get("repo") != task.get("repo")
+                or current_delivery.get("commit_sha") != upstream[0].get("commit_sha")
+                or current_delivery.get("source_attempts") != expected_sources
+            ):
+                raise WorktreeError("Hub current delivery does not match its upstream artifacts")
+            if not upstream and current_delivery is not None:
+                raise WorktreeError("Hub provided a current delivery without upstream artifacts")
             handle = await self.worktrees.prepare(task)
             if upstream and node.get("workspace_policy") != "none":
-                observed_head = await self.worktrees.verify_code_input_head(handle, upstream[0]["commit_sha"])
+                observed_head = await self.worktrees.verify_code_input_head(
+                    handle, current_delivery["commit_sha"],
+                )
             if node.get("code_output") == "none" and handle.is_git:
                 handle.non_code_input_head = await self.worktrees.verify_code_input_head(handle, observed_head)
         except WorktreeError:

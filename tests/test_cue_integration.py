@@ -433,7 +433,16 @@ def _graph_cue_task(stack):
         _graph_execution={
             "node_id": f"node:{task['id']}:cue_qc", "attempt_id": "graph-attempt-3",
             "fence": 3, "worker_id": "cue-mac-01", "legacy_stage_config": policy,
-            "upstream_artifacts": [{"commit_sha": "a" * 40, "node_id": "writer"}],
+            "upstream_artifacts": [{
+                "repo": "agent-todo", "commit_sha": "a" * 40,
+                "node_id": "writer", "attempt_id": "writer-attempt", "fence": 1,
+            }],
+            "current_delivery": {
+                "repo": "agent-todo", "commit_sha": "a" * 40,
+                "source_attempts": [{
+                    "node_id": "writer", "attempt_id": "writer-attempt", "fence": 1,
+                }],
+            },
         },
     )
     return task
@@ -456,8 +465,10 @@ def test_graph_cue_payload_uses_node_contract_instead_of_root_plan(stack, includ
     assert data["stage_config"] == graph["legacy_stage_config"]
     assert data["permission_mode"] == "readonly"
     assert data["attempt"] == 3
-    for field in ("node_id", "attempt_id", "fence", "worker_id", "upstream_artifacts"):
-        assert data[field] == graph[field]
+    for key in (
+        "node_id", "attempt_id", "fence", "worker_id", "upstream_artifacts", "current_delivery",
+    ):
+        assert data[key] == graph[key]
     assert "get_my_requirement_graph_node" in data["instructions"]
     assert "node.instruction" in data["instructions"]
     assert "node.acceptance" in data["instructions"]
@@ -536,6 +547,7 @@ async def test_worker_graph_claim_reaches_cue_webhook_with_node_contract(stack, 
     task = _graph_cue_task(stack)
     graph = task.pop("_graph_execution")
     graph["upstream_artifacts"] = []  # This dispatch-only claim has no repository.
+    graph["current_delivery"] = None
     task.update(current_stage="execute", permission_mode="workspace-write")
     instruction = "Check the delivered commit in Cue and attach a screenshot."
     node = {
@@ -546,7 +558,9 @@ async def test_worker_graph_claim_reaches_cue_webhook_with_node_contract(stack, 
         "workspace_policy": "none", "require_verdict": True,
     }
     claim = {
-        **{key: graph[key] for key in ("node_id", "attempt_id", "fence", "worker_id", "upstream_artifacts")},
+        **{key: graph[key] for key in (
+            "node_id", "attempt_id", "fence", "worker_id", "upstream_artifacts", "current_delivery",
+        )},
         "task_id": task["id"], "task": task, "node": node, "executor": "cue",
         "permission_mode": "readonly", "capabilities": ["cue", "macos"],
     }
@@ -584,8 +598,11 @@ async def test_worker_graph_claim_reaches_cue_webhook_with_node_contract(stack, 
     assert data["permission_mode"] == "readonly"
     assert instruction in data["instructions"]
     assert node["acceptance"] in data["instructions"]
-    for field in ("node_id", "attempt_id", "fence", "worker_id", "upstream_artifacts"):
-        assert data[field] == graph[field]
+    for key in (
+        "node_id", "attempt_id", "fence", "worker_id", "upstream_artifacts", "current_delivery",
+    ):
+        assert data[key] == graph[key]
+    assert "current_delivery is the authoritative checkout binding" in data["instructions"]
     assert requests[0].headers["x-idempotency-key"].endswith(f":cue_qc:{graph['attempt_id']}")
     assert hub.report_requirement_graph_node_result.await_args.kwargs["exit_code"] == 124
     hub.finalize.assert_not_awaited()
