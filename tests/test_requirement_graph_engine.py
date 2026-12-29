@@ -5558,7 +5558,7 @@ def test_graph_no_progress_warns_then_blocks_with_last_checkpoint(stack):
     blocked = stack.engine.detect_stalled_requirement_graph_attempts(
         as_of=checkpoint_at + timedelta(seconds=11),
     )
-    assert blocked == {"warned": 0, "blocked": 1}
+    assert blocked == {"warned": 1, "blocked": 1}
     node = stack.db.query_one("SELECT status FROM nodes WHERE node_id=?", (node_id,))
     assert node["status"] == "in_review"
     result = stack.db.query_one(

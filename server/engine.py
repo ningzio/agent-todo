@@ -399,7 +399,7 @@ class TaskEngine(MergeQueueMixin):
             "result_summaries": summaries,
             "deliverables": deliverables,
             "artifacts": artifacts,
-        })
+        }, context={"stored_graph": True})
 
     def _require_status(self, task: dict[str, Any], *allowed: TaskStatus) -> None:
         self._require_legacy_execution(task["id"])
@@ -6617,6 +6617,9 @@ class TaskEngine(MergeQueueMixin):
                 & set(json.loads(attempt["permissions_snapshot_json"]))
             ) - RELEASE_PERMISSIONS
             for spec in specs:
+                if ("server-ops" in spec.required_capabilities
+                        and "server-ops" not in node["required_capabilities"]):
+                    raise EngineError("child cannot acquire server-ops", code="invalid_graph")
                 if not set(spec.session_permissions_max or []) <= inherited_ceiling:
                     raise EngineError(
                         "child Node session permissions cannot exceed the parent Node ceiling",
@@ -6738,6 +6741,12 @@ class TaskEngine(MergeQueueMixin):
                 })
                 self._require_graph_code_input_preflight(expanded_graph)
                 self._preflight_dispatch(task, child_nodes, child=True)
+                reachability = self._requirement_graph_reachability_locked(
+                    conn, task, expanded_graph.model_copy(update={"nodes": child_nodes}), now=now,
+                )
+                if reachability["conflicts"]:
+                    raise EngineError("unreachable child Node", code="graph_reachability_conflict",
+                                      context={"reachability": reachability})
             except (TypeError, ValueError) as exc:
                 if isinstance(exc, EngineError):
                     raise
@@ -6944,7 +6953,7 @@ class TaskEngine(MergeQueueMixin):
         blocked = 0
         with self.db.transaction() as conn:
             rows = conn.execute(
-                "SELECT attempt.*,node.status AS node_status FROM attempt_history AS attempt "
+                "SELECT attempt.*,runtime.root_requirement_id FROM attempt_history AS attempt "
                 "JOIN nodes AS node ON node.node_id=attempt.node_id "
                 "JOIN requirement_graph_runtime AS runtime ON runtime.task_id=attempt.task_id "
                 "WHERE attempt.outcome='running' AND attempt.lease_expires_at>? "
@@ -6956,12 +6965,12 @@ class TaskEngine(MergeQueueMixin):
                     continue
                 latest = conn.execute(
                     "SELECT id,created_at,content FROM task_events WHERE task_id=? "
-                    "AND event_type=? AND json_extract(payload_json,'$.execution_owner')=? "
+                    "AND event_type IN (?,?,?) "
                     "AND json_extract(payload_json,'$.node_id')=? "
                     "AND json_extract(payload_json,'$.attempt_id')=? "
                     "ORDER BY created_at DESC,id DESC LIMIT 1",
-                    (row["task_id"], EventType.PROGRESS.value, "requirement_graph",
-                     row["node_id"], row["attempt_id"]),
+                    (row["task_id"], EventType.PROGRESS.value, EventType.ATTACHMENT_ADDED.value,
+                     "requirement_graph_external_result_submitted", row["node_id"], row["attempt_id"]),
                 ).fetchone()
                 checkpoint_at = latest["created_at"] if latest else row["started_at"]
                 try:
@@ -6970,21 +6979,23 @@ class TaskEngine(MergeQueueMixin):
                 except (TypeError, ValueError):
                     continue
                 idle_seconds = max(0.0, (current - last_activity).total_seconds())
+                if idle_seconds < warning_after:
+                    continue
                 checkpoint = {
                     "attempt_id": row["attempt_id"],
                     "fence": row["ordinal"],
                     "started_at": row["started_at"],
                     "last_progress_at": latest["created_at"] if latest else None,
-                    "last_progress_message": latest["content"] if latest else None,
+                    "last_progress_message": _normalize_progress(latest["content"], 500) if latest else None,
                     "idle_seconds": int(idle_seconds),
                 }
                 warning_exists = conn.execute(
                     "SELECT 1 FROM task_events WHERE task_id=? "
-                    "AND event_type='requirement_graph_node_stall_warning' "
+                    "AND event_type='requirement_graph_node_stall_warning' AND id>? "
                     "AND json_extract(payload_json,'$.attempt_id')=? LIMIT 1",
-                    (row["task_id"], row["attempt_id"]),
+                    (row["task_id"], latest["id"] if latest else 0, row["attempt_id"]),
                 ).fetchone()
-                if idle_seconds >= warning_after and warning_exists is None:
+                if warning_exists is None:
                     self.db.add_event(
                         row["task_id"], "system", "requirement_graph_node_stall_warning",
                         f"Node {row['node_id']} has made no reported progress for {int(idle_seconds)} seconds",
@@ -7033,10 +7044,7 @@ class TaskEngine(MergeQueueMixin):
                      "block_after_seconds": block_after},
                     created_at=now,
                 )
-                root_id = conn.execute(
-                    "SELECT root_requirement_id FROM requirement_graph_runtime WHERE task_id=?",
-                    (row["task_id"],),
-                ).fetchone()["root_requirement_id"]
+                root_id = row["root_requirement_id"]
                 self._sync_requirement_graph_task_result_locked(conn, row["task_id"])
                 self._refresh_requirement_graph_locked(conn, row["task_id"], root_id)
                 self._rollup_requirement_graph_locked(conn, self._get(row["task_id"]), root_id)

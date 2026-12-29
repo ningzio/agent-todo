@@ -248,7 +248,7 @@ def _node(task_id: str, requirement_id: str, key: str, *, depends_on=(),
     )
 
 
-def _graph_with_counts(root_count: int, child_count: int) -> RequirementGraph:
+def _graph_with_counts(root_count: int, child_count: int, *, stored=False) -> RequirementGraph:
     task_id = "T-counts"
     root_id = "requirement:root"
     parent = _node(task_id, root_id, "expand", can_expand=True)
@@ -277,7 +277,10 @@ def _graph_with_counts(root_count: int, child_count: int) -> RequirementGraph:
         for node in nodes
         for dependency in node.depends_on
     ]
-    return RequirementGraph(requirements=requirements, nodes=nodes, dependencies=dependencies)
+    return RequirementGraph.model_validate(
+        dict(requirements=requirements, nodes=nodes, dependencies=dependencies),
+        context={"stored_graph": stored},
+    )
 
 
 def test_permission_mode_requires_matching_node_permissions() -> None:
@@ -308,11 +311,12 @@ def test_permission_mode_requires_matching_node_permissions() -> None:
 
 
 def test_depth_zero_one_child_limit_and_total_node_limit() -> None:
-    assert len(_graph_with_counts(80, 20).nodes) == 100
-    with pytest.raises(ValidationError, match="at most 20 Nodes"):
-        _graph_with_counts(1, 21)
-    with pytest.raises(ValidationError, match="at most 100 Nodes"):
-        _graph_with_counts(81, 20)
+    assert len(_graph_with_counts(80, 20, stored=True).nodes) == 100
+    assert len(_graph_with_counts(52, 8).nodes) == 60
+    with pytest.raises(ValidationError, match="at most 8 Nodes"):
+        _graph_with_counts(1, 9)
+    with pytest.raises(ValidationError, match="at most 60 Nodes"):
+        _graph_with_counts(53, 8)
 
 
 def test_cycle_detection_is_scoped_to_sibling_nodes() -> None:

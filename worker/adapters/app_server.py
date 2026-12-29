@@ -102,7 +102,8 @@ class CodexAppServerAdapter:
         error = ""
         rc = 1
         try:
-            async with asyncio.timeout(float(task.get("timeout_sec") or 3600)):
+            deadline = None if "_graph_execution" in task else float(task.get("timeout_sec") or 3600)
+            async with asyncio.timeout(deadline):
                 proc = await asyncio.create_subprocess_exec(
                     *self.command(), cwd=handle.workdir, env=env, start_new_session=True,
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
