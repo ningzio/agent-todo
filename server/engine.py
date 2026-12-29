@@ -14,6 +14,7 @@ from functools import partial
 from typing import Any
 from uuid import uuid4
 
+from shared.cue import DEFAULT_ATTACHMENT_CHUNK, MAX_ATTACHMENT_CHUNK, cue_capabilities
 from shared.models import (
     TERMINAL_STATUSES,
     AttachmentUpload,
@@ -62,6 +63,7 @@ from shared.workflows import (
 )
 
 from .agent_registry.assignment import ASSIGNMENT_POLICY_VERSION
+from .agent_registry.capabilities import cue_missing, cue_stage_missing
 from .agent_registry.shadow import build_shadow_report
 from .attachments import AttachmentStore
 from .cleanup import SYSTEM_EVENTS, ArtifactCleanup
@@ -1012,14 +1014,15 @@ class TaskEngine(MergeQueueMixin):
                 stage = task_stage(task)
                 project_id = task.get("repo") or "_none"
                 try:
-                    self._preflight_release(task, dispatch=True)
+                    self._preflight_dispatch(task, dispatch=True)
                 except EngineError as exc:
                     self._record_assignment_refusal(
                         task,
                         stage,
                         project_id,
-                        "release_permission_conflict",
-                        [{"allowed": False, "reason": "release_permission_conflict",
+                        exc.code,
+                        [{"allowed": False, "reason": exc.code,
+                          "missing_capabilities": exc.context.get("missing_capabilities", []),
                           "missing_permissions": exc.context.get("missing_permissions", [])}],
                     )
                     counts["refused"] += 1
@@ -1353,6 +1356,53 @@ class TaskEngine(MergeQueueMixin):
                 context={"node_key": key, "actions": sorted(actions), "missing_scope": missing},
             )
 
+    @staticmethod
+    def _require_cue_controls(unit: str, missing: list[str]) -> None:
+        if missing:
+            raise EngineError(
+                f"Cue cannot run {unit}: missing {', '.join(missing)}. "
+                "Please reroute to an agent with the required capabilities before dispatch.",
+                code="agent_capability_conflict",
+                context={"executor": "cue", "unit": unit, "missing_capabilities": missing,
+                         "agent_capabilities": cue_capabilities()},
+            )
+
+    @staticmethod
+    def _node_cue_missing(
+        task: dict[str, Any], node: dict[str, Any], routing: dict[str, Any],
+    ) -> list[str]:
+        # A custom graph's root brief can describe work assigned to a sibling.
+        config = node.get("legacy_stage_config") or {}
+        fields = [node["instruction"], node["acceptance"], str(config.get("prompt_contract") or "")]
+        # The legacy mapper omits the title and can replace the description
+        # with a stage prompt. Preserve the brief on mapped stages only.
+        if (config.get("name") == node["node_key"]
+                and node["node_id"] == f"node:{task['id']}:{node['node_key']}"):
+            fields.extend([task["title"], task.get("description") or "", str(config.get("label") or "")])
+        return cue_missing(routing["required_capabilities"], *fields)
+
+    def _preflight_dispatch(
+        self, task: dict[str, Any], nodes: list[GraphNode] | None = None, *,
+        child: bool = False, check_keys: bool = False, dispatch: bool = False,
+    ) -> None:
+        self._preflight_release(task, nodes, child=child, check_keys=check_keys, dispatch=dispatch)
+        if nodes is None:
+            stages = [task_stage(task)] if dispatch else [
+                task_stage(task, raw["name"]) for raw in task["plan"]["stages"]
+            ]
+            for stage in stages:
+                executor = task.get("stage_executor") if dispatch else stage.default_executor
+                if executor == "cue" or stage.pinned_agent_id == "cue":
+                    self._require_cue_controls(stage.name, cue_stage_missing(task, stage))
+            return
+        for node in nodes:
+            if node.kind != "agent" or node.execution_mode != "auto":
+                continue
+            data = node.model_dump()
+            routing = self._graph_node_routing(task, data)
+            if routing["executor"] == "cue" or routing["pinned_agent_id"] == "cue":
+                self._require_cue_controls(node.node_key, self._node_cue_missing(task, data, routing))
+
     def _preflight_release(
         self, task: dict[str, Any], nodes: list[GraphNode] | None = None, *,
         child: bool = False, check_keys: bool = False, dispatch: bool = False,
@@ -1481,7 +1531,7 @@ class TaskEngine(MergeQueueMixin):
             now = now_iso()
             draft = data.draft or force_draft
             if not draft:
-                self._preflight_release({**data.model_dump(), "plan": plan})
+                self._preflight_dispatch({**data.model_dump(), "plan": plan})
             initial_status = TaskStatus.DRAFT if draft else TaskStatus.IN_REVIEW if stage.human_gate else TaskStatus.QUEUED
             self.db.insert_task(
                 {
@@ -1719,7 +1769,7 @@ class TaskEngine(MergeQueueMixin):
                 root = graph.requirements[0]
                 if root.manifest.get("source") == "orchestrator_plan":
                     self._require_custom_requirement_graph_candidate(task)
-                    self._preflight_release(task, graph.nodes)
+                    self._preflight_dispatch(task, graph.nodes)
                     if (root.status != "draft"
                             or any(value is not None for value in overrides.values())):
                         raise EngineError(
@@ -1741,7 +1791,7 @@ class TaskEngine(MergeQueueMixin):
                         code="state_conflict",
                     )
                 self._require_safe_requirement_graph_migration(task, graph, self.db._conn)
-                self._preflight_release(task, graph.nodes)
+                self._preflight_dispatch(task, graph.nodes)
                 if (task["status"] != TaskStatus.DRAFT.value
                         or any(value is not None for value in overrides.values())):
                     raise EngineError(
@@ -1821,7 +1871,7 @@ class TaskEngine(MergeQueueMixin):
                 raise EngineError(str(exc)) from exc
             fields.update(self._stage_fields(task, stage))
             fields["status"] = TaskStatus.IN_REVIEW.value if stage.human_gate else TaskStatus.QUEUED.value
-            self._preflight_release({**task, **fields})
+            self._preflight_dispatch({**task, **fields})
             self.db.update_task(task_id, **fields)
             self._transition_event(task_id, actor, EventType.APPROVED, "approved", before=before)
             self._activate_default_requirement_graph_if_eligible(
@@ -3359,7 +3409,7 @@ class TaskEngine(MergeQueueMixin):
                 if root.manifest.get("source") == "legacy_task_plan":
                     self._require_safe_requirement_graph_migration(task, replacement, conn)
                 self._require_graph_code_input_preflight(replacement)
-                self._preflight_release(task, nodes, check_keys=True)
+                self._preflight_dispatch(task, nodes, check_keys=True)
             except (TypeError, ValueError) as exc:
                 if isinstance(exc, EngineError):
                     raise
@@ -3424,7 +3474,7 @@ class TaskEngine(MergeQueueMixin):
         except ValueError as exc:
             raise EngineError(f"invalid Requirement graph: {exc}", code="invalid_graph") from exc
         code_input_preflight = self._require_graph_code_input_preflight(graph)
-        self._preflight_release(task, graph.nodes, check_keys=bool(requirement.manifest.get("editable_nodes")))
+        self._preflight_dispatch(task, graph.nodes, check_keys=bool(requirement.manifest.get("editable_nodes")))
         if requirement.manifest.get("source") == "legacy_task_plan":
             self._require_safe_requirement_graph_migration(task, graph, conn)
         if any(
@@ -3534,7 +3584,7 @@ class TaskEngine(MergeQueueMixin):
                 raise EngineError("activation requires the sealed root Requirement", code="invalid_graph")
             if root.manifest.get("source") == "legacy_task_plan":
                 self._require_safe_requirement_graph_migration(task, graph, conn)
-            self._preflight_release(task, graph.nodes, check_keys=bool(root.manifest.get("editable_nodes")))
+            self._preflight_dispatch(task, graph.nodes, check_keys=bool(root.manifest.get("editable_nodes")))
             activated_at = now_iso()
             conn.execute(
                 "INSERT INTO requirement_graph_runtime(task_id,root_requirement_id,plan_sha256,"
@@ -3686,6 +3736,9 @@ class TaskEngine(MergeQueueMixin):
             return None
         routing = self._graph_node_routing(task, node)
         if routing["executor"] not in {None, "auto", executor}:
+            return None
+        # Already running attempts must still be able to renew and report.
+        if executor == "cue" and node["status"] != "running" and self._node_cue_missing(task, node, routing):
             return None
         required_permissions = set(node["required_permissions"])
         session_ceiling = set(node["session_permissions_max"])
@@ -3923,7 +3976,9 @@ class TaskEngine(MergeQueueMixin):
                 "execution_mode": node.execution_mode,
                 **contract,
             }
-            if node.kind == "approval" or node.required_gate or node.execution_mode == "interactive":
+            cue_agent = configured_executor == "cue" or routing["pinned_agent_id"] == "cue"
+            if (node.kind == "approval" or node.execution_mode == "interactive"
+                    or (node.required_gate and not cue_agent)):
                 nodes.append({
                     **base,
                     "reachable": True,
@@ -3934,6 +3989,19 @@ class TaskEngine(MergeQueueMixin):
                 })
                 continue
 
+            if cue_agent:
+                base["agent_capabilities"] = cue_capabilities()
+                missing = self._node_cue_missing(task, node.model_dump(), routing)
+                if missing:
+                    report = {
+                        **base, "reachable": False, "availability": "unreachable",
+                        "gate": False, "candidates": [],
+                        "rejections": [{"reason": "agent_capability_conflict",
+                                        "missing_capabilities": missing}],
+                    }
+                    nodes.append(report)
+                    conflicts.append(report)
+                    continue
             executors = (
                 ["codex", "antigravity"]
                 if configured_executor in {None, "auto"}
@@ -5166,7 +5234,11 @@ class TaskEngine(MergeQueueMixin):
                 denied = f"Node {node_id} not found"
             if denied is None:
                 node = self._graph_node_with_dependencies(conn, row)
-                self._preflight_release(task, [GraphNode.model_validate(node)], dispatch=True)
+                self._preflight_dispatch(task, [GraphNode.model_validate(node)], dispatch=True)
+                if executor == "cue":
+                    routing = self._graph_node_routing(task, node)
+                    if routing["executor"] in {None, "auto"}:
+                        self._require_cue_controls(node["node_key"], self._node_cue_missing(task, node, routing))
                 ready_ids = {item["node_id"] for item in self._graph_ready_nodes_locked(
                     conn, task_id, runtime["root_requirement_id"],
                 )}
@@ -5390,6 +5462,7 @@ class TaskEngine(MergeQueueMixin):
                     "not_ready", "forbidden", "repo_write_locked", "graph_rollout_tripped",
                     "graph_rollout_disabled", "missing_code_input", "ambiguous_code_input",
                     "stale_code_input", "invalid_code_input", "release_permission_conflict",
+                    "agent_capability_conflict",
                 }:
                     continue
                 raise
@@ -6285,7 +6358,7 @@ class TaskEngine(MergeQueueMixin):
             try:
                 child_graph = self._load_requirement_graph(conn, task_id)
                 self._require_graph_code_input_preflight(child_graph)
-                self._preflight_release(task, [
+                self._preflight_dispatch(task, [
                     n for n in child_graph.nodes if n.requirement_id == child_requirement_id
                 ], child=True)
             except ValueError as exc:
@@ -6447,7 +6520,7 @@ class TaskEngine(MergeQueueMixin):
                     "artifacts": self._load_requirement_graph(conn, task_id).artifacts,
                 })
                 self._require_graph_code_input_preflight(expanded_graph)
-                self._preflight_release(task, child_nodes, child=True)
+                self._preflight_dispatch(task, child_nodes, child=True)
             except (TypeError, ValueError) as exc:
                 if isinstance(exc, EngineError):
                     raise
@@ -7161,17 +7234,17 @@ class TaskEngine(MergeQueueMixin):
         assignment_registry: dict[str, Any] | None = None
         reserved_by_worker = 0
         reserved_by_worker_executor: dict[str, int] = {}
-        release_conflict = None
+        dispatch_conflict = None
 
         def eligible(task: dict[str, Any]) -> bool:
-            nonlocal assignment_registry, release_conflict
+            nonlocal assignment_registry, dispatch_conflict
             if self._has_requirement_graph(task["id"]):
                 return False
             try:
-                self._preflight_release(task, dispatch=True)
+                self._preflight_dispatch(task, dispatch=True)
             except EngineError as exc:
                 # A stale legacy order must not starve unrelated queued work.
-                release_conflict = exc
+                dispatch_conflict = exc
                 return False
             if task["stage_executor"] == "dot":
                 return False  # Push nodes claim only a fenced, explicit dispatch.
@@ -7269,8 +7342,8 @@ class TaskEngine(MergeQueueMixin):
                 eligible=eligible,
             )
             if task is None:
-                if release_conflict:
-                    raise release_conflict
+                if dispatch_conflict:
+                    raise dispatch_conflict
                 if full_executors:
                     detail = "; ".join(
                         f"{executor}: running={count}, executor_concurrency={limit}"
@@ -7673,7 +7746,7 @@ class TaskEngine(MergeQueueMixin):
                 task = self._get(row["id"])
                 project = task["repo"] or "_none"
                 try:
-                    self._preflight_release(task, dispatch=True)
+                    self._preflight_dispatch(task, dispatch=True)
                 except EngineError:
                     continue
                 if (task["permission_mode"] != "readonly" or not self._claimable_stage(task)
@@ -7750,7 +7823,7 @@ class TaskEngine(MergeQueueMixin):
                             or routing["executor"] != "dot"):
                         continue
                     try:
-                        self._preflight_release(task, [GraphNode.model_validate(node)], dispatch=True)
+                        self._preflight_dispatch(task, [GraphNode.model_validate(node)], dispatch=True)
                     except EngineError:
                         continue
                     candidate = self._graph_candidate_for_worker_locked(
@@ -7912,7 +7985,7 @@ class TaskEngine(MergeQueueMixin):
             if replay:
                 self.touch_activity_lease(task_id, dispatch_id, principal)
             else:
-                self._preflight_release(task, dispatch=True)
+                self._preflight_dispatch(task, dispatch=True)
                 sub = self.dot.subscription(dispatch["subscription_id"])
                 if (dispatch["status"] not in {"assigned", "wake_accepted"}
                         or task["status"] != "queued" or task["current_stage"] != dispatch["stage"]
@@ -11508,6 +11581,8 @@ class TaskEngine(MergeQueueMixin):
             refs = dict(task["session_refs"])
             refs.pop(stage.name, None)  # never resume a failed/reassigned executor's session
             routes = {**task["stage_routes"], stage.name: route}
+            if resolved.default_executor == "cue" or resolved.pinned_agent_id == "cue":
+                self._require_cue_controls(stage.name, cue_stage_missing(task, resolved))
             self._release(
                 task, status=TaskStatus.IN_REVIEW.value if resolved.human_gate else TaskStatus.QUEUED.value,
                 stage_routes=routes, session_refs=refs,
@@ -11610,15 +11685,32 @@ class TaskEngine(MergeQueueMixin):
         self._get(task_id)
         return self.db.list_attachments(task_id)
 
-    def get_attachment(self, task_id: str, attachment_id: str, offset: int = 0, length: int = 65536) -> dict[str, Any]:
-        if offset < 0 or not 1 <= length <= 1024 * 1024:
-            raise EngineError("offset must be nonnegative; length must be 1..1048576 bytes")
+    def get_attachment(
+        self, task_id: str, attachment_id: str, offset: int = 0,
+        length: int = DEFAULT_ATTACHMENT_CHUNK, *, expected_size: int | None = None,
+        expected_sha256: str | None = None, allow_past_eof: bool = False,
+    ) -> dict[str, Any]:
+        if offset < 0 or not 1 <= length <= MAX_ATTACHMENT_CHUNK:
+            raise EngineError(f"offset must be nonnegative; length must be 1..{MAX_ATTACHMENT_CHUNK} bytes")
         with self.db.transaction():
             self._get(task_id)
-            record, data = self.attachments.read(task_id, attachment_id, offset, length)
-            next_offset = offset + len(data)
-            return {**record, "encoding": "base64", "content_base64": base64.b64encode(data).decode(),
-                    "offset": offset, "next_offset": next_offset if next_offset < record["size_bytes"] else None}
+            try:
+                record, data = self.attachments.read(task_id, attachment_id, offset, length, verify=True)
+            except ValueError as exc:
+                raise EngineError(str(exc), code="attachment_read_error") from exc
+            if offset > record["size_bytes"] and not allow_past_eof:
+                raise EngineError(f"offset exceeds attachment size ({record['size_bytes']} bytes)")
+            if expected_size is not None and expected_size != record["size_bytes"]:
+                raise EngineError("attachment size does not match expected_size")
+            if expected_sha256 is not None and expected_sha256.lower() != record["sha256"]:
+                raise EngineError("attachment SHA-256 does not match expected_sha256")
+            end = offset + len(data)
+            return {
+                **record, "encoding": "base64", "content_base64": base64.b64encode(data).decode(),
+                "offset": offset, "returned_bytes": len(data),
+                "chunk_sha256": hashlib.sha256(data).hexdigest(),
+                "next_offset": end if end < record["size_bytes"] else None,
+            }
 
     # --------------------------------------------------------------- reads
 
@@ -11732,6 +11824,7 @@ class TaskEngine(MergeQueueMixin):
             "artifacts": task["artifacts"],
             "attachments": self.list_attachments(task_id),
             "attachment_limits": {
+                "default_chunk_bytes": DEFAULT_ATTACHMENT_CHUNK,
                 "max_file_bytes": self.settings.attachment_max_file_bytes,
                 "max_task_bytes": self.settings.attachment_max_task_bytes,
             },

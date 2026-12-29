@@ -266,7 +266,8 @@ class AttachmentStore:
                 path.unlink(missing_ok=True)
             raise
 
-    def read(self, task_id: str, attachment_id: str, offset: int, length: int | None) -> tuple[dict[str, Any], bytes]:
+    def read(self, task_id: str, attachment_id: str, offset: int, length: int | None,
+             *, verify: bool = False) -> tuple[dict[str, Any], bytes]:
         record = self.db.get_attachment(task_id, attachment_id)
         if record is None:
             raise ValueError("attachment not found (or already cleaned)")
@@ -274,7 +275,24 @@ class AttachmentStore:
         # O_NOFOLLOW also protects the final component between validation/open.
         try:
             with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+                size = record["size_bytes"]
+                if verify and os.fstat(stream.fileno()).st_size != size:
+                    raise ValueError("attachment size differs from stored size_bytes")
+                if verify:
+                    # Dot permits an empty terminal page past EOF. The engine
+                    # checks the requested offset against this same record.
+                    offset = min(offset, size)
                 stream.seek(offset)
-                return record, stream.read(record["size_bytes"] if length is None else length)
+                data = stream.read(size if length is None else length)
+                if verify:
+                    if len(data) != min(size - offset, length if length is not None else size):
+                        raise ValueError("incomplete attachment read, retry from the same offset")
+                    # Verify the whole file at completion, including resumed reads.
+                    # Use the same descriptor and avoid rehashing it on every page.
+                    if offset + len(data) == size:
+                        stream.seek(0)
+                        if hashlib.file_digest(stream, "sha256").hexdigest() != record["sha256"]:
+                            raise ValueError("attachment SHA-256 differs from stored sha256")
+                return record, data
         except FileNotFoundError as exc:
             raise ValueError("attachment content is no longer available") from exc

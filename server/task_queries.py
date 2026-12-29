@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
+from shared.cue import MAX_ATTACHMENT_CHUNK
 from shared.models import TaskStatus
 
 from .db import Database
@@ -122,7 +123,7 @@ class TaskQueries:
             "attachments": self.db.list_attachments(task_id),
             "attachment_content": {
                 "tool": "get_attachment",
-                "max_chunk_bytes": 1048576,
+                "max_chunk_bytes": MAX_ATTACHMENT_CHUNK,
                 "scope": "Hub uploads only; worker-local output_files are not uploaded attachments",
             },
             "merge_jobs": [public_job(job) for job in self.db.list_merge_jobs(task_id)],

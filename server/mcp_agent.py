@@ -12,6 +12,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, ContentBlock, TextContent, Tool, ToolAnnotations
 from pydantic import Field, ValidationError
 
+from shared.cue import DEFAULT_ATTACHMENT_CHUNK, MAX_ATTACHMENT_CHUNK, cue_capabilities
 from shared.models import AttachmentUpload, Priority, TaskCreate, TaskStatus
 from shared.requirement_graph import RequirementNodeSpec
 
@@ -102,11 +103,17 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         ),
     )
 
+    def attachment_max() -> int:
+        return DEFAULT_ATTACHMENT_CHUNK if current_agent_actor.get() == "executor:cue" else MAX_ATTACHMENT_CHUNK
+
     @mcp.tool()
     def get_my_task(task_id: str) -> dict[str, Any]:
         """Task spec, acceptance criteria, branch name, stage, and prior
         clarifications / review feedback."""
-        return engine.my_task_context(task_id, record_activity=True)
+        context = engine.my_task_context(task_id, record_activity=True)
+        if current_agent_actor.get() == "executor:cue":
+            context["agent_capabilities"] = cue_capabilities()
+        return context
 
     @mcp.tool(annotations=READ_ONLY)
     def get_task_detail(
@@ -131,7 +138,7 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         name/size_bytes, never bytes; existing get_attachment reads Hub uploads.
         Worker-local output_files are not uploaded. This tool never changes tasks.
         """
-        return queries.get_task_detail(
+        detail = queries.get_task_detail(
             task_id,
             result_offset,
             result_length,
@@ -140,6 +147,10 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
             events_cursor=events_cursor,
             events_offset=events_offset,
         )
+        detail["attachment_content"].update(
+            default_chunk_bytes=DEFAULT_ATTACHMENT_CHUNK, max_chunk_bytes=attachment_max(),
+        )
+        return detail
 
     @mcp.tool(annotations=READ_ONLY)
     def get_task_event(
@@ -174,14 +185,26 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
     @mcp.tool()
     def get_attachment(
-        task_id: str, attachment_id: str, offset: int = 0, length: int = 65536
+        task_id: str, attachment_id: str, offset: int = 0, length: int = DEFAULT_ATTACHMENT_CHUNK,
+        expected_size: int | None = None, expected_sha256: str | None = None,
     ) -> dict[str, Any]:
-        """Read task attachment bytes as base64 in bounded chunks (max 1 MiB).
+        """Read Hub bytes. Default 12288 bytes, max 1 MiB (Cue max 12288).
 
-        Use the approved design attachment_ids from get_my_task for development.
-        Continue with next_offset until null and verify sha256.
+        Use approved design attachment_ids from get_my_task for development.
+        Pin size_bytes and sha256 as expected_size and expected_sha256. Decode each
+        content_base64 separately, check returned_bytes and chunk_sha256, then append.
+        Retry an incomplete page at the same byte offset. Follow next_offset until
+        null and verify the assembled size and SHA-256 before using the file.
         """
-        return engine.get_attachment(task_id, attachment_id, offset, length)
+        if length > (limit := attachment_max()):
+            raise EngineError(
+                f"attachment-max is {limit} bytes per call. Omit length and follow next_offset.",
+                code="attachment_limit_exceeded", context={"max_chunk_bytes": limit},
+            )
+        return engine.get_attachment(
+            task_id, attachment_id, offset, length,
+            expected_size=expected_size, expected_sha256=expected_sha256,
+        )
 
     @mcp.tool(annotations=READ_ONLY)
     def get_my_requirement_graph_node(

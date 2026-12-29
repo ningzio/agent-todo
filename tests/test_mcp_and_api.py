@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from server.auth import COOKIE_NAME
 from server.db import now_iso
+from server.engine import EngineError
 from server.github import GitHubError
 from server.main import create_app
 from shared.models import PRState, TaskCreate, WorkerFinalizeRequest, WorkerHeartbeatRequest, WorkflowType
@@ -2341,3 +2342,127 @@ def test_admin_stage_routing_and_gate_endpoints_require_auth(client):
     approved = client.post(f"/api/ui/tasks/{tid}/approve-gate", json={"note": "browser passed"}, headers=admin)
     assert approved.status_code == 200 and approved.json()["human_gate"] is False
     assert client.post(f"/api/ui/tasks/{tid}/complete", json={}, headers=admin).json()["status"] == "done"
+
+
+def test_cue_matrix_order_preflight(client):
+    response = rpc(client, "/mcp/muse", "muse-tok", "tools/call", {
+        "name": "create_task", "arguments": {
+            "workflow_type": "research", "executor": "cue", "title": "浏览器复验",
+            "acceptance_criteria": "390×844 与 1440×900 × 浅/深四格，网络层计数为 0",
+        },
+    }).json()["result"]
+    assert response.get("isError")
+    error = response["structuredContent"]["error"]
+    assert error["code"] == "agent_capability_conflict"
+    assert set(error["missing_capabilities"]) == {"viewport", "theme", "network-count"}
+    assert "Cue" in error["message"] and "reroute" in error["message"]
+    assert client.app.state.engine.claim("mac", ["cue"]) is None
+
+
+def test_cue_profile_and_legacy_reassignment(client):
+    engine = client.app.state.engine
+    engine.heartbeat(WorkerHeartbeatRequest(worker_id="mac-local", capabilities=["cue", "codex"]))
+    workers = call(client, "/mcp/muse", "muse-tok", "list_workers", {})
+    worker = next(w for w in workers if w["id"] == "mac-local")
+    cue = next(a for a in client.app.state.db.agent_registry.snapshot()["agents"] if a["id"] == "cue")
+    assert worker["agent_capabilities"]["cue"] == cue["agent_capabilities"] == {
+        "viewport": False, "theme": False, "network-count": False, "attachment-max": 12288,
+    }
+    tid = engine.create_task(TaskCreate(
+        title="Four-cell matrix", workflow_type="research", stage_executor="cue", draft=True,
+    ))["id"]
+    with pytest.raises(EngineError, match="Cue.*theme.*viewport"):
+        engine.approve_proposal(tid)
+    assert engine._get(tid)["status"] == "draft"
+    engine.approve_proposal(tid, {"stage_executor": "codex"})
+    assert engine.claim("mac-local", ["codex"])["id"] == tid
+    engine.request_clarification(tid, "Pause")
+    before = engine._get(tid)
+    with pytest.raises(EngineError, match="Cue.*reroute"):
+        engine.retry_stage(tid, executor="cue")
+    assert engine._get(tid) == before
+
+
+@pytest.mark.parametrize(("capabilities", "brief", "missing"), [
+    (["viewport"], "", "viewport"),
+    (["theme"], "", "theme"),
+    (["network-count"], "", "network-count"),
+    ([], "需单次读取 attachment-max=65536", "attachment-max"),
+    ([], "390x844 / 1440x900 light and dark", "theme.*viewport"),
+])
+def test_cue_capability_requirements(stack, capabilities, brief, missing):
+    with pytest.raises(EngineError, match=missing):
+        stack.engine.create_task(TaskCreate(
+            title="QC", stage_executor="cue", required_capabilities=capabilities, description=brief,
+        ))
+
+
+def test_cue_preflight_scopes_graph_work_and_rechecks_old_claims(client):
+    engine = client.app.state.engine
+    engine.heartbeat(WorkerHeartbeatRequest(worker_id="mac-local", capabilities=["cue", "macos", "codex"]))
+    task = engine.create_task(TaskCreate(title="四格矩阵及单页检查", repo="agent-todo"))
+    tid = task["id"]
+    spec = {
+        "node_key": "browser", "instruction": "检查当前页面", "acceptance": "四格矩阵",
+        "legacy_stage_config": {"default_executor": "cue"}, "required_capabilities": ["cue"],
+        "required_permissions": ["task.claim", "task.submit", "code.read"],
+    }
+    insert_direct_graph_draft(client, tid, [spec])
+    report = engine.dry_run_requirement_graph_reachability(tid)
+    assert not report["ok"]
+    assert report["conflicts"][0]["rejections"][0]["missing_capabilities"] == ["theme", "viewport"]
+    with pytest.raises(EngineError, match="Cue.*browser.*reroute"):
+        engine.seal_requirement_graph(tid, 0)
+    # The matrix belongs to another Node. Cue only needs its current viewport.
+    engine.edit_requirement_graph_draft(tid, 0, [
+        {**spec, "acceptance": "报告当前视口，分块核对 358933 bytes"},
+        {"node_key": "matrix", "instruction": "四格矩阵", "depends_on": ["browser"]},
+    ])
+    sealed = engine.seal_requirement_graph(tid, 1)
+    node_id = next(n["node_id"] for n in sealed["graph"]["nodes"] if n["node_key"] == "browser")
+    assert engine.graph_authorized_candidates(tid, node_id)
+    # Simulate a frozen pre-upgrade order that passed the old checks.
+    with engine.db.transaction() as conn:
+        conn.execute("UPDATE nodes SET acceptance=? WHERE node_id=?", ("四格矩阵", node_id))
+    assert engine.graph_authorized_candidates(tid, node_id) == []
+    assert engine.claim_next_requirement_graph_node("mac-local", available_executors=["cue"]) is None
+    with pytest.raises(EngineError, match="Cue.*reroute"):
+        engine.claim_requirement_graph_node(tid, node_id, "mac-local", executor="cue")
+    assert not engine.get_requirement_graph_state(tid)["graph"]["attempt_history"]
+
+
+def test_legacy_cue_claim_skips_incompatible_queue_entry(stack):
+    engine = stack.engine
+    old = engine.create_task(TaskCreate(title="Existing order", stage_executor="cue"))
+    with stack.db.transaction():
+        stack.db.update_task(old["id"], acceptance_criteria="四格矩阵")
+    with pytest.raises(EngineError, match="Cue.*reroute"):
+        engine.claim("mac-local", ["cue"])
+    compatible = engine.create_task(TaskCreate(
+        title="检查当前视口，无需四格", description="分块读取 358933 bytes，attachment-max=12288",
+        stage_executor="cue",
+    ))
+    assert engine.claim("mac-local", ["cue"])["id"] == compatible["id"]
+    assert engine._get(old["id"])["stage_history"] == []
+
+
+def test_cue_mapped_graph_preserves_title_requirement(stack):
+    engine = stack.engine
+    tid = engine.create_task(TaskCreate(
+        title="四格验收", description="验证登录流程", stage_executor="cue", draft=True, repo="agent-todo",
+    ))["id"]
+    engine.create_requirement_graph_draft(tid)
+    with pytest.raises(EngineError, match="Cue.*theme.*viewport"):
+        engine.approve_proposal(tid)
+
+
+def test_cue_automatic_verdict_gate_reports_capability_conflict(client):
+    engine = client.app.state.engine
+    tid = engine.create_task(TaskCreate(title="QC", repo="agent-todo"))["id"]
+    insert_direct_graph_draft(client, tid, [{
+        "node_key": "qc", "instruction": "四格矩阵", "required_gate": True,
+        "require_verdict": True, "legacy_stage_config": {"default_executor": "cue"},
+    }])
+    report = engine.dry_run_requirement_graph_reachability(tid)
+    assert not report["ok"]
+    assert report["conflicts"][0]["rejections"][0]["missing_capabilities"] == ["theme", "viewport"]
