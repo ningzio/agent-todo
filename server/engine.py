@@ -4079,8 +4079,11 @@ class TaskEngine(MergeQueueMixin):
                     conflicts.append(report)
                     continue
             cue_agent = configured_executor == "cue" or routing["pinned_agent_id"] == "cue"
-            if (node.kind == "approval" or node.execution_mode == "interactive"
-                    or (node.required_gate and not cue_agent)):
+            # ``required_gate`` can mark an automated Agent verdict as required.
+            # It must still pass the same executor, authorization and liveness
+            # checks as any other auto Node. Only explicit human/interactive
+            # Nodes are reachable without an agent candidate.
+            if node.kind == "approval" or node.execution_mode == "interactive":
                 nodes.append({
                     **base,
                     "reachable": True,

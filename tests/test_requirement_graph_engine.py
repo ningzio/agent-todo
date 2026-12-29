@@ -5511,6 +5511,72 @@ def test_expand_plan_rejects_invalid_child_mechanics_without_yielding_parent(sta
         )["n"] == 0
 
 
+@pytest.mark.parametrize("require_verdict", [False, True])
+def test_expand_plan_required_gate_auto_routes_still_preflight_child_candidates(
+    stack, require_verdict,
+):
+    task, _root, parent_id, attempt = _expandable_writer_graph(stack)
+    invalid_auto = _child_spec(
+        "auto-required-gate",
+        legacy_stage_config={"name": "auto-required-gate", "default_executor": "auto"},
+        required_gate=True,
+        require_verdict=require_verdict,
+    )
+    invalid_dot = _child_spec(
+        "unauthorized-dot-gate",
+        legacy_stage_config={"name": "unauthorized-dot-gate", "default_executor": "dot"},
+        required_gate=True,
+        require_verdict=require_verdict,
+    )
+    invalid_dot_writer = _child_spec(
+        "dot-writer-gate",
+        permission_mode="workspace-write",
+        legacy_stage_config={"name": "dot-writer-gate", "default_executor": "dot"},
+        required_gate=True,
+        require_verdict=require_verdict,
+    )
+
+    for child in (invalid_auto, invalid_dot, invalid_dot_writer):
+        with pytest.raises(EngineError, match="unreachable child Node"):
+            stack.engine.expand_requirement_graph(
+                task["id"], parent_id, attempt["attempt_id"], attempt["fence"],
+                "osaka-a1-01", 0, {"goal": "reject an automatic gate without an executable route"},
+                [child], parent_commit_sha="c" * 40,
+            )
+        assert stack.db.query_one(
+            "SELECT status FROM nodes WHERE node_id=?", (parent_id,),
+        )["status"] == "running"
+        assert stack.db.query_one(
+            "SELECT COUNT(*) AS n FROM requirements WHERE task_id=? AND depth=1",
+            (task["id"],),
+        )["n"] == 0
+
+
+def test_expand_plan_required_gate_auto_cue_keeps_automatic_verdict_route(stack):
+    task, _root, parent_id, attempt = _expandable_writer_graph(stack)
+    child = _child_spec(
+        "cue-verdict-gate",
+        legacy_stage_config={"name": "cue-verdict-gate", "default_executor": "cue"},
+        required_gate=True,
+        require_verdict=True,
+    )
+    expanded = stack.engine.expand_requirement_graph(
+        task["id"], parent_id, attempt["attempt_id"], attempt["fence"],
+        "osaka-a1-01", 0, {"goal": "cue performs the automatic verdict"},
+        [child], parent_commit_sha="c" * 40,
+    )
+    child_id = stack.engine.list_ready_requirement_nodes(task["id"])[0]["node_id"]
+    assert expanded["node_status"] == "waiting_children"
+    claim = stack.engine.claim_requirement_graph_node(task["id"], child_id, "mac-local")
+    assert claim["executor"] == "cue"
+    claimed_node = next(
+        item for item in stack.engine.get_requirement_graph_state(task["id"])["graph"]["nodes"]
+        if item["node_id"] == child_id
+    )
+    assert claimed_node["required_gate"] is True
+    assert claimed_node["require_verdict"] is True
+
+
 def test_expand_plan_rejects_total_node_overflow(stack):
     task, _root, parent_id, attempt = _expandable_writer_graph(stack, root_node_count=53)
     with pytest.raises(EngineError, match="at most 60 Nodes"):

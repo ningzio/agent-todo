@@ -499,6 +499,7 @@ async def test_dot_mcp_graph_fetch_and_replay_preserve_sealed_rework_contract(do
         "required_permissions": readonly_permissions,
         "session_permissions_max": readonly_permissions,
         "required_capabilities": ["dot"],
+        "required_gate": True,
         "require_verdict": True,
         "on_reject": "dot_review",
         "max_reject_rounds": 1,
