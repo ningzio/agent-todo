@@ -12,6 +12,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, ContentBlock, TextContent, Tool, ToolAnnotations
 from pydantic import Field, ValidationError
 
+from shared.agent_plugin import INSTRUCTIONS as PLUGIN_INSTRUCTIONS
 from shared.cue import DEFAULT_ATTACHMENT_CHUNK, MAX_ATTACHMENT_CHUNK, cue_capabilities
 from shared.models import AttachmentUpload, Priority, TaskCreate, TaskStatus
 from shared.requirement_graph import RequirementNodeSpec
@@ -21,24 +22,7 @@ from .db import Database
 from .engine import EngineError, TaskEngine, summarize
 from .task_queries import DEFAULT_TEXT_LENGTH, MAX_EVENTS, MAX_SEARCH_RESULTS, MAX_TEXT_LENGTH, TaskQueries
 
-INSTRUCTIONS = (
-    "AgentTodo executor. You are working on exactly one task (its id is in your "
-    "prompt). Call get_my_task first. Report progress sparingly. If you are blocked "
-    "by missing information call request_clarification and stop. When finished call "
-    "submit_stage_result. Use get_task_detail to read referenced tasks and search_tasks "
-    "to find related tasks; these tools are read-only. Continue result.next_offset "
-    "until null to read a complete result. Use get_my_requirement_graph_node with your "
-    "current attempt fence to read your live Requirement Node. Expand an eligible Node "
-    "with expand_plan, then stop the parent execution while its child Requirement runs. "
-    "This expansion path is available through Worker /mcp/agent only. Dot's current "
-    "protocol cannot call expand_plan, so Dot Nodes are not expandable in this release. "
-    "Read-only child Nodes must route to Cue or Dot. Codex and ordinary Antigravity "
-    "read-only child routes are rejected because their adapters cannot prove filesystem isolation. "
-    "Upload Node reports and "
-    "logs with upload_requirement_graph_node_evidence so they are attached to the live "
-    "Node attempt and visible for Hub review. You may only *propose* follow-up work "
-    "(it becomes a draft)."
-)
+INSTRUCTIONS = PLUGIN_INSTRUCTIONS["agent"]
 
 READ_ONLY = ToolAnnotations(
     readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False

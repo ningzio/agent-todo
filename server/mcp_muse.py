@@ -14,6 +14,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, ContentBlock, TextContent, Tool, ToolAnnotations
 from pydantic import Field, ValidationError
 
+from shared.agent_plugin import reported_version
 from shared.cue import DEFAULT_ATTACHMENT_CHUNK, cue_capabilities
 from shared.models import (
     BugUITriage, NotifyPolicy, Priority, ReleaseIntent, StageCreateOverride, StageRouteOverride, TaskCreate, TaskStatus,
@@ -818,7 +819,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
     @mcp.tool()
     def list_workers() -> list[dict[str, Any]]:
-        """Workers with capabilities, load, online status and reported running version."""
+        """Workers with capabilities, load, online status and reported runtime and plugin versions."""
         return [
             {
                 "id": w["id"],
@@ -840,6 +841,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
                 "capability_profile": w["capability_profile"],
                 "liveness_until": w["liveness_until"],
                 "version": w["version"],
+                "plugin_version": reported_version(w["metadata"].get("plugin_version")),
             }
             for w in db.list_workers(engine.settings.lease_seconds)
         ]

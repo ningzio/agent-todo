@@ -1,0 +1,4 @@
+# The remote has its own MCP connection. Never transmit a token in the event.
+auth = "external"
+completion = "submit_requirement_graph_node_result"
+instructions = "cue"

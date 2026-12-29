@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from server.main import create_app
+from shared.agent_plugin import SKILLS, VERSION, codex_settings
 from shared.models import TaskCreate, WorkerHeartbeatRequest
 from shared.requirement_graph import Requirement, canonical_json, graph_attempt_branch, manifest_digest
 from worker.adapters.base import ExecutionResult
@@ -1442,6 +1443,19 @@ async def test_expand_plan_real_parent_branch_parallel_children_and_integration(
             cue_dispatch_started = asyncio.Event()
             cue_tasks = set()
 
+            # Use the same endpoint supplied by the installed plugin to Codex.
+            endpoint = codex_settings(config.hub_url)["mcp_servers.agent_todo.url"]
+
+            async def agent_call(name, args):
+                response = await client.post(endpoint, headers={
+                    "Accept": "application/json, text/event-stream",
+                    "Authorization": f"Bearer {settings.agent_mcp_token}",
+                }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {"name": name, "arguments": args}})
+                result = response.json()["result"]
+                assert not result.get("isError"), result
+                return result["structuredContent"]
+
             async def submit_cue_result(data):
                 args = {
                     "task_id": tid,
@@ -1451,18 +1465,15 @@ async def test_expand_plan_real_parent_branch_parallel_children_and_integration(
                     "worker_id": data["worker_id"],
                     "summary": "inspect verified\nAgentTodo acceptance: satisfied",
                 }
-                response = await client.post("/mcp/agent", headers={
-                    "Accept": "application/json, text/event-stream",
-                    "Authorization": f"Bearer {settings.agent_mcp_token}",
-                }, json={"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                         "params": {"name": "submit_requirement_graph_node_result", "arguments": args}})
-                result = response.json()["result"]
-                assert not result.get("isError"), result
+                await agent_call("submit_requirement_graph_node_result", args)
 
             def receive_cue(request):
                 payload = json.loads(request.content)
                 data = payload["data"]
                 assert data["stage"] == "inspect"
+                assert SKILLS["credentials"] in data["instructions"]
+                assert SKILLS["dispatch"] not in data["instructions"]
+                assert "submit_requirement_graph_node_result" in data["instructions"]
                 assert data["permission_mode"] == "readonly"
                 assert data["current_delivery"]["commit_sha"] == branches["checkpoint_sha"]
                 inspect_workdir = Path(data["workdir"])
@@ -1490,7 +1501,9 @@ async def test_expand_plan_real_parent_branch_parallel_children_and_integration(
                     graph = task["_graph_execution"]
                     key = task["current_stage"]
                     if key == "dev" and graph["fence"] == 1:
-                        assert "expand_plan" in prompt
+                        assert f"AgentTodo plugin {VERSION}" in prompt
+                        assert "expand_plan" in prompt and SKILLS["brief"] in prompt
+                        assert "parent_commit_sha" in prompt
                         (handle.workdir / "parent.txt").write_text("checkpoint")
                         _git(handle.workdir, "add", "parent.txt")
                         _git(handle.workdir, "commit", "-m", "parent checkpoint")
@@ -1499,7 +1512,10 @@ async def test_expand_plan_real_parent_branch_parallel_children_and_integration(
                         branches["checkpoint_sha"] = head(handle.workdir)
                         read = ["task.claim", "task.submit", "code.read"]
                         args = {k: graph[k] for k in ("node_id", "attempt_id", "worker_id", "fence")}
-                        args.update(task_id=tid, expected_revision=0, parent_commit_sha=head(handle.workdir),
+                        args["task_id"] = tid
+                        view = await agent_call("get_my_requirement_graph_node", args)
+                        assert view["node"]["can_expand"] and view["requirement"]["depth"] == 0
+                        args.update(expected_revision=view["root_revision"], parent_commit_sha=head(handle.workdir),
                                     manifest={"goal": "implement and independently inspect"}, nodes=[
                             {"node_key": "implement", "instruction": "Add the implementation file.",
                              "acceptance": "The file contains the new feature.",
@@ -1510,15 +1526,12 @@ async def test_expand_plan_real_parent_branch_parallel_children_and_integration(
                              "legacy_stage_config": {"name": "inspect", "role": "reviewer",
                                                      "default_executor": "cue"}},
                         ])
-                        response = await client.post("/mcp/agent", headers={
-                            "Accept": "application/json, text/event-stream",
-                            "Authorization": f"Bearer {settings.agent_mcp_token}",
-                        }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                                 "params": {"name": "expand_plan", "arguments": args}})
-                        result = response.json()["result"]
-                        assert not result.get("isError"), result
-                        assert result["structuredContent"]["node_status"] == "waiting_children"
+                        result = await agent_call("expand_plan", args)
+                        assert result["ok"] and result["node_status"] == "waiting_children"
                         return ExecutionResult(exit_code=0, summary="yielded")
+                    assert SKILLS["dispatch"] not in prompt
+                    assert SKILLS["worktree"] in prompt and SKILLS["evidence"] in prompt
+                    assert (SKILLS["integrate"] in prompt) == (key == "dev")
                     branches[key] = handle.branch_name
                     checkouts[key] = head(handle.workdir)
                     assert (handle.workdir / "parent.txt").read_text() == "checkpoint"

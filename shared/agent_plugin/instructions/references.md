@@ -1,0 +1,1 @@
+When the brief references other task IDs, first read their details and results with `agent_todo.get_task_detail(task_id="T-…")`. Follow result.next_offset as result_offset until null for the full result, and use `agent_todo.search_tasks` to discover related tasks.

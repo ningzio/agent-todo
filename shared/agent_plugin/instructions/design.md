@@ -1,0 +1,1 @@
+During design, produce UI mockups/static files in output_dir without modifying repository files. Upload the design previews as task attachments and describe the proposal in summary. Stop after submitting the design because human approval is required before development.

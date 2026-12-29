@@ -1,0 +1,15 @@
+name = "agent-todo"
+version = "1.0.0"
+harnesses = ["codex", "antigravity", "cue", "dot"]
+skills = ["attempt", "dispatch", "brief", "worktree", "integrate", "evidence", "credentials"]
+instructions = [
+  "agent", "worker", "checkpoint", "host", "confined", "acceptance", "verdict", "verdict-final",
+  "legacy", "resume", "references", "legacy-write", "legacy-review",
+  "legacy-report", "legacy-read", "design", "develop",
+]
+
+[mcp]
+name = "agent_todo"
+transport = "streamable_http"
+path = "/mcp/agent"
+bearer_token_env_var = "AGENT_TODO_MCP_TOKEN"

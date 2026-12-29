@@ -10,6 +10,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from shared.agent_plugin import MCP, codex_settings
+
 from ..worktree import WorktreeHandle, is_strictly_readonly
 from .base import ExecutionResult, ProgressCallback, extract_explicit_verdict, finalize_summary
 from .codex import CodexAdapter
@@ -39,9 +41,7 @@ class CodexAppServerAdapter:
             "model_providers.keyruo.wire_api": "responses",
             "model_providers.keyruo.request_max_retries": 0,
             "model_providers.keyruo.stream_max_retries": 0,
-            "mcp_servers.agent_todo.url": self.cli.hub_url + "/mcp/agent",
-            "mcp_servers.agent_todo.bearer_token_env_var": "AGENT_TODO_MCP_TOKEN",
-            "mcp_servers.agent_todo.default_tools_approval_mode": "approve",
+            **codex_settings(self.cli.hub_url),
         }
         args = [self.cli.codex_bin, "app-server", "--stdio", "--strict-config"]
         for key, value in settings.items():
@@ -90,7 +90,7 @@ class CodexAppServerAdapter:
                 return ExecutionResult(2, "incompatible keyruo session")
             params.update(threadId=session_ref["thread_id"], excludeTurns=True)
         env = build_adapter_environment(
-            os.environ, injected={"AGENT_TODO_MCP_TOKEN": self.cli.agent_mcp_token,
+            os.environ, injected={MCP["bearer_token_env_var"]: self.cli.agent_mcp_token,
                                   "CODEX_HOME": str(self.home)},
             passthrough=self.cli.env_passthrough,
         )

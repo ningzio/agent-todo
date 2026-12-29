@@ -1,0 +1,1 @@
+Before expanding, publish the clean checkpoint to your assigned attempt branch only when authorized. Verify the remote matches local HEAD and supply its full SHA as parent_commit_sha. If publication is unavailable, do not expand with an unpublished checkpoint.

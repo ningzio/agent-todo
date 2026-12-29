@@ -1,0 +1,4 @@
+# Compatibility with the CLI scoped config and SDK server object.
+cli_url_key = "serverUrl"
+auth = "runtime_header"
+completion = "worker"

@@ -1,0 +1,1 @@
+This Node also requires an explicit approved or changes_requested verdict. Include exactly one machine-readable line, `AgentTodo verdict: approved` or `AgentTodo verdict: changes_requested`, before the final Node acceptance marker. The worker forwards this verdict separately.

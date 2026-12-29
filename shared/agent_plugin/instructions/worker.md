@@ -1,0 +1,1 @@
+Return a summary for the worker to record against this fenced attempt. Do not submit it directly to the Hub. If you yield to children or request clarification, stop immediately without completion markers.

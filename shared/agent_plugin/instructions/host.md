@@ -1,0 +1,1 @@
+Use host commands and Docker only as authorized by the brief. Use public network access only for fetches and smoke checks. Fetch only from the checkout's configured origin and push only the assigned attempt branch when authorized. Use existing Git authentication helpers. Never force-push or change main/master.
