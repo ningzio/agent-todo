@@ -460,6 +460,10 @@ def test_graph_cue_payload_uses_node_contract_instead_of_root_plan(stack, includ
     )
     data = payload["data"]
     assert json.loads(raw) == payload
+    assert data["agent_capabilities"] == {
+        "viewport": False, "theme": False, "network-count": False, "attachment-max": 12288,
+    }
+    assert "next_offset" in data["attachment_read"]
     assert data["stage"] == "cue_qc"
     assert data["role"] == "qc"
     assert data["stage_config"] == graph["legacy_stage_config"]

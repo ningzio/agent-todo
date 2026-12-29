@@ -14,6 +14,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, ContentBlock, TextContent, Tool, ToolAnnotations
 from pydantic import Field, ValidationError
 
+from shared.cue import DEFAULT_ATTACHMENT_CHUNK, cue_capabilities
 from shared.models import (
     BugUITriage, NotifyPolicy, Priority, ReleaseIntent, StageCreateOverride, StageRouteOverride, TaskCreate, TaskStatus,
 )
@@ -233,7 +234,8 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         Dot dispatch requires a project grant and an active subscription; Dot's
         list_assigned_tasks renews local subscriptions for authorized projects.
         draft=true parks it until approve_proposal. bug_ui keeps acceptance at a
-        human gate by default; set acceptance_executor=cue for important UI changes.
+        human gate by default. Cue cannot set viewport/theme or count network requests.
+        Check list_workers agent_capabilities before routing browser acceptance.
         stage_options and stage_overrides can only refer to stages in the preset.
         bug_ui_triage={trivial:true} or {user_screenshot:true,code_verified:true}
         skips qc_repro automatically; otherwise pre-confirmation runs first.
@@ -435,12 +437,20 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
     @mcp.tool()
     def get_attachment(
-        task_id: str, attachment_id: str, offset: int = 0, length: int = 65536
+        task_id: str, attachment_id: str, offset: int = 0, length: int = DEFAULT_ATTACHMENT_CHUNK,
+        expected_size: int | None = None, expected_sha256: str | None = None,
     ) -> dict[str, Any]:
-        """Retrieve attachment bytes as base64 in bounded chunks (max 1 MiB).
-        Continue with next_offset until null; sha256 verifies the complete file.
-        No server filesystem paths or unauthenticated download links are exposed."""
-        return engine.get_attachment(task_id, attachment_id, offset, length)
+        """Read Hub bytes. Default 12288 bytes, max 1 MiB (Cue max 12288).
+
+        Pin size_bytes and sha256 as expected_size and expected_sha256. Decode each
+        content_base64 separately, check returned_bytes and chunk_sha256, then append.
+        Retry an incomplete page at the same byte offset. Follow next_offset until
+        null and verify the assembled size and SHA-256 before using the file.
+        """
+        return engine.get_attachment(
+            task_id, attachment_id, offset, length,
+            expected_size=expected_size, expected_sha256=expected_sha256,
+        )
 
     @mcp.tool(annotations=READ_ONLY)
     def get_requirement_graph_state(task_id: str) -> dict[str, Any]:
@@ -813,6 +823,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
             {
                 "id": w["id"],
                 "capabilities": w["capabilities"],
+                "agent_capabilities": {"cue": cue_capabilities()} if "cue" in w["capabilities"] else {},
                 "running": w["running_count"],
                 "max_concurrency": w["max_concurrency"],
                 "executor_concurrency": w["executor_concurrency"],

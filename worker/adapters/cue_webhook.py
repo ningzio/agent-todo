@@ -22,6 +22,7 @@ from uuid import uuid4
 
 import httpx
 
+from shared.cue import cue_capabilities
 from shared.workflows import task_stage
 
 from ..config import validate_cue_webhook_url
@@ -151,6 +152,12 @@ def build_cloudevents_payload(
         "time": _utc_now_iso_z(),
         "data": {
             "task_id": task["id"],
+            "agent_capabilities": cue_capabilities(),
+            "attachment_read": (
+                "Call get_attachment without length. Decode pages separately, verify returned_bytes "
+                "and chunk_sha256, retry incomplete pages at the same offset. Follow next_offset "
+                "until null and verify assembled size_bytes and sha256."
+            ),
             "stage": stage,
             "workflow_type": task.get("workflow_type"),
             "permission_mode": task.get("permission_mode"),

@@ -6,6 +6,8 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
+from shared.cue import cue_capabilities
+
 from .catalog import (
     DEFAULT_WORKSPACE_ID,
     legacy_identity_pair,
@@ -273,7 +275,10 @@ class AgentRegistryStore:
             item = dict(row)
             item["permissions"] = json.loads(item.pop("permissions_json"))
             item["capabilities"] = json.loads(item.pop("capabilities_json"))
-            agents.append(AgentRecord.model_validate(item).model_dump(mode="json"))
+            agent = AgentRecord.model_validate(item).model_dump(mode="json")
+            if agent["agent_type"] == "cue":
+                agent["agent_capabilities"] = cue_capabilities()
+            agents.append(agent)
         instances = [AgentInstanceRecord.model_validate(dict(row)).model_dump(mode="json")
                      for row in instance_rows]
         grants = []

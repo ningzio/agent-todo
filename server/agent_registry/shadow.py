@@ -9,6 +9,7 @@ from shared.models import TaskStatus, WorkflowType
 from shared.permissions import HUMAN_ONLY_PERMISSION_ATOMS, PERMISSION_GROUPS
 from shared.workflows import effective_capabilities, pending_human_gate, task_stage
 
+from .capabilities import cue_stage_missing
 from .catalog import DEFAULT_WORKSPACE_ID, legacy_identity_pair
 
 
@@ -393,7 +394,9 @@ def _new_candidate_evaluations(
                 missing_live_capabilities = sorted(
                     needed_capabilities - set(worker["capabilities"])
                 ) if worker and not human_candidate else []
-                if missing_capabilities:
+                if actual_executor == "cue" and (missing := cue_stage_missing(task, stage)):
+                    candidate.update(reason="agent_capability_conflict", missing_capabilities=missing)
+                elif missing_capabilities:
                     candidate.update(reason="missing_capabilities", missing_capabilities=missing_capabilities)
                 elif missing_live_capabilities:
                     candidate.update(reason="missing_live_capabilities",

@@ -135,6 +135,21 @@ Worker 发送的请求格式遵循 CloudEvents 1.0 JSON 风格，请求体硬上
 
 Legacy Cue 任务收到派发后，推荐在调用 `/mcp/agent` 的 `report_progress` / `request_clarification` / `upload_attachment` / `submit_stage_result` 时透传 `attempt_id`（即 `data.attempt_id`），以获得同尝试幂等保护与过期尝试防串扰校验。
 
+### 派发预检与附件续读
+
+Muse 可通过 `list_workers` 查看 `agent_capabilities.cue`，同机其他执行器独立匹配。Webhook 的 `data.agent_capabilities` 和具名 Cue 调用 `get_my_task` 返回的 `agent_capabilities` 使用相同声明。
+
+| 字段 | 当前值 | 含义 |
+|---|---|---|
+| `viewport` | false | 只能读取当前视口，无法指定尺寸 |
+| `theme` | false | 无法切换系统主题 |
+| `network-count` | false | 无浏览器网络层请求计数 |
+| `attachment-max` | 12288 | 每次读取的原始字节上限，文件可跨页 |
+
+按阶段或节点在 `required_capabilities` 声明所需的浏览器能力。Hub 也会识别“四格矩阵”、双视口、浅深主题和网络层计数等常见表述。确需单页最小容量时，在指令中写 `attachment-max=16384`。遇到 `agent_capability_conflict` 时，根据 `missing_capabilities` 改派给已核实支持的执行器，或把矩阵与当前页面检查拆为不同节点。自定义图按节点指令和验收条件预检，勿仅在根任务注明。不会自动更改执行器或授权。
+
+调用 `get_attachment` 时省略 `length`，从元数据传入 `expected_size` 和 `expected_sha256`。从 0 或已核验前缀的字节数开始，逐页核对 `offset`，单独解码 `content_base64`，核对 `returned_bytes` 和 `chunk_sha256` 后再追加。页面不完整时重试同一偏移，下一页使用 `next_offset`。仅在其为 null 且拼接结果与原始大小和 SHA-256 均一致时使用文件。具名 Cue 的超限请求会报错。共享身份无法识别 Cue，显式请求仍按通用 1 MiB 上限处理，Cue 应保持默认分页。
+
 ### Requirement Graph 节点派发
 
 图节点的 `data.stage` 是节点阶段名（例如 `cue_qc`），`role` / `stage_config` 来自认领的节点快照，不从任务 preset 查找。`data.instructions` 包含 Worker 生成的图节点执行提示（节点指令、验收条件与权限边界）；超长提示仍受 `1 MiB` 请求体上限约束。

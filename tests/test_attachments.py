@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -248,3 +249,62 @@ def test_attachment_storage_rejects_git_and_symlink_paths(stack, tmp_path):
     alias.symlink_to(outside, target_is_directory=True)
     with pytest.raises(ValueError, match="symlink"):
         TaskEngine(stack.db, Settings(attachment_root=str(alias / "attachments"), _env_file=None), stack.notifier)
+
+
+def test_large_attachment_resumes_in_bounded_agent_mcp_responses(settings):
+    app = create_app(settings.model_copy(update={"agent_mcp_tokens": "cue=test-cue"}))
+    with TestClient(app) as client:
+        engine = app.state.engine
+        tid = engine.create_task(TaskCreate(title="large attachment"))["id"]
+        engine.claim("mac", ["codex"])
+        data = (bytes(range(256)) * 1403)[:358933]
+        digest = hashlib.sha256(data).hexdigest()
+        record = engine.upload_attachment(tid, upload(data))
+        args = {"task_id": tid, "attachment_id": record["id"]}
+        detail = call(client, "/mcp/agent", "test-cue", "get_task_detail", {"task_id": tid})
+        assert detail["attachment_content"]["max_chunk_bytes"] == 12288
+        for who, limit in (("test-cue", 12288), ("agent-tok", 1048576)):
+            failed = rpc(client, "/mcp/agent", who, "tools/call", {
+                "name": "get_attachment", "arguments": {**args, "length": limit + 1},
+            }).json()["result"]
+            assert failed["isError"] and str(limit) in failed["structuredContent"]["error"]["message"]
+        received = bytearray()
+        while True:
+            response = rpc(client, "/mcp/agent", "test-cue", "tools/call", {
+                "name": "get_attachment", "arguments": args,
+            })
+            # FastMCP sends both text and structured content through the bridge.
+            assert len(response.content) < 65536
+            result = response.json()["result"]
+            chunk = result["structuredContent"]
+            assert json.loads(result["content"][0]["text"]) == chunk
+            assert chunk["size_bytes"] == len(data) and chunk["sha256"] == digest
+            assert chunk["offset"] == len(received)
+            raw = base64.b64decode(chunk["content_base64"], validate=True)
+            assert 0 < len(raw) == chunk["returned_bytes"] <= 12288
+            assert hashlib.sha256(raw).hexdigest() == chunk["chunk_sha256"]
+            received.extend(raw)
+            if chunk["next_offset"] is None:
+                break
+            assert chunk["next_offset"] == len(received)
+            args.update(offset=chunk["next_offset"], expected_size=len(data), expected_sha256=digest)
+        assert received == data and hashlib.sha256(received).hexdigest() == digest
+        resume = call(client, "/mcp/muse", "muse-tok", "get_attachment", {**args, "offset": 49140})
+        assert base64.b64decode(resume["content_base64"]) == data[49140:resume["next_offset"]]
+
+
+def test_attachment_read_rejects_invalid_resume_and_corruption(stack):
+    tid = running(stack)
+    read = stack.engine.get_attachment
+    aid = stack.engine.upload_attachment(tid, upload(b"abcdef"))["id"]
+    with pytest.raises(EngineError, match="offset"):
+        read(tid, aid, 7)
+    assert read(tid, aid, 6)["next_offset"] is None
+    for key, value in [("expected_size", 5), ("expected_sha256", "0" * 64)]:
+        with pytest.raises(EngineError, match=key):
+            read(tid, aid, 3, **{key: value})
+    path = Path(stack.settings.attachment_root) / tid / aid
+    for broken, reason in [(b"abc", "size"), (b"abcdefg", "size"), (b"ABCdef", "SHA-256")]:
+        path.write_bytes(broken)
+        with pytest.raises(ValueError, match=reason):
+            read(tid, aid, 3, 3)
