@@ -43,7 +43,11 @@ _TRUNCATION_SUFFIX = (
 _GRAPH_INSTRUCTIONS = (
     "First call get_my_requirement_graph_node with task_id, node_id, attempt_id, fence, "
     "and worker_id from this payload. Read node.instruction, node.acceptance and "
-    "upstream_artifacts; get_my_task supplies only root task context. "
+    "current_delivery and upstream_artifacts; get_my_task supplies only root task context. "
+    "current_delivery is the authoritative checkout binding for this attempt. "
+    "SHA strings in task text, Node prose, rework feedback, or approval notes are preserved "
+    "authored or historical text and do not select a checkout. If any such prose requires a "
+    "different checkout, stop and request clarification. "
     "Acknowledge immediately and report ongoing activity with report_requirement_graph_progress "
     "using the same fenced identity. Upload evidence with upload_requirement_graph_node_evidence, "
     "then call submit_requirement_graph_node_result with your summary and explicit verdict when "
@@ -108,6 +112,7 @@ def _truncate_field_to_fit(
 
     lo, hi = 0, len(original)
     best: bytes | None = None
+    best_value: str | None = None
     while lo <= hi:
         mid = (lo + hi) // 2
         candidate = (original[:mid].rstrip() + suffix) if mid > 0 else suffix.strip()
@@ -115,10 +120,12 @@ def _truncate_field_to_fit(
         cand_bytes = _encode_json(payload)
         if len(cand_bytes) <= max_bytes:
             best = cand_bytes
+            best_value = candidate
             lo = mid + 1
         else:
             hi = mid - 1
     if best is not None:
+        data[field_name] = best_value
         return best
     data[field_name] = ""
     return _encode_json(payload)
@@ -173,6 +180,7 @@ def build_cloudevents_payload(
             worker_id=graph["worker_id"],
             instructions=_GRAPH_INSTRUCTIONS + (f"\n\n{prompt}" if prompt else ""),
             upstream_artifacts=graph.get("upstream_artifacts", []),
+            current_delivery=graph.get("current_delivery"),
         )
     elif task.get("plan"):
         policy = task_stage(task)

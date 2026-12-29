@@ -146,6 +146,69 @@ def test_graph_prompt_shows_upstream_approval_condition(tmp_path):
     assert note in prompt
 
 
+def test_graph_prompt_makes_current_delivery_authoritative_over_full_and_short_sha_prose(tmp_path):
+    previous_sha = "a" * 40
+    previous_short_sha = previous_sha[:12]
+    current_sha = "b" * 40
+    delivery = {
+        "repo": "agent-todo",
+        "commit_sha": current_sha,
+        "source_attempts": [{
+            "node_id": "node:T-793:writer", "attempt_id": "writer-attempt-2", "fence": 2,
+        }],
+    }
+    upstream_artifacts = [{
+        "repo": "agent-todo", "node_id": "node:T-793:writer",
+        "attempt_id": "writer-attempt-2", "fence": 2,
+        "branch_name": "agent/T-793/nodes/writer/writer-attempt-2",
+        "commit_sha": current_sha,
+    }]
+    feedback = f"Previous test used {previous_sha}; rerun against the current delivery."
+    approval_note = f"Prior authorization mentioned {previous_short_sha} as its review baseline."
+    task = {
+        "id": "T-793", "title": "Downstream delivery binding", "repo": "agent-todo",
+        "description": f"Earlier handoff recorded {previous_sha} ({previous_short_sha}).",
+        "permission_mode": "readonly", "current_stage": "independent_test",
+        "_graph_execution": {
+            "current_delivery": delivery,
+            "upstream_artifacts": upstream_artifacts,
+            "upstream_approval_conditions": [{
+                "node_id": "node:T-793:approval", "node_key": "approval",
+                "attempt_id": "approval-attempt", "note": approval_note, "delegated": True,
+            }],
+        },
+    }
+    node = {
+        "node_id": "node:T-793:independent_test", "node_key": "independent_test",
+        "instruction": f"Rerun the current source. Previous run used {previous_sha}.",
+        "acceptance": f"Report the current delivery and keep {previous_short_sha} as prior context.",
+        "rework_feedback": {
+            "reason": feedback, "previous_reason": f"Historical reference {previous_short_sha}.",
+            "previous_attempt_id": "previous-attempt", "previous_fence": 1,
+            "previous_outcome": "rejected", "previous_status": "pending",
+            "reset_reviews": [{"node_id": "review", "reason": feedback}],
+        },
+    }
+    prompt = build_graph_prompt(
+        task, node,
+        WorktreeHandle(
+            workdir=tmp_path / "wt", repo_path=tmp_path / "app",
+            branch_name=None, is_git=True,
+        ),
+        attempt_id="current-attempt", fence=2, worker_id="worker",
+    )
+
+    assert "CURRENT CODE INPUT (authoritative for this attempt)" in prompt
+    assert f"Repository agent-todo | Checkout commit {current_sha}" in prompt
+    assert "SHA strings in that prose, including abbreviated SHAs, do not select a checkout." in prompt
+    assert "If any prose requires a different checkout than this binding, stop and request clarification." in prompt
+    assert previous_sha in prompt and previous_short_sha in prompt
+    assert approval_note in prompt and feedback in prompt
+    assert prompt.index("CURRENT CODE INPUT") < prompt.index("REWORK REQUIRED")
+    assert prompt.index("CURRENT CODE INPUT") < prompt.index("Task context")
+    assert prompt.index("CURRENT CODE INPUT") < prompt.index("UPSTREAM APPROVAL CONDITIONS")
+
+
 @pytest.mark.parametrize("server_ops", [True, False])
 def test_graph_prompt_limits_host_git_network_and_credentials(tmp_path, server_ops):
     prompt = build_graph_prompt(

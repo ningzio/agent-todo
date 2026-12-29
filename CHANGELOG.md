@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- At graph claim time, bind unstarted downstream Nodes to the latest successful ancestor delivery in an immutable `current_delivery` snapshot. Preserve authored Node input, task text, rework feedback and approval notes verbatim, include the checkout binding in the attempt digest, and identify it as authoritative in worker prompts and Cue dispatches.
+
 - Register one T-704 develop retry for the second round-four timeout. Bind it to the failed attempt, prior grant use and reported toolbar checkpoint. Return the required feedback to Muse and preserve the reviewed delivery, risk audit and release gate.
 
 - Register a separate one-use Ning grant for the T-704 round-four develop timeout. Verify the prior authorization, reviewed delivery, clarification and timed-out attempt before reopening. Preserve the original review risk limits and release gate.

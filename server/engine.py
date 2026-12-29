@@ -4743,6 +4743,27 @@ class TaskEngine(MergeQueueMixin):
         )
 
     @staticmethod
+    def _graph_current_delivery(
+        upstream_artifacts: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Name the one repository checkout selected by a set of upstream deliveries."""
+        if not upstream_artifacts:
+            return None
+        first = upstream_artifacts[0]
+        return {
+            "repo": first["repo"],
+            "commit_sha": first["commit_sha"],
+            "source_attempts": [
+                {
+                    "node_id": delivery["node_id"],
+                    "attempt_id": delivery["attempt_id"],
+                    "fence": delivery["fence"],
+                }
+                for delivery in upstream_artifacts
+            ],
+        }
+
+    @staticmethod
     def _graph_node_input_digest(
         manifest_sha256: str,
         node: dict[str, Any],
@@ -4750,6 +4771,7 @@ class TaskEngine(MergeQueueMixin):
         upstream_artifacts: list[dict[str, Any]] | None = None,
         upstream_approval_conditions: list[dict[str, Any]] | None = None,
         approval_context_digest: str | None = None,
+        current_delivery: dict[str, Any] | None = None,
     ) -> str:
         contract = {
             key: node.get(key)
@@ -4772,6 +4794,8 @@ class TaskEngine(MergeQueueMixin):
             digest_material["orchestrator_rework"] = rework_feedback
         if upstream_artifacts:
             digest_material["upstream_artifacts"] = upstream_artifacts
+        if current_delivery is not None:
+            digest_material["current_delivery"] = current_delivery
         if upstream_approval_conditions:
             digest_material["upstream_approval_conditions"] = upstream_approval_conditions
         if approval_context_digest is not None:
@@ -5034,6 +5058,12 @@ class TaskEngine(MergeQueueMixin):
                     self._rollup_requirement_graph_locked(conn, task, runtime["root_requirement_id"])
                     denied, denied_code = str(exc), exc.code
             if denied is None:
+                node_input = {
+                    field: node.get(field) or ""
+                    for field in ("instruction", "acceptance")
+                }
+                claim_node = {**node, **node_input}
+                current_delivery = self._graph_current_delivery(upstream)
                 prior = conn.execute(
                     "SELECT attempt_id,ordinal FROM attempt_history WHERE node_id=? "
                     "ORDER BY ordinal DESC LIMIT 1", (node_id,),
@@ -5052,8 +5082,8 @@ class TaskEngine(MergeQueueMixin):
                     conn, task_id, node,
                 )
                 input_digest = self._graph_node_input_digest(
-                    requirement["manifest_sha256"], node, rework_feedback, upstream,
-                    approval_conditions,
+                    requirement["manifest_sha256"], claim_node, rework_feedback, upstream,
+                    approval_conditions, current_delivery=current_delivery,
                 )
                 session_ref = {
                     "worker_id": worker_id,
@@ -5063,6 +5093,8 @@ class TaskEngine(MergeQueueMixin):
                     "fence": ordinal,
                     "permission_mode": node["permission_mode"],
                     "model": (node.get("legacy_stage_config") or {}).get("model"),
+                    "node_input": node_input,
+                    "current_delivery": current_delivery,
                 }
                 if rework_feedback is not None:
                     # Keep the exact context paired with the digest so recovery
@@ -5125,6 +5157,8 @@ class TaskEngine(MergeQueueMixin):
                     "permissions": candidate["permissions_snapshot"],
                     "capabilities": candidate["capabilities_snapshot"],
                     "rework_feedback": rework_feedback,
+                    "node_input": node_input,
+                    "current_delivery": current_delivery,
                     "upstream_approval_conditions": approval_conditions,
                 }
         if denied:
@@ -5137,7 +5171,8 @@ class TaskEngine(MergeQueueMixin):
         assert claim is not None
         # Return the same immutable inputs recorded for this specific fence.
         return {**claim, "input_digest": input_digest,
-                "upstream_artifacts": session_ref.get("upstream_artifacts", [])}
+                "upstream_artifacts": session_ref.get("upstream_artifacts", []),
+                "current_delivery": session_ref.get("current_delivery")}
 
     def claim_next_requirement_graph_node(
         self, worker_id: str, *, available_executors: list[str],
@@ -5203,6 +5238,7 @@ class TaskEngine(MergeQueueMixin):
                     "SELECT * FROM nodes WHERE task_id=? AND node_id=?", (task_id, node_id),
                 )
                 node = self._graph_node_with_dependencies(self.db._conn, row)
+            node.update(claim.get("node_input") or {})
             rework_feedback = claim.pop("rework_feedback", None)
             if rework_feedback is not None:
                 node["rework_feedback"] = rework_feedback
@@ -5408,7 +5444,13 @@ class TaskEngine(MergeQueueMixin):
             capabilities_snapshot = json.loads(
                 attempt.pop("capabilities_snapshot_json") or "[]"
             )
+            if "current_delivery" not in attempt["session_ref"]:
+                prior_upstream = attempt["session_ref"].get("upstream_artifacts", [])
+                attempt["session_ref"]["current_delivery"] = self._graph_current_delivery(
+                    prior_upstream if isinstance(prior_upstream, list) else [],
+                )
             rework_feedback = attempt["session_ref"].get("rework_feedback")
+            node.update(attempt["session_ref"].get("node_input") or {})
             if rework_feedback is not None:
                 node["rework_feedback"] = rework_feedback
             return {
@@ -5416,6 +5458,7 @@ class TaskEngine(MergeQueueMixin):
                 "root_requirement_id": runtime["root_requirement_id"],
                 "root_revision": root["revision"],
                 "upstream_artifacts": attempt["session_ref"].get("upstream_artifacts", []),
+                "current_delivery": attempt["session_ref"].get("current_delivery"),
                 "upstream_approval_conditions": attempt["session_ref"].get(
                     "upstream_approval_conditions", [],
                 ),
@@ -6509,6 +6552,7 @@ class TaskEngine(MergeQueueMixin):
                 rolled = self._rollup_requirement_graph_locked(conn, task, runtime["root_requirement_id"])
                 return {"task": self._get(task_id), "node_id": node_id,
                         "verdict": "blocked", "reason": exc.code, **rolled}
+            current_delivery = self._graph_current_delivery(upstream)
             previous = conn.execute(
                 "SELECT attempt_id,ordinal FROM attempt_history WHERE node_id=? "
                 "ORDER BY ordinal DESC LIMIT 1", (node_id,),
@@ -6527,6 +6571,7 @@ class TaskEngine(MergeQueueMixin):
                     approval_context_digest=(
                         approval_context["context_digest"] if delegated else None
                     ),
+                    current_delivery=current_delivery,
                 ),
                 "session_ref": (
                     {"actor": "muse", "delegated": True,
@@ -6541,6 +6586,7 @@ class TaskEngine(MergeQueueMixin):
                      "human_principal_source": "authenticated_dashboard_session"}
                 ),
             }
+            attempt["session_ref"]["current_delivery"] = current_delivery
             if upstream:
                 attempt["session_ref"]["upstream_artifacts"] = upstream
             conn.execute(
@@ -9540,15 +9586,16 @@ class TaskEngine(MergeQueueMixin):
         """Reject worker/session evidence that could have caused an external effect.
 
         A reviewer can consume a frozen upstream delivery, so the recursive
-        scan intentionally skips ``upstream_artifacts``.  Publication proof for
-        the reviewed attempt is stored at the attempt root or under
+        scan intentionally skips ``upstream_artifacts`` and the equivalent
+        ``current_delivery`` checkout binding. Publication proof for the
+        reviewed attempt is stored at the attempt root or under
         ``execution_session_ref`` and remains fail-closed when any known marker
         is present.
         """
         def visit(value: Any) -> bool:
             if isinstance(value, dict):
                 for key, nested in value.items():
-                    if value is session_ref and key == "upstream_artifacts":
+                    if value is session_ref and key in {"upstream_artifacts", "current_delivery"}:
                         continue
                     if key in _VERDICT_REOPEN_PUBLICATION_KEYS:
                         return True

@@ -184,6 +184,29 @@ def build_graph_prompt(
         f"Worker ID {worker_id}",
         f"Attempt {attempt_id} | Fence {fence}",
     ]
+    current_delivery = (task.get("_graph_execution") or {}).get("current_delivery")
+    lines.extend(["", "CURRENT CODE INPUT (authoritative for this attempt)"])
+    if current_delivery:
+        lines.extend([
+            f"Repository {current_delivery['repo']} | Checkout commit {current_delivery['commit_sha']}",
+            "Source deliveries:",
+        ])
+        for delivery in current_delivery.get("source_attempts", []):
+            lines.append(
+                f"- Node {delivery['node_id']} attempt {delivery['attempt_id']} "
+                f"(fence {delivery['fence']})"
+            )
+    else:
+        lines.append("No upstream code delivery is bound to this attempt.")
+    lines.extend([
+        "This structured binding alone selects the checkout for this attempt.",
+        (
+            "Task descriptions, authored Node text, rework feedback, and approval notes "
+            "are preserved authored or historical prose. SHA strings in that prose, including abbreviated "
+            "SHAs, do not select a checkout."
+        ),
+        "If any prose requires a different checkout than this binding, stop and request clarification.",
+    ])
     rework_feedback = node.get("rework_feedback")
     if rework_feedback:
         previous_attempt = rework_feedback.get("previous_attempt_id") or "unknown"
@@ -312,11 +335,6 @@ def build_graph_prompt(
     ])
     if node.get("depends_on"):
         lines.extend(["", "Completed prerequisite Nodes", ", ".join(node["depends_on"])])
-    for delivery in (task.get("_graph_execution") or {}).get("upstream_artifacts", []):
-        lines.append(
-            f"Frozen input {delivery['repo']} commit {delivery['commit_sha']} from "
-            f"{delivery['node_id']} attempt {delivery['attempt_id']} (fence {delivery['fence']})."
-        )
     if node.get("code_output") == "none":
         lines.extend([
             "",

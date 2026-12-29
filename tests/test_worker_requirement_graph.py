@@ -492,11 +492,13 @@ async def test_worker_graph_downstream_checkout_inherits_predecessor_delivery(
                 external_execution = False
 
                 def __init__(self):
-                    self.calls: list[tuple[str, Path, dict]] = []
+                    self.calls: list[tuple[str, Path, dict, str]] = []
 
                 async def run(self, current_task, handle, prompt, *, is_resume, session_ref, on_progress=None):
                     node_id = current_task["_graph_execution"]["node_id"]
-                    self.calls.append((node_id, handle.workdir, current_task["_graph_execution"]))
+                    self.calls.append((
+                        node_id, handle.workdir, current_task["_graph_execution"], prompt,
+                    ))
                     if node_id == writer_id:
                         (handle.workdir / "from-developer.txt").write_text(
                             "published by writer\n", encoding="utf-8",
@@ -504,6 +506,12 @@ async def test_worker_graph_downstream_checkout_inherits_predecessor_delivery(
                     else:
                         assert node_id == verifier_id
                         assert current_task["_graph_execution"]["upstream_artifacts"]
+                        current_delivery = current_task["_graph_execution"]["current_delivery"]
+                        assert current_delivery["commit_sha"] == (
+                            current_task["_graph_execution"]["upstream_artifacts"][0]["commit_sha"]
+                        )
+                        assert f"Checkout commit {current_delivery['commit_sha']}" in prompt
+                        assert "This structured binding alone selects the checkout" in prompt
                         assert (handle.workdir / "from-developer.txt").read_text(encoding="utf-8") == (
                             "published by writer\n"
                         )
@@ -546,6 +554,7 @@ async def test_worker_graph_downstream_checkout_inherits_predecessor_delivery(
                 (writer_id,),
             )["session_ref_json"])["execution_session_ref"]
             assert delivery["commit_sha"]
+            assert adapter.calls[1][2]["current_delivery"]["commit_sha"] == delivery["commit_sha"]
             assert delivery["published_branch"].startswith(f"agent/{task['id']}/nodes/")
             assert subprocess.check_output(
                 ["git", "rev-parse", delivery["published_branch"]],
@@ -1316,6 +1325,7 @@ async def test_worker_handoff_through_readonly_test_and_human_gate(tmp_path, set
                 async def drop_inputs(*args, **kwargs):
                     claim = await claim_next(*args, **kwargs)
                     claim["upstream_artifacts"] = []
+                    claim["current_delivery"] = None
                     return claim
 
                 monkeypatch.setattr(hub, "claim_requirement_graph_node", drop_inputs)

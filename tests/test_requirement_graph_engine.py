@@ -152,6 +152,8 @@ def _root_graph(
             permissions=spec.get("permissions"),
             session_permissions=spec.get("session_permissions"),
             capabilities=spec.get("capabilities"),
+            instruction=spec.get("instruction", ""),
+            acceptance=spec.get("acceptance", ""),
             legacy_stage_config=spec.get("legacy_stage_config"),
         )
     _activate(stack.engine, task, root)
@@ -1006,7 +1008,8 @@ def test_on_reject_freezes_full_feedback_and_rejected_attachment(stack, tmp_path
         second["node"], WorktreeHandle(workdir=tmp_path, repo_path=None, is_git=False, branch_name=None),
         attempt_id=second["attempt_id"], fence=second["fence"], worker_id="osaka-a1-01",
     )
-    assert prompt.index("REWORK REQUIRED") < 500
+    assert prompt.index("CURRENT CODE INPUT") < prompt.index("REWORK REQUIRED")
+    assert prompt.index("REWORK REQUIRED") < prompt.index("Task context")
     assert prompt.index(feedback) < prompt.index("Task context") < prompt.index("Node instruction")
     assert "Rework round 1 of 2" in prompt
     assert "Do not resubmit or restore the previous delivery unchanged" in prompt
@@ -1544,12 +1547,16 @@ def test_graph_freezes_writer_identity_through_readonly_and_approval(stack):
         if attempt["node_id"] == expected["node_id"]:
             continue
         assert attempt["session_ref"]["upstream_artifacts"] == [expected]
+        current_delivery = TaskEngine._graph_current_delivery([expected])
+        assert attempt["session_ref"]["current_delivery"] == current_delivery
         node = nodes[attempt["node_id"]]
         assert attempt["input_digest"] == TaskEngine._graph_node_input_digest(
-            manifest_sha, node, upstream_artifacts=[expected],
+            manifest_sha, node, upstream_artifacts=[expected], current_delivery=current_delivery,
         )
+        changed_delivery = {**expected, "commit_sha": "b" * 40}
         assert attempt["input_digest"] != TaskEngine._graph_node_input_digest(
-            manifest_sha, node, upstream_artifacts=[{**expected, "commit_sha": "b" * 40}],
+            manifest_sha, node, upstream_artifacts=[changed_delivery],
+            current_delivery=TaskEngine._graph_current_delivery([changed_delivery]),
         )
     with pytest.raises(sqlite3.IntegrityError, match="only permits lease renewal"):
         with stack.db.transaction() as conn:
@@ -1559,18 +1566,192 @@ def test_graph_freezes_writer_identity_through_readonly_and_approval(stack):
             )
 
 
-def test_delegated_graph_approval_audit_unlocks_downstream_with_frozen_condition(stack):
+def test_downstream_claim_binds_latest_delivery_without_rewriting_authored_sha_text(stack, tmp_path):
+    first_sha = "a" * 40
+    second_sha = "b" * 40
+    first_short_sha = first_sha[:12]
     task, _ = _root_graph(stack, nodes=[
-        {"key": "approval", "kind": "approval", "execution_mode": "interactive",
-         "required_gate": True, "workspace_policy": "none"},
-        {"key": "develop", "dependencies": ("@approval",), "workspace_policy": "none",
-         "code_input": "none"},
+        {"key": "writer", "permission_mode": "workspace-write", "require_code_delivery": True},
+        {
+            "key": "independent_test", "dependencies": ("@writer",),
+            "instruction": f"Rerun against the current delivery; the previous run used {first_sha}.",
+            "acceptance": f"Report the current delivery and retain prior reference {first_short_sha}.",
+            "require_verdict": True, "on_reject": "@writer",
+        },
+        {
+            "key": "cue_verify", "dependencies": ("@writer",),
+            "instruction": f"Verify the current delivery; the earlier run referenced {first_sha}.",
+            "acceptance": f"Confirm the checked-out delivery and note {first_short_sha} as history.",
+        },
     ])
     task_id = task["id"]
+    task_description = (
+        f"Earlier handoff recorded full SHA {first_sha} and abbreviated SHA {first_short_sha}."
+    )
+    stack.db.update_task(task_id, description=task_description)
+    test_id = f"node:{task_id}:independent_test"
+    cue_id = f"node:{task_id}:cue_verify"
+
+    first_delivery = _finish_graph_writer(stack, task_id, "writer", first_sha)
+    first_test = stack.engine.claim_requirement_graph_node(
+        task_id, test_id, "osaka-a1-01",
+    )
+    assert first_test["upstream_artifacts"] == [first_delivery]
+    stack.engine.finish_requirement_graph_node(
+        task_id, test_id, first_test["attempt_id"], first_test["fence"],
+        "osaka-a1-01", f"Revise the work because the test used {first_sha}.",
+        verdict="changes_requested",
+        session_ref={"observed_head": first_sha},
+    )
+
+    second_delivery = _finish_graph_writer(stack, task_id, "writer", second_sha)
+    assert second_delivery["commit_sha"] == second_sha
+    first_attempt_ref = json.loads(stack.db.query_one(
+        "SELECT session_ref_json FROM attempt_history WHERE attempt_id=?",
+        (first_test["attempt_id"],),
+    )["session_ref_json"])
+    assert first_attempt_ref["current_delivery"] == TaskEngine._graph_current_delivery([first_delivery])
+    assert first_attempt_ref["upstream_artifacts"] == [first_delivery]
+
+    # Preserve a prior rework instruction as historical audit data. The next
+    # claim must project it against the newest successful writer delivery.
+    stale_feedback = f"The previous test was pinned to {first_sha}; rerun it."
+    stack.db.add_event(
+        task_id, "muse", "requirement_graph_node_reopened", stale_feedback,
+        {
+            "source": "manual_override",
+            "node_id": test_id,
+            "reason": stale_feedback,
+            "previous_status": "pending",
+            "previous_attempt_id": first_test["attempt_id"],
+            "previous_fence": first_test["fence"],
+            "previous_outcome": "rejected",
+            "rejection_round": None,
+            "max_reject_rounds": 2,
+            "rejected_artifacts": [],
+            "reset_reviews": [{"node_id": "review-history", "reason": stale_feedback}],
+        },
+    )
+
+    refreshed = stack.engine.claim_requirement_graph_node(
+        task_id, test_id, "osaka-a1-01",
+    )
+    assert refreshed["node_id"] == test_id
+    assert refreshed["upstream_artifacts"] == [second_delivery]
+    expected_current_delivery = TaskEngine._graph_current_delivery([second_delivery])
+    assert refreshed["current_delivery"] == expected_current_delivery
+    assert refreshed["node_input"]["instruction"] == (
+        f"Rerun against the current delivery; the previous run used {first_sha}."
+    )
+    assert refreshed["node_input"]["acceptance"] == (
+        f"Report the current delivery and retain prior reference {first_short_sha}."
+    )
+    feedback = refreshed["rework_feedback"]
+    assert feedback["reason"] == stale_feedback
+    assert feedback["reset_reviews"][0]["reason"] == stale_feedback
+    refreshed_view = stack.engine.get_my_requirement_graph_node(
+        task_id, test_id, refreshed["attempt_id"], refreshed["fence"], "osaka-a1-01",
+    )
+    assert refreshed_view["node"]["instruction"] == refreshed["node_input"]["instruction"]
+    assert refreshed_view["node"]["rework_feedback"] == feedback
+    assert refreshed_view["current_delivery"] == expected_current_delivery
+    assert refreshed_view["attempt"]["session_ref"]["current_delivery"] == expected_current_delivery
+
+    # A downstream Node with no prior attempt also binds only the new delivery.
+    cue = stack.engine.claim_requirement_graph_node(task_id, cue_id, "osaka-a1-01")
+    cue_view = stack.engine.get_my_requirement_graph_node(
+        task_id, cue_id, cue["attempt_id"], cue["fence"], "osaka-a1-01",
+    )
+    assert cue["upstream_artifacts"] == [second_delivery]
+    assert cue["current_delivery"] == expected_current_delivery
+    assert cue_view["current_delivery"] == expected_current_delivery
+    assert cue_view["node"]["instruction"].endswith(first_sha + ".")
+    assert cue_view["node"]["acceptance"].endswith(first_short_sha + " as history.")
+
+    from worker.adapters.cue_webhook import build_cloudevents_payload
+    from worker.prompt import build_graph_prompt
+    from worker.worktree import WorktreeHandle
+
+    cue_task = {
+        **stack.db.get_task(task_id),
+        "current_stage": "cue_verify",
+        "permission_mode": cue["permission_mode"],
+        "_graph_execution": {
+            "node_id": cue["node_id"], "attempt_id": cue["attempt_id"],
+            "fence": cue["fence"], "worker_id": cue["worker_id"],
+            "upstream_artifacts": cue["upstream_artifacts"],
+            "current_delivery": cue["current_delivery"],
+            "upstream_approval_conditions": cue["upstream_approval_conditions"],
+        },
+    }
+    final_prompt = build_graph_prompt(
+        cue_task, cue_view["node"],
+        WorktreeHandle(
+            workdir=tmp_path / "repo", repo_path=tmp_path / "repo",
+            branch_name=None, is_git=True,
+        ),
+        attempt_id=cue["attempt_id"], fence=cue["fence"], worker_id=cue["worker_id"],
+    )
+    assert f"Checkout commit {second_sha}" in final_prompt
+    assert first_sha in final_prompt and first_short_sha in final_prompt
+    assert final_prompt.index("CURRENT CODE INPUT") < final_prompt.index("Task context")
+    assert "If any prose requires a different checkout" in final_prompt
+
+    payload, payload_bytes = build_cloudevents_payload(
+        cue_task, stage="cue_verify", claim_id=cue["attempt_id"],
+        dispatch_id=f"agenttodo:{task_id}:cue_verify:{cue['attempt_id']}",
+        prompt=final_prompt,
+    )
+    data = payload["data"]
+    assert json.loads(payload_bytes) == payload
+    assert data["current_delivery"] == expected_current_delivery
+    assert data["upstream_artifacts"] == [second_delivery]
+    assert data["description"] == task_description
+    assert "current_delivery is the authoritative checkout binding" in data["instructions"]
+
+    stored_attempt = stack.db.query_one(
+        "SELECT session_ref_json,input_digest FROM attempt_history WHERE attempt_id=?",
+        (refreshed["attempt_id"],),
+    )
+    stored = json.loads(stored_attempt["session_ref_json"])
+    assert stored["upstream_artifacts"] == [second_delivery]
+    assert stored["current_delivery"] == expected_current_delivery
+    assert stored["node_input"]["instruction"] == refreshed["node_input"]["instruction"]
+    assert stored["rework_feedback"] == feedback
+    assert stored_attempt["input_digest"] == refreshed["input_digest"]
+    graph = stack.engine.get_requirement_graph_state(task_id)["graph"]
+    manifest_sha = graph["requirements"][0]["manifest_sha256"]
+    expected_digest = TaskEngine._graph_node_input_digest(
+        manifest_sha, refreshed_view["node"], feedback, [second_delivery],
+        refreshed_view["upstream_approval_conditions"],
+        current_delivery=expected_current_delivery,
+    )
+    assert stored_attempt["input_digest"] == expected_digest
+
+    # Historical events and current attempt prose both stay exact.
+    event = stack.db.query_one(
+        "SELECT content FROM task_events WHERE task_id=? "
+        "AND event_type='requirement_graph_node_reopened' ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    )
+    assert event["content"] == stale_feedback
+
+
+def test_delegated_graph_approval_audit_unlocks_downstream_with_frozen_condition(stack):
+    current_sha = "b" * 40
+    previous_sha = "a" * 40
+    task, _ = _root_graph(stack, nodes=[
+        {"key": "writer", "permission_mode": "workspace-write"},
+        {"key": "approval", "kind": "approval", "execution_mode": "interactive",
+         "required_gate": True, "workspace_policy": "none", "dependencies": ("@writer",)},
+        {"key": "develop", "dependencies": ("@approval",)},
+    ])
+    task_id = task["id"]
+    delivery = _finish_graph_writer(stack, task_id, "writer", current_sha)
     approval_id = f"node:{task_id}:approval"
     develop_id = f"node:{task_id}:develop"
     quote = "ah 页面还没改版，我没有地方审批，你替我批准吧"
-    note = "六视图统一加本地今天，通知不例外"
+    note = f"六视图统一加本地今天，通知不例外；旧评审记录 {previous_sha}（{previous_sha[:12]}）仅作历史。"
     approval_context = stack.engine.get_requirement_graph_state(task_id)["approval_contexts"][approval_id]
     authorization = {
         "authorized_by": "Ning",
@@ -1634,6 +1815,8 @@ def test_delegated_graph_approval_audit_unlocks_downstream_with_frozen_condition
     assert approval_session["authorization_at"] == authorization["authorization_at"]
     assert approval_session["authorization_id"] == authorization["authorization_id"]
     assert approval_session["authorization_context_digest"] == approval_context["context_digest"]
+    current_delivery = TaskEngine._graph_current_delivery([delivery])
+    assert approval_session["current_delivery"] == current_delivery
     assert "human_principal_source" not in approval_session
 
     claim = stack.engine.claim_requirement_graph_node(task_id, develop_id, "osaka-a1-01")
@@ -1654,13 +1837,16 @@ def test_delegated_graph_approval_audit_unlocks_downstream_with_frozen_condition
     )
     assert view["upstream_approval_conditions"] == [condition]
     assert condition["note"] == note
+    assert claim["current_delivery"] == current_delivery
+    assert view["current_delivery"] == current_delivery
     requirement = stack.db.query_one(
         "SELECT manifest_sha256 FROM requirements WHERE task_id=? AND depth=0", (task_id,),
     )
     node = next(item for item in stack.engine.get_requirement_graph_state(task_id)["graph"]["nodes"]
                 if item["node_id"] == develop_id)
     assert claim["input_digest"] == TaskEngine._graph_node_input_digest(
-        requirement["manifest_sha256"], node, upstream_approval_conditions=[condition],
+        requirement["manifest_sha256"], node, upstream_artifacts=[delivery],
+        upstream_approval_conditions=[condition], current_delivery=current_delivery,
     )
     assert claim["input_digest"] != TaskEngine._graph_node_input_digest(
         requirement["manifest_sha256"], node,
