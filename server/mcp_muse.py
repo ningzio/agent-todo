@@ -43,6 +43,9 @@ INSTRUCTIONS = (
     "Unplanned tasks keep their normal default route. Read-only research stays on legacy dispatch "
     "except where existing rollout gates explicitly admit it. "
     "You can also answer clarification questions and retry or reassign failed legacy stages with retry_stage. "
+    "For externally completed releases, an authenticated admin first attests the current graph "
+    "and release report. Call close_external_release with that attestation ID. The Hub checks "
+    "GitHub and attachment bytes and rejects stale or changed evidence. "
     "Use request_rework for legacy workflow rework or to reopen a terminal agent Node on an "
     "in_review Requirement graph task. For a graph, provide feedback and pass node_id when "
     "more than one agent Node can be reopened. For a failed graph that needs a model change, "
@@ -591,7 +594,10 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
 
         Every edit requires the current Requirement revision. Stale revisions fail with
         revision_conflict and report the current_revision so the caller can reread state.
-        required_gate Nodes cannot be removed or cleared.
+        required_gate Nodes cannot be removed or cleared. For external merge/deploy, use
+        one terminal agent Node with execution_mode=interactive, workspace_policy=none,
+        permission_mode=readonly and required_permissions containing pr.merge and/or deploy.
+        Never grant release work to an automatic worker.
         """
         return engine.edit_requirement_graph_draft(
             task_id, expected_revision, nodes, actor="muse",
@@ -603,6 +609,21 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
     ) -> dict[str, Any]:
         """Seal and activate a queued graph using expected_revision compare-and-swap."""
         return engine.seal_requirement_graph(task_id, expected_revision, actor="muse")
+
+    @mcp.tool()
+    def close_external_release(
+        task_id: str, attestation_id: Annotated[int, Field(gt=0, strict=True)],
+    ) -> dict[str, Any]:
+        """Settle an idle release leaf using the latest authenticated admin attestation ID.
+
+        Admin GET /api/admin/tasks/{task_id}/requirement-graph/external-release?node_id=...
+        supplies context_digest. Admin POST to the same path binds that digest, decision,
+        PR and a completed Node's UTF-8 report containing the canonical PR URL, full head
+        and merge SHAs and, for deployments, the deployed SHA and version. The Hub checks
+        GitHub at closure. Accept requires all other Nodes to have succeeded. Supersede
+        cancels the graph without approving outstanding gates.
+        """
+        return engine.close_external_release(task_id, attestation_id, actor="muse")
 
     @mcp.tool()
     def answer_clarification(task_id: str, answer: str) -> dict[str, Any]:

@@ -28,7 +28,7 @@ MUSE_TOOLS = {
     "complete_task", "get_delegated_acceptance_context", "delegated_acceptance", "request_rework",
     "list_merge_jobs", "enqueue_merge", "retry_merge",
     "get_requirement_graph_state", "create_requirement_graph_draft",
-    "reroute_requirement_graph_node",
+    "reroute_requirement_graph_node", "close_external_release",
     "edit_requirement_graph_draft", "seal_requirement_graph", "recover_requirement_graph_delivery",
     "preflight_requirement_graph_code_inputs", "repair_requirement_graph_code_inputs",
     "decide_requirement_graph_approval", "get_delegated_one_time_graph_recovery_context",

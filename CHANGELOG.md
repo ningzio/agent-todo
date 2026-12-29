@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reject merge and deployment orders with missing human permissions before dispatch. Graph planners can declare an interactive release leaf with `pr.merge` or `deploy`. After an admin attests the external release report, Muse can call `close_external_release`. The Hub checks the graph revision, attachment bytes, merged PR and deployed commit ancestry. Unresolved gates prevent acceptance and remain unapproved if an external release supersedes the graph.
+
 - At graph claim time, bind unstarted downstream Nodes to the latest successful ancestor delivery in an immutable `current_delivery` snapshot. Preserve authored Node input, task text, rework feedback and approval notes verbatim, include the checkout binding in the attempt digest, and identify it as authoritative in worker prompts and Cue dispatches.
 
 - Register one T-704 develop retry for the second round-four timeout. Bind it to the failed attempt, prior grant use and reported toolbar checkpoint. Return the required feedback to Muse and preserve the reviewed delivery, risk audit and release gate.

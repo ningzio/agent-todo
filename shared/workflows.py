@@ -198,10 +198,12 @@ def route_stage(stage: StageDef, values: dict[str, Any]) -> StageDef:
         )
         if "required_capabilities" not in values:
             fields["required_capabilities"] = []
-        if "required_permissions" not in values:
+        # Only a switch from a worker needs a fresh human permission profile.
+        # Re-reading an existing gate must preserve its frozen release contract.
+        if not stage.human_gate and "required_permissions" not in values:
             fields["required_permissions"] = human_permissions
-        if "session_permissions_max" not in values:
-            fields["session_permissions_max"] = list(fields["required_permissions"])
+            if "session_permissions_max" not in values:
+                fields["session_permissions_max"] = list(human_permissions)
     return StageDef.model_validate(fields)
 
 
