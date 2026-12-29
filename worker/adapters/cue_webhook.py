@@ -634,10 +634,14 @@ class CueWebhookAdapter:
         last_activity_mono: float | None = None
         last_seen_agent_ts: str | None = None
 
-        if read_timeout_mode and not graph:
+        if graph:
+            # Graph attempts are governed by the Hub's fenced lease and
+            # activity watchdog. A local acknowledgement or idle deadline
+            # could settle the attempt before the Hub records its checkpoint.
+            effective_ack_timeout = 0.0
+        elif read_timeout_mode:
             # Legacy dispatch keeps its short uncertainty window. Graph attempts
-            # must allow the full Cue startup window even after an HTTP read
-            # timeout: Cue may have accepted the event before the response stalled.
+            # do not use this branch because their liveness policy is Hub-owned.
             effective_ack_timeout = (
                 min(self.ack_timeout_sec, self.read_timeout_ack_window_sec)
                 if self.ack_timeout_sec > 0
@@ -765,7 +769,7 @@ class CueWebhookAdapter:
                         last_seen_agent_ts = agent_ts
                         last_activity_mono = now
 
-                if last_activity_mono is None and effective_ack_timeout > 0:
+                if not graph and last_activity_mono is None and effective_ack_timeout > 0:
                     if now - started_mono >= effective_ack_timeout:
                         self.journal.remove(execution_id)
                         reason = (
@@ -780,7 +784,7 @@ class CueWebhookAdapter:
                             allow_fallback_advance=False,
                         )
 
-                if last_activity_mono is not None and self.idle_timeout_sec > 0:
+                if not graph and last_activity_mono is not None and self.idle_timeout_sec > 0:
                     if now - last_activity_mono >= self.idle_timeout_sec:
                         self.journal.remove(execution_id)
                         reason = (
@@ -796,11 +800,11 @@ class CueWebhookAdapter:
                         )
 
                 sleep_sec = self.state_poll_interval_sec
-                if last_activity_mono is None and effective_ack_timeout > 0:
+                if not graph and last_activity_mono is None and effective_ack_timeout > 0:
                     sleep_sec = min(
                         sleep_sec, max(0.01, effective_ack_timeout - (now - started_mono))
                     )
-                elif last_activity_mono is not None and self.idle_timeout_sec > 0:
+                elif not graph and last_activity_mono is not None and self.idle_timeout_sec > 0:
                     sleep_sec = min(
                         sleep_sec,
                         max(0.01, self.idle_timeout_sec - (now - last_activity_mono)),
