@@ -7,7 +7,7 @@ import pytest
 
 from server.engine import EngineError
 from server.release import release_actions
-from shared.models import AttachmentUpload, TaskCreate, WorkerHeartbeatRequest
+from shared.models import AttachmentUpload, ReleaseIntent, TaskCreate, WorkerHeartbeatRequest
 from shared.workflows import task_stage
 from test_mcp_and_api import call, client, insert_direct_graph_draft, rpc  # noqa: F401
 
@@ -51,6 +51,7 @@ def test_legacy_release_contract_is_checked_across_the_plan(stack):
 
     task = engine.create_task(TaskCreate(
         title="merge PR #10", repo="agent-todo", stage_executor="human",
+        release=ReleaseIntent(node_key="execute", operation="execute", target_branch="main"),
         stage_overrides={"execute": {
             "required_permissions": ["pr.merge"],
             "session_permissions_max": ["pr.merge"],
@@ -120,7 +121,9 @@ def test_non_release_briefs_remain_claimable(stack, title):
 ADMIN = {"Authorization": "Bearer adm"}
 
 
-def _release_fixture(client, monkeypatch, *, gate=None, merge_only=False):
+def _release_fixture(client, monkeypatch, *, gate=None, merge_only=False,
+                     target_environment="production", evidence_environment="production",
+                     include_scope=True):
     engine = client.app.state.engine
     source = engine.create_task(TaskCreate(title="Verify production", repo="agent-todo"))["id"]
     insert_direct_graph_draft(client, source, [{"node_key": "smoke"}])
@@ -130,14 +133,23 @@ def _release_fixture(client, monkeypatch, *, gate=None, merge_only=False):
     engine.heartbeat(WorkerHeartbeatRequest(worker_id=worker, capabilities=["codex", "server-ops"]))
     claim = engine.claim_requirement_graph_node(source, source_node, worker, executor="codex")
     args = source, source_node, claim["attempt_id"], claim["fence"], worker
+    environment_label = {
+        "production": "production", "staging": "staging", "osaka-production": "大阪生产",
+    }.get(evidence_environment, evidence_environment)
     report = (f"https://github.com/ningzio/agent-todo/pull/116 head {'a' * 40} "
-              f"merged {'b' * 40} deployed {'c' * 40} production version 20261229.001")
+              f"merged {'b' * 40} deployed {'c' * 40} {environment_label} version 20261229.001")
     upload = engine.upload_requirement_graph_node_evidence(
         *args, AttachmentUpload(filename="release.md", content_base64=base64.b64encode(report.encode()).decode()),
     )
     engine.finish_requirement_graph_node(*args, "verified")
-    title = "合并 PR" if merge_only else "合并并部署"
-    tid = engine.create_task(TaskCreate(title=title, repo="agent-todo", draft=True))["id"]
+    title = ("Merge PR #116 into main" if merge_only else
+             f"Merge PR #116 into main and deploy to {target_environment}")
+    scope = None
+    if include_scope:
+        scope = {"node_key": "release", "operation": "execute", "target_branch": "main"}
+        if not merge_only:
+            scope["environment"] = target_environment
+    tid = engine.create_task(TaskCreate(title=title, repo="agent-todo", draft=True, release=scope))["id"]
     engine.create_requirement_graph_draft(tid)
     nodes = [{
         "node_key": "release", "execution_mode": "interactive", "workspace_policy": "none",
@@ -155,14 +167,18 @@ def _release_fixture(client, monkeypatch, *, gate=None, merge_only=False):
         engine.decide_requirement_graph_approval(tid, ids["gate"], approved=gate, note="release decision")
     assert engine._get(tid)["status"] == ("blocked" if gate is False else "in_review")
     url = f"/api/admin/tasks/{tid}/requirement-graph/external-release"
-    response = client.get(url, params={"node_id": ids["release"]}, headers=ADMIN)
-    assert response.status_code == 200, response.text
+    context_digest = "0" * 64
+    if include_scope:
+        response = client.get(url, params={"node_id": ids["release"]}, headers=ADMIN)
+        assert response.status_code == 200, response.text
+        context_digest = response.json()["context_digest"]
     body = {
-        "node_id": ids["release"], "context_digest": response.json()["context_digest"],
+        "node_id": ids["release"], "context_digest": context_digest,
         "decision": "accept", "reason": "Checked production health and authorized closure",
         "pr_number": 116, "head_branch": f"agent/{tid}-integration",
         "head_sha": "a" * 40, "merge_sha": "b" * 40,
-        "environment": "production", "deployed_sha": "c" * 40, "deployment_version": "20261229.001",
+        "environment": evidence_environment, "deployed_sha": "c" * 40,
+        "deployment_version": "20261229.001",
         "evidence_task_id": source, "attachment_id": upload["id"], "attachment_sha256": upload["sha256"],
     }
     if merge_only:
@@ -381,6 +397,66 @@ def test_deployment_migration_requires_explicit_human_route(client):
     assert task["plan"]["release"]["environment"] == "production"
 
 
+def test_release_actions_cannot_be_sealed_without_their_target_scope(stack):
+    engine = stack.engine
+    tid = engine.create_task(TaskCreate(title="Release", repo="agent-todo", draft=True))["id"]
+    engine.create_requirement_graph_draft(tid)
+    with pytest.raises(EngineError) as error:
+        engine.edit_requirement_graph_draft(tid, 0, [{
+            "node_key": "release", "execution_mode": "interactive", "workspace_policy": "none",
+            "required_permissions": ["pr.merge", "deploy"],
+        }])
+    assert error.value.code == "release_scope_required"
+    assert set(error.value.context["missing_scope"]) == {
+        "operation=execute", "target_branch", "environment",
+    }
+    assert engine.get_requirement_graph_state(tid)["revision"] == 0
+
+
+def test_unscoped_legacy_release_refuses_external_closure(stack):
+    from unittest.mock import patch
+    from test_requirement_graph_engine import _root_graph
+
+    permissions = ["task.claim", "task.submit", "code.read", "project.view", "deploy"]
+    with patch.object(stack.engine, "_require_release_scope", return_value=None):
+        task, _ = _root_graph(stack, nodes=[
+            {"key": "gate", "kind": "approval", "execution_mode": "interactive",
+             "required_gate": True, "workspace_policy": "none", "code_input": "none"},
+            {"key": "ship", "dependencies": ("@gate",), "execution_mode": "interactive",
+             "permission_mode": "readonly", "workspace_policy": "none", "code_input": "none",
+             "permissions": permissions, "session_permissions": permissions},
+        ])
+    tid = task["id"]
+    stack.engine.decide_requirement_graph_approval(tid, f"node:{tid}:gate", approved=False, note="hold")
+    with pytest.raises(EngineError) as error:
+        stack.engine.external_release_context(tid, f"node:{tid}:ship")
+    assert error.value.code == "release_scope_required"
+
+
+def test_production_scope_rejects_complete_staging_report(client, monkeypatch):
+    _, url, body, _, _ = _release_fixture(
+        client, monkeypatch, target_environment="production", evidence_environment="staging",
+    )
+    assert body["environment"] == "staging"
+    response = client.post(url, headers=ADMIN, json=body)
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_evidence"
+
+
+def test_missing_production_scope_cannot_close_with_complete_staging_evidence(client, monkeypatch):
+    from unittest.mock import patch
+
+    engine = client.app.state.engine
+    with patch.object(engine, "_require_release_scope", return_value=None):
+        _, url, body, _, _ = _release_fixture(
+            client, monkeypatch, target_environment="production",
+            evidence_environment="staging", include_scope=False,
+        )
+    response = client.post(url, headers=ADMIN, json=body)
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "release_scope_required"
+
+
 def test_scoped_verification_is_not_an_execution_grant(client):
     receipt = call(client, "/mcp/muse", "muse-tok", "create_task", {"title": "Release readiness"})
     assert "release_advisory" in receipt
@@ -552,12 +628,23 @@ def test_reviewed_historical_graph_preserves_rejections_on_supersession(client, 
     fixture = _prepare_rejection_limit_fixture(SimpleNamespace(engine=engine, db=engine.db))
     tid = fixture["tid"]
     node_id = fixture["node_ids"]["deploy"]
-    _, _, record, pr, _ = _release_fixture(client, monkeypatch)
+    _, _, record, pr, _ = _release_fixture(
+        client, monkeypatch, target_environment="osaka-production",
+        evidence_environment="osaka-production",
+    )
     context = engine.external_release_context(tid, node_id)
     assert context["actions"] == ["deploy"] and not context["can_accept"]
     url = f"/api/admin/tasks/{tid}/requirement-graph/external-release"
     pr["head"]["ref"] = f"agent/{tid}-integration"
     record.update(node_id=node_id, context_digest=context["context_digest"], head_branch=pr["head"]["ref"])
+    assert context["environment"] == "osaka-production"
+    _, _, staging, staging_pr, _ = _release_fixture(
+        client, monkeypatch, target_environment="staging", evidence_environment="staging",
+    )
+    staging_pr["head"]["ref"] = f"agent/{tid}-integration"
+    staging.update(node_id=node_id, context_digest=context["context_digest"],
+                   head_branch=staging_pr["head"]["ref"])
+    assert client.post(url, headers=ADMIN, json=staging).status_code == 400
     assert client.post(url, headers=ADMIN, json=record).status_code >= 400
     before = engine.get_requirement_graph_state(tid)["graph"]["attempt_history"]
     result = _close(client, tid, _attest(client, url, {**record, "decision": "supersede"}))

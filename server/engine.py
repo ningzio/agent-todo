@@ -1334,6 +1334,25 @@ class TaskEngine(MergeQueueMixin):
                          "human_only_permissions": sorted(actions)},
             )
 
+    @staticmethod
+    def _require_release_scope(key: str, actions: set[str], intent: ReleaseIntent | None) -> None:
+        if not actions:
+            return
+        missing = []
+        if intent is None or intent.operation != "execute":
+            missing.append("operation=execute")
+        if "pr.merge" in actions and (intent is None or not intent.target_branch):
+            missing.append("target_branch")
+        if "deploy" in actions and (intent is None or not intent.environment):
+            missing.append("environment")
+        if missing or intent is None or actions != intent.permissions:
+            raise EngineError(
+                f"{key}: an explicit release scope is required for {', '.join(sorted(actions))}; "
+                f"missing or mismatched scope: {', '.join(missing or ['permissions'])}",
+                code="release_scope_required", field="release",
+                context={"node_key": key, "actions": sorted(actions), "missing_scope": missing},
+            )
+
     def _preflight_release(
         self, task: dict[str, Any], nodes: list[GraphNode] | None = None, *,
         child: bool = False, check_keys: bool = False, dispatch: bool = False,
@@ -1376,11 +1395,14 @@ class TaskEngine(MergeQueueMixin):
                     actions |= intent.permissions
                     if intent.operation == "approve" and not stage.human_gate:
                         raise EngineError("release approval requires a human gate", code="invalid_arguments")
-                if actions or (brief & declared):
+                required_actions = actions | (brief & declared)
+                if required_actions:
                     self._check_release_permissions(
-                        stage.name, actions | declared, declared,
+                        stage.name, required_actions, declared,
                         invalid_route=not task.get("repo") or not stage.human_gate,
                     )
+                    if intent and intent.node_key == stage.name:
+                        self._require_release_scope(stage.name, required_actions, intent)
                 covered.update(declared)
         else:
             if intent and not dispatch and not any(node.node_key == intent.node_key for node in nodes):
@@ -1421,6 +1443,14 @@ class TaskEngine(MergeQueueMixin):
                         or any(node.node_id in other.depends_on for other in nodes)
                     ),
                 )
+                is_registered_legacy = (
+                    task["id"] == _T704_RECOVERY_TASK_ID
+                    and historical_release_leaf(
+                        task["id"], self._load_requirement_graph(self.db._conn, task["id"]), node.node_id,
+                    )
+                )
+                if not is_registered_legacy:
+                    self._require_release_scope(node.node_key, actions, scoped)
                 covered.update(declared)
         if not child:
             self._check_release_permissions("task", brief, covered)
@@ -6623,13 +6653,28 @@ class TaskEngine(MergeQueueMixin):
         historical = historical_release_leaf(task_id, graph, node_id)
         if historical:
             actions.add("deploy")
+            if actions != {"deploy"}:
+                raise EngineError("registered legacy release permissions changed", code="state_conflict")
+            release_scope = {
+                "operation": "execute", "target_branch": target_base(task),
+                "environment": "osaka-production",
+            }
         elif (not actions or node.execution_mode != "interactive" or node.workspace_policy != "none"
               or node.permission_mode != "readonly"):
             raise EngineError("not a declared or reviewed release Node", code="forbidden")
-        if intent and (intent.node_key != node.node_key or intent.operation != "execute"
-                       or intent.permissions != actions
-                       or (intent.target_branch and intent.target_branch != target_base(task))):
-            raise EngineError("release scope changed", code="state_conflict")
+        else:
+            if intent is None:
+                raise EngineError(
+                    "unscoped legacy release requires an explicit trusted migration scope",
+                    code="release_scope_required", field="release",
+                    context={"node_key": node.node_key, "actions": sorted(actions)},
+                )
+            if intent.node_key != node.node_key:
+                raise EngineError("release scope names a different Node", code="release_scope_required")
+            self._require_release_scope(node.node_key, actions, intent)
+            if intent.target_branch and intent.target_branch != target_base(task):
+                raise EngineError("release target branch changed", code="state_conflict")
+            release_scope = intent.model_dump()
         blocker = None
         if (any(n.node_id != node_id and n.status != "succeeded" for n in graph.nodes)
                 or any(d.required and d.status != "satisfied" for d in graph.deliverables)):
@@ -6645,6 +6690,7 @@ class TaskEngine(MergeQueueMixin):
         snapshot = {
             "runtime": runtime, "graph": graph.model_dump(mode="json"),
             "repository": repo, "base": base, "node_id": node_id,
+            "release_scope": release_scope,
             "task": {k: task.get(k) for k in (
                 "id", "repo", "title", "description", "acceptance_criteria", "integration_branch",
                 "status_revision", "status", "blocking_question", "updated_at", "result_summary", "plan",
@@ -6656,7 +6702,8 @@ class TaskEngine(MergeQueueMixin):
             "actions": sorted(actions), "task_status": task["status"], "root_status": root.status,
             "node_statuses": {n.node_id: n.status for n in graph.nodes},
             "can_accept": blocker is None, "accept_blocker": blocker,
-            "environment": intent.environment if intent else None,
+            "target_branch": release_scope["target_branch"],
+            "environment": release_scope["environment"],
         }
 
     def external_release_context(self, task_id: str, node_id: str) -> dict[str, Any]:
@@ -6672,8 +6719,12 @@ class TaskEngine(MergeQueueMixin):
         if "deploy" in context["actions"]:
             if not record.deployed_sha or not record.environment or not record.deployment_version:
                 raise EngineError("deployment environment and commit evidence required", code="invalid_arguments")
-            if context["environment"] and context["environment"] != record.environment:
-                raise EngineError("deployment environment does not match declaration", code="invalid_evidence")
+            if record.environment != context["environment"]:
+                raise EngineError("deployment environment does not match frozen release scope",
+                                  code="invalid_evidence")
+        elif record.environment or record.deployed_sha or record.deployment_version:
+            raise EngineError("deployment evidence is outside the declared release scope",
+                              code="invalid_evidence")
         task = self._get(task_id)
         branches = {f"agent/{task_id}", f"agent/{task_id}-integration"}
         if record.decision == "accept":

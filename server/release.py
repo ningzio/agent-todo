@@ -5,9 +5,10 @@ from __future__ import annotations
 import re
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from shared.permissions import PERMISSION_GROUPS
+from shared.models import canonical_release_environment, release_environment_evidence_labels
 from shared.requirement_graph import Node, RequirementGraph
 
 RELEASE_PERMISSIONS = frozenset(PERMISSION_GROUPS["sensitive"])
@@ -122,6 +123,11 @@ class ExternalReleaseRecord(BaseModel):
     attachment_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     attachment_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
+    @field_validator("environment", mode="before")
+    @classmethod
+    def normalize_environment(cls, value):
+        return canonical_release_environment(value)
+
     @model_validator(mode="after")
     def check_release(self) -> ExternalReleaseRecord:
         if len({bool(self.deployment_version), bool(self.deployed_sha), bool(self.environment)}) != 1:
@@ -138,8 +144,14 @@ class ExternalReleaseRecord(BaseModel):
             return False
         identifiers = [pr_url, self.head_sha, self.merge_sha]
         if self.deployed_sha and self.deployment_version and self.environment:
-            identifiers.extend((self.deployed_sha, self.deployment_version, self.environment))
-        return all(
+            identifiers.extend((self.deployed_sha, self.deployment_version))
+            environment_matches = any(
+                re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(label) + r"(?![A-Za-z0-9_.-])", report)
+                for label in release_environment_evidence_labels(self.environment)
+            )
+        else:
+            environment_matches = True
+        return environment_matches and all(
             re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(value) + r"(?![A-Za-z0-9_.-])", report)
             for value in identifiers
         )

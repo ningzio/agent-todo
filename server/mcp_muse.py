@@ -238,8 +238,10 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         bug_ui_triage={trivial:true} or {user_screenshot:true,code_verified:true}
         skips qc_repro automatically; otherwise pre-confirmation runs first.
         Declare release scope with release={node_key,operation,target_branch,environment}.
-        Use the exact stage or graph key. Execute requires human pr.merge for a target
-        branch and deploy for an environment. Approve and verify never grant execution.
+        Use the exact stage or graph key. Every execute merge/deploy permission needs
+        its matching target_branch/environment. Environment is a stable lowercase ID
+        such as production, staging or osaka-production. Execute requires human
+        pr.merge/deploy. Approve and verify never grant execution.
         For a standalone deployment, use executor="human", stage_overrides execute
         required_permissions=["deploy"], and release with node_key execute,
         operation execute, environment production. Wally performs that operation
