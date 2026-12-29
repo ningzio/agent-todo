@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Reject merge and deployment orders with missing human permissions before dispatch. Graph planners can declare an interactive release leaf with `pr.merge` or `deploy`. After an admin attests the external release report, Muse can call `close_external_release`. The Hub checks the graph revision, attachment bytes, merged PR and deployed commit ancestry. Unresolved gates prevent acceptance and remain unapproved if an external release supersedes the graph.
+- Add a structured release scope that names the graph Node, operation, target branch, and deployment environment. Reject explicit unscoped merge/deploy orders before dispatch without freezing unrelated work. Human operators perform declared release actions outside worker sessions. Admin-attested external closure verifies report bytes, merged PR, deployment ancestry and the current graph. Accept revalidates every successful code-consuming ancestor against its current delivery. Superseding a graph never passes an unsettled gate. Preserve a narrowly matched frozen T-704 graph mapping; other old unscoped release Nodes require explicit human migration.
 
 - At graph claim time, bind unstarted downstream Nodes to the latest successful ancestor delivery in an immutable `current_delivery` snapshot. Preserve authored Node input, task text, rework feedback and approval notes verbatim, include the checkout binding in the attempt digest, and identify it as authoritative in worker prompts and Cue dispatches.
 

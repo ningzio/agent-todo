@@ -220,7 +220,30 @@ class BugUITriage(BaseModel):
     code_verified: bool = False
 
 
+class ReleaseIntent(BaseModel):
+    """Frozen scope. A merge targets a branch, a deployment an environment."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    node_key: str = Field(min_length=1)
+    operation: Literal["execute", "approve", "verify"]
+    target_branch: str | None = Field(default=None, min_length=1, max_length=512)
+    environment: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def require_target(self) -> "ReleaseIntent":
+        if not self.target_branch and not self.environment:
+            raise ValueError("a release declaration requires target_branch or environment")
+        return self
+
+    @property
+    def permissions(self) -> set[str]:
+        if self.operation != "execute":
+            return set()
+        return ({"pr.merge"} if self.target_branch else set()) | ({"deploy"} if self.environment else set())
+
+
 class TaskCreate(BaseModel):
+    release: ReleaseIntent | None = None
     title: str
     description: str = ""
     acceptance_criteria: str = ""

@@ -15,7 +15,7 @@ from mcp.types import CallToolResult, ContentBlock, TextContent, Tool, ToolAnnot
 from pydantic import Field, ValidationError
 
 from shared.models import (
-    BugUITriage, NotifyPolicy, Priority, StageCreateOverride, StageRouteOverride, TaskCreate, TaskStatus,
+    BugUITriage, NotifyPolicy, Priority, ReleaseIntent, StageCreateOverride, StageRouteOverride, TaskCreate, TaskStatus,
 )
 from shared.requirement_graph import RequirementGraphNodeCodeInputUpdate, RequirementNodeSpec
 from shared.workflows import task_stage
@@ -210,6 +210,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         stage_overrides: dict[str, StageCreateOverride] | None = None,
         bug_ui_triage: BugUITriage | None = None,
         acceptance_executor: str = "human",
+        release: ReleaseIntent | None = None,
     ) -> dict[str, Any]:
         """Register a task from a configured preset (list_workflow_presets lists them).
         (dev_review = Codex develops on branch agent/<id>, Antigravity reviews,
@@ -235,6 +236,13 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         stage_options and stage_overrides can only refer to stages in the preset.
         bug_ui_triage={trivial:true} or {user_screenshot:true,code_verified:true}
         skips qc_repro automatically; otherwise pre-confirmation runs first.
+        Declare release scope with release={node_key,operation,target_branch,environment}.
+        Use the exact stage or graph key. Execute requires human pr.merge for a target
+        branch and deploy for an environment. Approve and verify never grant execution.
+        For a standalone deployment, use executor="human", stage_overrides execute
+        required_permissions=["deploy"], and release with node_key execute,
+        operation execute, environment production. Wally performs that operation
+        outside an automatic worker and attaches the verified release report.
         Put the brief in description (not brief); unknown arguments are errors.
         Returns saved description/acceptance_criteria previews (500 characters,
         with total_chars/truncated), effective first-stage routing and advisory
@@ -247,6 +255,7 @@ def create_muse_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         task = engine.create_task(
             TaskCreate(
                 title=title,
+                release=release,
                 description=description,
                 acceptance_criteria=acceptance_criteria,
                 repo=repo,

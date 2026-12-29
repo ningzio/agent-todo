@@ -269,6 +269,7 @@ def build_plan(data: TaskCreate, catalog: WorkflowCatalog | None = None) -> dict
     if any(s["on_reject"] and s["on_reject"] != "block_human" and s["on_reject"] not in enabled_names for s in stages):
         raise ValueError("cannot disable a rejection target")
     return {"version": 1, "workflow_type": workflow, "stages": stages,
+            **({"release": data.release.model_dump()} if data.release else {}),
             "preset_stages": preset_stages, "skipped_stages": skipped,
             "triage": triage.model_dump() if triage else None}
 
