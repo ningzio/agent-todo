@@ -208,6 +208,12 @@ def build_graph_prompt(
             "You may use expand_plan once. Get root_revision from get_my_requirement_graph_node. "
             "Give each child a self-contained instruction and acceptance criteria. Use at most "
             "eight children including at most one writer. Never delegate release actions.",
+            (
+                "Route each read-only child to Cue or Dot with an explicit supported executor "
+                "in legacy_stage_config or the frozen stage route. Codex and ordinary Antigravity "
+                "cannot enforce graph read-only isolation, so an unsupported plan is rejected "
+                "before this parent yields. Dot direct Nodes cannot expand in this release."
+            ),
             "After expansion succeeds, stop immediately. The parent will receive a fresh attempt.",
         ])
         if handle.is_git and permission == "workspace-write" and node.get("code_output") != "none":

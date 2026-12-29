@@ -14,6 +14,7 @@ from server.main import create_app
 from shared.models import TaskCreate, WorkerHeartbeatRequest
 from shared.requirement_graph import Requirement, canonical_json, graph_attempt_branch, manifest_digest
 from worker.adapters.base import ExecutionResult
+from worker.adapters.cue_webhook import CueWebhookAdapter
 from worker.config import WorkerConfig
 from worker.graph_attempt_journal import GraphAttemptJournal
 from worker.hub_client import HubClient
@@ -1407,7 +1408,7 @@ async def test_graph_node_runs_past_task_timeout_when_worker_lease_is_live(tmp_p
 
 
 async def test_expand_plan_real_parent_branch_parallel_children_and_integration(tmp_path, settings):
-    """Exercise the real MCP, lease, journal and Git paths with a scripted executor."""
+    """Exercise real MCP, lease and Git paths with a scripted writer and Cue route."""
     app = create_app(settings)
     repo = _make_repo(tmp_path)
     remote = tmp_path / "origin.git"
@@ -1423,6 +1424,13 @@ async def test_expand_plan_real_parent_branch_parallel_children_and_integration(
         worktree_root=str(tmp_path / "worktrees"), scratch_root=str(tmp_path / "scratch"),
         repos={"agent-todo": str(repo)},
     )
+    cue_config = WorkerConfig(
+        worker_id="mac-local", hub_url=config.hub_url,
+        worker_token=settings.worker_token, agent_mcp_token=settings.agent_mcp_token,
+        capabilities=["cue", "macos"], concurrency_limit=1,
+        worktree_root=str(tmp_path / "cue-worktrees"), scratch_root=str(tmp_path / "cue-scratch"),
+        repos={"agent-todo": str(repo)}, cue_webhook_url="https://cue.test/hook",
+    )
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url=config.hub_url) as client:
@@ -1431,7 +1439,49 @@ async def test_expand_plan_real_parent_branch_parallel_children_and_integration(
             tid, ids = _create_code_handoff_chain(engine, db, parent_only=True)
             checkouts = {}
             branches = {}
-            rendezvous = asyncio.Barrier(2)
+            cue_dispatch_started = asyncio.Event()
+            cue_tasks = set()
+
+            async def submit_cue_result(data):
+                args = {
+                    "task_id": tid,
+                    "node_id": data["node_id"],
+                    "attempt_id": data["attempt_id"],
+                    "fence": data["fence"],
+                    "worker_id": data["worker_id"],
+                    "summary": "inspect verified\nAgentTodo acceptance: satisfied",
+                }
+                response = await client.post("/mcp/agent", headers={
+                    "Accept": "application/json, text/event-stream",
+                    "Authorization": f"Bearer {settings.agent_mcp_token}",
+                }, json={"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                         "params": {"name": "submit_requirement_graph_node_result", "arguments": args}})
+                result = response.json()["result"]
+                assert not result.get("isError"), result
+
+            def receive_cue(request):
+                payload = json.loads(request.content)
+                data = payload["data"]
+                assert data["stage"] == "inspect"
+                assert data["permission_mode"] == "readonly"
+                assert data["current_delivery"]["commit_sha"] == branches["checkpoint_sha"]
+                inspect_workdir = Path(data["workdir"])
+                assert (inspect_workdir / "parent.txt").read_text(encoding="utf-8") == "checkpoint"
+                checkouts["inspect"] = head(inspect_workdir)
+                cue_dispatch_started.set()
+                cue_tasks.add(asyncio.create_task(submit_cue_result(data)))
+                return httpx.Response(202)
+
+            cue_http = httpx.AsyncClient(transport=httpx.MockTransport(receive_cue))
+            cue_adapter = CueWebhookAdapter(
+                hub=hub, worker_id="mac-local", webhook_url=cue_config.cue_webhook_url,
+                inflight_state_path=tmp_path / "cue-inflight.json", http_client=cue_http,
+            )
+            cue_daemon = WorkerDaemon(
+                cue_config, hub,
+                WorktreeManager(cue_config.repos, cue_config.worktree_root, cue_config.scratch_root),
+                {"cue": cue_adapter},
+            )
 
             class Adapter:
                 name = "codex"
@@ -1446,6 +1496,7 @@ async def test_expand_plan_real_parent_branch_parallel_children_and_integration(
                         _git(handle.workdir, "commit", "-m", "parent checkpoint")
                         _git(handle.workdir, "push", "origin", handle.branch_name)
                         branches["checkpoint"] = handle.branch_name
+                        branches["checkpoint_sha"] = head(handle.workdir)
                         read = ["task.claim", "task.submit", "code.read"]
                         args = {k: graph[k] for k in ("node_id", "attempt_id", "worker_id", "fence")}
                         args.update(task_id=tid, expected_revision=0, parent_commit_sha=head(handle.workdir),
@@ -1454,7 +1505,10 @@ async def test_expand_plan_real_parent_branch_parallel_children_and_integration(
                              "acceptance": "The file contains the new feature.",
                              "permission_mode": "workspace-write", "required_permissions": [*read, "code.write"]},
                             {"node_key": "inspect", "instruction": "Check the checkpoint file.",
-                             "acceptance": "The file contains the expected text.", "required_permissions": read},
+                             "acceptance": "The file contains the expected text.",
+                             "required_permissions": read,
+                             "legacy_stage_config": {"name": "inspect", "role": "reviewer",
+                                                     "default_executor": "cue"}},
                         ])
                         response = await client.post("/mcp/agent", headers={
                             "Accept": "application/json, text/event-stream",
@@ -1474,9 +1528,9 @@ async def test_expand_plan_real_parent_branch_parallel_children_and_integration(
                         assert (handle.workdir / "feature.txt").read_text() == "implemented"
                         (handle.workdir / "integrated.txt").write_text("accepted")
                     else:
-                        await asyncio.wait_for(rendezvous.wait(), timeout=10)
-                        if key == "implement":
-                            (handle.workdir / "feature.txt").write_text("implemented")
+                        assert key == "implement"
+                        await asyncio.wait_for(cue_dispatch_started.wait(), timeout=10)
+                        (handle.workdir / "feature.txt").write_text("implemented")
                     return ExecutionResult(exit_code=0, summary=f"{key} verified\nAgentTodo acceptance: satisfied")
 
             daemon = WorkerDaemon(
@@ -1484,13 +1538,15 @@ async def test_expand_plan_real_parent_branch_parallel_children_and_integration(
                 {"codex": Adapter()},
             )
             await daemon.heartbeat_once()
+            await cue_daemon.heartbeat_once()
             assert await daemon.poll_once()
             await asyncio.gather(*daemon._running.values())
             assert not daemon._graph_claims and not daemon.graph_journal.load()
             assert db.query_one("SELECT status FROM nodes WHERE node_id=?", (ids["dev"],))["status"] == "waiting_children"
             assert await daemon.poll_once()
-            assert await daemon.poll_once()
-            await asyncio.gather(*daemon._running.values())
+            assert await cue_daemon.poll_once()
+            await asyncio.gather(*daemon._running.values(), *cue_daemon._running.values())
+            await asyncio.gather(*cue_tasks)
             assert checkouts["inspect"] == checkouts["implement"] == head(remote, branches["checkpoint"]) != base
             assert await daemon.poll_once()
             await asyncio.gather(*daemon._running.values())
@@ -1503,3 +1559,5 @@ async def test_expand_plan_real_parent_branch_parallel_children_and_integration(
             assert [delivery["commit_sha"] for delivery in deliveries] == [final]
             assert "inspect verified" not in db.get_task(tid)["result_summary"]
             assert engine.accept_requirement_graph(tid, "Integrated", actor="admin")["status"] == "done"
+            await cue_adapter.close()
+            await cue_http.aclose()

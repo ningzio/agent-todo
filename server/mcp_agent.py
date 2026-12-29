@@ -30,6 +30,10 @@ INSTRUCTIONS = (
     "until null to read a complete result. Use get_my_requirement_graph_node with your "
     "current attempt fence to read your live Requirement Node. Expand an eligible Node "
     "with expand_plan, then stop the parent execution while its child Requirement runs. "
+    "This expansion path is available through Worker /mcp/agent only. Dot's current "
+    "protocol cannot call expand_plan, so Dot Nodes are not expandable in this release. "
+    "Read-only child Nodes must route to Cue or Dot. Codex and ordinary Antigravity "
+    "read-only child routes are rejected because their adapters cannot prove filesystem isolation. "
     "Upload Node reports and "
     "logs with upload_requirement_graph_node_evidence so they are attached to the live "
     "Node attempt and visible for Hub review. You may only *propose* follow-up work "
@@ -311,7 +315,10 @@ def create_agent_mcp(engine: TaskEngine, db: Database) -> FastMCP:
         ceiling, the plan can contain at most one writer, and child instructions and
         acceptance criteria must be self-contained. Child dependencies and rejection
         targets use sibling node_key values. A repository writer first publishes its
-        own attempt branch and supplies its full HEAD as parent_commit_sha. This tool cannot approve or accept the root.
+        own attempt branch and supplies its full HEAD as parent_commit_sha. Read-only
+        children need a supported Cue or Dot route. Codex and ordinary Antigravity
+        read-only routes are refused before the parent yields. Dot direct agents do not
+        have this tool in their protocol. This tool cannot approve or accept the root.
         """
         return engine.expand_requirement_graph(
             task_id, node_id, attempt_id, fence, worker_id, expected_revision,

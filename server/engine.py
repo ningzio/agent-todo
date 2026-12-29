@@ -1403,8 +1403,46 @@ class TaskEngine(MergeQueueMixin):
                 continue
             data = node.model_dump()
             routing = self._graph_node_routing(task, data)
+            if node.can_expand and routing["executor"] == "dot":
+                raise EngineError(
+                    "Dot's current protocol does not expose expand_plan; set can_expand=false",
+                    code="graph_executor_contract_unsupported",
+                    context={"node_key": node.node_key, "executor": "dot"},
+                )
+            if child and (reason := self._graph_executor_contract_rejection(
+                data, routing["executor"],
+            )):
+                raise EngineError(
+                    f"child Node {node.node_key} cannot run on {routing['executor']}: {reason}",
+                    code="graph_executor_contract_unsupported",
+                    context={"node_key": node.node_key, "executor": routing["executor"],
+                             "reason": reason},
+                )
             if routing["executor"] == "cue" or routing["pinned_agent_id"] == "cue":
                 self._require_cue_controls(node.node_key, self._node_cue_missing(task, data, routing))
+
+    @staticmethod
+    def _graph_executor_contract_rejection(node: dict[str, Any], executor: str) -> str | None:
+        """Describe graph execution contracts that the registered adapters cannot enforce."""
+        if node.get("kind") != "agent" or node.get("execution_mode") != "auto":
+            return None
+        if executor == "auto":
+            return None
+        permission_mode = node.get("permission_mode")
+        if executor == "codex" and permission_mode == "readonly":
+            return "Codex cannot prove read-only isolation for graph Nodes"
+        if executor == "antigravity" and (
+            permission_mode != "workspace-write"
+            or "server-ops" not in set(node.get("required_capabilities") or [])
+        ):
+            return "Antigravity graph execution requires a server-ops workspace-write Node"
+        if executor == "cue" and permission_mode != "readonly":
+            return "Cue graph Nodes currently support read-only work only"
+        if executor == "dot" and node.get("can_expand"):
+            return "Dot's current protocol does not expose expand_plan"
+        if executor not in {"codex", "antigravity", "cue", "dot"}:
+            return "no graph-capable worker adapter is registered for this executor"
+        return None
 
     def _preflight_release(
         self, task: dict[str, Any], nodes: list[GraphNode] | None = None, *,
@@ -2546,7 +2584,8 @@ class TaskEngine(MergeQueueMixin):
                 can_expand=(
                     spec.can_expand if spec.can_expand is not None
                     else (depth == 0 and spec.kind == "agent"
-                          and not RELEASE_PERMISSIONS.intersection(spec.required_permissions))
+                          and not RELEASE_PERMISSIONS.intersection(spec.required_permissions)
+                          and (spec.legacy_stage_config or {}).get("default_executor") != "dot")
                 ),
                 permission_mode=spec.permission_mode,
                 workspace_policy=spec.workspace_policy, code_input=spec.code_input,
@@ -3050,7 +3089,9 @@ class TaskEngine(MergeQueueMixin):
             nodes = [node.model_copy(update={
                 "status": "pending",
                 "can_expand": (rollout_mode in {"custom", "default"} and node.kind == "agent"
-                               and not RELEASE_PERMISSIONS.intersection(node.required_permissions)),
+                               and not RELEASE_PERMISSIONS.intersection(node.required_permissions)
+                               and self._graph_node_routing(task, node.model_dump(mode="json"))["executor"]
+                               != "dot"),
                 "split_retry_policy": rollout_mode in {"custom", "default"},
             }) for node in shadow.nodes]
             graph = RequirementGraph.model_validate({
@@ -3398,6 +3439,18 @@ class TaskEngine(MergeQueueMixin):
             nodes, edges = self._compile_requirement_node_specs(
                 task_id, root.requirement_id, specs, existing_nodes=current_nodes,
             )
+            spec_by_key = {item.node_key: item for item in specs}
+            for index, node in enumerate(nodes):
+                if self._graph_node_routing(task, node.model_dump(mode="json"))["executor"] != "dot":
+                    continue
+                if spec_by_key[node.node_key].can_expand is True:
+                    raise EngineError(
+                        "Dot's current protocol does not expose expand_plan; set can_expand=false",
+                        code="graph_executor_contract_unsupported",
+                        context={"node_key": node.node_key, "executor": "dot"},
+                    )
+                if spec_by_key[node.node_key].can_expand is None and node.can_expand:
+                    nodes[index] = node.model_copy(update={"can_expand": False})
             next_revision = root.revision + 1
             manifest = {
                 **root.manifest,
@@ -3732,6 +3785,13 @@ class TaskEngine(MergeQueueMixin):
         if (not self.settings.agent_registry_enabled or node["kind"] != "agent"
                 or node["execution_mode"] != "auto" or executor == "human"):
             return None
+        requirement = self.db.query_one(
+            "SELECT depth FROM requirements WHERE task_id=? AND requirement_id=?",
+            (task["id"], node["requirement_id"]),
+        )
+        if (requirement and requirement["depth"] == 1
+                and self._graph_executor_contract_rejection(node, executor)):
+            return None
         workers = workers if workers is not None else self.db.list_workers(
             self.settings.lease_seconds, as_of=now
         )
@@ -3884,7 +3944,7 @@ class TaskEngine(MergeQueueMixin):
     @staticmethod
     def _graph_static_identity_candidates(
         task: dict[str, Any], node: dict[str, Any], executor: str,
-        registry: dict[str, Any],
+        registry: dict[str, Any], *, enforce_executor_contract: bool = False,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         """Find identities that could satisfy a Node contract independent of liveness.
 
@@ -3896,6 +3956,12 @@ class TaskEngine(MergeQueueMixin):
         if not registry.get("agents") and not registry.get("instances"):
             return [], ["agent_registry_disabled"]
         routing = TaskEngine._graph_node_routing(task, node)
+        contract_error = (
+            TaskEngine._graph_executor_contract_rejection(node, executor)
+            if enforce_executor_contract else None
+        )
+        if contract_error:
+            return [], ["executor_contract_unsupported"]
         if routing["executor"] not in {None, "auto", executor}:
             return [], ["executor_route_mismatch"]
         required_permissions = set(node.get("required_permissions") or [])
@@ -3978,6 +4044,9 @@ class TaskEngine(MergeQueueMixin):
         nodes: list[dict[str, Any]] = []
         conflicts: list[dict[str, Any]] = []
         transient: list[dict[str, Any]] = []
+        requirement_depths = {
+            item.requirement_id: item.depth for item in graph.requirements
+        }
         for node in graph.nodes:
             routing = self._graph_node_routing(task, node.model_dump(mode="json"))
             configured_executor = routing["executor"]
@@ -3995,6 +4064,20 @@ class TaskEngine(MergeQueueMixin):
                 "execution_mode": node.execution_mode,
                 **contract,
             }
+            if requirement_depths.get(node.requirement_id) == 1:
+                reason = self._graph_executor_contract_rejection(
+                    node.model_dump(mode="json"), configured_executor,
+                )
+                if reason:
+                    report = {
+                        **base, "reachable": False, "availability": "unreachable",
+                        "gate": False, "candidates": [],
+                        "rejections": [{"reason": "executor_contract_unsupported",
+                                        "message": reason}],
+                    }
+                    nodes.append(report)
+                    conflicts.append(report)
+                    continue
             cue_agent = configured_executor == "cue" or routing["pinned_agent_id"] == "cue"
             if (node.kind == "approval" or node.execution_mode == "interactive"
                     or (node.required_gate and not cue_agent)):
@@ -4033,6 +4116,7 @@ class TaskEngine(MergeQueueMixin):
             for executor in executors:
                 static, reasons = self._graph_static_identity_candidates(
                     task, node.model_dump(mode="json"), executor, registry,
+                    enforce_executor_contract=requirement_depths.get(node.requirement_id) == 1,
                 )
                 # Match the explicit readonly push route in prepare_dot_dispatches.
                 # A registry seed alone cannot grant access to a project.
@@ -4059,6 +4143,14 @@ class TaskEngine(MergeQueueMixin):
                     (principal, push_worker, project, now),
                 ).fetchone():
                     # Subscription renewal is transient and must not occur during a dry-run.
+                    continue
+                # A newly expanded child Requirement is intentionally not inserted
+                # yet. Do not let live candidate matching bypass the execution
+                # contract rejection that the static matcher already recorded.
+                if (requirement_depths.get(node.requirement_id) == 1
+                        and self._graph_executor_contract_rejection(
+                            node.model_dump(mode="json"), executor,
+                        )):
                     continue
                 for static_candidate in static:
                     worker = next(
@@ -4586,6 +4678,55 @@ class TaskEngine(MergeQueueMixin):
             and candidate["instance"]["id"] == session_ref.get("agent_instance_id")
             and candidate["executor"] == attempt.get("executor")
         )
+
+    @staticmethod
+    def _graph_live_delegation_ceiling(
+        node: dict[str, Any], attempt: dict[str, Any], identity: dict[str, Any],
+    ) -> set[str]:
+        """Intersect the frozen attempt ceiling with the parent's current authorization."""
+        return (
+            set(node.get("session_permissions_max") or [])
+            & set(json.loads(attempt.get("permissions_snapshot_json") or "[]"))
+            & set(identity.get("permissions_snapshot") or [])
+        ) - RELEASE_PERMISSIONS
+
+    @staticmethod
+    def _require_live_child_permission_ceiling(
+        child_nodes: list[dict[str, Any]],
+        inherited_ceiling: set[str],
+        *,
+        child_requirement_ceiling: list[str] | None = None,
+    ) -> None:
+        if child_requirement_ceiling is not None and not set(child_requirement_ceiling) <= inherited_ceiling:
+            raise EngineError(
+                "child Requirement ceiling exceeds the parent's current authorization",
+                code="forbidden",
+            )
+        for child in child_nodes:
+            if not set(child.get("session_permissions_max") or []) <= inherited_ceiling:
+                raise EngineError(
+                    f"child Node {child.get('node_key')} permissions exceed the parent's current authorization",
+                    code="forbidden",
+                )
+
+    @staticmethod
+    def _require_self_contained_child_briefs(nodes: list[Any]) -> None:
+        reference_only = re.compile(
+            r"(?:see (?:above|parent|task T-\d+)|as above|same as (?:above|parent)|"
+            r"T-\d+|同上|见上文|见父(?:节点|任务)|参见 ?T-\d+|TBD|TODO)[.。]?", re.IGNORECASE,
+        )
+        if any(
+            not instruction.strip() or not acceptance.strip()
+            or reference_only.fullmatch(instruction.strip())
+            or reference_only.fullmatch(acceptance.strip())
+            for instruction, acceptance in (
+                (node.instruction, node.acceptance) for node in nodes
+            )
+        ):
+            raise EngineError(
+                "each child Node needs a self-contained instruction and acceptance",
+                code="invalid_graph",
+            )
 
     @staticmethod
     def _latest_graph_node_rework_feedback_locked(
@@ -6487,6 +6628,15 @@ class TaskEngine(MergeQueueMixin):
             )
             if node["kind"] != "agent" or not node["can_expand"] or node["requirement_id"] != runtime["root_requirement_id"]:
                 raise EngineError("only an expandable root agent Node can yield for children", code="invalid_graph")
+            identity = self._graph_identity_candidate(
+                task, node, worker_id, attempt["executor"], now=now,
+            )
+            if not self._graph_attempt_identity_matches(identity, attempt):
+                self._revoke_graph_attempt_locked(
+                    conn, task_id, runtime["root_requirement_id"], node, attempt, now=now,
+                )
+                return {"ok": False, "reason": "authorization_revoked", "attempt_id": attempt_id}
+            inherited_ceiling = self._graph_live_delegation_ceiling(node, attempt, identity)
             child = conn.execute(
                 "SELECT * FROM requirements WHERE task_id=? AND requirement_id=?",
                 (task_id, child_requirement_id),
@@ -6497,22 +6647,74 @@ class TaskEngine(MergeQueueMixin):
                 raise EngineError("child Requirement must be a draft owned by this Node", code="invalid_graph")
             try:
                 child_graph = self._load_requirement_graph(conn, task_id)
+                child_requirement_model = next(
+                    item for item in child_graph.requirements
+                    if item.requirement_id == child_requirement_id
+                )
+                child_nodes = [
+                    item for item in child_graph.nodes
+                    if item.requirement_id == child_requirement_id
+                ]
+                if not child_nodes or len(child_nodes) > MAX_CHILD_REQUIREMENT_NODES:
+                    raise EngineError(
+                        f"a child Requirement must contain 1..{MAX_CHILD_REQUIREMENT_NODES} Nodes",
+                        code="invalid_graph",
+                    )
+                if len(child_graph.nodes) > MAX_REQUIREMENT_GRAPH_NODES:
+                    raise EngineError(
+                        f"a task may contain at most {MAX_REQUIREMENT_GRAPH_NODES} Nodes",
+                        code="invalid_graph",
+                    )
+                self._require_self_contained_child_briefs(child_nodes)
+                self._require_live_child_permission_ceiling(
+                    [item.model_dump(mode="json") for item in child_nodes],
+                    inherited_ceiling,
+                    child_requirement_ceiling=child_requirement_model.permission_ceiling_snapshot,
+                )
+                write_nodes = [item for item in child_nodes if item.permission_mode == "workspace-write"]
+                if len(write_nodes) > 1:
+                    raise EngineError(
+                        "a child plan may contain at most one workspace-write Node",
+                        code="invalid_graph",
+                    )
+                if write_nodes and not GraphNode.model_validate(node).publishes_code:
+                    raise EngineError(
+                        "the parent integration Node must publish code when its child plan writes code",
+                        code="invalid_graph",
+                    )
+                if any(not item.publishes_code for item in write_nodes):
+                    raise EngineError(
+                        "a child writer needs a repository checkout and code output",
+                        code="invalid_graph",
+                    )
+                if write_nodes:
+                    raise EngineError(
+                        "a pre-drafted child writer needs a parent checkpoint; use expand_plan",
+                        code="invalid_graph",
+                    )
+                parent_capabilities = set(node["required_capabilities"])
+                if any(
+                    "server-ops" in self._graph_node_routing(
+                        task, item.model_dump(mode="json"),
+                    )["required_capabilities"]
+                    and "server-ops" not in parent_capabilities
+                    for item in child_nodes
+                ):
+                    raise EngineError("child cannot acquire server-ops", code="invalid_graph")
                 self._require_graph_code_input_preflight(child_graph)
-                self._preflight_dispatch(task, [
-                    n for n in child_graph.nodes if n.requirement_id == child_requirement_id
-                ], child=True)
+                self._preflight_dispatch(task, child_nodes, child=True)
+                reachability = self._requirement_graph_reachability_locked(
+                    conn, task, child_graph.model_copy(update={"nodes": child_nodes}), now=now,
+                )
+                if reachability["conflicts"]:
+                    raise EngineError(
+                        "unreachable child Node", code="graph_reachability_conflict",
+                        context={"reachability": reachability},
+                    )
             except ValueError as exc:
                 if isinstance(exc, EngineError):
                     raise
                 raise EngineError(f"invalid child Requirement: {exc}", code="invalid_graph") from exc
-            identity = self._graph_identity_candidate(
-                task, node, worker_id, attempt["executor"], now=now,
-            )
-            if not self._graph_attempt_identity_matches(identity, attempt):
-                self._revoke_graph_attempt_locked(
-                    conn, task_id, runtime["root_requirement_id"], node, attempt, now=now,
-                )
-                return {"ok": False, "reason": "authorization_revoked", "attempt_id": attempt_id}
             self._finish_graph_attempt_locked(
                 conn, task_id, node, attempt, outcome="yielded", summary=summary,
                 verdict=None, finished_at=now,
@@ -6572,16 +6774,7 @@ class TaskEngine(MergeQueueMixin):
                 code="invalid_graph",
             )
         # Reject reference-only briefs. The content's accuracy still needs parent review.
-        reference_only = re.compile(
-            r"(?:see (?:above|parent|task T-\d+)|as above|same as (?:above|parent)|"
-            r"T-\d+|同上|见上文|见父(?:节点|任务)|参见 ?T-\d+|TBD|TODO)[.。]?", re.I,
-        )
-        if any(not text.strip() or reference_only.fullmatch(text.strip())
-               for spec in specs for text in (spec.instruction, spec.acceptance)):
-            raise EngineError(
-                "each child Node needs a self-contained instruction and acceptance",
-                code="invalid_graph",
-            )
+        self._require_self_contained_child_briefs(specs)
         child_requirement_id = f"requirement:{uuid4().hex}"
         with self.db.transaction() as conn:
             task, runtime = self._require_graph_runtime(conn, task_id)
@@ -6612,19 +6805,25 @@ class TaskEngine(MergeQueueMixin):
                     f"a task may contain at most {MAX_REQUIREMENT_GRAPH_NODES} Nodes",
                     code="invalid_graph",
                 )
-            inherited_ceiling = (
-                set(node["session_permissions_max"])
-                & set(json.loads(attempt["permissions_snapshot_json"]))
-            ) - RELEASE_PERMISSIONS
+            identity = self._graph_identity_candidate(
+                task, node, worker_id, attempt["executor"], now=now,
+            )
+            if not self._graph_attempt_identity_matches(identity, attempt):
+                self._revoke_graph_attempt_locked(
+                    conn, task_id, runtime["root_requirement_id"], node, attempt, now=now,
+                )
+                return {"ok": False, "reason": "authorization_revoked", "attempt_id": attempt_id}
+            if actor != "executor":
+                actor_name = actor.partition(":")[2] if actor.startswith("executor:") else actor
+                agent = identity["agent"]
+                if actor_name not in {agent.get("id"), agent.get("name")}:
+                    raise EngineError("agent MCP identity does not own this Node attempt",
+                                      code="forbidden")
+            inherited_ceiling = self._graph_live_delegation_ceiling(node, attempt, identity)
             for spec in specs:
                 if ("server-ops" in spec.required_capabilities
                         and "server-ops" not in node["required_capabilities"]):
                     raise EngineError("child cannot acquire server-ops", code="invalid_graph")
-                if not set(spec.session_permissions_max or []) <= inherited_ceiling:
-                    raise EngineError(
-                        "child Node session permissions cannot exceed the parent Node ceiling",
-                        code="invalid_graph",
-                    )
                 child_permissions = set(spec.session_permissions_max or [])
                 if spec.permission_mode == "readonly" and child_permissions & {"code.write", "code.push"}:
                     raise EngineError(
@@ -6640,6 +6839,9 @@ class TaskEngine(MergeQueueMixin):
             ]
             child_nodes, child_edges = self._compile_requirement_node_specs(
                 task_id, child_requirement_id, specs, depth=1,
+            )
+            self._require_live_child_permission_ceiling(
+                [item.model_dump(mode="json") for item in child_nodes], inherited_ceiling,
             )
             write_nodes = [child for child in child_nodes if child.permission_mode == "workspace-write"]
             if len(write_nodes) > 1:
@@ -6681,20 +6883,6 @@ class TaskEngine(MergeQueueMixin):
                 raise EngineError("a parent checkpoint requires a repository writer", code="invalid_graph")
             if parent_base and any(child.code_input == "task_base" for child in child_nodes):
                 raise EngineError("child task_base cannot replace the parent checkpoint", code="invalid_graph")
-            identity = self._graph_identity_candidate(
-                task, node, worker_id, attempt["executor"], now=now,
-            )
-            if not self._graph_attempt_identity_matches(identity, attempt):
-                self._revoke_graph_attempt_locked(
-                    conn, task_id, runtime["root_requirement_id"], node, attempt, now=now,
-                )
-                return {"ok": False, "reason": "authorization_revoked", "attempt_id": attempt_id}
-            if actor != "executor":
-                actor_name = actor.partition(":")[2] if actor.startswith("executor:") else actor
-                agent = identity["agent"]
-                if actor_name not in {agent.get("id"), agent.get("name")}:
-                    raise EngineError("agent MCP identity does not own this Node attempt",
-                                      code="forbidden")
             try:
                 child_manifest = {
                     "source": "agent_expand",
