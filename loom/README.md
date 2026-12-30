@@ -72,10 +72,10 @@ The four fields `code`, `message`, `retryable` and `trace_id` are required and r
 
 | Spelling | Codes and selected HTTP mappings | Source |
 | --- | --- | --- |
-| Inherited | `not_found` 404, `stale_lease` 409, `cursor_reset_required` 409 | v4.1 §5–7, P0-1 §2.2 |
-| Inherited | `idempotency_conflict` 409 for a different digest under the same scoped key | v4.1 §6, P0-1 §2.2 |
-| Inherited | `stale_dispatch` and `already_claimed` 409, visible `authorization_changed` 403 | v4.1 §5/§7, P0-1 §2.2 |
-| Inherited | `artifact_integrity_error` 400 for upload digest or total length mismatch, 409 for stored-copy corruption | v4.1 §3/§7, P0-1 §2.2 |
+| Inherited spelling | `not_found` 404 and `stale_lease` 409 are inherited. P0-2b selected 409 for `cursor_reset_required`. | v4.1 §5–7, P0-1 §2.2 |
+| Inherited spelling | P0-2b selected 409 for `idempotency_conflict` when the same scoped key has a different digest. | v4.1 §6, P0-1 §2.2 |
+| Inherited spelling | P0-2b selected 409 for `stale_dispatch` and `already_claimed`, and 403 for visible `authorization_changed`. | v4.1 §5/§7, P0-1 §2.2 |
+| Inherited spelling | For `artifact_integrity_error`, P0-2b selected 400 for upload digest or total length mismatch and 409 for stored-copy corruption. | v4.1 §3/§7, P0-1 §2.2 |
 | Selected in P0-2b | `invalid_argument` 400, `unauthenticated` 401, `permission_denied` 403, `conflict` and `stale_input` 409, `quota_exceeded` 429, `unavailable` 503 | v4.1 §3–7, P0-1 §2.2 |
 | Selected in P0-2b | `blocked` 409 for unresolved effects, resources or reconciliation | v4.1 §4/§6, P0-1 §2.2 |
 
