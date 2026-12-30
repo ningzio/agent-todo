@@ -67,16 +67,17 @@ func (matrix *TransitionMatrix[T]) Allows(from, to T) bool {
 // code for a known but disallowed transition.
 func (matrix *TransitionMatrix[T]) Check(from, to T) error {
 	if !matrix.isKnown(from) || !matrix.isKnown(to) {
-		appError, err := NewAppError(ErrorInvalidArgument, "", nil)
-		if err != nil {
-			return err
-		}
-		return appError
+		return TransitionError(ErrorInvalidArgument)
 	}
 	if matrix.Allows(from, to) {
 		return nil
 	}
-	appError, err := NewAppError(ErrorConflict, "", nil)
+	return TransitionError(ErrorConflict)
+}
+
+// TransitionError returns a registered domain failure before transport tracing.
+func TransitionError(code ErrorCode) error {
+	appError, err := NewAppError(code, "", nil)
 	if err != nil {
 		return err
 	}
@@ -91,3 +92,7 @@ func (matrix *TransitionMatrix[T]) isKnown(value T) bool {
 	}
 	return false
 }
+
+// View returns a separate handle to the read-only table. Its private storage
+// never changes, and replacing the handle cannot replace the original matrix.
+func (matrix TransitionMatrix[T]) View() *TransitionMatrix[T] { return &matrix }

@@ -57,3 +57,39 @@ func TestSuggestedOAuthFreshness(t *testing.T) {
 		t.Fatalf("OAuth freshness candidate = %s, want 30s", SuggestedOAuthFreshness)
 	}
 }
+
+func TestGrantReauthorizationKeepsGuardAndRejectsOldGeneration(t *testing.T) {
+	old := GrantGeneration{
+		OwnerID: "550e8400-e29b-41d4-a716-446655440001", GrantID: "550e8400-e29b-41d4-a716-446655440002",
+		SubjectKey: "agent-a", ScopeKey: "project-a", Generation: 4, Version: 9, Status: model.GrantStatusRevoked,
+	}
+	next := old
+	next.Status, next.Generation, next.Version = model.GrantStatusActive, 5, 10
+	if err := ReauthorizeGrant(old, next, old.Version); err != nil {
+		t.Fatal(err)
+	}
+	requireConflict := func(err error) {
+		t.Helper()
+		var app model.AppError
+		if !errors.As(err, &app) || app.Code != model.ErrorConflict {
+			t.Fatalf("got %v, want conflict", err)
+		}
+	}
+	requireConflict(CheckGrantTransition(old.Status, next.Status))
+	requireConflict(ReauthorizeGrant(old, next, old.Version-1))
+	requireConflict(ReauthorizeGrant(next, next, old.Version))
+	for _, mutate := range []func(*GrantGeneration){
+		func(g *GrantGeneration) { g.Generation = old.Generation },
+		func(g *GrantGeneration) { g.Generation = old.Generation - 1 },
+		func(g *GrantGeneration) { g.Version = old.Version },
+		func(g *GrantGeneration) { g.GrantID = old.OwnerID },
+		func(g *GrantGeneration) { g.OwnerID = old.GrantID },
+		func(g *GrantGeneration) { g.SubjectKey = "agent-b" },
+		func(g *GrantGeneration) { g.ScopeKey = "project-b" },
+		func(g *GrantGeneration) { g.Status = model.GrantStatusRevoked },
+	} {
+		bad := next
+		mutate(&bad)
+		requireConflict(ReauthorizeGrant(old, bad, old.Version))
+	}
+}

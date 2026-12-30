@@ -42,20 +42,20 @@ func mustMatrix[T ~string](states []T, edges map[T][]T) *model.TransitionMatrix[
 
 // AssignmentTransitionMatrix returns the immutable push-dispatch lifecycle lookup.
 func AssignmentTransitionMatrix() *model.TransitionMatrix[model.AssignmentStatus] {
-	return assignmentMatrix
+	return assignmentMatrix.View()
 }
 
 // SubscriptionTransitionMatrix returns the immutable subscription lifecycle lookup.
 func SubscriptionTransitionMatrix() *model.TransitionMatrix[model.SubscriptionStatus] {
-	return subscriptionMatrix
+	return subscriptionMatrix.View()
 }
 
 // SlotTransitionMatrix returns the immutable actual-resource lifecycle lookup.
-func SlotTransitionMatrix() *model.TransitionMatrix[model.SlotStatus] { return slotMatrix }
+func SlotTransitionMatrix() *model.TransitionMatrix[model.SlotStatus] { return slotMatrix.View() }
 
 // BudgetReservationTransitionMatrix returns the immutable budget-ledger lookup.
 func BudgetReservationTransitionMatrix() *model.TransitionMatrix[model.BudgetReservationStatus] {
-	return budgetMatrix
+	return budgetMatrix.View()
 }
 
 // CheckAssignmentTransition validates a push-dispatch status change.

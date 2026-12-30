@@ -25,14 +25,16 @@ func mustMatrix[T ~string](states []T, edges map[T][]T) *model.TransitionMatrix[
 }
 
 // ResultTransitionMatrix documents Result status immutability with no outgoing edges.
-func ResultTransitionMatrix() *model.TransitionMatrix[model.ResultStatus] { return resultMatrix }
+func ResultTransitionMatrix() *model.TransitionMatrix[model.ResultStatus] { return resultMatrix.View() }
 
 // ArtifactTransitionMatrix returns the immutable artifact validation lookup.
-func ArtifactTransitionMatrix() *model.TransitionMatrix[model.ArtifactStatus] { return artifactMatrix }
+func ArtifactTransitionMatrix() *model.TransitionMatrix[model.ArtifactStatus] {
+	return artifactMatrix.View()
+}
 
 // BlobUploadTransitionMatrix returns the immutable upload lifecycle lookup.
 func BlobUploadTransitionMatrix() *model.TransitionMatrix[model.BlobUploadStatus] {
-	return blobUploadMatrix
+	return blobUploadMatrix.View()
 }
 
 // CheckResultTransition rejects mutation of an already-published Result status.

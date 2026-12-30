@@ -53,7 +53,7 @@ func TestWorkflowTaskAttemptAndRoundMatricesExhaustive(t *testing.T) {
 	}))
 	assertMatrixExhaustive(t, TaskTransitionMatrix(), pairs(map[model.TaskStatus][]model.TaskStatus{
 		model.TaskStatusWaiting:         {model.TaskStatusReady, model.TaskStatusCancelled},
-		model.TaskStatusReady:           {model.TaskStatusRunning, model.TaskStatusCancelled},
+		model.TaskStatusReady:           {model.TaskStatusWaiting, model.TaskStatusRunning, model.TaskStatusCancelled},
 		model.TaskStatusRunning:         {model.TaskStatusReady, model.TaskStatusWaitingChildren, model.TaskStatusSucceeded, model.TaskStatusFailed, model.TaskStatusCancelled},
 		model.TaskStatusWaitingChildren: {model.TaskStatusReady, model.TaskStatusCancelled},
 	}))
@@ -89,4 +89,100 @@ func TestSuggestedTaskCountParameters(t *testing.T) {
 	if !SuggestedCountByPersistentTaskID || !SuggestedCountIncludesRootAndHistoricalRounds || !SuggestedRetriesAndReworkDoNotIncreaseTaskCount {
 		t.Fatal("suggested persistent Task ID counting interpretation changed")
 	}
+}
+
+func requireCode(t *testing.T, err error, code model.ErrorCode) {
+	t.Helper()
+	var app model.AppError
+	if !errors.As(err, &app) || app.Code != code {
+		t.Fatalf("got %v, want %s", err, code)
+	}
+}
+
+func TestTaskTransitionViewIsolation(t *testing.T) {
+	view := TaskTransitionMatrix()
+	view.States()[0] = "bogus"
+	view.TransitionsFrom(model.TaskStatusWaiting)[0] = "bogus"
+	*view = model.TransitionMatrix[model.TaskStatus]{}
+	fresh := TaskTransitionMatrix()
+	if fresh.States()[0] != model.TaskStatusWaiting || fresh.TransitionsFrom(model.TaskStatusWaiting)[0] != model.TaskStatusReady {
+		t.Fatal("caller mutated the shared transition table")
+	}
+	if err := CheckTaskTransition(model.TaskStatusWaiting, model.TaskStatusReady); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDependencyInvalidationBeforeAndAfterClaim(t *testing.T) {
+	ready := TaskGeneration{TaskID: "550e8400-e29b-41d4-a716-446655440001", Generation: 2, Status: model.TaskStatusReady}
+	waiting, binding, err := InvalidateDependency(ready, nil)
+	want := ready
+	want.Status = model.TaskStatusWaiting
+	if err != nil || waiting != want || binding != nil {
+		t.Fatalf("missing replacement: task=%+v binding=%v err=%v", waiting, binding, err)
+	}
+	replacement := ResultRef{ID: "550e8400-e29b-41d4-a716-446655440002", Version: 3}
+	refreshed, binding, err := InvalidateDependency(ready, &replacement)
+	if err != nil || refreshed != ready || binding == nil || *binding != replacement {
+		t.Fatalf("replacement: task=%+v binding=%v err=%v", refreshed, binding, err)
+	}
+	_, _, err = InvalidateDependency(ready, &ResultRef{})
+	requireCode(t, err, model.ErrorInvalidArgument)
+	ready.InputSealed = true
+	for _, status := range []model.TaskStatus{model.TaskStatusRunning, model.TaskStatusReady} {
+		ready.Status = status
+		for _, ref := range []*ResultRef{nil, &replacement} {
+			_, _, err = InvalidateDependency(ready, ref)
+			requireCode(t, err, model.ErrorStaleInput)
+		}
+	}
+}
+
+func TestExplicitTaskReworkPreservesHistory(t *testing.T) {
+	result := ResultRef{ID: "550e8400-e29b-41d4-a716-446655440002", Version: 8}
+	current := TaskGeneration{TaskID: "550e8400-e29b-41d4-a716-446655440001", Generation: 3, InputSealed: true, CurrentResult: &result}
+	request := TaskRework{
+		TaskID: current.TaskID, ExpectedGeneration: 3, NextGeneration: 4, Rejected: result,
+		Reason: "missing evidence", Acceptance: "attach measured output",
+	}
+	for _, state := range []model.TaskStatus{model.TaskStatusSucceeded, model.TaskStatusFailed} {
+		current.Status = state
+		requireCode(t, CheckTaskTransition(state, model.TaskStatusWaiting), model.ErrorConflict)
+		next, err := ReopenTask(current, request, true)
+		if err != nil || next != (TaskGeneration{TaskID: current.TaskID, Generation: 4, Status: model.TaskStatusWaiting}) {
+			t.Fatalf("reopen %s: %+v, %v", state, next, err)
+		}
+		if *current.CurrentResult != request.Rejected || current.Status != state || current.Generation != 3 {
+			t.Fatal("reopen changed the previous generation or its historical Result")
+		}
+		_, err = ReopenTask(next, request, true)
+		requireCode(t, err, model.ErrorConflict)
+	}
+	_, err := ReopenTask(current, request, false)
+	requireCode(t, err, model.ErrorPermissionDenied)
+	for name, mutate := range map[string]func(*TaskRework){
+		"other task":       func(r *TaskRework) { r.TaskID = result.ID },
+		"old request":      func(r *TaskRework) { r.ExpectedGeneration-- },
+		"same generation":  func(r *TaskRework) { r.NextGeneration = current.Generation },
+		"older generation": func(r *TaskRework) { r.NextGeneration = current.Generation - 1 },
+		"wrong result":     func(r *TaskRework) { r.Rejected.ID = current.TaskID },
+		"wrong version":    func(r *TaskRework) { r.Rejected.Version-- },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := request
+			mutate(&bad)
+			_, err := ReopenTask(current, bad, true)
+			requireCode(t, err, model.ErrorConflict)
+		})
+	}
+	for _, field := range []*string{&request.Reason, &request.Acceptance} {
+		saved := *field
+		*field = " "
+		_, err = ReopenTask(current, request, true)
+		requireCode(t, err, model.ErrorInvalidArgument)
+		*field = saved
+	}
+	current.Status = model.TaskStatusCancelled
+	_, err = ReopenTask(current, request, true)
+	requireCode(t, err, model.ErrorConflict)
 }

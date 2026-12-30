@@ -25,11 +25,11 @@ func mustMatrix[T ~string](states []T, edges map[T][]T) *model.TransitionMatrix[
 }
 
 // EffectTransitionMatrix returns the durable external-effect lifecycle lookup.
-func EffectTransitionMatrix() *model.TransitionMatrix[model.EffectStatus] { return effectMatrix }
+func EffectTransitionMatrix() *model.TransitionMatrix[model.EffectStatus] { return effectMatrix.View() }
 
 // ReconciliationTransitionMatrix returns the reconciliation work-state lookup.
 func ReconciliationTransitionMatrix() *model.TransitionMatrix[model.ReconciliationStatus] {
-	return reconciliationMatrix
+	return reconciliationMatrix.View()
 }
 
 // CheckEffectTransition validates an external-effect status change.
