@@ -52,7 +52,7 @@ The Compose service uses the pinned PostgreSQL 18.7 image digest, database `loom
 
 ```sh
 docker compose --project-name loom-pg-fixture -f compose.pg.yaml up -d --wait
-LOOM_PG_FIXTURE=1 go test -tags=pg ./internal/platform/postgres
+LOOM_PG_FIXTURE=1 go test -count=1 -tags=pg ./internal/platform/postgres
 docker compose --project-name loom-pg-fixture -f compose.pg.yaml down --volumes --remove-orphans
 ```
 
@@ -61,3 +61,5 @@ docker compose --project-name loom-pg-fixture -f compose.pg.yaml down --volumes 
 ## Manual CI
 
 `../.github/workflows/loom.yml` is `workflow_dispatch` only. It checks native ARM64 builds on `ubuntu-24.04-arm` and `macos-15`, and runs the PostgreSQL fixture on the Linux runner. Automatic triggers remain disabled until Actions capacity is confirmed.
+
+GitHub requires the workflow file on the default branch for manual runs. The file is currently absent from `main`, so merging it into `loom` alone will not enable manual runs. Verify manual dispatch once the Actions quota and branch policy are approved.

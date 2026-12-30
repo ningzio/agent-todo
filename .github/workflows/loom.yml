@@ -57,9 +57,7 @@ jobs:
       - name: Verify PostgreSQL connectivity
         if: runner.os == 'Linux'
         working-directory: loom
-        env:
-          LOOM_PG_FIXTURE: "1"
-        run: go test -tags=pg ./internal/platform/postgres
+        run: LOOM_PG_FIXTURE=1 go test -count=1 -tags=pg ./internal/platform/postgres
 
       - name: Remove isolated PostgreSQL fixture
         if: always() && runner.os == 'Linux'
