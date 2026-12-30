@@ -1,0 +1,73 @@
+version: "2"
+run:
+  relative-path-mode: cfg
+linters:
+  default: none
+  enable:
+    - bodyclose
+    - depguard
+    - errcheck
+    - errorlint
+    - govet
+    - ineffassign
+    - rowserrcheck
+    - sqlclosecheck
+    - staticcheck
+    - unused
+  settings:
+    depguard:
+      rules:
+        model:
+          list-mode: original
+          files:
+            - '${config-path}/model/*.go'
+            - '${config-path}/model/**/*.go'
+          allow:
+            - $gostd
+          deny: &outside
+            - pkg: net/http
+              desc: HTTP transport belongs outside the kernel.
+            - pkg: net/rpc
+              desc: RPC transport belongs outside the kernel.
+            - pkg: database/sql
+              desc: Database implementations belong outside the kernel.
+        domain:
+          list-mode: original
+          files:
+            - '${config-path}/internal/agent/*.go'
+            - '${config-path}/internal/agent/**/*.go'
+            - '${config-path}/internal/graph/*.go'
+            - '${config-path}/internal/graph/**/*.go'
+            - '${config-path}/internal/sched/*.go'
+            - '${config-path}/internal/sched/**/*.go'
+            - '${config-path}/internal/context/*.go'
+            - '${config-path}/internal/context/**/*.go'
+            - '${config-path}/internal/result/*.go'
+            - '${config-path}/internal/result/**/*.go'
+            - '${config-path}/internal/event/*.go'
+            - '${config-path}/internal/event/**/*.go'
+            - '${config-path}/internal/store/*.go'
+            - '${config-path}/internal/store/**/*.go'
+          allow:
+            - $gostd
+            - github.com/ningzio/agent-todo/loom/model$
+          deny: *outside
+        api:
+          list-mode: original
+          files:
+            - '${config-path}/*.go'
+          allow:
+            - $gostd
+            - github.com/ningzio/agent-todo/loom/model$
+            - github.com/ningzio/agent-todo/loom/internal/agent$
+            - github.com/ningzio/agent-todo/loom/internal/graph$
+            - github.com/ningzio/agent-todo/loom/internal/sched$
+            - github.com/ningzio/agent-todo/loom/internal/context$
+            - github.com/ningzio/agent-todo/loom/internal/result$
+            - github.com/ningzio/agent-todo/loom/internal/event$
+            - github.com/ningzio/agent-todo/loom/internal/store$
+          deny: *outside
+formatters:
+  enable:
+    - gofumpt
+    - goimports

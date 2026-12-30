@@ -1,0 +1,67 @@
+name: Loom manual validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04-arm
+            expected_arch: aarch64
+            goos: linux
+            goarch: arm64
+          - runner: macos-15
+            expected_arch: arm64
+            goos: darwin
+            goarch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Confirm native ARM64 runner
+        run: |
+          test "$(uname -m)" = "${{ matrix.expected_arch }}"
+          printf 'GOOS=%s GOARCH=%s\n' "${{ matrix.goos }}" "${{ matrix.goarch }}"
+
+      - name: Install verified Go and golangci-lint
+        working-directory: loom
+        run: ./scripts/install-toolchain.sh "$RUNNER_TEMP/loom-toolchain"
+
+      - name: Verify lint, dependency rules, tests, and binaries
+        working-directory: loom
+        env:
+          GOTOOLCHAIN: local
+          CGO_ENABLED: "1"
+        run: |
+          go version
+          golangci-lint version
+          golangci-lint config verify
+          golangci-lint run
+          ./scripts/test-depguard.sh
+          go test ./...
+          go test -race ./...
+          go build ./cmd/loom ./cmd/loom-cli
+
+      - name: Start isolated PostgreSQL fixture
+        if: runner.os == 'Linux'
+        working-directory: loom
+        run: docker compose --project-name loom-pg-fixture -f compose.pg.yaml up -d --wait
+
+      - name: Verify PostgreSQL connectivity
+        if: runner.os == 'Linux'
+        working-directory: loom
+        env:
+          LOOM_PG_FIXTURE: "1"
+        run: go test -tags=pg ./internal/platform/postgres
+
+      - name: Remove isolated PostgreSQL fixture
+        if: always() && runner.os == 'Linux'
+        working-directory: loom
+        run: docker compose --project-name loom-pg-fixture -f compose.pg.yaml down --volumes --remove-orphans

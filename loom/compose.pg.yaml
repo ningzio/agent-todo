@@ -1,0 +1,15 @@
+services:
+  postgres:
+    image: docker.io/library/postgres@sha256:d010eedf02d9fddccef1645e12d6ea4154b2b412606e130bc2149740613fcbc0
+    platform: linux/arm64
+    environment:
+      POSTGRES_DB: loom_test
+      POSTGRES_USER: loom_fixture
+      POSTGRES_PASSWORD: loom_fixture_local_only
+    ports:
+      - "127.0.0.1:55432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U loom_fixture -d loom_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
