@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"testing"
 )
 
@@ -258,40 +259,133 @@ func TestErrorRegistryCompletenessAndHiddenNotFound(t *testing.T) {
 	}
 }
 
-func TestEveryEnumRejectsUnknownWireValue(t *testing.T) {
-	values := []struct {
-		name  string
-		value any
-	}{
-		{"workflow", new(WorkflowStatus)},
-		{"task", new(TaskStatus)},
-		{"attempt", new(AttemptStatus)},
-		{"result", new(ResultStatus)},
-		{"assignment", new(AssignmentStatus)},
-		{"subscription", new(SubscriptionStatus)},
-		{"round", new(RoundStatus)},
-		{"resume", new(ResumeStatus)},
-		{"acceptance", new(AcceptanceStatus)},
-		{"integration", new(IntegrationStatus)},
-		{"slot", new(SlotStatus)},
-		{"budget", new(BudgetReservationStatus)},
-		{"agent_instance", new(AgentInstanceStatus)},
-		{"grant", new(GrantStatus)},
-		{"ceiling", new(CeilingStatus)},
-		{"artifact", new(ArtifactStatus)},
-		{"blob_upload", new(BlobUploadStatus)},
-		{"effect", new(EffectStatus)},
-		{"reconciliation", new(ReconciliationStatus)},
-		{"candidate_reason", new(CandidateReason)},
-		{"task_block_reason", new(TaskBlockReason)},
-		{"integration_reason", new(IntegrationReason)},
-		{"reconciliation_class", new(ReconciliationClass)},
+func checkEnumWire[T ~string](t *testing.T, values []T) {
+	t.Helper()
+	for _, value := range values {
+		data, err := json.Marshal(value)
+		if err != nil || string(data) != `"`+string(value)+`"` {
+			t.Fatalf("marshal %q: %s, %v", value, data, err)
+		}
+		var decoded T
+		if err := json.Unmarshal(data, &decoded); err != nil || decoded != value {
+			t.Fatalf("round trip %q: %q, %v", value, decoded, err)
+		}
 	}
-	for _, item := range values {
-		t.Run(item.name, func(t *testing.T) {
-			if err := json.Unmarshal([]byte(`"unknown_value"`), item.value); !errors.Is(err, ErrUnknownEnumValue) {
-				t.Fatalf("unknown enum error = %v, want ErrUnknownEnumValue", err)
+	// A spelling registered on another enum must not expand this type's set.
+	foreign := T(IntegrationReasonDrift)
+	if slices.Contains(values, foreign) {
+		foreign = T(TaskStatusRunning)
+	}
+	for _, bad := range []T{"", "unknown_value", foreign} {
+		if _, err := json.Marshal(bad); !errors.Is(err, ErrUnknownEnumValue) {
+			t.Errorf("marshal %q: got %v, want ErrUnknownEnumValue", bad, err)
+		}
+		var decoded T
+		if err := json.Unmarshal([]byte(`"`+string(bad)+`"`), &decoded); !errors.Is(err, ErrUnknownEnumValue) {
+			t.Errorf("unmarshal %q: got %v, want ErrUnknownEnumValue", bad, err)
+		}
+	}
+}
+
+func TestEveryEnumWireClosedSet(t *testing.T) {
+	t.Run("WorkflowStatus", func(t *testing.T) { checkEnumWire(t, AllWorkflowStatuses()) })
+	t.Run("TaskStatus", func(t *testing.T) { checkEnumWire(t, AllTaskStatuses()) })
+	t.Run("AttemptStatus", func(t *testing.T) { checkEnumWire(t, AllAttemptStatuses()) })
+	t.Run("ResultStatus", func(t *testing.T) { checkEnumWire(t, AllResultStatuses()) })
+	t.Run("AssignmentStatus", func(t *testing.T) { checkEnumWire(t, AllAssignmentStatuses()) })
+	t.Run("SubscriptionStatus", func(t *testing.T) { checkEnumWire(t, AllSubscriptionStatuses()) })
+	t.Run("RoundStatus", func(t *testing.T) { checkEnumWire(t, AllRoundStatuses()) })
+	t.Run("ResumeStatus", func(t *testing.T) { checkEnumWire(t, AllResumeStatuses()) })
+	t.Run("AcceptanceStatus", func(t *testing.T) { checkEnumWire(t, AllAcceptanceStatuses()) })
+	t.Run("IntegrationStatus", func(t *testing.T) { checkEnumWire(t, AllIntegrationStatuses()) })
+	t.Run("SlotStatus", func(t *testing.T) { checkEnumWire(t, AllSlotStatuses()) })
+	t.Run("BudgetReservationStatus", func(t *testing.T) { checkEnumWire(t, AllBudgetReservationStatuses()) })
+	t.Run("AgentInstanceStatus", func(t *testing.T) { checkEnumWire(t, AllAgentInstanceStatuses()) })
+	t.Run("GrantStatus", func(t *testing.T) { checkEnumWire(t, AllGrantStatuses()) })
+	t.Run("CeilingStatus", func(t *testing.T) { checkEnumWire(t, AllCeilingStatuses()) })
+	t.Run("ArtifactStatus", func(t *testing.T) { checkEnumWire(t, AllArtifactStatuses()) })
+	t.Run("BlobUploadStatus", func(t *testing.T) { checkEnumWire(t, AllBlobUploadStatuses()) })
+	t.Run("EffectStatus", func(t *testing.T) { checkEnumWire(t, AllEffectStatuses()) })
+	t.Run("ReconciliationStatus", func(t *testing.T) { checkEnumWire(t, AllReconciliationStatuses()) })
+	t.Run("CandidateReason", func(t *testing.T) { checkEnumWire(t, AllCandidateReasons()) })
+	t.Run("TaskBlockReason", func(t *testing.T) { checkEnumWire(t, AllTaskBlockReasons()) })
+	t.Run("IntegrationReason", func(t *testing.T) { checkEnumWire(t, AllIntegrationReasons()) })
+	t.Run("ReconciliationClass", func(t *testing.T) { checkEnumWire(t, AllReconciliationClasses()) })
+}
+
+func TestArtifactIntegrityHTTPAndPublicEnvelope(t *testing.T) {
+	const want = `{"code":"artifact_integrity_error","message":"artifact integrity check failed","retryable":false,"trace_id":"trace-1"}`
+	for _, tc := range []struct {
+		name    string
+		failure ArtifactIntegrityFailure
+		status  int
+	}{
+		{"upload digest mismatch", UploadDigestMismatch, 400},
+		{"upload total length mismatch", UploadLengthMismatch, 400},
+		{"stored copy corrupt", StoredCopyCorrupt, 409},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			def, ok := ArtifactIntegrityDefinition(tc.failure)
+			if !ok || def.Code != ErrorArtifactIntegrity || def.HTTPStatus != tc.status || def.Retryable {
+				t.Fatalf("got %+v, want non-retryable integrity error with status %d", def, tc.status)
+			}
+			app, err := NewAppError(def.Code, "trace-1", map[string]any{"digest": "private", "size": 8})
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := json.Marshal(app)
+			if err != nil || string(data) != want {
+				t.Fatalf("envelope = %s, %v", data, err)
+			}
+			var decoded AppError
+			if err := json.Unmarshal(data, &decoded); err != nil || decoded.Code != def.Code || decoded.Retryable || decoded.Details != nil {
+				t.Fatalf("decode = %+v, %v", decoded, err)
 			}
 		})
+	}
+	if _, ok := ArtifactIntegrityDefinition(0); ok {
+		t.Fatal("unknown integrity finding accepted")
+	}
+	if def, ok := LookupErrorDefinition(ErrorInvalidArgument); !ok || def.HTTPStatus != 400 || def.Retryable {
+		t.Fatalf("invalid parameter format mapping changed: %+v", def)
+	}
+}
+
+func TestRequiredErrorFieldsAndSafeString(t *testing.T) {
+	fields := map[string]any{"code": "not_found", "message": "resource not found", "retryable": false, "trace_id": "trace-1"}
+	var app AppError
+	check := func(want error) {
+		t.Helper()
+		data, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(data, &app); !errors.Is(err, want) {
+			t.Fatalf("unmarshal %s: got %v, want %v", data, err, want)
+		}
+	}
+	check(nil)
+	if app.Retryable || app.Code != ErrorNotFound || app.TraceID != "trace-1" {
+		t.Fatalf("incorrectly decoded valid false: %+v", app)
+	}
+	for _, key := range []string{"code", "message", "retryable", "trace_id"} {
+		saved := fields[key]
+		delete(fields, key)
+		check(ErrInvalidErrorEnvelope)
+		fields[key] = nil
+		check(ErrInvalidErrorEnvelope)
+		fields[key] = saved
+	}
+	fields["retryable"] = true
+	check(ErrInvalidErrorEnvelope)
+	fields["code"] = "unregistered"
+	check(ErrUnknownErrorCode)
+	app.Message = "example-private"
+	if got := app.Error(); got != "not_found: resource not found" {
+		t.Fatalf("unsafe error text: %q", got)
+	}
+	app.Code = "example-private"
+	if got := app.Error(); got != ErrUnknownErrorCode.Error() {
+		t.Fatalf("unsafe unknown error text: %q", got)
 	}
 }

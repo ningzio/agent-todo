@@ -62,30 +62,67 @@ P0-2b encodes the shared contracts without adding a transport, persistence schem
 | `internal/store/contracts.go`, `internal/store/locks.go` | Effect and reconciliation matrices, owner-scoped lock-key encoding, parsing, and total lock order. |
 | `model/testdata/contracts.golden.json` | Canonical JSON vectors for IDs, large integer strings, cursor/epoch, FenceRef, error envelope, every status spelling, and typed reasons. |
 
-The draft error-code spellings selected here are `invalid_argument`, `unauthenticated`, `permission_denied`, `not_found`, `conflict`, `stale_lease`, `stale_input`, `idempotency_conflict`, `stale_dispatch`, `already_claimed`, `authorization_changed`, `quota_exceeded`, `unavailable`, `artifact_integrity_error`, `cursor_reset_required`, and `blocked` from v4.1 §7 and P0-1 §2.2. `artifact_integrity_error` is registered as 409 for an accepted/stored artifact integrity failure. A malformed upload uses `invalid_argument` with 400. This resolves the P0-1 §2.2 table's two phases while retaining v4.1's integrity code.
+### Inherited contracts and P0-2b choices
 
-| Object | P0-2 draft state spellings | Source |
+v4.1 §3–7 and P0-1 §2.1 require UUIDs, immutable Result versions, separate generations and string representations for large counters. P0-2b chooses lowercase hyphenated UUIDv4, canonical nonnegative decimal strings through MaxInt64 and opaque cursor and recovery epoch strings. The epoch comes from outside the recovered database. The lock order follows v4.1 §6 and P0-1 §2.3. P0-2b encodes it as `lk1/{rank}/{owner UUID}/{kind}/{hex business key}`, ordered by rank, owner, kind and business-key bytes.
+
+#### Application errors
+
+The four fields `code`, `message`, `retryable` and `trace_id` are required and reject null (v4.1 §7, P0-1 §2.2). The registry supplies public messages for both JSON and error text. Hidden scopes always use generic `not_found` without details. P0-2b allows only nonnegative integer `retry_after_seconds` for `unavailable` and `quota_exceeded`, plus `limit` for `quota_exceeded`. Only `unavailable` defaults to retryable. Retry writes with the same semantic idempotency key.
+
+| Spelling | Codes and selected HTTP mappings | Source |
 | --- | --- | --- |
-| Workflow | `open`, `running`, `succeeded`, `failed`, `cancelled` | v4.1 §4; P0-1 §2.4 |
-| Task | `waiting`, `ready`, `running`, `waiting_children`, `succeeded`, `failed`, `cancelled` | v4.1 §4; P0-1 §2.4 |
-| Attempt/lease | `leased`, `running`, `completed`, `failed`, `expired`, `revoked`, `suspended` | v4.1 §4; P0-1 §2.4 |
-| Result | `succeeded`, `failed`, `cancelled` | v4.1 §3/§7; P0-1 §2.4 |
-| Push assignment | `offered`, `claimed`, `expired`, `revoked`, `superseded` | v4.1 §5; P0-1 §2.4 |
-| Subscription | `active`, `expired`, `unsubscribed` | v4.1 §5; P0-1 §2.4 |
-| Round, Resume, acceptance | Round `open`, `active`, `accepted`, `superseded`; Resume `waiting`, `ready`, `consumed`, `cancelled`; acceptance `accepted`, `invalidated` | v4.1 §4/§6; P0-1 §2.4 |
-| Integration generation | `planning`, `integrating`, `tested`, `promoted`, `committed`, `conflict`, `superseded`, `blocked` | v4.1 §4; P0-1 §2.4 |
-| Slot and budget reservation | Slot `free`, `occupied`, `quarantine`, `unknown`; budget `reserved`, `unknown`, `settled`, `released` | v4.1 §6; P0-1 §2.4 |
-| Agent instance, grant, ceiling | Instance `registered`, `active`, `quarantined`, `revoked`; grant and ceiling `active`, `revoked`, `superseded` | v4.1 §5–6; P0-1 §2.4 |
-| Artifact and BlobUpload | Artifact `pending`, `verified`, `quarantined`, `retired`; BlobUpload `open`, `completed`, `aborted`, `expired` | v4.1 §3/§6; P0-1 §2.4 |
-| Effect and reconciliation | Effect `prepared`, `in_flight`, `confirmed`, `unknown`, `blocked`; reconciliation `pending`, `in_progress`, `resolved`, `blocked` | v4.1 §4/§6; P0-1 §2.4 |
+| Inherited | `not_found` 404, `stale_lease` 409, `cursor_reset_required` 409 | v4.1 §5–7, P0-1 §2.2 |
+| Inherited | `idempotency_conflict` 409 for a different digest under the same scoped key | v4.1 §6, P0-1 §2.2 |
+| Inherited | `stale_dispatch` and `already_claimed` 409, visible `authorization_changed` 403 | v4.1 §5/§7, P0-1 §2.2 |
+| Inherited | `artifact_integrity_error` 400 for upload digest or total length mismatch, 409 for stored-copy corruption | v4.1 §3/§7, P0-1 §2.2 |
+| Selected in P0-2b | `invalid_argument` 400, `unauthenticated` 401, `permission_denied` 403, `conflict` and `stale_input` 409, `quota_exceeded` 429, `unavailable` 503 | v4.1 §3–7, P0-1 §2.2 |
+| Selected in P0-2b | `blocked` 409 for unresolved effects, resources or reconciliation | v4.1 §4/§6, P0-1 §2.2 |
 
-Candidate reasons are `no_candidate`, `missing_value`, `type_mismatch`, `predicate_failed`, `unknown_capability`, `pin_mismatch`, `offline`, `slot_unavailable`, and `budget_unavailable`. Task block reasons are `dependency_failed`, `dependency_waiting`, `resource_unknown`, and `effect_unknown`. Integration reasons are `drift`, `dependency_invalidated`, `rejected_result`, `unknown_in_flight`, `authorization_changed`, and `resource_quarantined`. Reconciliation classes are `applied`, `not_applied`, `unknown`, and `drift`. Each is a separate enum. `blocked` is not used to replace other object statuses or typed reasons.
+Use `ArtifactIntegrityDefinition` for validation findings. Its status depends on the phase. Both phases return the same non-retryable public envelope. A malformed parameter detected before validation uses `invalid_argument` 400.
 
-P0-1 §2.4 left several object-state spellings for P0-2. This unit selects the draft sets above. Source lifecycle semantics remain in v4.1 §4–6 and P0-1 §2.4. Persisted schema columns and transport envelopes remain outside this unit.
+#### States and reasons
 
-P0-1 §3 values remain recommendations pending measurement. The code names the 15-second heartbeat, 60-second lease, 30-second OAuth freshness, and the 8/60 count limits. The 8/60 ceilings are stated in v4.1 §4 and P0-1 §2.4. Counting by persistent Task ID across root and historical rounds, while retries and rework do not increase the count, remains a suggested interpretation pending tests.
+Each matrix describes a single lifecycle. Its query handle and returned slices are isolated from caller writes. Unknown or empty status and reason strings fail both JSON encoding and decoding. Known illegal edges return `conflict`, unknown endpoints return `invalid_argument`.
 
-Run the contract tests from this directory with the full Go and lint commands above. Focused tests are `go test ./model ./internal/agent ./internal/graph ./internal/sched ./internal/result ./internal/store`. The golden test checks both encoding and decoding. If a contract spelling or wire shape changes, update `contracts.golden.json` and identify each changed vector in the accompanying Node report.
+| Object | Inherited spellings | Spellings selected in P0-2b | Source |
+| --- | --- | --- | --- |
+| Workflow | `open`, `running`, `succeeded`, `failed`, `cancelled` | — | v4.1 §4, P0-1 §2.4 |
+| Task | `waiting`, `ready`, `running`, `waiting_children` | `succeeded`, `failed`, `cancelled` aligned with Result | v4.1 §3–4, P0-1 §2.4 |
+| Attempt/lease | `leased`, `running`, `completed`, `failed`, `expired`, `revoked`, `suspended` | — | v4.1 §4, P0-1 §2.4 |
+| Result | `succeeded`, `failed`, `cancelled` | — | v4.1 §3/§7, P0-1 §2.4 |
+| Push assignment | `offered`, `claimed`, `expired`, `revoked`, `superseded` | — | v4.1 §5, P0-1 §2.4 |
+| Subscription | `active` | `expired`, `unsubscribed` | v4.1 §5, P0-1 §2.4 |
+| Round | — | `open`, `active`, `accepted`, `superseded` | v4.1 §4/§6, P0-1 §2.4 |
+| Resume | `ready` | `waiting`, `consumed`, `cancelled` | v4.1 §4/§6, P0-1 §2.4 |
+| Acceptance | — | `accepted`, `invalidated` | v4.1 §4/§6, P0-1 §2.4 |
+| Integration generation | `planning`, `integrating`, `tested`, `promoted`, `committed`, `conflict`, `superseded`, `blocked` | — | v4.1 §4, P0-1 §2.4 |
+| Slot | `free`, `occupied`, `quarantine`, `unknown` | — | v4.1 §6, P0-1 §2.4 |
+| Budget reservation | `unknown` | `reserved`, `settled`, `released` | v4.1 §6, P0-1 §2.4 |
+| Agent instance | — | `registered`, `active`, `quarantined`, `revoked` | v4.1 §5–6, P0-1 §2.4 |
+| Grant and ceiling | — | `active`, `revoked`, `superseded` | v4.1 §5–6, P0-1 §2.3–2.4 |
+| Artifact | — | `pending`, `verified`, `quarantined`, `retired` | v4.1 §3/§6, P0-1 §2.4 |
+| BlobUpload | — | `open`, `completed`, `aborted`, `expired` | v4.1 §3/§6, P0-1 §2.4 |
+| Effect | `blocked` | `prepared`, `in_flight`, `confirmed`, `unknown` | v4.1 §4/§6, P0-1 §2.4 |
+| Reconciliation | `blocked` | `pending`, `in_progress`, `resolved` | v4.1 §6, P0-1 §2.4 |
+| Candidate reasons | — | `no_candidate`, `missing_value`, `type_mismatch`, `predicate_failed`, `unknown_capability`, `pin_mismatch`, `offline`, `slot_unavailable`, `budget_unavailable` | v4.1 §5/§7, P0-1 §2.2/§2.4 |
+| Task block reasons | — | `dependency_failed`, `dependency_waiting`, `resource_unknown`, `effect_unknown` | v4.1 §3/§4/§6, P0-1 §2.4 |
+| Integration reasons | `drift` | `dependency_invalidated`, `rejected_result`, `unknown_in_flight`, `authorization_changed`, `resource_quarantined` | v4.1 §4/§6, P0-1 §2.2/§2.4 |
+| Reconciliation classes | `drift` | `applied`, `not_applied`, `unknown` | v4.1 §4/§6, P0-1 §2.2/§2.4 |
+
+Only pull can return `no_candidate` as a normal result. Task waiting reasons, integration failures and reconciliation classifications remain separate from lifecycle states.
+
+- On upstream reopen, apply `InvalidateDependency` to a ready successor in the same transaction. Refresh the affected binding with an accepted replacement or clear it and return the unclaimed Task to waiting. A sealed Input stays fixed even during retries (v4.1 §3/§6, P0-1 §2.4).
+- Same-generation Task terminal states have no outgoing edges. `ReopenTask` requires a current authorization decision, matching Task and generation, exact rejected Result ID/version, reason, acceptance criteria and a higher generation. Persist the waiting generation with recomputed bindings and feedback, retaining the old Result (v4.1 §3/§4/§6, P0-1 §2.1/§2.4).
+- The Grant matrix covers one generation. Under the authorization barrier, `ReauthorizeGrant` checks the expected version, unchanged owner/subject/scope and grant ID, and increasing generation and version. The old tombstone cannot become active in its own generation (v4.1 §5–7, P0-1 §2.3–2.4).
+
+### Pending measurement
+
+The 15-second heartbeat, 60-second lease and 30-second OAuth freshness window are starting values pending measurement (v4.1 §4–5/§9, P0-1 §3). The 8/60 ceilings are stated in v4.1 §4 and P0-1 §2.4. Counting by persistent Task ID across root and historical rounds, while retries and rework do not increase the count, remains a suggested interpretation pending tests.
+
+### Contract checks
+
+Run the contract tests from this directory with the full Go and lint commands above. Focused tests are `go test -count=1 ./model ./internal/agent ./internal/graph ./internal/sched ./internal/result ./internal/store`. The golden test checks both encoding and decoding. If a contract spelling or wire shape changes, update `contracts.golden.json` and identify each changed vector in the accompanying Node report.
 
 ## Isolated PostgreSQL fixture
 

@@ -19,6 +19,13 @@ func ParseEnum[T ~string](value string, allowed []T) (T, error) {
 	return zero, fmt.Errorf("%w: %q", ErrUnknownEnumValue, value)
 }
 
+func marshalEnum[T ~string](value T, allowed []T) ([]byte, error) {
+	if _, err := ParseEnum(string(value), allowed); err != nil {
+		return nil, err
+	}
+	return json.Marshal(string(value))
+}
+
 func unmarshalEnum[T ~string](data []byte, allowed []T) (T, error) {
 	var value string
 	if err := json.Unmarshal(data, &value); err != nil {
@@ -47,6 +54,10 @@ func ParseWorkflowStatus(value string) (WorkflowStatus, error) {
 	return ParseEnum(value, AllWorkflowStatuses())
 }
 
+func (value WorkflowStatus) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllWorkflowStatuses())
+}
+
 func (value *WorkflowStatus) UnmarshalJSON(data []byte) error {
 	parsed, err := unmarshalEnum(data, AllWorkflowStatuses())
 	if err == nil {
@@ -55,7 +66,7 @@ func (value *WorkflowStatus) UnmarshalJSON(data []byte) error {
 	return err
 }
 
-// TaskStatus preserves waiting-child and terminal states separately per v4.1 §4.
+// TaskStatus uses the v4.1 §3–4 and P0-1 §2.4 lifecycle with Result spellings for terminal states.
 type TaskStatus string
 
 const (
@@ -74,6 +85,10 @@ func AllTaskStatuses() []TaskStatus {
 
 func ParseTaskStatus(value string) (TaskStatus, error) { return ParseEnum(value, AllTaskStatuses()) }
 
+func (value TaskStatus) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllTaskStatuses())
+}
+
 func (value *TaskStatus) UnmarshalJSON(data []byte) error {
 	parsed, err := unmarshalEnum(data, AllTaskStatuses())
 	if err == nil {
@@ -82,7 +97,7 @@ func (value *TaskStatus) UnmarshalJSON(data []byte) error {
 	return err
 }
 
-// AttemptStatus distinguishes lease and execution outcomes per v4.1 §4.
+// AttemptStatus distinguishes lease and execution outcomes per v4.1 §4 and P0-1 §2.4.
 type AttemptStatus string
 
 const (
@@ -101,6 +116,10 @@ func AllAttemptStatuses() []AttemptStatus {
 
 func ParseAttemptStatus(value string) (AttemptStatus, error) {
 	return ParseEnum(value, AllAttemptStatuses())
+}
+
+func (value AttemptStatus) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllAttemptStatuses())
 }
 
 func (value *AttemptStatus) UnmarshalJSON(data []byte) error {
@@ -128,6 +147,10 @@ func ParseResultStatus(value string) (ResultStatus, error) {
 	return ParseEnum(value, AllResultStatuses())
 }
 
+func (value ResultStatus) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllResultStatuses())
+}
+
 func (value *ResultStatus) UnmarshalJSON(data []byte) error {
 	parsed, err := unmarshalEnum(data, AllResultStatuses())
 	if err == nil {
@@ -136,7 +159,7 @@ func (value *ResultStatus) UnmarshalJSON(data []byte) error {
 	return err
 }
 
-// AssignmentStatus is the push dispatch lifecycle from v4.1 §5.
+// AssignmentStatus is the push dispatch lifecycle from v4.1 §5 and P0-1 §2.4.
 type AssignmentStatus string
 
 const (
@@ -155,6 +178,10 @@ func ParseAssignmentStatus(value string) (AssignmentStatus, error) {
 	return ParseEnum(value, AllAssignmentStatuses())
 }
 
+func (value AssignmentStatus) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllAssignmentStatuses())
+}
+
 func (value *AssignmentStatus) UnmarshalJSON(data []byte) error {
 	parsed, err := unmarshalEnum(data, AllAssignmentStatuses())
 	if err == nil {
@@ -164,7 +191,7 @@ func (value *AssignmentStatus) UnmarshalJSON(data []byte) error {
 }
 
 // SubscriptionStatus records active, expired and soft-unsubscribed bindings.
-// The draft spellings are selected from v4.1 §5 and P0-1 §2.4.
+// P0-2b retains active and names both end states (v4.1 §5, P0-1 §2.4).
 type SubscriptionStatus string
 
 const (
@@ -179,6 +206,10 @@ func AllSubscriptionStatuses() []SubscriptionStatus {
 
 func ParseSubscriptionStatus(value string) (SubscriptionStatus, error) {
 	return ParseEnum(value, AllSubscriptionStatuses())
+}
+
+func (value SubscriptionStatus) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllSubscriptionStatuses())
 }
 
 func (value *SubscriptionStatus) UnmarshalJSON(data []byte) error {
@@ -205,6 +236,10 @@ func AllRoundStatuses() []RoundStatus {
 
 func ParseRoundStatus(value string) (RoundStatus, error) { return ParseEnum(value, AllRoundStatuses()) }
 
+func (value RoundStatus) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllRoundStatuses())
+}
+
 func (value *RoundStatus) UnmarshalJSON(data []byte) error {
 	parsed, err := unmarshalEnum(data, AllRoundStatuses())
 	if err == nil {
@@ -213,7 +248,7 @@ func (value *RoundStatus) UnmarshalJSON(data []byte) error {
 	return err
 }
 
-// ResumeStatus is the draft yield-record lifecycle selected from v4.1 §4 and P0-1 §2.4.
+// ResumeStatus retains ready and names the remaining yield states (v4.1 §4/§6, P0-1 §2.4).
 type ResumeStatus string
 
 const (
@@ -229,6 +264,10 @@ func AllResumeStatuses() []ResumeStatus {
 
 func ParseResumeStatus(value string) (ResumeStatus, error) {
 	return ParseEnum(value, AllResumeStatuses())
+}
+
+func (value ResumeStatus) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllResumeStatuses())
 }
 
 func (value *ResumeStatus) UnmarshalJSON(data []byte) error {
@@ -256,6 +295,10 @@ func ParseAcceptanceStatus(value string) (AcceptanceStatus, error) {
 	return ParseEnum(value, AllAcceptanceStatuses())
 }
 
+func (value AcceptanceStatus) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllAcceptanceStatuses())
+}
+
 func (value *AcceptanceStatus) UnmarshalJSON(data []byte) error {
 	parsed, err := unmarshalEnum(data, AllAcceptanceStatuses())
 	if err == nil {
@@ -264,7 +307,7 @@ func (value *AcceptanceStatus) UnmarshalJSON(data []byte) error {
 	return err
 }
 
-// IntegrationStatus preserves the candidate-generation states in v4.1 §4.
+// IntegrationStatus preserves the candidate-generation states in v4.1 §4 and P0-1 §2.4.
 type IntegrationStatus string
 
 const (
@@ -286,6 +329,10 @@ func ParseIntegrationStatus(value string) (IntegrationStatus, error) {
 	return ParseEnum(value, AllIntegrationStatuses())
 }
 
+func (value IntegrationStatus) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllIntegrationStatuses())
+}
+
 func (value *IntegrationStatus) UnmarshalJSON(data []byte) error {
 	parsed, err := unmarshalEnum(data, AllIntegrationStatuses())
 	if err == nil {
@@ -294,8 +341,7 @@ func (value *IntegrationStatus) UnmarshalJSON(data []byte) error {
 	return err
 }
 
-// SlotStatus distinguishes actual occupancy from quarantine and unknown evidence.
-// The draft spellings follow v4.1 §6 and P0-1 §2.4.
+// SlotStatus retains the physical slot states in v4.1 §6 and P0-1 §2.4.
 type SlotStatus string
 
 const (
@@ -311,6 +357,10 @@ func AllSlotStatuses() []SlotStatus {
 
 func ParseSlotStatus(value string) (SlotStatus, error) { return ParseEnum(value, AllSlotStatuses()) }
 
+func (value SlotStatus) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllSlotStatuses())
+}
+
 func (value *SlotStatus) UnmarshalJSON(data []byte) error {
 	parsed, err := unmarshalEnum(data, AllSlotStatuses())
 	if err == nil {
@@ -320,7 +370,7 @@ func (value *SlotStatus) UnmarshalJSON(data []byte) error {
 }
 
 // BudgetReservationStatus distinguishes reserved, unknown, settled and released amounts.
-// The draft spellings follow v4.1 §6 and P0-1 §2.4.
+// P0-2b retains unknown and names the other states (v4.1 §6, P0-1 §2.4).
 type BudgetReservationStatus string
 
 const (
@@ -338,6 +388,10 @@ func ParseBudgetReservationStatus(value string) (BudgetReservationStatus, error)
 	return ParseEnum(value, AllBudgetReservationStatuses())
 }
 
+func (value BudgetReservationStatus) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllBudgetReservationStatuses())
+}
+
 func (value *BudgetReservationStatus) UnmarshalJSON(data []byte) error {
 	parsed, err := unmarshalEnum(data, AllBudgetReservationStatuses())
 	if err == nil {
@@ -346,7 +400,7 @@ func (value *BudgetReservationStatus) UnmarshalJSON(data []byte) error {
 	return err
 }
 
-// AgentInstanceStatus is the draft instance registration and isolation lifecycle.
+// AgentInstanceStatus selects registration and isolation labels per v4.1 §5–6 and P0-1 §2.4.
 type AgentInstanceStatus string
 
 const (
@@ -364,6 +418,10 @@ func ParseAgentInstanceStatus(value string) (AgentInstanceStatus, error) {
 	return ParseEnum(value, AllAgentInstanceStatuses())
 }
 
+func (value AgentInstanceStatus) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllAgentInstanceStatuses())
+}
+
 func (value *AgentInstanceStatus) UnmarshalJSON(data []byte) error {
 	parsed, err := unmarshalEnum(data, AllAgentInstanceStatuses())
 	if err == nil {
@@ -372,7 +430,7 @@ func (value *AgentInstanceStatus) UnmarshalJSON(data []byte) error {
 	return err
 }
 
-// GrantStatus is the draft soft-revoked grant lifecycle from v4.1 §5–6.
+// GrantStatus covers one grant generation per v4.1 §5–6 and P0-1 §2.3–2.4.
 type GrantStatus string
 
 const (
@@ -387,6 +445,10 @@ func AllGrantStatuses() []GrantStatus {
 
 func ParseGrantStatus(value string) (GrantStatus, error) { return ParseEnum(value, AllGrantStatuses()) }
 
+func (value GrantStatus) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllGrantStatuses())
+}
+
 func (value *GrantStatus) UnmarshalJSON(data []byte) error {
 	parsed, err := unmarshalEnum(data, AllGrantStatuses())
 	if err == nil {
@@ -395,7 +457,7 @@ func (value *GrantStatus) UnmarshalJSON(data []byte) error {
 	return err
 }
 
-// CeilingStatus is the draft credential-ceiling lifecycle from v4.1 §5.
+// CeilingStatus selects credential-ceiling labels per v4.1 §5–6 and P0-1 §2.3–2.4.
 type CeilingStatus string
 
 const (
@@ -410,6 +472,10 @@ func AllCeilingStatuses() []CeilingStatus {
 
 func ParseCeilingStatus(value string) (CeilingStatus, error) {
 	return ParseEnum(value, AllCeilingStatuses())
+}
+
+func (value CeilingStatus) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllCeilingStatuses())
 }
 
 func (value *CeilingStatus) UnmarshalJSON(data []byte) error {
@@ -439,6 +505,10 @@ func ParseArtifactStatus(value string) (ArtifactStatus, error) {
 	return ParseEnum(value, AllArtifactStatuses())
 }
 
+func (value ArtifactStatus) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllArtifactStatuses())
+}
+
 func (value *ArtifactStatus) UnmarshalJSON(data []byte) error {
 	parsed, err := unmarshalEnum(data, AllArtifactStatuses())
 	if err == nil {
@@ -466,6 +536,10 @@ func ParseBlobUploadStatus(value string) (BlobUploadStatus, error) {
 	return ParseEnum(value, AllBlobUploadStatuses())
 }
 
+func (value BlobUploadStatus) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllBlobUploadStatuses())
+}
+
 func (value *BlobUploadStatus) UnmarshalJSON(data []byte) error {
 	parsed, err := unmarshalEnum(data, AllBlobUploadStatuses())
 	if err == nil {
@@ -474,7 +548,7 @@ func (value *BlobUploadStatus) UnmarshalJSON(data []byte) error {
 	return err
 }
 
-// EffectStatus is the draft durable-intent lifecycle from v4.1 §4/§6.
+// EffectStatus selects durable-intent labels per v4.1 §4/§6 and P0-1 §2.4.
 type EffectStatus string
 
 const (
@@ -491,6 +565,10 @@ func AllEffectStatuses() []EffectStatus {
 
 func ParseEffectStatus(value string) (EffectStatus, error) {
 	return ParseEnum(value, AllEffectStatuses())
+}
+
+func (value EffectStatus) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllEffectStatuses())
 }
 
 func (value *EffectStatus) UnmarshalJSON(data []byte) error {
@@ -518,6 +596,10 @@ func AllReconciliationStatuses() []ReconciliationStatus {
 
 func ParseReconciliationStatus(value string) (ReconciliationStatus, error) {
 	return ParseEnum(value, AllReconciliationStatuses())
+}
+
+func (value ReconciliationStatus) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllReconciliationStatuses())
 }
 
 func (value *ReconciliationStatus) UnmarshalJSON(data []byte) error {
@@ -552,6 +634,10 @@ func ParseCandidateReason(value string) (CandidateReason, error) {
 	return ParseEnum(value, AllCandidateReasons())
 }
 
+func (value CandidateReason) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllCandidateReasons())
+}
+
 func (value *CandidateReason) UnmarshalJSON(data []byte) error {
 	parsed, err := unmarshalEnum(data, AllCandidateReasons())
 	if err == nil {
@@ -560,8 +646,7 @@ func (value *CandidateReason) UnmarshalJSON(data []byte) error {
 	return err
 }
 
-// TaskBlockReason is a reason attached to a waiting Task, never a Task status.
-// The reason/status distinction follows v4.1 §4 and P0-1 §2.4.
+// TaskBlockReason labels waiting causes per v4.1 §3/§4/§6 and P0-1 §2.4.
 type TaskBlockReason string
 
 const (
@@ -579,6 +664,10 @@ func ParseTaskBlockReason(value string) (TaskBlockReason, error) {
 	return ParseEnum(value, AllTaskBlockReasons())
 }
 
+func (value TaskBlockReason) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllTaskBlockReasons())
+}
+
 func (value *TaskBlockReason) UnmarshalJSON(data []byte) error {
 	parsed, err := unmarshalEnum(data, AllTaskBlockReasons())
 	if err == nil {
@@ -587,8 +676,7 @@ func (value *TaskBlockReason) UnmarshalJSON(data []byte) error {
 	return err
 }
 
-// IntegrationReason records why a candidate is rejected or requires reconciliation.
-// The draft reasons follow v4.1 §4/§6 and P0-1 §2.4.
+// IntegrationReason retains drift and names other causes per v4.1 §4/§6 and P0-1 §2.2/§2.4.
 type IntegrationReason string
 
 const (
@@ -608,6 +696,10 @@ func ParseIntegrationReason(value string) (IntegrationReason, error) {
 	return ParseEnum(value, AllIntegrationReasons())
 }
 
+func (value IntegrationReason) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllIntegrationReasons())
+}
+
 func (value *IntegrationReason) UnmarshalJSON(data []byte) error {
 	parsed, err := unmarshalEnum(data, AllIntegrationReasons())
 	if err == nil {
@@ -616,8 +708,7 @@ func (value *IntegrationReason) UnmarshalJSON(data []byte) error {
 	return err
 }
 
-// ReconciliationClass is the result classification, separate from work status.
-// The outcome/reason separation follows v4.1 §6 and P0-1 §2.4.
+// ReconciliationClass classifies outcomes per v4.1 §4/§6 and P0-1 §2.2/§2.4, retaining drift.
 type ReconciliationClass string
 
 const (
@@ -633,6 +724,10 @@ func AllReconciliationClasses() []ReconciliationClass {
 
 func ParseReconciliationClass(value string) (ReconciliationClass, error) {
 	return ParseEnum(value, AllReconciliationClasses())
+}
+
+func (value ReconciliationClass) MarshalJSON() ([]byte, error) {
+	return marshalEnum(value, AllReconciliationClasses())
 }
 
 func (value *ReconciliationClass) UnmarshalJSON(data []byte) error {

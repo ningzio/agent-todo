@@ -32,7 +32,8 @@ const (
 )
 
 // ErrorDefinition fixes the public status and retryability defaults for one code.
-// The draft names and status classes follow v4.1 §7 and P0-1 §2.2.
+// v4.1 §3–7 and P0-1 §2.2 define the classes and inherited names, including
+// idempotency_conflict (§6). P0-2b picks the remaining names and retry defaults.
 type ErrorDefinition struct {
 	Code             ErrorCode
 	HTTPStatus       int
@@ -55,9 +56,7 @@ var errorDefinitions = []ErrorDefinition{
 	{Code: ErrorAuthorizationChanged, HTTPStatus: 403, DefaultMessage: "authorization changed"},
 	{Code: ErrorQuotaExceeded, HTTPStatus: 429, DefaultMessage: "quota is exceeded", PublicDetailKeys: []string{"limit", "retry_after_seconds"}},
 	{Code: ErrorUnavailable, HTTPStatus: 503, Retryable: true, DefaultMessage: "service is temporarily unavailable", PublicDetailKeys: []string{"retry_after_seconds"}},
-	// A malformed upload is invalid_argument (400). This code describes integrity
-	// failure discovered after an artifact was accepted or stored (409), as scoped
-	// by the P0-1 §2.2 draft table.
+	// Default to the stored-copy status. Uploads use ArtifactIntegrityDefinition.
 	{Code: ErrorArtifactIntegrity, HTTPStatus: 409, DefaultMessage: "artifact integrity check failed"},
 	{Code: ErrorCursorResetRequired, HTTPStatus: 409, DefaultMessage: "cursor must be reset from a current snapshot"},
 	{Code: ErrorBlocked, HTTPStatus: 409, DefaultMessage: "operation requires reconciliation"},
@@ -89,6 +88,35 @@ func LookupErrorDefinition(code ErrorCode) (ErrorDefinition, bool) {
 		}
 	}
 	return ErrorDefinition{}, false
+}
+
+// ArtifactIntegrityFailure describes a validation finding, local to the caller.
+// The phase and the checked values stay out of the public error envelope.
+type ArtifactIntegrityFailure uint8
+
+const (
+	UploadDigestMismatch ArtifactIntegrityFailure = iota + 1
+	UploadLengthMismatch
+	StoredCopyCorrupt
+)
+
+// ArtifactIntegrityDefinition selects the HTTP status without splitting the
+// registered code (v4.1 §3/§7, P0-1 §2.2). Malformed parameters are handled
+// separately as invalid_argument before integrity checks.
+func ArtifactIntegrityDefinition(failure ArtifactIntegrityFailure) (ErrorDefinition, bool) {
+	definition, ok := LookupErrorDefinition(ErrorArtifactIntegrity)
+	if !ok {
+		return ErrorDefinition{}, false
+	}
+	switch failure {
+	case UploadDigestMismatch, UploadLengthMismatch:
+		definition.HTTPStatus = 400
+	case StoredCopyCorrupt:
+		// Use the registry default.
+	default:
+		return ErrorDefinition{}, false
+	}
+	return definition, true
 }
 
 // ValidateErrorRegistry checks uniqueness, status classes and retryability presence.
@@ -197,7 +225,11 @@ func publicNonnegativeInteger(value any) (int64, bool) {
 
 // Error returns the safe public code and message without exposing details.
 func (appError AppError) Error() string {
-	return string(appError.Code) + ": " + appError.Message
+	definition, ok := LookupErrorDefinition(appError.Code)
+	if !ok {
+		return ErrUnknownErrorCode.Error()
+	}
+	return string(definition.Code) + ": " + definition.DefaultMessage
 }
 
 // MarshalJSON canonicalizes registered defaults and removes non-public details.
@@ -216,20 +248,23 @@ func (appError AppError) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON accepts only registered codes and canonical registry defaults.
 func (appError *AppError) UnmarshalJSON(data []byte) error {
 	var decoded struct {
-		Code      ErrorCode                  `json:"code"`
-		Message   string                     `json:"message"`
-		Retryable bool                       `json:"retryable"`
-		TraceID   string                     `json:"trace_id"`
+		Code      *ErrorCode                 `json:"code"`
+		Message   *string                    `json:"message"`
+		Retryable *bool                      `json:"retryable"`
+		TraceID   *string                    `json:"trace_id"`
 		Details   map[string]json.RawMessage `json:"details"`
 	}
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		return fmt.Errorf("%w: malformed JSON", ErrInvalidErrorEnvelope)
 	}
-	definition, ok := LookupErrorDefinition(decoded.Code)
-	if !ok {
-		return fmt.Errorf("%w: %q", ErrUnknownErrorCode, decoded.Code)
+	if decoded.Code == nil || decoded.Message == nil || decoded.Retryable == nil || decoded.TraceID == nil {
+		return ErrInvalidErrorEnvelope
 	}
-	if decoded.Message != definition.DefaultMessage || decoded.Retryable != definition.Retryable {
+	definition, ok := LookupErrorDefinition(*decoded.Code)
+	if !ok {
+		return fmt.Errorf("%w: %q", ErrUnknownErrorCode, *decoded.Code)
+	}
+	if *decoded.Message != definition.DefaultMessage || *decoded.Retryable != definition.Retryable {
 		return ErrInvalidErrorEnvelope
 	}
 	publicDetails := make(map[string]any, len(decoded.Details))
@@ -242,10 +277,10 @@ func (appError *AppError) UnmarshalJSON(data []byte) error {
 		}
 	}
 	*appError = AppError{
-		Code:      decoded.Code,
+		Code:      *decoded.Code,
 		Message:   definition.DefaultMessage,
 		Retryable: definition.Retryable,
-		TraceID:   decoded.TraceID,
+		TraceID:   *decoded.TraceID,
 		Details:   filterPublicDetails(definition, publicDetails),
 	}
 	return nil
