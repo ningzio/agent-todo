@@ -1,0 +1,50 @@
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "generation": "2",
+  "revision": "17",
+  "version": "9223372036854775807",
+  "fence": "9223372036854775806",
+  "counter": "99",
+  "cursor": "epoch-1/owner-stream/99",
+  "recovery_epoch": "epoch-2026-12-30-a",
+  "fence_ref": {
+    "workflow_id": "550e8400-e29b-41d4-a716-446655440000",
+    "task_id": "550e8400-e29b-41d4-a716-446655440001",
+    "generation": "2",
+    "attempt_id": "550e8400-e29b-41d4-a716-446655440002",
+    "fence": "12",
+    "recovery_epoch": "epoch-2026-12-30-a"
+  },
+  "error": {
+    "code": "unavailable",
+    "message": "service is temporarily unavailable",
+    "retryable": true,
+    "trace_id": "trace-abc",
+    "details": {
+      "retry_after_seconds": 3
+    }
+  },
+  "workflow_statuses": ["open", "running", "succeeded", "failed", "cancelled"],
+  "task_statuses": ["waiting", "ready", "running", "waiting_children", "succeeded", "failed", "cancelled"],
+  "attempt_statuses": ["leased", "running", "completed", "failed", "expired", "revoked", "suspended"],
+  "result_statuses": ["succeeded", "failed", "cancelled"],
+  "assignment_statuses": ["offered", "claimed", "expired", "revoked", "superseded"],
+  "subscription_statuses": ["active", "expired", "unsubscribed"],
+  "round_statuses": ["open", "active", "accepted", "superseded"],
+  "resume_statuses": ["waiting", "ready", "consumed", "cancelled"],
+  "acceptance_statuses": ["accepted", "invalidated"],
+  "integration_statuses": ["planning", "integrating", "tested", "promoted", "committed", "conflict", "superseded", "blocked"],
+  "slot_statuses": ["free", "occupied", "quarantine", "unknown"],
+  "budget_reservation_statuses": ["reserved", "unknown", "settled", "released"],
+  "agent_instance_statuses": ["registered", "active", "quarantined", "revoked"],
+  "grant_statuses": ["active", "revoked", "superseded"],
+  "ceiling_statuses": ["active", "revoked", "superseded"],
+  "artifact_statuses": ["pending", "verified", "quarantined", "retired"],
+  "blob_upload_statuses": ["open", "completed", "aborted", "expired"],
+  "effect_statuses": ["prepared", "in_flight", "confirmed", "unknown", "blocked"],
+  "reconciliation_statuses": ["pending", "in_progress", "resolved", "blocked"],
+  "candidate_reasons": ["no_candidate", "missing_value", "type_mismatch", "predicate_failed", "unknown_capability", "pin_mismatch", "offline", "slot_unavailable", "budget_unavailable"],
+  "task_block_reasons": ["dependency_failed", "dependency_waiting", "resource_unknown", "effect_unknown"],
+  "integration_reasons": ["drift", "dependency_invalidated", "rejected_result", "unknown_in_flight", "authorization_changed", "resource_quarantined"],
+  "reconciliation_classes": ["applied", "not_applied", "unknown", "drift"]
+}

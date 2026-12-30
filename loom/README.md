@@ -46,6 +46,47 @@ go test ./...
 
 `go test ./...` uses no PostgreSQL service. The eight depguard negative fixtures run separately and expect the configured linter to reject each import.
 
+## Contract types and wire goldens
+
+P0-2b encodes the shared contracts without adding a transport, persistence schema, or third-party dependency.
+
+| Location | Contract |
+| --- | --- |
+| `model/types.go` | UUIDv4 IDs, `FenceRef`, revision/version/generation/fence/counter string encoding, and opaque recovery epoch/cursor strings. |
+| `model/errors.go` | Registered application error codes, HTTP status and retryability defaults, and public-detail filtering. Hidden-scope `not_found` always has one generic message and no details. |
+| `model/enums.go`, `model/transition.go` | Closed string enums and the generic, read-only transition-table API. Unknown enum values are rejected. |
+| `internal/graph/contracts.go` | Workflow, Task, Attempt, Round, Resume, acceptance, and integration-generation transition matrices. |
+| `internal/agent/contracts.go` | Agent instance, grant, and credential-ceiling matrices, plus the OAuth freshness candidate. |
+| `internal/sched/contracts.go` | Assignment, subscription, actual slot, and budget reservation matrices, plus heartbeat and lease candidates. |
+| `internal/result/contracts.go` | Immutable Result outcome, artifact, and BlobUpload matrices. |
+| `internal/store/contracts.go`, `internal/store/locks.go` | Effect and reconciliation matrices, owner-scoped lock-key encoding, parsing, and total lock order. |
+| `model/testdata/contracts.golden.json` | Canonical JSON vectors for IDs, large integer strings, cursor/epoch, FenceRef, error envelope, every status spelling, and typed reasons. |
+
+The draft error-code spellings selected here are `invalid_argument`, `unauthenticated`, `permission_denied`, `not_found`, `conflict`, `stale_lease`, `stale_input`, `idempotency_conflict`, `stale_dispatch`, `already_claimed`, `authorization_changed`, `quota_exceeded`, `unavailable`, `artifact_integrity_error`, `cursor_reset_required`, and `blocked` from v4.1 §7 and P0-1 §2.2. `artifact_integrity_error` is registered as 409 for an accepted/stored artifact integrity failure. A malformed upload uses `invalid_argument` with 400. This resolves the P0-1 §2.2 table's two phases while retaining v4.1's integrity code.
+
+| Object | P0-2 draft state spellings | Source |
+| --- | --- | --- |
+| Workflow | `open`, `running`, `succeeded`, `failed`, `cancelled` | v4.1 §4; P0-1 §2.4 |
+| Task | `waiting`, `ready`, `running`, `waiting_children`, `succeeded`, `failed`, `cancelled` | v4.1 §4; P0-1 §2.4 |
+| Attempt/lease | `leased`, `running`, `completed`, `failed`, `expired`, `revoked`, `suspended` | v4.1 §4; P0-1 §2.4 |
+| Result | `succeeded`, `failed`, `cancelled` | v4.1 §3/§7; P0-1 §2.4 |
+| Push assignment | `offered`, `claimed`, `expired`, `revoked`, `superseded` | v4.1 §5; P0-1 §2.4 |
+| Subscription | `active`, `expired`, `unsubscribed` | v4.1 §5; P0-1 §2.4 |
+| Round, Resume, acceptance | Round `open`, `active`, `accepted`, `superseded`; Resume `waiting`, `ready`, `consumed`, `cancelled`; acceptance `accepted`, `invalidated` | v4.1 §4/§6; P0-1 §2.4 |
+| Integration generation | `planning`, `integrating`, `tested`, `promoted`, `committed`, `conflict`, `superseded`, `blocked` | v4.1 §4; P0-1 §2.4 |
+| Slot and budget reservation | Slot `free`, `occupied`, `quarantine`, `unknown`; budget `reserved`, `unknown`, `settled`, `released` | v4.1 §6; P0-1 §2.4 |
+| Agent instance, grant, ceiling | Instance `registered`, `active`, `quarantined`, `revoked`; grant and ceiling `active`, `revoked`, `superseded` | v4.1 §5–6; P0-1 §2.4 |
+| Artifact and BlobUpload | Artifact `pending`, `verified`, `quarantined`, `retired`; BlobUpload `open`, `completed`, `aborted`, `expired` | v4.1 §3/§6; P0-1 §2.4 |
+| Effect and reconciliation | Effect `prepared`, `in_flight`, `confirmed`, `unknown`, `blocked`; reconciliation `pending`, `in_progress`, `resolved`, `blocked` | v4.1 §4/§6; P0-1 §2.4 |
+
+Candidate reasons are `no_candidate`, `missing_value`, `type_mismatch`, `predicate_failed`, `unknown_capability`, `pin_mismatch`, `offline`, `slot_unavailable`, and `budget_unavailable`. Task block reasons are `dependency_failed`, `dependency_waiting`, `resource_unknown`, and `effect_unknown`. Integration reasons are `drift`, `dependency_invalidated`, `rejected_result`, `unknown_in_flight`, `authorization_changed`, and `resource_quarantined`. Reconciliation classes are `applied`, `not_applied`, `unknown`, and `drift`. Each is a separate enum. `blocked` is not used to replace other object statuses or typed reasons.
+
+P0-1 §2.4 left several object-state spellings for P0-2. This unit selects the draft sets above. Source lifecycle semantics remain in v4.1 §4–6 and P0-1 §2.4. Persisted schema columns and transport envelopes remain outside this unit.
+
+P0-1 §3 values remain recommendations pending measurement. The code names the 15-second heartbeat, 60-second lease, 30-second OAuth freshness, and the 8/60 count limits. The 8/60 ceilings are stated in v4.1 §4 and P0-1 §2.4. Counting by persistent Task ID across root and historical rounds, while retries and rework do not increase the count, remains a suggested interpretation pending tests.
+
+Run the contract tests from this directory with the full Go and lint commands above. Focused tests are `go test ./model ./internal/agent ./internal/graph ./internal/sched ./internal/result ./internal/store`. The golden test checks both encoding and decoding. If a contract spelling or wire shape changes, update `contracts.golden.json` and identify each changed vector in the accompanying Node report.
+
 ## Isolated PostgreSQL fixture
 
 The Compose service uses the pinned PostgreSQL 18.7 image digest, database `loom_test`, and loopback port `55432`. It has no production connection, host data mount, or shared database volume. The build-tagged test checks the loopback port, queries the PostgreSQL 18.7 server, and applies the embedded bootstrap SQL through the fixture container.
