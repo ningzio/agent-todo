@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"testing"
 
 	"github.com/ningzio/agent-todo/loom/internal/adapters/gitlocal"
@@ -177,5 +178,126 @@ func TestInterruptedAuthorization(t *testing.T) {
 				t.Fatal("launched without authority")
 			}
 		})
+	}
+}
+
+// Simulate a second process disappearing after the independent fsync, before
+// any PG state changes. The contender has already passed its initial check.
+func TestPendingDenialInFlight(t *testing.T) {
+	if os.Getenv("LOOM_DENIAL_FIXTURE") == "1" {
+		// Reopen independently. This child process has no DB connection.
+		args := os.Args[len(os.Args)-5:]
+		j := &AuditJournal{Directory: args[0]}
+		_, _, err := j.scan(&AuditEntry{Owner: model.ID(args[1]), Epoch: args[2], Kind: args[3], SemanticID: args[4], Facts: json.RawMessage("{}")})
+		mustPG(t, err)
+		return
+	}
+	for _, op := range []string{"claim", "start", "receipt", "submit", "issue"} {
+		t.Run(op, func(t *testing.T) {
+			f := scenario(t)
+			c, a, s := f.ctx, f.req.Actor, f.first
+			point := "preflight"
+			var intent GitIntent
+			writer := &barrierWriter{read: func() {}, old: gitlocal.Absent}
+			if op == "issue" {
+				point = "issue_preflight"
+				f.code("repo", "1111111111111111111111111111111111111111")
+			}
+			if op != "claim" {
+				f.claim(op == "submit" || op == "issue")
+			}
+			if op == "issue" {
+				intent = GitIntent{fixtureID(t), a.TaskID, f.req.LeaseID, 1, 1, f.input(a.TaskID), PrivateRef("child", a, a.TaskID, 1, f.req.AttemptID), writer.old, "2222222222222222222222222222222222222222", "repo", 1}
+			}
+			before := f.read("before")
+			reached, resume := f.pause(point)
+			done := asyncPG(func() (any, error) {
+				switch op {
+				case "claim":
+					return s.Claim(c, f.req)
+				case "start":
+					return s.StartAttempt(c, a, f.req.LeaseID, "pending")
+				case "receipt":
+					return s.ReadReceipt(c, a, "claim", "dispatch/"+string(f.req.DispatchID), f.req.IdempotencyKey)
+				case "submit":
+					return f.business(s, "submit")
+				default:
+					return nil, s.ApplyRef(c, a, intent, writer)
+				}
+			})
+			awaitPause(f, reached, done)
+			peer, e := NewA3A4Store(f.second.db, &AuditJournal{Directory: s.journal.Directory})
+			mustPG(t, e)
+			kind, key := "grant.revoked", string(a.GrantID)+"/1"
+			if op == "start" || op == "issue" {
+				kind, key = "credential.revoked", string(a.CredentialID)+"/1"
+			}
+			if op == "receipt" {
+				kind, key = "session.revoked", string(a.TaskID)+"/"+a.SessionKey+"/1"
+			}
+			if op == "claim" {
+				cmd := exec.CommandContext(c, os.Args[0], "-test.run=^TestPendingDenialInFlight$", "--", s.journal.Directory, string(a.OwnerID), a.RecoveryEpoch, kind, key)
+				cmd.Env = []string{"LOOM_DENIAL_FIXTURE=1"}
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("journal process: %v %s", err, out)
+				}
+				t.Log("journal-only process exited")
+			} else {
+				mustPG(t, peer.register(c, a.OwnerID, a.RecoveryEpoch, kind, key, a.AgentID))
+			}
+			f.reject("durable denial", s.journal.checkAuthority(a), model.ErrorAuthorizationChanged, nil)
+			if f.read("journal only") != before || f.number("SELECT count(*) FROM owner_freezes WHERE owner_id=$1", a.OwnerID) != 0 {
+				t.Fatal("PG changed before release")
+			}
+			resume()
+			result := <-done
+			t.Logf("after denial error=%v CAS=%d", result.err, writer.called)
+			after := f.read("after")
+			if writer.called != 0 || after != before || f.number("SELECT count(*) FROM ref_issues WHERE owner_id=$1 AND issued_at IS NOT NULL", a.OwnerID) != 0 ||
+				f.number("SELECT count(*) FROM attempts WHERE owner_id=$1 AND status='running'", a.OwnerID) != map[string]int{"issue": 1, "submit": 1}[op] {
+				t.Errorf("unexpected side effect after %s", kind)
+			}
+			if op == "issue" {
+				entries, _, err := s.journal.scan(nil)
+				mustPG(t, err)
+				for _, entry := range entries {
+					if entry.Kind == "issue" {
+						t.Fatal("issued after pending denial")
+					}
+				}
+			}
+			f.reject(op, result.err, model.ErrorAuthorizationChanged, result.value)
+		})
+	}
+}
+
+type admittedWriter struct {
+	*barrierWriter
+	f *pgCase
+}
+
+func (w admittedWriter) CAS(ctx context.Context, ref, old, next string) error {
+	w.f.assertAdmissionHeld()
+	if w.f.number("SELECT count(*) FROM ref_issues WHERE owner_id=$1 AND issued_at IS NOT NULL", w.f.req.Actor.OwnerID) != 1 {
+		w.f.t.Fatal("issue not committed before CAS")
+	}
+	return w.barrierWriter.CAS(ctx, ref, old, next)
+}
+
+func TestAdmissionThroughCAS(t *testing.T) {
+	f := scenario(t)
+	c, a, s := f.ctx, f.req.Actor, f.first
+	f.code("repo", "1111111111111111111111111111111111111111")
+	f.claim(true)
+	w := admittedWriter{&barrierWriter{read: func() {}, old: gitlocal.Absent}, f}
+	x := GitIntent{fixtureID(t), a.TaskID, f.req.LeaseID, 1, 1, f.input(a.TaskID), PrivateRef("child", a, a.TaskID, 1, f.req.AttemptID), w.old, "2222222222222222222222222222222222222222", "repo", 1}
+	mustPG(t, s.ApplyRef(c, a, x, w))
+	if w.called != 1 {
+		t.Fatal(w.called)
+	}
+	_, err := f.revoke("grant")
+	mustPG(t, err)
+	if s.ApplyRef(c, a, x, w) == nil || w.called != 1 {
+		t.Fatal("old writer reused")
 	}
 }

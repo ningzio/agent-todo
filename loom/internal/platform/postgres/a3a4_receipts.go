@@ -202,11 +202,12 @@ func (store *A3A4Store) ReadReceipt(ctx context.Context, actor A3A4Actor, operat
 		return nil, err
 	}
 	trace := make([]string, 0, 3)
-	tx, err := beginA3A4(ctx, store.db)
+	store.checkpoint("preflight", nil)
+	tx, finish, err := store.beginAuthorized(ctx, actor)
 	if err != nil {
 		return nil, err
 	}
-	defer rollbackA3A4(tx)
+	defer finish()
 	if err := lockActor(ctx, tx, actor, &trace); err != nil {
 		return nil, err
 	}
@@ -495,11 +496,12 @@ func (store *A3A4Store) leaseCommand(ctx context.Context, actor A3A4Actor, lease
 		return LeaseCommandResult{}, operationError(model.ErrorInvalidArgument, nil)
 	}
 	trace := make([]string, 0, 12)
-	tx, err := beginA3A4(ctx, store.db)
+	store.checkpoint("preflight", nil)
+	tx, finish, err := store.beginAuthorized(ctx, actor)
 	if err != nil {
 		return LeaseCommandResult{}, err
 	}
-	defer rollbackA3A4(tx)
+	defer finish()
 	if err := lockActor(ctx, tx, actor, &trace); err != nil {
 		return LeaseCommandResult{}, err
 	}
@@ -614,11 +616,11 @@ func (store *A3A4Store) SubmitResult(ctx context.Context, actor A3A4Actor, lease
 		return "", err
 	}
 	trace := make([]string, 0, 12)
-	tx, err := beginA3A4(ctx, store.db)
+	tx, finish, err := store.beginAuthorized(ctx, actor)
 	if err != nil {
 		return "", err
 	}
-	defer rollbackA3A4(tx)
+	defer finish()
 	if err := lockActor(ctx, tx, actor, &trace); err != nil {
 		return "", err
 	}
@@ -736,11 +738,11 @@ func (store *A3A4Store) revalidateRunning(ctx context.Context, actor A3A4Actor, 
 		return err
 	}
 	trace := make([]string, 0, 12)
-	tx, err := beginA3A4(ctx, store.db)
+	tx, finish, err := store.beginAuthorized(ctx, actor)
 	if err != nil {
 		return err
 	}
-	defer rollbackA3A4(tx)
+	defer finish()
 	if err := lockActor(ctx, tx, actor, &trace); err != nil {
 		return err
 	}

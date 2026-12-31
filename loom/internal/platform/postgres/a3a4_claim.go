@@ -102,11 +102,11 @@ func (store *A3A4Store) claim(ctx context.Context, request ClaimRequest, pull bo
 	}
 	store.checkpoint("preflight", nil)
 	trace := make([]string, 0, 12)
-	tx, err := beginA3A4(ctx, store.db)
+	tx, finish, err := store.beginAuthorized(ctx, request.Actor)
 	if err != nil {
 		return ClaimResult{}, err
 	}
-	defer rollbackA3A4(tx)
+	defer finish()
 	if err := lockActor(ctx, tx, request.Actor, &trace); err != nil {
 		return ClaimResult{}, err
 	}

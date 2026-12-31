@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -67,6 +68,77 @@ func (j *AuditJournal) write(name string, v any) error {
 	return errors.Join(d.Sync(), d.Close())
 }
 
+// The head is atomically replaced on every append, so lock a stable inode
+// instead. All processes sharing the journal use admission -> directory,
+// never the reverse. No PG transaction waits on filesystem I/O.
+func (j *AuditJournal) admissionPath(owner model.ID) string {
+	return filepath.Join(j.Directory, fmt.Sprintf("admission-%x.lock", sha256.Sum256([]byte(owner))))
+}
+
+func (j *AuditJournal) lockAdmission(owner model.ID, mode int) (func(), error) {
+	blocked := operationError(model.ErrorBlocked, nil)
+	if j == nil {
+		return nil, blocked
+	}
+	f, err := os.OpenFile(j.admissionPath(owner), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, blocked
+	}
+	release := func() { _ = f.Close() }
+	if syscall.Flock(int(f.Fd()), mode) != nil {
+		release()
+		return nil, blocked
+	}
+	return release, nil
+}
+
+// Hold a verified denial-free prefix through commit (through CAS for Issue).
+// A durable denial needs no PG commit. A writer drops its exclusive file
+// lock after fsync, before acquiring any PG guards, even on audit failure.
+func (j *AuditJournal) admit(a A3A4Actor, others ...A3A4Actor) (func(), error) {
+	release, err := j.lockAdmission(a.OwnerID, syscall.LOCK_SH)
+	if err != nil {
+		return nil, err
+	}
+	entries, _, err := j.scan(nil)
+	if err == nil {
+		err = checkDenials(entries, a)
+	}
+	for _, other := range others {
+		if err != nil {
+			break
+		}
+		if other.OwnerID != a.OwnerID {
+			err = operationError(model.ErrorPermissionDenied, nil)
+			break
+		}
+		err = checkDenials(entries, other)
+	}
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
+func (s *A3A4Store) beginAuthorized(ctx context.Context, a A3A4Actor, others ...A3A4Actor) (*sql.Tx, func(), error) {
+	// dispatch already holds admission for this actor across the session.
+	release := func() {}
+	if ctx.Value(issueConnection{}) == nil {
+		var err error
+		release, err = s.journal.admit(a, others...)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	tx, err := beginA3A4(ctx, s.db)
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	return tx, func() { rollbackA3A4(tx); release() }, nil
+}
+
 // Recompute the complete prefix under the same interprocess lock as append.
 // A crash between the entry and head sync leaves an orphan and fails closed.
 func (j *AuditJournal) scan(add *AuditEntry) ([]AuditEntry, Watermark, error) {
@@ -75,6 +147,16 @@ func (j *AuditJournal) scan(add *AuditEntry) ([]AuditEntry, Watermark, error) {
 	blocked := operationError(model.ErrorBlocked, nil)
 	if j == nil {
 		return nil, mark, blocked
+	}
+	if add != nil {
+		switch add.Kind {
+		case "grant.revoked", "credential.revoked", "session.revoked":
+			release, e := j.lockAdmission(add.Owner, syscall.LOCK_EX)
+			if e != nil {
+				return nil, mark, e
+			}
+			defer release()
+		}
 	}
 	d, err := os.Open(j.Directory)
 	if err != nil {
@@ -185,14 +267,16 @@ func (s *A3A4Store) ConsumePermit(ctx context.Context, a A3A4Actor, id model.ID,
 	})
 }
 
-// A synced revocation is a denial even if the process lost its PG commit.
-// Check before opening a transaction. A concurrent change still takes the
-// exclusive authorization guard and invalidates the version in PostgreSQL.
+// Early rejection only. Admission rechecks the chain under a shared lock.
 func (j *AuditJournal) checkAuthority(a A3A4Actor) error {
 	entries, _, err := j.scan(nil)
 	if err != nil {
 		return err
 	}
+	return checkDenials(entries, a)
+}
+
+func checkDenials(entries []AuditEntry, a A3A4Actor) error {
 	for _, r := range entries {
 		if r.Owner != a.OwnerID || r.Epoch != a.RecoveryEpoch {
 			continue

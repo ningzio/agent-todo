@@ -175,14 +175,11 @@ func (s *A3A4Store) ApplyRef(ctx context.Context, a A3A4Actor, x GitIntent, w Re
 		if issued {
 			return operationError(model.ErrorBlocked, nil)
 		}
-		if err = s.register(ctx, a.OwnerID, a.RecoveryEpoch, "issue", string(x.ID), x); err != nil {
-			return err
-		}
-		err = s.dispatch(ctx, a.OwnerID, func(bound context.Context) error {
+		err = s.dispatch(ctx, a, x, func(bound context.Context) error {
 			if e := gate(bound, "issue"); e != nil || confirmed {
 				return e
 			}
-			return w.CAS(bound, x.Ref, x.Old, x.Next)
+			return w.CAS(ctx, x.Ref, x.Old, x.Next)
 		})
 		if err != nil {
 			return err
@@ -212,7 +209,20 @@ type issueConnection struct{}
 
 // Keep the session guard across the transaction commit and local CAS. No Git
 // I/O runs under a SQL transaction. Never pool a session with an unsure lock.
-func (s *A3A4Store) dispatch(ctx context.Context, owner model.ID, issue func(context.Context) error) error {
+func (s *A3A4Store) dispatch(ctx context.Context, a A3A4Actor, x GitIntent, issue func(context.Context) error) error {
+	if err := s.preflight(a, permissionTaskEffect); err != nil {
+		return err
+	}
+	s.checkpoint("issue_preflight", nil)
+	release, err := s.journal.admit(a)
+	if err != nil {
+		return err
+	}
+	defer release()
+	owner := a.OwnerID
+	if err = s.register(ctx, owner, a.RecoveryEpoch, "issue", string(x.ID), x); err != nil {
+		return err
+	}
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return err

@@ -19,11 +19,11 @@ func (s *A3A4Store) protectedUntil(ctx context.Context, a A3A4Actor, action stri
 	if err := s.preflight(a, action); err != nil {
 		return err
 	}
-	tx, err := beginA3A4(ctx, s.db)
+	tx, finish, err := s.beginAuthorized(ctx, a)
 	if err != nil {
 		return err
 	}
-	defer rollbackA3A4(tx)
+	defer finish()
 	var trace []string
 	if err = lockActor(ctx, tx, a, &trace); err != nil {
 		return err

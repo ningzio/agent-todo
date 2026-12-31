@@ -78,6 +78,11 @@ func (s *A3A4Store) interrupt(ctx context.Context, a A3A4Actor, lease model.ID, 
 		if e := s.preflight(a, "task.cancel"); e != nil {
 			return e
 		}
+		release, e := s.journal.admit(a)
+		if e != nil {
+			return e
+		}
+		defer release()
 	}
 	tx, err := beginA3A4(ctx, s.db)
 	if err != nil {

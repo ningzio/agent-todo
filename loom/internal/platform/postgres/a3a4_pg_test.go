@@ -11,8 +11,11 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/ningzio/agent-todo/loom/internal/store"
 	"github.com/ningzio/agent-todo/loom/model"
@@ -341,6 +344,17 @@ func (f *pgCase) denyContinuation(a A3A4Actor) {
 	f.reject("claim receipt", err, model.ErrorAuthorizationChanged, reply)
 }
 
+func (f *pgCase) assertAdmissionHeld() {
+	f.t.Helper()
+	file, err := os.OpenFile(f.second.journal.admissionPath(f.req.Actor.OwnerID), os.O_RDWR, 0)
+	mustPG(f.t, err)
+	defer func() { _ = file.Close() }()
+	if err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+		f.t.Fatalf("denial not serialized: %v", err)
+	}
+	f.t.Log("exclusive admission probe blocked")
+}
+
 func (f *pgCase) ordering(command, kind string, businessFirst bool) {
 	t := f.t
 	if command == "submit" {
@@ -357,7 +371,25 @@ func (f *pgCase) ordering(command, kind string, businessFirst bool) {
 	awaitPause(f, reached, done)
 	revoke := asyncPG(func() ([]string, error) { return f.revoke(kind) })
 	if businessFirst {
-		f.blocked(holder, waiter, "auth_guards")
+		if kind == "scope" {
+			f.blocked(holder, waiter, "auth_guards")
+		} else {
+			// Revocations wait before fsync, outside PG. Independently
+			// verify both the admission lock and the existing SQL guard.
+			f.assertAdmissionHeld()
+			a := f.req.Actor
+			key := credentialGuardKey(a.CredentialID)
+			if kind == "grant" {
+				key = grantGuardKey(subjectKey(a.AgentID), projectScope(a.ProjectID))
+			}
+			_, err := f.db.ExecContext(f.ctx, "SELECT 1 FROM auth_guards WHERE owner_id=$1 AND auth_scope_key=$2 FOR UPDATE NOWAIT", a.OwnerID, key)
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+				t.Fatalf("exclusive PG guard probe: %v", err)
+			}
+			t.Log("exclusive PG guard probe blocked", pgErr.Code)
+			mustPG(t, f.first.journal.checkAuthority(a))
+		}
 		resume()
 	}
 	revoked := <-revoke

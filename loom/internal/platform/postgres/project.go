@@ -68,8 +68,10 @@ func (s *A3A4Store) project(ctx context.Context, p ProjectSubscriptionActor, act
 	}
 	keys := a.guardKeys()[:2]
 	versions := map[string]int64{keys[0]: a.CredentialVersion, keys[1]: a.GrantVersion}
+	var others []A3A4Actor
 	if offer != nil {
 		target := offer.target
+		others = append(others, target)
 		a.WorkflowID = target.WorkflowID
 		a.WorkflowGrantID = offer.scheduler.WorkflowGrantID
 		a.WorkflowGrantVersion = offer.scheduler.WorkflowGrantVersion
@@ -89,11 +91,11 @@ func (s *A3A4Store) project(ctx context.Context, p ProjectSubscriptionActor, act
 	if e := s.journal.checkAuthority(a); e != nil {
 		return e
 	}
-	tx, err := beginA3A4(ctx, s.db)
+	tx, finish, err := s.beginAuthorized(ctx, a, others...)
 	if err != nil {
 		return err
 	}
-	defer rollbackA3A4(tx)
+	defer finish()
 	if err = lockGuards(ctx, tx, a.OwnerID, keys, versions, new([]string)); err != nil {
 		return err
 	}
