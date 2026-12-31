@@ -927,8 +927,8 @@ WHERE owner_id = $1 AND stream_id = $2 FOR UPDATE`, ownerID, rootStreamID).Scan(
 		workflow = workflowID
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO events
-(owner_id, event_id, recovery_epoch, stream_id, sequence, workflow_id, actor_id, event_type, schema_version, object_revision, payload)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10)`, ownerID, eventID, epoch, rootStreamID, sequence, workflow, actorID, eventType, revision, encodedPayload); err != nil {
+(owner_id, event_id, recovery_epoch, stream_id, sequence, workflow_id, actor_id, event_type, schema_version, object_revision, payload,task_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10,($10::jsonb->>'task_id')::uuid)`, ownerID, eventID, epoch, rootStreamID, sequence, workflow, actorID, eventType, revision, encodedPayload); err != nil {
 		return fmt.Errorf("append A3/A4 event: %w", err)
 	}
 	if eventType == "dispatch.offered" {

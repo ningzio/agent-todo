@@ -658,6 +658,9 @@ func (store *A3A4Store) SubmitResult(ctx context.Context, actor A3A4Actor, lease
 	if state.attemptStatus != "running" || state.taskStatus != "running" {
 		return "", operationError(model.ErrorStaleLease, trace)
 	}
+	if err = commitIntegration(ctx, tx, actor, state, resultPayload); err != nil {
+		return "", err
+	}
 	var nextVersion int64
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(max(version), 0) + 1 FROM results
 WHERE owner_id = $1 AND task_id = $2`, actor.OwnerID, actor.TaskID).Scan(&nextVersion); err != nil {

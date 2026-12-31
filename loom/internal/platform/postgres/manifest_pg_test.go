@@ -101,6 +101,9 @@ func TestManifest(t *testing.T) {
 			if gitRun(t, dir, "rev-parse", x.Ref) != tip {
 				t.Fatal("delivery")
 			}
+			if _, bad := s.SubmitResult(c, a, f.req.LeaseID, f.result, "unverified", json.RawMessage("{}")); bad == nil {
+				t.Fatal("unverified result")
+			}
 			payload, e := json.Marshal(map[string]string{"tested": tip, "manifest": x.Manifest, "ref": x.Ref})
 			mustPG(t, e)
 			_, e = s.SubmitResult(c, a, f.req.LeaseID, f.result, "done", payload)

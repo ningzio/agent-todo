@@ -63,3 +63,30 @@ func (s *A3A4Store) PlanIntegration(ctx context.Context, r ClaimRequest, m gitlo
 	}
 	return digest, nil
 }
+
+// Commit only the active manifest and a complete, continuous receipt chain.
+func commitIntegration(ctx context.Context, tx *sql.Tx, a A3A4Actor, st leaseContext, payload []byte) error {
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM integrations WHERE owner_id=$1 AND parent_task_id=$2)`, a.OwnerID, a.TaskID).Scan(&exists); err != nil || !exists {
+		return err
+	}
+	r, err := tx.ExecContext(ctx, `UPDATE integrations i SET status='committed'
+ WHERE i.owner_id=$1 AND i.parent_task_id=$2 AND i.parent_generation=$3 AND i.executor_attempt_id=$4 AND i.executor_fence=$5
+ AND i.recovery_epoch=$6 AND i.status='integrating' AND i.manifest_digest=$7::jsonb->>'manifest'
+ AND i.graph_rev=(SELECT graph_rev FROM workflows WHERE owner_id=$1 AND workflow_id=$8)
+ AND EXISTS(SELECT FROM effects e WHERE e.owner_id=i.owner_id AND e.round_id=i.round_id AND e.manifest_digest=i.manifest_digest AND e.execution_generation=i.integration_generation AND e.status='confirmed' AND e.fence=i.executor_fence AND e.recovery_epoch=i.recovery_epoch
+ AND e.expected_old_oid=repeat('0',40) AND e.target_ref LIKE 'refs/loom/delivery/%' AND e.target_ref=$7::jsonb->>'ref' AND e.observed_oid=$7::jsonb->>'tested' AND e.expected_new_oid=e.observed_oid)
+ AND NOT EXISTS(SELECT FROM integration_items j LEFT JOIN integration_steps s USING(owner_id,parent_task_id,round_id,integration_generation,ordinal)
+ LEFT JOIN effects e ON e.owner_id=s.owner_id AND e.effect_id=s.effect_id
+ WHERE j.owner_id=i.owner_id AND j.parent_task_id=i.parent_task_id AND j.round_id=i.round_id AND j.integration_generation=i.integration_generation
+ AND (s.status IS DISTINCT FROM 'confirmed' OR e.status IS DISTINCT FROM 'confirmed' OR e.manifest_digest IS DISTINCT FROM i.manifest_digest OR e.observed_oid IS DISTINCT FROM s.integrated_oid OR s.source_head_oid IS DISTINCT FROM j.head_oid OR s.expected_old_oid IS DISTINCT FROM
+ CASE WHEN j.ordinal=0 THEN i.round_base ELSE (SELECT p.integrated_oid FROM integration_steps p WHERE p.owner_id=j.owner_id AND p.parent_task_id=j.parent_task_id AND p.round_id=j.round_id AND p.integration_generation=j.integration_generation AND p.ordinal=j.ordinal-1) END))
+ AND (SELECT integrated_oid FROM integration_steps s WHERE s.owner_id=i.owner_id AND s.parent_task_id=i.parent_task_id AND s.round_id=i.round_id AND s.integration_generation=i.integration_generation ORDER BY ordinal DESC LIMIT 1)=$7::jsonb->>'tested'`, a.OwnerID, a.TaskID, st.taskGeneration, st.hint.attemptID, st.hint.fence, a.RecoveryEpoch, payload, a.WorkflowID)
+	if err != nil {
+		return err
+	}
+	if requireOneRow(r, "current integration") != nil {
+		return operationError(model.ErrorStaleInput, nil)
+	}
+	return nil
+}
