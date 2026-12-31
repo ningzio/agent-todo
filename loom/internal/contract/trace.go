@@ -243,6 +243,14 @@ func checkDispatchBinding(events []TraceEvent) []string {
 		}
 		claims++
 		assignment, ok := assignments[event.DispatchID]
+		if ok && event.Outcome == OutcomeAccepted {
+			if assignment.Outcome != OutcomeAccepted {
+				failures = append(failures, fmt.Sprintf("claim accepted with assignment outcome %q, want accepted", assignment.Outcome))
+			}
+			if assignment.DispatchStatus != "offered" {
+				failures = append(failures, fmt.Sprintf("claim accepted with assignment status %q, want offered", assignment.DispatchStatus))
+			}
+		}
 		matches := ok && event.DispatchID != "" && event.Generation > 0 && event.InstanceGeneration > 0 &&
 			assignment.Generation == event.Generation && assignment.InstanceGeneration == event.InstanceGeneration &&
 			event.OwnerID != "" && assignment.OwnerID == event.OwnerID &&

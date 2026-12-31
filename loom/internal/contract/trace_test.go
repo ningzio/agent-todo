@@ -14,7 +14,7 @@ func int64Pointer(value int64) *int64 { return &value }
 func passingEvents(rule string) []TraceEvent {
 	assignmentAndClaim := func(suffix string) []TraceEvent {
 		return []TraceEvent{
-			{Kind: "assignment", OwnerID: "o", WorkflowID: "w", AgentID: "a", InstanceID: "i", InstanceGeneration: 1, RecoveryEpoch: "e", CredentialID: "c", GrantBinding: "g", ProjectID: "project-" + suffix, TaskID: "task-" + suffix, DispatchID: "dispatch-" + suffix, Generation: 1},
+			{Kind: "assignment", Outcome: OutcomeAccepted, DispatchStatus: "offered", OwnerID: "o", WorkflowID: "w", AgentID: "a", InstanceID: "i", InstanceGeneration: 1, RecoveryEpoch: "e", CredentialID: "c", GrantBinding: "g", ProjectID: "project-" + suffix, TaskID: "task-" + suffix, DispatchID: "dispatch-" + suffix, Generation: 1},
 			{Kind: "claim", Outcome: OutcomeAccepted, OwnerID: "o", WorkflowID: "w", AgentID: "a", InstanceID: "i", InstanceGeneration: 1, RecoveryEpoch: "e", CredentialID: "c", GrantBinding: "g", ProjectID: "project-" + suffix, TaskID: "task-" + suffix, DispatchID: "dispatch-" + suffix, Generation: 1, AttemptID: "attempt-" + suffix, LeaseID: "lease-" + suffix, ResourceID: "resource-" + suffix},
 		}
 	}
@@ -289,4 +289,28 @@ func TestReviewMutations(t *testing.T) {
 	e = passingEvents("artifact_pages")
 	e[0].TotalSHA256 = "other"
 	check("digest", "artifact_pages", "changed declaration", e)
+}
+
+func TestA1AssignmentEligibility(t *testing.T) {
+	manifest, err := LoadManifest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, outcome, status, want string }{
+		{"denied", OutcomeDenied, "offered", "assignment outcome"},
+		{"missingOutcome", "", "offered", "assignment outcome"},
+		{"revoked", OutcomeAccepted, "revoked", "assignment status"},
+		{"expired", OutcomeAccepted, "expired", "assignment status"},
+		{"superseded", OutcomeAccepted, "superseded", "assignment status"},
+		{"missingStatus", OutcomeAccepted, "", "assignment status"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := passingEvents("start_claim_order")
+			events[0].Outcome, events[0].DispatchStatus = tc.outcome, tc.status
+			got := Replay(manifest, "A1", events)
+			if len(got) != 1 || got[0].Rule != "dispatch_binding" || !strings.Contains(got[0].Message, tc.want) {
+				t.Fatalf("expected %s violation, got %+v", tc.want, got)
+			}
+		})
+	}
 }
