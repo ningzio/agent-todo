@@ -78,7 +78,7 @@ func newPGCase(t *testing.T, db *sql.DB, withGrant bool) *pgCase {
 	mustPG(t, err)
 	t.Cleanup(cancel)
 	id := func() model.ID { return fixtureID(t) }
-	scopes := []string{"task.claim", "task.start", "task.renew", "task.progress", "task.submit", "task.effect", "assignment.read", "assignment.subscribe", "task.expand", "task.rework"}
+	scopes := []string{"task.claim", "task.start", "task.renew", "task.progress", "task.submit", "task.effect", "assignment.read", "assignment.subscribe", "task.expand", "task.rework", "task.unblock", "graph.edit"}
 	a := A3A4Actor{
 		OwnerID: id(), ProjectID: id(), WorkflowID: id(), TaskID: id(), AgentID: id(), InstanceID: id(), InstanceGeneration: 1,
 		CredentialID: id(), CredentialVersion: 1, GrantID: id(), GrantVersion: 1, SessionKey: "session-1", SessionVersion: 1, RecoveryEpoch: "fixture", OuterScopes: scopes,
