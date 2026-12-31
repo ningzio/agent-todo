@@ -87,6 +87,7 @@ func operationError(code model.ErrorCode, trace []string) error {
 // A3A4Actor is a trusted, non-secret request snapshot supplied by the host.
 // OuterScopes is an already verified ceiling. No credential material is stored.
 type A3A4Actor struct {
+	OnlineVerifiedAt     time.Time // Trusted host observation, zero on failure or unknown.
 	OwnerID              model.ID
 	AgentID              model.ID
 	CredentialID         model.ID
@@ -131,6 +132,7 @@ type GrantState struct {
 // CredentialSpec creates or narrows a local credential ceiling. SubjectKey is
 // a stable agent binding such as "agent/<uuid>" and contains no secret.
 type CredentialSpec struct {
+	OAuth           bool
 	OwnerID         model.ID
 	CredentialID    model.ID
 	SubjectKey      string
@@ -475,9 +477,10 @@ func commitAuthorized(ctx context.Context, tx *sql.Tx, actor A3A4Actor, deadline
         SELECT 1 FROM credential_ceilings c JOIN agent_instances i ON i.owner_id=c.owner_id
         JOIN event_counters e ON e.owner_id=c.owner_id AND e.stream_id=$6 AND e.recovery_epoch=$7
         WHERE c.owner_id=$1 AND c.credential_id=$2 AND i.agent_id=$3 AND i.instance_id=$4 AND i.generation=$5
+        AND (c.issuer_ref='local' OR (c.issuer_ref='oauth' AND $8::timestamptz<=clock_timestamp() AND $8::timestamptz+$9*interval '1 microsecond'>clock_timestamp()))
         AND (c.expires_at IS NULL OR c.expires_at>clock_timestamp())
         AND (i.expires_at IS NULL OR i.expires_at>clock_timestamp()))`,
-		actor.OwnerID, actor.CredentialID, actor.AgentID, actor.InstanceID, actor.InstanceGeneration, rootStreamID, actor.RecoveryEpoch).Scan(&now, &valid)
+		actor.OwnerID, actor.CredentialID, actor.AgentID, actor.InstanceID, actor.InstanceGeneration, rootStreamID, actor.RecoveryEpoch, actor.OnlineVerifiedAt, agent.SuggestedOAuthFreshness.Microseconds()).Scan(&now, &valid)
 	if err != nil {
 		return fmt.Errorf("check authorization deadline: %w", err)
 	}
@@ -723,7 +726,7 @@ WHERE owner_id = $1 AND credential_id = $2 FOR UPDATE`, spec.OwnerID, spec.Crede
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO credential_ceilings
 (owner_id, credential_id, issuer_ref, subject_key, scopes, version, status)
-VALUES ($1, $2, 'local', $3, $4, 1, $5)`, spec.OwnerID, spec.CredentialID, spec.SubjectKey, scopes, spec.Status); err != nil {
+VALUES ($1, $2, CASE WHEN $6 THEN 'oauth' ELSE 'local' END, $3, $4, 1, $5)`, spec.OwnerID, spec.CredentialID, spec.SubjectKey, scopes, spec.Status, spec.OAuth); err != nil {
 			return 0, nil, fmt.Errorf("create credential ceiling: %w", err)
 		}
 		currentVersion = 1
@@ -927,6 +930,14 @@ WHERE owner_id = $1 AND stream_id = $2 FOR UPDATE`, ownerID, rootStreamID).Scan(
 (owner_id, event_id, recovery_epoch, stream_id, sequence, workflow_id, actor_id, event_type, schema_version, object_revision, payload)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10)`, ownerID, eventID, epoch, rootStreamID, sequence, workflow, actorID, eventType, revision, encodedPayload); err != nil {
 		return fmt.Errorf("append A3/A4 event: %w", err)
+	}
+	if eventType == "dispatch.offered" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO wake_outbox(owner_id,event_id,destination_key,delivery_metadata)
+ SELECT s.owner_id,$2,s.subscription_id::text,jsonb_build_object('revision',s.revision,'dispatch_id',$4::text)
+ FROM subscriptions s JOIN subscription_bindings b ON b.owner_id=s.owner_id AND b.binding_key=s.binding_key AND b.current_subscription_id=s.subscription_id AND b.revision=s.revision
+ WHERE s.owner_id=$1 AND s.binding_key=$3 AND s.status='active' AND s.expires_at>clock_timestamp()`, ownerID, eventID, payload["binding"], payload["dispatch_id"]); err != nil {
+			return err
+		}
 	}
 	if payload["cancel_previous"] == true {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO wake_outbox(owner_id,event_id,destination_key,delivery_metadata)

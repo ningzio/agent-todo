@@ -36,7 +36,11 @@ func fixtureID(t *testing.T) model.ID {
 // PID stable so the observer can identify the exact pg_blocking_pids edge.
 func fixturePool(t *testing.T) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("pgx", defaultFixtureDSN)
+	dsn := os.Getenv("LOOM_PG_FIXTURE_DSN")
+	if dsn == "" {
+		dsn = defaultFixtureDSN
+	}
+	db, err := sql.Open("pgx", dsn)
 	mustPG(t, err)
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() {
@@ -74,7 +78,7 @@ func newPGCase(t *testing.T, db *sql.DB, withGrant bool) *pgCase {
 	mustPG(t, err)
 	t.Cleanup(cancel)
 	id := func() model.ID { return fixtureID(t) }
-	scopes := []string{"task.claim", "task.start", "task.renew", "task.progress", "task.submit", "task.effect"}
+	scopes := []string{"task.claim", "task.start", "task.renew", "task.progress", "task.submit", "task.effect", "assignment.read", "assignment.subscribe"}
 	a := A3A4Actor{
 		OwnerID: id(), ProjectID: id(), WorkflowID: id(), TaskID: id(), AgentID: id(), InstanceID: id(), InstanceGeneration: 1,
 		CredentialID: id(), CredentialVersion: 1, GrantID: id(), GrantVersion: 1, SessionKey: "session-1", SessionVersion: 1, RecoveryEpoch: "fixture", OuterScopes: scopes,
