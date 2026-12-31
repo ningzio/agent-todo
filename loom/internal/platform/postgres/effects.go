@@ -48,6 +48,13 @@ func (s *A3A4Store) ApplyRef(ctx context.Context, a A3A4Actor, x GitIntent, w Re
 			if _, e = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", x.Ref); e != nil {
 				return e
 			}
+			var obsolete bool
+			if e = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM integrations WHERE owner_id=$1 AND parent_task_id=$2 AND manifest_digest=$3 AND (round_id<>$4 OR integration_generation<>$5 OR status NOT IN ('integrating','tested') OR executor_attempt_id<>$6 OR executor_fence<>$7))`, a.OwnerID, a.TaskID, x.Manifest, x.Round, x.Generation, st.hint.attemptID, x.Fence).Scan(&obsolete); e != nil {
+				return e
+			}
+			if obsolete {
+				return operationError(model.ErrorStaleInput, nil)
+			}
 			var state string
 			e = tx.QueryRowContext(ctx, `SELECT status FROM effects WHERE owner_id=$1 AND effect_id=$2 AND idempotency_key=$3 AND recovery_epoch=$4 FOR UPDATE`, a.OwnerID, x.ID, key, a.RecoveryEpoch).Scan(&state)
 			if errors.Is(e, sql.ErrNoRows) && !confirm {
