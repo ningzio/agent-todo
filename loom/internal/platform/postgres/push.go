@@ -276,8 +276,9 @@ func (s *A3A4Store) Dequeue(ctx context.Context, p ProjectSubscriptionActor) (In
 func (s *A3A4Store) Acknowledge(ctx context.Context, p ProjectSubscriptionActor, event, sub model.ID) error {
 	a := p.principal()
 	return s.project(ctx, p, "assignment.subscribe", nil, func(tx *sql.Tx) error {
-		r, err := tx.ExecContext(ctx, `UPDATE wake_outbox w SET delivered_at=coalesce(delivered_at,now()) FROM subscriptions s
- WHERE w.owner_id=$1 AND w.event_id=$2 AND w.destination_key=$3 AND s.owner_id=w.owner_id AND s.subscription_id::text=w.destination_key AND s.binding_key=$4 AND w.retry_count>0`, a.OwnerID, event, string(sub), p.key())
+		r, err := tx.ExecContext(ctx, `UPDATE wake_outbox w SET delivered_at=coalesce(delivered_at,now()) FROM subscriptions s JOIN subscription_bindings b ON b.owner_id=s.owner_id AND b.binding_key=s.binding_key AND b.current_subscription_id=s.subscription_id AND b.revision=s.revision
+ WHERE w.owner_id=$1 AND w.event_id=$2 AND w.destination_key=$3 AND s.owner_id=w.owner_id AND s.subscription_id::text=w.destination_key AND s.binding_key=$4 AND w.retry_count>0
+ AND s.status='active' AND s.expires_at>clock_timestamp()`, a.OwnerID, event, string(sub), p.key())
 		if err != nil {
 			return err
 		}

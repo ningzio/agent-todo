@@ -304,14 +304,39 @@ func TestRenewOutbox(t *testing.T) {
 				}
 				event = id
 			}
-			if mode != "pending" {
+			if mode == "pending" {
+				// Another principal with the same project and endpoint cannot
+				// inherit this delivery even at the same subscription revision.
+				alt := p
+				alt.AgentID, alt.GrantID, alt.CredentialID = fixtureID(t), fixtureID(t), fixtureID(t)
+				cred := f.cred
+				cred.SubjectKey, cred.CredentialID = subjectKey(alt.AgentID), alt.CredentialID
+				_, _, err = s.SetCredentialCeiling(c, cred)
+				mustPG(t, err)
+				grant := f.grant
+				grant.AgentID, grant.GrantID = alt.AgentID, alt.GrantID
+				_, err = s.CreateGrant(c, grant)
+				mustPG(t, err)
+				_, err = s.Bind(c, alt, "subscribe", Subscription{Target: p.Destination}, time.Minute)
+				mustPG(t, err)
+				empty(alt)
+				moved := p
+				moved.Destination = "another-endpoint"
+				_, err = s.Bind(c, moved, "subscribe", Subscription{Target: moved.Destination}, time.Minute)
+				mustPG(t, err)
+				empty(moved)
+			} else {
 				receive()
 			}
 			if mode == "rebind" {
 				b = bind("unsubscribe", b)
+				f.exec("UPDATE wake_outbox SET next_attempt_at=now() WHERE owner_id=$1 AND destination_key=$2", a.OwnerID, string(b.ID))
 				empty(p)
 				if next := bind("subscribe", b); next.ID == b.ID {
 					t.Fatal("reused route")
+				}
+				if s.Acknowledge(c, p, event, b.ID) == nil {
+					t.Fatal("retired route accepted acknowledgement")
 				}
 			} else {
 				ack := make(chan error, 1)
