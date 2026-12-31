@@ -424,6 +424,8 @@ func TestPostgresA3A4(t *testing.T) {
 		{"replay", (*pgCase).replay},
 		{"expired", (*pgCase).expired},
 		{"renewDeadline", (*pgCase).renewDeadline},
+		{"permissionSubsetReplay", (*pgCase).permissionSubsetReplay},
+		{"dispatchGenerationReceipt", (*pgCase).dispatchGenerationReceipt},
 	} {
 		t.Run(tc.name, func(t *testing.T) { tc.run(newPGCase(t, db, tc.name != "missingGrant" && tc.name != "projectCeiling")) })
 	}
@@ -573,13 +575,24 @@ func (f *pgCase) replay() {
 	s := f.first
 	scope := "dispatch/" + string(r.DispatchID)
 
-	// A narrow credential has a distinct scoped key even for the same agent.
+	// Preserve the original dispatch binding while proving receipt isolation
+	// between credentials of the same Agent.
 	other := f.cred
 	other.CredentialID = fixtureID(t)
-	other.Scopes = []string{"task.claim"}
+	other.Scopes = []string{"task.submit"}
 	_, _, err := s.SetCredentialCeiling(f.ctx, other)
 	mustPG(t, err)
-	f.exec(`UPDATE assignments SET authorization_binding=jsonb_build_object('grant_id',$2::text,'grant_version',1,'session_key',$3::text,'session_version',1) WHERE owner_id=$1`, r.Actor.OwnerID, r.Actor.GrantID, r.Actor.SessionKey)
+	noClaim := r
+	noClaim.Actor.CredentialID = other.CredentialID
+	got, err := s.Claim(f.ctx, noClaim)
+	f.reject("PAT without claim", err, model.ErrorPermissionDenied, got)
+	body, err := s.ReadReceipt(f.ctx, noClaim.Actor, "claim", scope, r.IdempotencyKey)
+	f.reject("PAT without claim receipt", err, model.ErrorPermissionDenied, body)
+
+	other.CredentialID = fixtureID(t)
+	other.Scopes = []string{"task.claim"}
+	_, _, err = s.SetCredentialCeiling(f.ctx, other)
+	mustPG(t, err)
 	narrow := r
 	narrow.Actor.CredentialID = other.CredentialID
 
@@ -588,6 +601,11 @@ func (f *pgCase) replay() {
 	broadReplay := asyncPG(func() (ClaimResult, error) { return f.first.Claim(f.ctx, r) })
 	awaitPause(f, reached, broadReplay)
 	narrowReplay := asyncPG(func() (ClaimResult, error) { return f.second.Claim(f.ctx, narrow) })
+	narrowResult := <-narrowReplay
+	f.reject("narrow PAT concurrent replay", narrowResult.err, model.ErrorAuthorizationChanged, narrowResult.value)
+	concurrentRead := asyncPG(func() (json.RawMessage, error) {
+		return f.second.ReadReceipt(f.ctx, r.Actor, "claim", scope, r.IdempotencyKey)
+	})
 	f.blocked(holder, waiter, "FROM agent_instances")
 	resume()
 	original := <-broadReplay
@@ -596,11 +614,19 @@ func (f *pgCase) replay() {
 		t.Fatal("not original lease")
 	}
 	f.trace("broad replay", original.value.LockTrace)
-	rejected := <-narrowReplay
-	f.reject("narrow PAT concurrent replay", rejected.err, model.ErrorAlreadyClaimed, rejected.value)
+	readback := <-concurrentRead
+	mustPG(t, readback.err)
+	var concurrentReceipt ClaimResult
+	mustPG(t, json.Unmarshal(readback.value, &concurrentReceipt))
+	if concurrentReceipt.LeaseID != r.LeaseID || concurrentReceipt.Replayed {
+		t.Fatal("concurrent same-credential receipt mismatch")
+	}
+	t.Logf("concurrent same-credential receipt lease=%s after instance-lock wait", concurrentReceipt.LeaseID)
 	f.first.observe = nil
-	body, err := s.ReadReceipt(f.ctx, narrow.Actor, "claim", scope, r.IdempotencyKey)
-	f.reject("narrow PAT receipt", err, model.ErrorNotFound, body)
+	body, err = s.ReadReceipt(f.ctx, narrow.Actor, "claim", scope, r.IdempotencyKey)
+	f.reject("claim-only PAT receipt", err, model.ErrorNotFound, body)
+	got, err = s.Claim(f.ctx, narrow)
+	f.reject("claim-only PAT against fixed dispatch", err, model.ErrorAuthorizationChanged, got)
 
 	// Same instance serializes the same key with a different request digest.
 	changed := r
@@ -625,6 +651,14 @@ func (f *pgCase) replay() {
 	if decoded.LeaseID != r.LeaseID {
 		t.Fatal("wrong receipt")
 	}
+
+	outerNarrow := r
+	outerNarrow.Actor.OuterScopes = []string{permissionTaskClaim}
+	got, err = s.Claim(f.ctx, outerNarrow)
+	f.reject("outer ceiling reduced", err, model.ErrorAuthorizationChanged, got)
+	body, err = s.ReadReceipt(f.ctx, outerNarrow.Actor, "claim", scope, r.IdempotencyKey)
+	f.reject("outer ceiling reduced receipt", err, model.ErrorAuthorizationChanged, body)
+
 	// A preflight accepted under credential v1 must not survive a concurrent
 	// committed scope reduction to v2.
 	reduced := f.cred
@@ -645,8 +679,96 @@ func (f *pgCase) replay() {
 	f.reject("same PAT downgraded claim replay", err, model.ErrorAuthorizationChanged, downgradedReplay)
 	body, err = s.ReadReceipt(f.ctx, r.Actor, "claim", scope, r.IdempotencyKey)
 	f.reject("same PAT downgraded receipt", err, model.ErrorAuthorizationChanged, body)
-	if after := f.read("after"); after.CredentialV != 2 || after.Receipts != 1 || after.Effective != 0 {
+	if after := f.read("after"); after.CredentialV != 2 || after.Receipts != 1 || after.Effective != 0 ||
+		after.Leases != 1 || after.Slots != 1 || after.Requests != 1 || after.Totals != 3 || after.Shares != 3 || after.Units != 9 || after.Results != 0 {
 		t.Fatal("replay changed state")
+	}
+}
+
+func (f *pgCase) permissionSubsetReplay() {
+	t := f.t
+	f.read("before")
+	f.claim(false)
+	actor := f.req.Actor
+	scope := "lease/" + string(f.req.LeaseID)
+
+	startActor := actor
+	startActor.OuterScopes = []string{permissionTaskStart}
+	start, err := f.first.StartAttempt(f.ctx, startActor, f.req.LeaseID, "subset-start")
+	mustPG(t, err)
+	startReplay, err := f.first.StartAttempt(f.ctx, startActor, f.req.LeaseID, "subset-start")
+	mustPG(t, err)
+	startReceipt, err := f.second.ReadReceipt(f.ctx, startActor, "start", scope, "subset-start")
+	mustPG(t, err)
+	var startRead LeaseCommandResult
+	mustPG(t, json.Unmarshal(startReceipt, &startRead))
+	if !startReplay.Replayed || startReplay.LeaseID != start.LeaseID || startRead.LeaseID != start.LeaseID || startRead.State != "running" {
+		t.Fatal("start receipt did not replay under an allowed scope subset")
+	}
+
+	progressActor := actor
+	progressActor.OuterScopes = []string{permissionTaskProgress}
+	progress, err := f.first.ReportProgress(f.ctx, progressActor, f.req.LeaseID, "subset-progress", 1)
+	mustPG(t, err)
+	progressReplay, err := f.first.ReportProgress(f.ctx, progressActor, f.req.LeaseID, "subset-progress", 1)
+	mustPG(t, err)
+	progressReceipt, err := f.second.ReadReceipt(f.ctx, progressActor, "progress", scope, "subset-progress")
+	mustPG(t, err)
+	var progressRead LeaseCommandResult
+	mustPG(t, json.Unmarshal(progressReceipt, &progressRead))
+	if !progressReplay.Replayed || progressReplay.Sequence != progress.Sequence || progressRead.Sequence != 1 {
+		t.Fatal("progress receipt did not replay under an allowed scope subset")
+	}
+
+	renewActor := actor
+	renewActor.OuterScopes = []string{permissionTaskRenew}
+	renew, err := f.first.RenewLease(f.ctx, renewActor, f.req.LeaseID, "subset-renew", time.Minute)
+	mustPG(t, err)
+	renewReplay, err := f.first.RenewLease(f.ctx, renewActor, f.req.LeaseID, "subset-renew", time.Minute)
+	mustPG(t, err)
+	renewReceipt, err := f.second.ReadReceipt(f.ctx, renewActor, "renew", scope, "subset-renew")
+	mustPG(t, err)
+	var renewRead LeaseCommandResult
+	mustPG(t, json.Unmarshal(renewReceipt, &renewRead))
+	if !renewReplay.Replayed || !renewReplay.ExpiresAt.Equal(renew.ExpiresAt) || !renewRead.ExpiresAt.Equal(renew.ExpiresAt) {
+		t.Fatal("renew receipt did not replay under an allowed scope subset")
+	}
+	f.trace("subset start", start.LockTrace)
+	f.trace("subset progress", progress.LockTrace)
+	f.trace("subset renew", renew.LockTrace)
+	if after := f.read("subset receipt replay"); after.Leases != 1 || after.Effective != 1 || after.Slots != 1 || after.Requests != 1 ||
+		after.Totals != 3 || after.Shares != 3 || after.Units != 9 || after.Receipts != 4 || after.Results != 0 {
+		t.Fatal("subset replays changed execution reservations or receipt count")
+	}
+}
+
+func (f *pgCase) dispatchGenerationReceipt() {
+	t := f.t
+	f.claim(false)
+	a := f.req.Actor
+	scope := "dispatch/" + string(f.req.DispatchID)
+	reached, resume := f.pause("receipt_pre_query")
+	pending := asyncPG(func() (json.RawMessage, error) {
+		return f.first.ReadReceipt(f.ctx, a, "claim", scope, f.req.IdempotencyKey)
+	})
+	awaitPause(f, reached, pending)
+	f.exec("UPDATE tasks SET current_dispatch_generation=2 WHERE owner_id=$1 AND task_id=$2", a.OwnerID, a.TaskID)
+	resume()
+	readback := <-pending
+	f.reject("dispatch pointer generation changed before receipt snapshot", readback.err, model.ErrorStaleLease, readback.value)
+	f.first.observe = nil
+	claim, err := f.first.Claim(f.ctx, f.req)
+	f.reject("claim replay after dispatch pointer generation change", err, model.ErrorStaleLease, claim)
+	var taskGeneration, currentDispatchGeneration, assignmentGeneration int64
+	mustPG(t, f.db.QueryRowContext(f.ctx, `SELECT t.generation,t.current_dispatch_generation,d.generation
+FROM tasks t JOIN assignments d ON d.owner_id=t.owner_id AND d.dispatch_id=t.current_dispatch_id
+WHERE t.owner_id=$1 AND t.task_id=$2`, a.OwnerID, a.TaskID).
+		Scan(&taskGeneration, &currentDispatchGeneration, &assignmentGeneration))
+	if taskGeneration != 1 || currentDispatchGeneration != 2 || assignmentGeneration != 1 {
+		t.Fatalf("dispatch generation race not reproduced task=%d pointer=%d assignment=%d", taskGeneration, currentDispatchGeneration, assignmentGeneration)
+	}
+	if after := f.read("dispatch generation mismatch"); after.Leases != 1 || after.Slots != 1 || after.Requests != 1 || after.Receipts != 1 || after.Results != 0 {
+		t.Fatal("dispatch generation mismatch changed historical state")
 	}
 }
 

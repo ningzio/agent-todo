@@ -33,7 +33,7 @@ func readCommandReceipt(ctx context.Context, tx receiptQueryer, actor A3A4Actor,
 	var previousDigest string
 	var authorizationVersion int64
 	var raw []byte
-	var authorizationCurrent, taskCurrent, leaseCurrent, resultCurrent bool
+	var authorizationCurrent, taskCurrent, leaseBindingCurrent, leaseCurrent, dispatchCurrent, resultCurrent bool
 	err := tx.QueryRowContext(ctx, `SELECT cr.request_digest, cr.authorization_version, cr.response_payload,
 COALESCE(
  c.subject_key=$15 AND c.version=$9 AND c.status='active'
@@ -51,19 +51,39 @@ COALESCE(t.task_id IS NOT NULL AND t.workflow_id=$5 AND w.project_id=$4
  AND w.status NOT IN ('cancelled','failed') AND t.generation=cr.execution_generation,false),
 COALESCE(l.lease_id IS NOT NULL AND l.task_id=$6 AND l.agent_id=$24 AND l.instance_id=$7
  AND l.instance_generation=$8 AND l.credential_id=$2 AND l.grant_binding_key=$18
- AND l.fence=t.fence AND l.permission_ceiling=cr.response_payload->'authorization'
+ AND l.fence=t.fence AND a.attempt_id=cr.attempt_id AND a.task_id=t.task_id
+ AND a.generation=t.generation AND a.fence=l.fence
+ AND (cr.response_payload #>> '{response,lease_id}' IS NULL OR l.lease_id::text=cr.response_payload #>> '{response,lease_id}')
+	 AND (l.permission_ceiling - 'scopes'::text)=((cr.response_payload->'authorization') - 'scopes'::text)
+ AND jsonb_exists(l.permission_ceiling->'scopes',CASE cr.operation
+      WHEN 'claim' THEN 'task.claim' WHEN 'start' THEN 'task.start' WHEN 'progress' THEN 'task.progress'
+      WHEN 'renew' THEN 'task.renew' WHEN 'submit' THEN 'task.submit' ELSE '' END),false),
+COALESCE(l.lease_id IS NOT NULL AND l.task_id=$6 AND l.agent_id=$24 AND l.instance_id=$7
+ AND l.instance_generation=$8 AND l.credential_id=$2 AND l.grant_binding_key=$18
+ AND l.fence=t.fence AND a.attempt_id=cr.attempt_id
  AND l.expires_at>clock_timestamp() AND t.active_lease_id=l.lease_id AND t.status IN ('ready','running')
  AND a.task_id=t.task_id AND a.generation=t.generation AND a.fence=l.fence AND a.status IN ('leased','running')
  AND d.dispatch_id=t.current_dispatch_id AND d.status='claimed' AND d.claim_lease_id=l.lease_id
  AND d.task_id=t.task_id AND d.workflow_id=t.workflow_id AND d.project_id=w.project_id
- AND d.recovery_epoch=$19 AND d.generation=t.generation
+ AND d.recovery_epoch=$19 AND d.generation=t.current_dispatch_generation
  AND d.instance_binding_key IN ('unbound',$20)
  AND d.authorization_binding->>'grant_id'=$3::text
  AND d.authorization_binding->>'grant_version'=$10::text
- AND ((COALESCE(d.authorization_binding->>'credential_id','')=$2::text
-       AND COALESCE(d.authorization_binding->>'credential_version','')=$9::text)
-      OR (COALESCE(d.authorization_binding->>'credential_id','')=''
-          AND COALESCE(d.authorization_binding->>'credential_version','0')='0'))
+ AND d.authorization_binding->>'credential_id'=$2::text
+ AND d.authorization_binding->>'credential_version'=$9::text
+ AND COALESCE(d.authorization_binding->>'workflow_grant_id','')=$11::text
+ AND COALESCE(d.authorization_binding->>'workflow_grant_version','0')=$12::text
+ AND COALESCE(d.authorization_binding->>'session_key','') IN ('',$13)
+ AND COALESCE(d.authorization_binding->>'session_version','')=$14::text,false),
+COALESCE(d.dispatch_id IS NOT NULL AND d.dispatch_id=t.current_dispatch_id
+ AND t.current_dispatch_generation IS NOT NULL AND d.generation=t.current_dispatch_generation
+ AND d.status='claimed' AND d.claim_lease_id=l.lease_id
+ AND d.task_id=t.task_id AND d.workflow_id=t.workflow_id AND d.project_id=w.project_id
+ AND d.recovery_epoch=$19 AND d.instance_binding_key IN ('unbound',$20)
+ AND d.authorization_binding->>'grant_id'=$3::text
+ AND d.authorization_binding->>'grant_version'=$10::text
+ AND d.authorization_binding->>'credential_id'=$2::text
+ AND d.authorization_binding->>'credential_version'=$9::text
  AND COALESCE(d.authorization_binding->>'workflow_grant_id','')=$11::text
  AND COALESCE(d.authorization_binding->>'workflow_grant_version','0')=$12::text
  AND COALESCE(d.authorization_binding->>'session_key','') IN ('',$13)
@@ -80,7 +100,7 @@ LEFT JOIN agents ag ON ag.owner_id=cr.owner_id AND ag.agent_id=$24
 LEFT JOIN agent_instances ai ON ai.owner_id=cr.owner_id AND ai.agent_id=$24 AND ai.instance_id=$7
 LEFT JOIN tasks t ON t.owner_id=cr.owner_id AND t.task_id=$6
 LEFT JOIN workflows w ON w.owner_id=cr.owner_id AND w.workflow_id=t.workflow_id
-LEFT JOIN leases l ON l.owner_id=cr.owner_id AND l.lease_id::text=cr.response_payload #>> '{response,lease_id}'
+LEFT JOIN leases l ON l.owner_id=cr.owner_id AND l.attempt_id=cr.attempt_id
 LEFT JOIN attempts a ON a.owner_id=l.owner_id AND a.attempt_id=l.attempt_id
 LEFT JOIN assignments d ON d.owner_id=t.owner_id AND d.dispatch_id=t.current_dispatch_id
 LEFT JOIN results res ON res.owner_id=cr.owner_id AND res.result_id::text=cr.response_payload #>> '{response,result_id}'
@@ -91,7 +111,7 @@ AND cr.operation=$21 AND cr.operation_scope_key=$22 AND cr.idempotency_key=$23`,
 		snapshot.WorkflowGrantID, snapshot.WorkflowGrantVersion, actor.SessionKey, snapshot.SessionVersion,
 		subjectKey(actor.AgentID), projectScope(actor.ProjectID), workflowScope(actor.ProjectID, actor.WorkflowID),
 		snapshot.GrantBindingKey, actor.RecoveryEpoch, snapshot.InstanceBindingKey, operation, scope, key, actor.AgentID).
-		Scan(&previousDigest, &authorizationVersion, &raw, &authorizationCurrent, &taskCurrent, &leaseCurrent, &resultCurrent)
+		Scan(&previousDigest, &authorizationVersion, &raw, &authorizationCurrent, &taskCurrent, &leaseBindingCurrent, &leaseCurrent, &dispatchCurrent, &resultCurrent)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -108,7 +128,7 @@ AND cr.operation=$21 AND cr.operation_scope_key=$22 AND cr.idempotency_key=$23`,
 	if digest != "" && previousDigest != digest {
 		return nil, true, operationError(model.ErrorIdempotencyConflict, nil)
 	}
-	if !taskCurrent || checkLease && !leaseCurrent || operation == "submit" && !resultCurrent {
+	if !taskCurrent || !leaseBindingCurrent || !dispatchCurrent || checkLease && !leaseCurrent || operation == "submit" && !resultCurrent {
 		return nil, true, operationError(model.ErrorStaleLease, nil)
 	}
 	return append(json.RawMessage(nil), envelope.Response...), true, nil
