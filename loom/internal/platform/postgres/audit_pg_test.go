@@ -4,10 +4,11 @@ package postgres
 
 import (
 	"context"
-	"github.com/ningzio/agent-todo/loom/internal/transport/operator"
-	"github.com/ningzio/agent-todo/loom/model"
 	"os"
 	"testing"
+
+	"github.com/ningzio/agent-todo/loom/internal/transport/operator"
+	"github.com/ningzio/agent-todo/loom/model"
 )
 
 func TestApprovalTarget(t *testing.T) {
@@ -27,6 +28,7 @@ func TestApprovalTarget(t *testing.T) {
 		t.Fatal("approval replay")
 	}
 }
+
 func TestResourceBoundaries(t *testing.T) {
 	for _, scope := range []string{"project", "workflow"} {
 		f := scenario(t)
@@ -55,6 +57,7 @@ func TestResourceBoundaries(t *testing.T) {
 		t.Fatal("B was released or missing stop audit")
 	}
 }
+
 func TestAuditDenial(t *testing.T) {
 	f := scenario(t)
 	s, c, a := f.first, f.ctx, f.req.Actor
@@ -106,6 +109,7 @@ func TestMissingRestoreObjects(t *testing.T) {
 		t.Fatal("partial coverage")
 	}
 }
+
 func TestReviewCancel(t *testing.T) {
 	f := scenario(t)
 	f.claim(true)
@@ -124,6 +128,7 @@ func TestReviewBudgets(t *testing.T) {
 		t.Fatal("four scopes rejected")
 	}
 }
+
 func TestReviewMissingAudit(t *testing.T) {
 	f := scenario(t)
 	s, e := NewA3A4Store(f.db, nil)

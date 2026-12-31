@@ -16,7 +16,7 @@ func (f *pgCase) offer(task model.ID, slot string) ClaimRequest {
 	r.Actor.TaskID = task
 	r.SlotID = slot
 	r.AttemptID, r.LaunchID, r.LeaseID = fixtureID(t), fixtureID(t), fixtureID(t)
-	if task != f.req.Actor.TaskID {
+	if task != f.req.Actor.TaskID && f.number("SELECT count(*) FROM task_session_permissions WHERE owner_id=$1 AND task_id=$2", r.Actor.OwnerID, task) == 0 {
 		session := f.session
 		session.TaskID = task
 		_, _, err := f.first.SetTaskSessionPermissions(f.ctx, session)
@@ -31,7 +31,19 @@ func (f *pgCase) offer(task model.ID, slot string) ClaimRequest {
 func (f *pgCase) finish(r ClaimRequest) {
 	_, err := f.first.StartAttempt(f.ctx, r.Actor, r.LeaseID, "start-"+string(r.LeaseID))
 	mustPG(f.t, err)
-	_, err = f.first.SubmitResult(f.ctx, r.Actor, r.LeaseID, fixtureID(f.t), string(r.LeaseID), json.RawMessage(`{"done":true}`))
+	raw := json.RawMessage(`{"done":true}`)
+	if r.Actor.TaskID == f.req.Actor.TaskID {
+		lease, e := f.first.Claim(f.ctx, r)
+		mustPG(f.t, e)
+		if _, e = f.first.SubmitResult(f.ctx, r.Actor, r.LeaseID, fixtureID(f.t), "no-accept", raw); e == nil {
+			f.t.Fatal("parent submitted without acceptance")
+		}
+		digest, e := f.first.AcceptChildren(f.ctx, r, *lease.Children)
+		mustPG(f.t, e)
+		raw, e = json.Marshal(map[string]string{"acceptance": digest})
+		mustPG(f.t, e)
+	}
+	_, err = f.first.SubmitResult(f.ctx, r.Actor, r.LeaseID, fixtureID(f.t), string(r.LeaseID), raw)
 	mustPG(f.t, err)
 	p := f.alloc()
 	p.Attempt = r.AttemptID
@@ -45,9 +57,10 @@ func TestYield(t *testing.T) {
 			f := scenario(t)
 			s, c, a := f.first, f.ctx, f.req.Actor
 			f.claim(true)
-			x := Expansion{f.req.LeaseID, fixtureID(t), []model.ID{fixtureID(t), fixtureID(t)}, 1}
+			mustPG(t, s.SaveCleanBase(c, f.req, 1))
+			x := Expansion{f.req.LeaseID, fixtureID(t), []ChildSpec{f.spec(), f.spec()}, 1}
 			bad := x
-			bad.Children = []model.ID{x.Children[0], x.Children[0]}
+			bad.Children = []ChildSpec{x.Children[0], x.Children[0]}
 			if s.Expand(c, a, bad) == nil || f.number("SELECT count(*) FROM child_rounds WHERE owner_id=$1", a.OwnerID) != 0 {
 				t.Fatal("partial expansion")
 			}
@@ -56,7 +69,7 @@ func TestYield(t *testing.T) {
 			if s.ReadyParent(c, a, x.Round) == nil {
 				t.Fatal("premature resume")
 			}
-			r := f.offer(x.Children[0], "one")
+			r := f.offer(x.Children[0].ID, "one")
 			if _, err := s.Claim(c, r); err == nil {
 				t.Fatal("missing stop")
 			}
@@ -70,7 +83,7 @@ func TestYield(t *testing.T) {
 				slot = "two"
 				f.exec("INSERT INTO physical_slots(owner_id,resource_domain,slot_id,status) VALUES($1,$1::uuid::text,'two','free')", a.OwnerID)
 			}
-			b := f.offer(x.Children[1], slot)
+			b := f.offer(x.Children[1].ID, slot)
 			_, err = s.Claim(c, b)
 			mustPG(t, err)
 			if mode == "parallel" {
@@ -100,4 +113,8 @@ func TestYield(t *testing.T) {
 			}
 		})
 	}
+}
+
+func (f *pgCase) spec() ChildSpec {
+	return ChildSpec{ID: fixtureID(f.t), Type: "child", Brief: json.RawMessage(`{"child":true}`), Acceptance: json.RawMessage(`{"test":"report"}`), Ceiling: []string{"task.claim", "task.start", "task.submit", "task.effect", "task.progress", "task.rework"}}
 }

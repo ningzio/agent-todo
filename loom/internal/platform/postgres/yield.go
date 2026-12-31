@@ -11,9 +11,16 @@ import (
 	"github.com/ningzio/agent-todo/loom/model"
 )
 
+type ChildSpec struct {
+	ID                                   model.ID
+	Type                                 string
+	Brief, Acceptance, Pin, Requirements json.RawMessage
+	Ceiling                              []string
+	DependsOn                            []model.ID
+}
 type Expansion struct {
 	Lease, Round  model.ID
-	Children      []model.ID
+	Children      []ChildSpec
 	GraphRevision int64
 }
 
@@ -55,7 +62,7 @@ func (s *A3A4Store) Expand(ctx context.Context, a A3A4Actor, x Expansion) error 
 		return err
 	}
 	var same bool
-	err = tx.QueryRowContext(ctx, `SELECT y.expand_receipt=$4::jsonb FROM parent_yields y JOIN tasks t ON t.owner_id=y.owner_id AND t.task_id=y.parent_task_id AND t.generation=y.parent_generation AND t.round_id=y.round_id WHERE y.owner_id=$1 AND y.parent_task_id=$2 AND y.round_id=$3`, a.OwnerID, a.TaskID, x.Round, raw).Scan(&same)
+	err = tx.QueryRowContext(ctx, `SELECT y.expand_receipt=$4::jsonb FROM parent_yields y JOIN tasks t ON t.owner_id=y.owner_id AND t.task_id=y.parent_task_id AND t.generation=y.parent_generation AND t.round_id=y.round_id WHERE y.owner_id=$1 AND y.parent_task_id=$2 AND y.round_id=$3 AND y.yield_no=1`, a.OwnerID, a.TaskID, x.Round, raw).Scan(&same)
 	if err == nil {
 		if !same {
 			return operationError(model.ErrorIdempotencyConflict, nil)
@@ -76,7 +83,7 @@ func (s *A3A4Store) Expand(ctx context.Context, a A3A4Actor, x Expansion) error 
 		return operationError(model.ErrorStaleLease, nil)
 	}
 	var allowed bool
-	err = tx.QueryRowContext(ctx, `SELECT t.parent_task_id IS NULL AND t.round_id IS NULL AND d.allow_expand AND
+	err = tx.QueryRowContext(ctx, `SELECT t.parent_task_id IS NULL AND d.allow_expand AND
  (SELECT count(*) FROM tasks WHERE owner_id=$1 AND workflow_id=$3)+$4<=60
  FROM tasks t JOIN task_defs d USING(owner_id,task_id,definition_rev) WHERE t.owner_id=$1 AND t.task_id=$2`, a.OwnerID, a.TaskID, a.WorkflowID, len(x.Children)).Scan(&allowed)
 	if err != nil {
@@ -85,10 +92,23 @@ func (s *A3A4Store) Expand(ctx context.Context, a A3A4Actor, x Expansion) error 
 	if !allowed {
 		return operationError(model.ErrorConflict, nil)
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO child_rounds(owner_id,parent_task_id,round_no,round_id,graph_rev,status) VALUES($1,$2,1,$3,$4,'active')`, a.OwnerID, a.TaskID, x.Round, rev+1); err != nil {
+	if err = verifyCheckpoint(ctx, tx, a, st); err != nil {
 		return err
 	}
-	if err = createChildren(ctx, tx, a, x, st.definitionRev); err != nil {
+	if err = invalidateAcceptance(ctx, tx, a.OwnerID, a.TaskID); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "UPDATE child_rounds SET status='superseded' WHERE owner_id=$1 AND parent_task_id=$2 AND status='active'", a.OwnerID, a.TaskID); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO child_rounds(owner_id,parent_task_id,round_no,round_id,graph_rev,status) SELECT $1,$2,coalesce(max(round_no),0)+1,$3,$4,'active' FROM child_rounds WHERE owner_id=$1 AND parent_task_id=$2`, a.OwnerID, a.TaskID, x.Round, rev+1); err != nil {
+		return err
+	}
+	var sealed authSnapshot
+	if err = json.Unmarshal(st.hint.permissionRaw, &sealed); err != nil {
+		return err
+	}
+	if err = createChildren(ctx, tx, a, x, st.definitionRev, intersectScopes(snap.Scopes, sealed.Scopes)); err != nil {
 		return err
 	}
 	if err = quarantine(ctx, tx, a.OwnerID, st.hint.attemptID); err != nil {
@@ -132,12 +152,52 @@ func (s *A3A4Store) ReadyParent(ctx context.Context, a A3A4Actor, round model.ID
 	})
 }
 
-func createChildren(ctx context.Context, tx *sql.Tx, a A3A4Actor, x Expansion, definitionRev int64) error {
+func createChildren(ctx context.Context, tx *sql.Tx, a A3A4Actor, x Expansion, definitionRev int64, ceiling []string) error {
 	needs, err := readBudgetNeeds(ctx, tx, a.OwnerID, a.TaskID, definitionRev)
 	if err != nil {
 		return err
 	}
-	for _, id := range x.Children {
+	seen := map[model.ID]bool{}
+	for _, child := range x.Children {
+		id := child.ID
+		if child.Type == "" || !json.Valid(child.Brief) || !json.Valid(child.Acceptance) || seen[id] {
+			return operationError(model.ErrorInvalidArgument, nil)
+		}
+		delegated, e := normalizedScopes(child.Ceiling)
+		if e != nil || len(intersectScopes(ceiling, delegated)) != len(delegated) {
+			return operationError(model.ErrorPermissionDenied, nil)
+		}
+		policy, e := json.Marshal(delegated)
+		if e != nil {
+			return e
+		}
+		if child.Pin == nil {
+			child.Pin = json.RawMessage("{}")
+		}
+		if child.Requirements == nil {
+			child.Requirements = json.RawMessage("[]")
+		}
+		status := "ready"
+		deps := map[model.ID]bool{}
+		for _, up := range child.DependsOn {
+			if !seen[up] || deps[up] {
+				return operationError(model.ErrorInvalidArgument, nil)
+			}
+			deps[up] = true
+			status = "waiting"
+			edge, e := model.NewID()
+			if e != nil {
+				return e
+			}
+			if _, e = tx.ExecContext(ctx, `INSERT INTO task_edges(owner_id,workflow_id,edge_id,graph_rev,parent_task_id,child_task_id) VALUES($1,$2,$3,$4,$5,$6)`, a.OwnerID, a.WorkflowID, edge, x.GraphRevision+1, up, id); e != nil {
+				return e
+			}
+		}
+		seen[id] = true
+		if _, e = tx.ExecContext(ctx, `INSERT INTO task_policies(owner_id,task_id,ceiling,repository,base_oid,evidence)
+ SELECT $1,$2,$3,coalesce(p.repository,''),coalesce(p.base_oid,''),coalesce(p.evidence,'') FROM (SELECT 1) one LEFT JOIN task_policies p ON p.owner_id=$1 AND p.task_id=$4`, a.OwnerID, id, policy, a.TaskID); e != nil {
+			return e
+		}
 		for i, n := range needs {
 			if n.ScopeType == "task" {
 				needs[i].ScopeID = id
@@ -147,11 +207,11 @@ func createChildren(ctx context.Context, tx *sql.Tx, a A3A4Actor, x Expansion, d
 		if e != nil {
 			return e
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO tasks(owner_id,task_id,workflow_id,parent_task_id,round_id,status,definition_rev) VALUES($1,$2,$3,$4,$5,'ready',1)`, a.OwnerID, id, a.WorkflowID, a.TaskID, x.Round); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO tasks(owner_id,task_id,workflow_id,parent_task_id,round_id,status,definition_rev) VALUES($1,$2,$3,$4,$5,$6,1)`, a.OwnerID, id, a.WorkflowID, a.TaskID, x.Round, status); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO task_defs(owner_id,task_id,workflow_id,definition_rev,task_type,brief,acceptance,pin,budget,allow_expand,capability_requirements)
- SELECT owner_id,$2,workflow_id,1,task_type,brief,acceptance,pin,$3,false,capability_requirements FROM task_defs WHERE owner_id=$1 AND task_id=$4 AND definition_rev=$5`, a.OwnerID, id, budget, a.TaskID, definitionRev); err != nil {
+ VALUES($1,$2,$3,1,$4,$5,$6,$7,$8,false,$9)`, a.OwnerID, id, a.WorkflowID, child.Type, []byte(child.Brief), []byte(child.Acceptance), []byte(child.Pin), budget, []byte(child.Requirements)); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO budget_ledgers(owner_id,scope_type,scope_id,period_key,limit_units) SELECT owner_id,'task',$2,period_key,limit_units FROM budget_ledgers WHERE owner_id=$1 AND scope_type='task' AND scope_id=$3`, a.OwnerID, id, a.TaskID); err != nil {
@@ -179,7 +239,8 @@ func (s *A3A4Store) EditRound(ctx context.Context, a A3A4Actor, x Expansion, chi
 	if err = lockActor(ctx, tx, a, &trace); err != nil {
 		return err
 	}
-	if _, err = s.authorize(ctx, tx, a, "graph.edit"); err != nil {
+	editAuth, err := s.authorize(ctx, tx, a, "graph.edit")
+	if err != nil {
 		return err
 	}
 	var rev int64
@@ -208,7 +269,7 @@ func (s *A3A4Store) EditRound(ctx context.Context, a A3A4Actor, x Expansion, chi
 			return e
 		}
 	}
-	if err = createChildren(ctx, tx, a, x, def); err != nil {
+	if err = createChildren(ctx, tx, a, x, def, editAuth.Scopes); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, "UPDATE child_rounds SET graph_rev=$3 WHERE owner_id=$1 AND round_id=$2", a.OwnerID, x.Round, rev); err != nil {

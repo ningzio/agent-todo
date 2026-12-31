@@ -58,3 +58,6 @@ func AcceptAt(ctx context.Context, repo, expected string, accept func() error) e
 	}
 	return accept()
 }
+
+// Repository is the host's canonical checkout identity for this local adapter.
+func (r Ref) Repository() string { return r.Repo }

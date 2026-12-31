@@ -123,7 +123,7 @@ func TestMatrixCoverageRejectsMutation(t *testing.T) {
 	}
 	_, failures := MeasureMatrix(spec, observed)
 	want := MatrixMismatch{Matrix: "test", Pair: [2]string{"closed", "open"}, Want: "rejected with conflict", Got: "allowed=true error=conflict"}
-	if len(failures) != 1 || failures[0] != want {
+	if len(failures) != 1 || !errors.Is(failures[0], want) {
 		t.Fatalf("expected %v, got %v", want, failures)
 	}
 }

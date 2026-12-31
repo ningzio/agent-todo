@@ -54,7 +54,7 @@ func (store *A3A4Store) checkpoint(point string, trace []string) {
 // NewA3A4Store creates the local A3/A4 store boundary.
 func NewA3A4Store(db *sql.DB, journal *AuditJournal) (*A3A4Store, error) {
 	if db == nil || journal == nil {
-		return nil, errors.New("A3/A4 PostgreSQL database is nil")
+		return nil, errors.New("PostgreSQL and independent audit journal required")
 	}
 	return &A3A4Store{db: db, journal: journal}, nil
 }
@@ -471,6 +471,17 @@ FROM task_session_permissions WHERE owner_id = $1 AND task_id = $2 AND session_k
 	}
 	outerScopes, _ := normalizedScopes(actor.OuterScopes)
 	effectiveScopes := intersectScopes(outerScopes, credentialScopes, grantScopes, sessionScopes)
+	var delegated []byte
+	err = tx.QueryRowContext(ctx, "SELECT ceiling FROM task_policies WHERE owner_id=$1 AND task_id=$2", actor.OwnerID, actor.TaskID).Scan(&delegated)
+	if err == nil {
+		scopes, e := decodeScopes(delegated)
+		if e != nil {
+			return authSnapshot{}, e
+		}
+		effectiveScopes = intersectScopes(effectiveScopes, scopes)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return authSnapshot{}, err
+	}
 	if !scopeContains(effectiveScopes, action) {
 		return authSnapshot{}, operationError(model.ErrorPermissionDenied, nil)
 	}
@@ -518,6 +529,9 @@ func checkAuthorized(ctx context.Context, tx *sql.Tx, actor A3A4Actor, deadline 
 }
 
 func beginA3A4(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
+	if conn, ok := ctx.Value(issueConnection{}).(*sql.Conn); ok {
+		return conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	}
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return nil, fmt.Errorf("begin A3/A4 transaction: %w", err)
@@ -610,9 +624,6 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, 1, 1, 'active')`, spec.OwnerID, spec.GrantID
 	if err := tx.Commit(); err != nil {
 		return GrantState{}, fmt.Errorf("commit grant creation: %w", err)
 	}
-	if auditErr != nil {
-		return GrantState{}, auditErr
-	}
 	return GrantState{GrantID: spec.GrantID, Generation: 1, Version: 1, Status: "active", Guard: guardGeneration, LockTrace: trace}, nil
 }
 
@@ -653,13 +664,13 @@ func (store *A3A4Store) changeGrant(ctx context.Context, ownerID, grantID, actor
 	}
 	guard := grantGuardKey(hint.subjectKey, hint.scopeKey)
 	trace := make([]string, 0, 3)
-	if !(nextStatus == "revoked") {
+	if nextStatus != "revoked" {
 		if e := store.admission(ctx, ownerID); e != nil {
 			return GrantState{}, e
 		}
 	}
 	auditErr := store.register(ctx, ownerID, recoveryEpoch, "grant."+nextStatus, fmt.Sprint(grantID, "/", expectedVersion), []any{actorID, grantID, expectedVersion, nextStatus, actions})
-	if auditErr != nil && !(nextStatus == "revoked") {
+	if auditErr != nil && nextStatus != "revoked" {
 		return GrantState{}, auditErr
 	}
 	tx, err := beginA3A4(ctx, store.db)
@@ -783,13 +794,13 @@ func (store *A3A4Store) SetCredentialCeiling(ctx context.Context, spec Credentia
 	}
 	guard := credentialGuardKey(spec.CredentialID)
 	trace := make([]string, 0, 2)
-	if !(spec.Status == "revoked") {
+	if spec.Status != "revoked" {
 		if e := store.admission(ctx, spec.OwnerID); e != nil {
 			return 0, nil, e
 		}
 	}
 	auditErr := store.register(ctx, spec.OwnerID, spec.RecoveryEpoch, "credential."+spec.Status, fmt.Sprint(spec.CredentialID, "/", spec.ExpectedVersion), spec)
-	if auditErr != nil && !(spec.Status == "revoked") {
+	if auditErr != nil && spec.Status != "revoked" {
 		return 0, nil, auditErr
 	}
 	tx, err := beginA3A4(ctx, store.db)
@@ -875,13 +886,13 @@ func (store *A3A4Store) SetTaskSessionPermissions(ctx context.Context, spec Sess
 	}
 	guard := sessionGuardKey(spec.TaskID, spec.SessionKey)
 	trace := make([]string, 0, 2)
-	if !(spec.Status == "revoked") {
+	if spec.Status != "revoked" {
 		if e := store.admission(ctx, spec.OwnerID); e != nil {
 			return 0, nil, e
 		}
 	}
 	auditErr := store.register(ctx, spec.OwnerID, spec.RecoveryEpoch, "session."+spec.Status, fmt.Sprint(spec.TaskID, "/", spec.SessionKey, "/", spec.ExpectedVersion), spec)
-	if auditErr != nil && !(spec.Status == "revoked") {
+	if auditErr != nil && spec.Status != "revoked" {
 		return 0, nil, auditErr
 	}
 	tx, err := beginA3A4(ctx, store.db)
@@ -996,6 +1007,11 @@ func requireOneRow(result sql.Result, operation string) error {
 }
 
 func appendA3A4Event(ctx context.Context, tx *sql.Tx, ownerID, workflowID, actorID model.ID, epoch, eventType string, revision int64, payload map[string]any, trace *[]string) error {
+	if payload["cancel_previous"] == true || eventType == "result.submitted" || eventType == "round.edited" {
+		if err := orderInvalidation(ctx, tx, ownerID); err != nil {
+			return err
+		}
+	}
 	if ownerID == "" || actorID == "" || epoch == "" {
 		return errors.New("owner, actor and externally supplied recovery epoch are required for events")
 	}

@@ -197,6 +197,7 @@ func (s *A3A4Store) interrupt(ctx context.Context, a A3A4Actor, lease model.ID, 
 func (s *A3A4Store) Account(ctx context.Context, owner, attempt model.ID, usage int64, final bool, ref string) error {
 	return s.AccountRequest(ctx, owner, attempt, string(attempt), usage, final, ref)
 }
+
 func (s *A3A4Store) AccountRequest(ctx context.Context, owner, attempt model.ID, request string, usage int64, final bool, ref string) error {
 	if usage < 0 || ref == "" || request == "" {
 		return operationError(model.ErrorInvalidArgument, nil)
@@ -230,6 +231,7 @@ func (s *A3A4Store) AccountRequest(ctx context.Context, owner, attempt model.ID,
 	}
 	return tx.Commit()
 }
+
 func account(ctx context.Context, tx *sql.Tx, owner, attempt model.ID, request string, usage int64, final bool, ref string) error {
 	var err error
 	var units int64

@@ -15,14 +15,16 @@ import (
 
 func TestRestoreEffect(t *testing.T) {
 	p := backup(t)
-	p.claim(true)
+
 	a, c := p.req.Actor, p.ctx
 	dir := t.TempDir()
 	gitRun(t, dir, "init", "-q", "-b", "fixture")
 	next := gitCommit(t, dir, "x", "delivered")
-	ref := "refs/loom/child/" + string(p.req.AttemptID)
+	p.code(dir, next)
+	p.claim(true)
+	ref := PrivateRef("child", a, a.TaskID, 1, p.req.AttemptID)
 	w := &faultRef{Ref: gitlocal.Ref{Repo: dir, Allowed: ref}}
-	x := GitIntent{fixtureID(t), fixtureID(t), p.req.LeaseID, 1, 1, "frozen", ref, gitlocal.Absent, next}
+	x := GitIntent{fixtureID(t), a.TaskID, p.req.LeaseID, 1, 1, p.input(a.TaskID), ref, gitlocal.Absent, next, dir, 1}
 	artifact := fixtureID(t)
 	blob := []byte("frozen artifact")
 	sha := fmt.Sprintf("%x", sha256.Sum256(blob))
@@ -31,7 +33,7 @@ func TestRestoreEffect(t *testing.T) {
 	record := ExternalRecord{window, p.req.AttemptID, artifact, x, "v1", "provider-request-1"}
 	path := filepath.Join(t.TempDir(), "intent")
 	mustPG(t, writeAudit(t, path, record))
-	mustPG(t, p.first.ApplyRef(c, a, x, w, true))
+	mustPG(t, p.first.ApplyRef(c, a, x, w))
 	actual := int64(4)
 	mustPG(t, writeAudit(t, path+".usage", actual))
 	p.exec(`INSERT INTO usage_updates(owner_id,attempt_id,usage_seq,provider_ref,cumulative_usage) VALUES($1,$2,1,$3,'{"units":4}')`, a.OwnerID, p.req.AttemptID, record.Provider)

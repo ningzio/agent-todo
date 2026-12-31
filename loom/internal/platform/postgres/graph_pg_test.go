@@ -5,8 +5,6 @@ package postgres
 import (
 	"encoding/json"
 	"testing"
-
-	"github.com/ningzio/agent-todo/loom/model"
 )
 
 func TestGraphBounds(t *testing.T) {
@@ -38,9 +36,10 @@ func TestGraphBounds(t *testing.T) {
 				return
 			}
 			f.claim(true)
+			mustPG(t, s.SaveCleanBase(c, f.req, 1))
 			x := Expansion{Lease: f.req.LeaseID, Round: fixtureID(t), GraphRevision: 1}
 			for range n {
-				x.Children = append(x.Children, fixtureID(t))
+				x.Children = append(x.Children, f.spec())
 			}
 			e := s.Expand(c, a, x)
 			if mode == "9" || mode == "61" || mode == "disabled" || mode == "secondLevel" {
@@ -53,8 +52,8 @@ func TestGraphBounds(t *testing.T) {
 			if mode != "edit" {
 				return
 			}
-			child := x.Children[0]
-			x.Children = []model.ID{fixtureID(t)}
+			child := x.Children[0].ID
+			x.Children = []ChildSpec{f.spec()}
 			x.GraphRevision = 2
 			mustPG(t, s.EditRound(c, a, x, child, json.RawMessage(`{"updated":true}`)))
 			if s.EditRound(c, a, x, child, json.RawMessage("{}")) == nil {
@@ -67,7 +66,7 @@ func TestGraphBounds(t *testing.T) {
 				t.Fatal("started child")
 			}
 			f.exec("UPDATE child_rounds SET status='superseded' WHERE owner_id=$1", a.OwnerID)
-			x.Children = []model.ID{fixtureID(t)}
+			x.Children = []ChildSpec{f.spec()}
 			if s.EditRound(c, a, x, "", nil) == nil {
 				t.Fatal("old round")
 			}

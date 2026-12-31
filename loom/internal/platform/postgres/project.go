@@ -24,10 +24,12 @@ type ProjectSubscriptionActor struct {
 func (p ProjectSubscriptionActor) principal() A3A4Actor {
 	return A3A4Actor{OwnerID: p.OwnerID, ProjectID: p.ProjectID, AgentID: p.AgentID, CredentialID: p.CredentialID, GrantID: p.GrantID, CredentialVersion: p.CredentialVersion, GrantVersion: p.GrantVersion, RecoveryEpoch: p.RecoveryEpoch, OnlineVerifiedAt: p.OnlineVerifiedAt, OuterScopes: p.OuterScopes}
 }
+
 func audience(a A3A4Actor) string {
 	key, _, _ := digestJSON([]any{a.OwnerID, a.ProjectID, a.AgentID, a.CredentialID, a.CredentialVersion, a.GrantID, a.GrantVersion, a.RecoveryEpoch})
 	return key
 }
+
 func (p ProjectSubscriptionActor) key() string {
 	key, _, _ := digestJSON([]string{audience(p.principal()), p.Filter, p.Destination})
 	return key
@@ -77,6 +79,11 @@ func (s *A3A4Store) project(ctx context.Context, p ProjectSubscriptionActor, act
 	if _, err = s.authorize(ctx, tx, a, action); err != nil {
 		return err
 	}
+	if action == "assignment.subscribe" {
+		if _, err = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,1))", p.key()); err != nil {
+			return err
+		}
+	}
 	if err = fn(tx); err != nil {
 		return err
 	}
@@ -98,6 +105,7 @@ func projectOffers(ctx context.Context, tx *sql.Tx, a A3A4Actor, id model.ID) ([
 	rows, err := tx.QueryContext(ctx, `SELECT d.workflow_id,d.task_id,d.dispatch_id,d.generation
  FROM assignments d JOIN tasks t USING(owner_id,workflow_id,task_id)
  JOIN workflows w USING(owner_id,workflow_id,project_id)
+ JOIN agents ag ON ag.owner_id=d.owner_id AND ag.agent_id=d.agent_id AND ag.status='active' AND ag.current_card_version::text=d.authorization_binding->>'card_version' AND t.definition_rev::text=d.authorization_binding->>'definition_rev'
  JOIN task_session_permissions s ON s.owner_id=d.owner_id AND s.task_id=t.task_id AND s.agent_id=d.agent_id AND s.session_key=d.authorization_binding->>'session_key'
  JOIN agent_instances i ON i.owner_id=s.owner_id AND i.agent_id=s.agent_id AND i.instance_id=s.instance_id AND i.generation=s.instance_generation
  LEFT JOIN grants g ON g.owner_id=d.owner_id AND g.project_id=d.project_id AND g.workflow_id=d.workflow_id AND g.subject_key=$6

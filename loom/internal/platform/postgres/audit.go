@@ -16,14 +16,17 @@ import (
 
 // AuditJournal lives outside the PG restore boundary. The host provisions a
 // separate directory once. Never initialize an empty file on a read/restart.
-type AuditJournal struct{ Directory string }
-type AuditEntry struct {
-	Owner                   model.ID
-	Epoch, Kind, SemanticID string
-	Facts                   json.RawMessage
-	At                      time.Time
-	Previous                string
-}
+type (
+	AuditJournal struct{ Directory string }
+	AuditEntry   struct {
+		Owner                   model.ID
+		Epoch, Kind, SemanticID string
+		Facts                   json.RawMessage
+		At                      time.Time
+		Previous                string
+	}
+)
+
 type Watermark struct {
 	Count  int
 	Digest string
@@ -31,7 +34,7 @@ type Watermark struct {
 
 func CreateJournal(dir string) (*AuditJournal, error) {
 	j := &AuditJournal{dir}
-	if err := os.Mkdir(dir, 0700); err != nil {
+	if err := os.Mkdir(dir, 0o700); err != nil {
 		return nil, err
 	}
 	if err := j.write("head", Watermark{}); err != nil {

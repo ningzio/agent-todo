@@ -166,6 +166,7 @@ func TestPush(t *testing.T) {
 func subscriber(a A3A4Actor) ProjectSubscriptionActor {
 	return ProjectSubscriptionActor{a.OwnerID, a.ProjectID, a.AgentID, a.CredentialID, a.GrantID, a.CredentialVersion, a.GrantVersion, a.RecoveryEpoch, "fixture", "dispatch.offered", a.OnlineVerifiedAt, a.OuterScopes}
 }
+
 func (f *pgCase) scheduler(a A3A4Actor) ProjectSubscriptionActor {
 	p := subscriber(a)
 	p.AgentID = fixtureID(f.t)
@@ -187,6 +188,7 @@ func (f *pgCase) scheduler(a A3A4Actor) ProjectSubscriptionActor {
 	mustPG(f.t, e)
 	return p
 }
+
 func TestReviewProject(t *testing.T) {
 	f := scenario(t)
 	a := f.req.Actor

@@ -95,18 +95,21 @@ func (h Control) Execute(ctx context.Context, c operator.Command) (string, error
 	return c.Action + " committed", nil
 }
 
-type approvalKey struct{}
-type operatorActor struct{}
-type ApprovalTarget struct {
-	Owner, Project, Workflow, Task, Agent, Instance, Credential, Grant, Attempt, Lease             model.ID
-	Epoch, Session                                                                                 string
-	InstanceGeneration, CredentialVersion, GrantVersion, SessionVersion, Generation, GraphRevision int64
-}
+type (
+	approvalKey    struct{}
+	operatorActor  struct{}
+	ApprovalTarget struct {
+		Owner, Project, Workflow, Task, Agent, Instance, Credential, Grant, Attempt, Lease             model.ID
+		Epoch, Session                                                                                 string
+		InstanceGeneration, CredentialVersion, GrantVersion, SessionVersion, Generation, GraphRevision int64
+	}
+)
 
 func TargetFor(r ClaimRequest, generation, revision int64) ApprovalTarget {
 	a := r.Actor
 	return ApprovalTarget{a.OwnerID, a.ProjectID, a.WorkflowID, a.TaskID, a.AgentID, a.InstanceID, a.CredentialID, a.GrantID, r.AttemptID, r.LeaseID, a.RecoveryEpoch, a.SessionKey, a.InstanceGeneration, a.CredentialVersion, a.GrantVersion, a.SessionVersion, generation, revision}
 }
+
 func checkTarget(ctx context.Context, tx *sql.Tx, a A3A4Actor) error {
 	d, approved := ctx.Value(approvalKey{}).(Decision)
 	var gen, rev int64

@@ -610,6 +610,9 @@ func (store *A3A4Store) SubmitResult(ctx context.Context, actor A3A4Actor, lease
 	if err != nil {
 		return "", operationError(model.ErrorInvalidArgument, nil)
 	}
+	if err = store.verifyCheckout(ctx, actor, leaseID, resultPayload); err != nil {
+		return "", err
+	}
 	trace := make([]string, 0, 12)
 	tx, err := beginA3A4(ctx, store.db)
 	if err != nil {
@@ -622,6 +625,9 @@ func (store *A3A4Store) SubmitResult(ctx context.Context, actor A3A4Actor, lease
 	snapshot, err := store.authorize(ctx, tx, actor, permissionTaskSubmit)
 	if err != nil {
 		return "", withLockTrace(err, trace)
+	}
+	if _, err = tx.ExecContext(ctx, "SELECT 1 FROM workflows WHERE owner_id=$1 AND workflow_id=$2 FOR UPDATE", actor.OwnerID, actor.WorkflowID); err != nil {
+		return "", err
 	}
 	domain, err := lockExecutionIdentity(ctx, tx, actor, &trace)
 	if err != nil {
@@ -699,6 +705,9 @@ active_lease_id = NULL, updated_at = now() WHERE owner_id = $2 AND task_id = $3 
 	if _, err := tx.ExecContext(ctx, `UPDATE leases SET expires_at = now() WHERE owner_id = $1 AND lease_id = $2`, actor.OwnerID, leaseID); err != nil {
 		return "", fmt.Errorf("close completed logical lease: %w", err)
 	}
+	if err = refreshDependents(ctx, tx, actor); err != nil {
+		return "", err
+	}
 	response := struct {
 		ResultID model.ID `json:"result_id"`
 		Version  int64    `json:"version"`
@@ -719,7 +728,10 @@ active_lease_id = NULL, updated_at = now() WHERE owner_id = $2 AND task_id = $3 
 // RevalidateEffect checks the same current authorization and logical lease gate
 // that external effects must use immediately before their boundary call.
 func (store *A3A4Store) RevalidateEffect(ctx context.Context, actor A3A4Actor, leaseID model.ID) error {
-	if err := store.preflight(actor, permissionTaskEffect); err != nil {
+	return store.revalidateRunning(ctx, actor, leaseID, permissionTaskEffect)
+}
+func (store *A3A4Store) revalidateRunning(ctx context.Context, actor A3A4Actor, leaseID model.ID, action string) error {
+	if err := store.preflight(actor, action); err != nil {
 		return err
 	}
 	trace := make([]string, 0, 12)
@@ -731,7 +743,7 @@ func (store *A3A4Store) RevalidateEffect(ctx context.Context, actor A3A4Actor, l
 	if err := lockActor(ctx, tx, actor, &trace); err != nil {
 		return err
 	}
-	snapshot, err := store.authorize(ctx, tx, actor, permissionTaskEffect)
+	snapshot, err := store.authorize(ctx, tx, actor, action)
 	if err != nil {
 		return withLockTrace(err, trace)
 	}
@@ -739,7 +751,7 @@ func (store *A3A4Store) RevalidateEffect(ctx context.Context, actor A3A4Actor, l
 	if err != nil {
 		return err
 	}
-	state, err := store.lockLeaseContext(ctx, tx, actor, leaseID, snapshot, permissionTaskEffect, domain, &trace)
+	state, err := store.lockLeaseContext(ctx, tx, actor, leaseID, snapshot, action, domain, &trace)
 	if err != nil {
 		return withLockTrace(err, trace)
 	}

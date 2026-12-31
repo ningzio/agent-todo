@@ -33,6 +33,11 @@ func (s *A3A4Store) protectedUntil(ctx context.Context, a A3A4Actor, action stri
 	if err != nil {
 		return err
 	}
+	if action == "task.rework" || action == "task.expand" || action == permissionTaskEffect || action == "task.unblock" {
+		if _, err = tx.ExecContext(ctx, "SELECT 1 FROM workflows WHERE owner_id=$1 AND workflow_id=$2 FOR UPDATE", a.OwnerID, a.WorkflowID); err != nil {
+			return err
+		}
+	}
 	project, status, rev, err := lockWorkflow(ctx, tx, a.OwnerID, a.WorkflowID, &trace)
 	if err != nil {
 		return err
@@ -80,6 +85,7 @@ func (s *A3A4Store) Bind(ctx context.Context, p ProjectSubscriptionActor, op str
 	var b Subscription
 	err := s.project(ctx, p, "assignment.subscribe", nil, func(tx *sql.Tx) error {
 		key := p.key()
+
 		old, err := subscription(ctx, tx, a, key)
 		if err != nil && (!errors.Is(err, sql.ErrNoRows) || op != "subscribe") {
 			return err
@@ -194,7 +200,11 @@ func (s *A3A4Store) Offer(ctx context.Context, scheduler ProjectSubscriptionActo
 		if err != nil {
 			return err
 		}
-		_, binding, err := digestJSON(snap)
+		_, binding, err := digestJSON(struct {
+			authSnapshot
+			CardVersion int64 `json:"card_version"`
+			Definition  int64 `json:"definition_rev"`
+		}{snap, card, def})
 		if err != nil {
 			return err
 		}

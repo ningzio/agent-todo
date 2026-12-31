@@ -37,13 +37,14 @@ type ClaimRequest struct {
 
 // ClaimResult is the only success envelope returned by Claim.
 type ClaimResult struct {
-	TaskID     model.ID `json:"task_id"`
-	DispatchID model.ID `json:"dispatch_id"`
-	LeaseID    model.ID `json:"lease_id"`
-	AttemptID  model.ID `json:"attempt_id"`
-	Fence      int64    `json:"fence"`
-	Replayed   bool     `json:"replayed"`
-	LockTrace  []string `json:"-"`
+	Children   *ChildList `json:"children,omitempty"`
+	TaskID     model.ID   `json:"task_id"`
+	DispatchID model.ID   `json:"dispatch_id"`
+	LeaseID    model.ID   `json:"lease_id"`
+	AttemptID  model.ID   `json:"attempt_id"`
+	Fence      int64      `json:"fence"`
+	Replayed   bool       `json:"replayed"`
+	LockTrace  []string   `json:"-"`
 }
 
 type assignmentHint struct {
@@ -331,6 +332,13 @@ FROM tasks WHERE owner_id = $1 AND task_id = $2 AND workflow_id=$3 FOR UPDATE`, 
 		return ClaimResult{}, operationError(model.ErrorStaleDispatch, trace)
 	}
 
+	var offered struct {
+		Card       int64 `json:"card_version"`
+		Definition int64 `json:"definition_rev"`
+	}
+	if json.Unmarshal(lockedHint.authorizationRaw, &offered) != nil || offered.Card != 0 && (offered.Card != cardVersion || offered.Definition != taskDefinitionRevision) {
+		return ClaimResult{}, operationError(model.ErrorStaleDispatch, trace)
+	}
 	if err = cardEligible(ctx, tx, request.Actor, cardVersion, taskDefinitionRevision); err != nil {
 		return ClaimResult{}, err
 	}
@@ -395,7 +403,11 @@ WHERE owner_id = $2 AND dispatch_id = $3`, request.LeaseID, request.Actor.OwnerI
 WHERE owner_id = $3 AND task_id = $4`, fence, request.LeaseID, request.Actor.OwnerID, lockedHint.taskID); err != nil {
 		return ClaimResult{}, fmt.Errorf("store active lease pointer: %w", err)
 	}
-	result := ClaimResult{TaskID: lockedHint.taskID, DispatchID: request.DispatchID, LeaseID: request.LeaseID, AttemptID: request.AttemptID, Fence: fence}
+	list, err := children(ctx, tx, request.Actor)
+	if err != nil {
+		return ClaimResult{}, err
+	}
+	result := ClaimResult{Children: list, TaskID: lockedHint.taskID, DispatchID: request.DispatchID, LeaseID: request.LeaseID, AttemptID: request.AttemptID, Fence: fence}
 	if err := writeCommandReceipt(ctx, tx, request.Actor, snapshot, "claim", scope, request.IdempotencyKey, requestDigest, "dispatch", request.DispatchID, lockedHint.generation, request.AttemptID, result); err != nil {
 		return ClaimResult{}, err
 	}

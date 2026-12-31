@@ -44,6 +44,9 @@ func (s *A3A4Store) FreezeOwner(ctx context.Context, owner model.ID, oldEpoch, n
 		return e
 	}
 	defer rollbackA3A4(tx)
+	if e = orderInvalidation(ctx, tx, owner); e != nil {
+		return e
+	}
 	if _, e = tx.ExecContext(ctx, `INSERT INTO owner_freezes(owner_id,reason) VALUES($1,'restoring') ON CONFLICT DO NOTHING`, owner); e != nil {
 		return e
 	}

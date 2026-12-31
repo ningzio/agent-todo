@@ -160,6 +160,7 @@ type fixtureAuthority struct{ window RecoveryWindow }
 func (f fixtureAuthority) ResolveWindow(context.Context, string) (RecoveryWindow, error) {
 	return f.window, nil
 }
+
 func sealFixture(t *testing.T, s *A3A4Store, w *RecoveryWindow) {
 	_, mark, e := s.journal.scan(nil)
 	mustPG(t, e)

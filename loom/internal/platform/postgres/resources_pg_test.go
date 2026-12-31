@@ -145,6 +145,7 @@ type fixtureSupervisor struct{ facts map[string]ProcessFact }
 func (v *fixtureSupervisor) Observe(_ context.Context, ref string) (ProcessFact, error) {
 	return v.facts[ref], nil
 }
+
 func (f *pgCase) proof(op string, p Allocation) string {
 	id := string(fixtureID(f.t))
 	f.first.Supervisor.(*fixtureSupervisor).facts[id] = ProcessFact{op, id, f.req.Actor.RecoveryEpoch, "waitpid", "queue drained", p, f.req.LeaseID}

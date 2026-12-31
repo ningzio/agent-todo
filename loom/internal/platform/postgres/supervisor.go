@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+
 	"github.com/ningzio/agent-todo/loom/model"
 )
 
@@ -27,6 +28,7 @@ func (s *A3A4Store) fact(ctx context.Context, op, ref string) (ProcessFact, erro
 	}
 	return ProcessFact{}, operationError(model.ErrorBlocked, nil)
 }
+
 func recordFact(ctx context.Context, tx *sql.Tx, f ProcessFact) error {
 	raw, err := json.Marshal(f)
 	if err != nil {

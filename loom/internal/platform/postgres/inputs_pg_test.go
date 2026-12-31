@@ -21,18 +21,16 @@ func TestInput(t *testing.T) {
 			gitRun(t, dir, "init", "-q", "-b", "fixture")
 			old := gitCommit(t, dir, "x", "old")
 			next := gitCommit(t, dir, "x", "next")
-			f.exec("UPDATE task_defs SET brief=jsonb_build_object('current',$2::text,'history',$3::text) WHERE owner_id=$1", a.OwnerID, next, old)
-			edge := fixtureID(t)
-			f.exec("INSERT INTO input_bindings(owner_id,task_id,generation,edge_id,binding_status,result_id,result_version,result_digest) VALUES($1,$2,1,$3,'accepted',$4,1,$5)", a.OwnerID, a.TaskID, edge, fixtureID(t), old)
-			if mode != "stale" {
-				f.exec("UPDATE input_bindings SET result_id=$2,result_digest=$3,result_version=2 WHERE owner_id=$1", a.OwnerID, fixtureID(t), next)
+			f.exec("UPDATE task_defs SET brief=jsonb_build_object('history',$2::text) WHERE owner_id=$1", a.OwnerID, old)
+			if mode == "checkout" {
+				f.exec("INSERT INTO task_policies VALUES($1,$2,$3,$4,$5,'verified-tree')", a.OwnerID, a.TaskID, scopesJSON(t, a.OuterScopes), dir, next)
 			}
 			f.claim(true)
 			switch mode {
 			case "checkout":
 				var current, history, digest string
-				mustPG(t, f.db.QueryRow(`SELECT payload#>>'{source,brief,current}',payload#>>'{source,brief,history}',payload#>>'{source,dependencies,0,3}' FROM inputs WHERE owner_id=$1`, a.OwnerID).Scan(&current, &history, &digest))
-				if current != next || history != old || digest != next {
+				mustPG(t, f.db.QueryRow(`SELECT payload#>>'{source,code,commit}',payload#>>'{source,brief,history}',payload#>>'{source,code,evidence}' FROM inputs WHERE owner_id=$1`, a.OwnerID).Scan(&current, &history, &digest))
+				if current != next || history != old || digest != "verified-tree" {
 					t.Fatal(current, history, digest)
 				}
 				calls := 0
@@ -42,8 +40,13 @@ func TestInput(t *testing.T) {
 				if gitlocal.AcceptAt(c, dir, current, run) == nil || calls != 1 {
 					t.Fatal(calls)
 				}
+				res, e := s.SubmitResult(c, a, f.req.LeaseID, f.result, "mismatch", json.RawMessage("{}"))
+				f.reject("checkout mismatch", e, model.ErrorStaleInput, res)
+				gitRun(t, dir, "switch", "--detach", next)
+				_, e = s.SubmitResult(c, a, f.req.LeaseID, f.result, "matching", json.RawMessage("{}"))
+				mustPG(t, e)
 			case "stale":
-				f.exec("UPDATE input_bindings SET result_id=$2,result_digest=$3,result_version=2 WHERE owner_id=$1", a.OwnerID, fixtureID(t), next)
+				f.exec("INSERT INTO input_bindings(owner_id,task_id,generation,edge_id,binding_status) VALUES($1,$2,1,$3,'invalidated')", a.OwnerID, a.TaskID, fixtureID(t))
 				res, e := s.SubmitResult(c, a, f.req.LeaseID, f.result, "submit", json.RawMessage("{}"))
 				f.reject("input changed", e, model.ErrorStaleInput, res)
 			case "feedback":
@@ -86,4 +89,10 @@ func TestInput(t *testing.T) {
 			}
 		})
 	}
+}
+
+func scopesJSON(t *testing.T, scopes []string) []byte {
+	b, e := json.Marshal(scopes)
+	mustPG(t, e)
+	return b
 }
