@@ -150,6 +150,25 @@ func TestCrashAfterCommitAndDroppedResponseReplayOneLease(t *testing.T) {
 	}
 }
 
+func TestConcurrentTaskClaimsAcrossResourcesCreateAtMostOneLease(t *testing.T) {
+	run := RunDeterministicSimulation(8404, []SimulationLane{
+		{Name: "instance-a", Commands: []SimulationCommand{{Kind: "claim", ResourceID: "slot-a", TaskID: "same-task", AttemptID: "attempt-a", CredentialID: "credential-a", IdempotencyKey: "key-a"}}},
+		{Name: "instance-b", Commands: []SimulationCommand{{Kind: "claim", ResourceID: "slot-b", TaskID: "same-task", AttemptID: "attempt-b", CredentialID: "credential-b", IdempotencyKey: "key-b"}}},
+	})
+	accepted := 0
+	for _, event := range run.Trace {
+		if event.Kind == "claim" && event.Outcome == OutcomeAccepted {
+			accepted++
+		}
+	}
+	if accepted != 1 {
+		t.Fatalf("same Task was leased %d times across two resources: %+v", accepted, run.Trace)
+	}
+	if violations := checkRule("lease_unique", run.Trace); len(violations) != 0 {
+		t.Fatalf("single winning lease violates uniqueness: %v", violations)
+	}
+}
+
 func TestClockDriftChangesActorViewButNotServiceTime(t *testing.T) {
 	run := RunDeterministicSimulation(8403, []SimulationLane{{Name: "drift", Commands: []SimulationCommand{
 		{Kind: "clock_drift", Actor: "agent", Fault: FaultClockDrift, ClockDrift: 5 * time.Minute},

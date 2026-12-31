@@ -129,6 +129,17 @@ func TestReplayRejectsContractViolations(t *testing.T) {
 			e.LeaseID = "second-lease"
 			return append(events, e)
 		}},
+		{"same task on two resources", "A4", "lease_unique", func(events []TraceEvent) []TraceEvent {
+			e := events[len(events)-1]
+			e.ResourceID = "other-resource"
+			e.LeaseID = "second-lease"
+			return append(events, e)
+		}},
+		{"same lease rebound to another resource", "A4", "lease_unique", func(events []TraceEvent) []TraceEvent {
+			e := events[len(events)-1]
+			e.ResourceID = "other-resource"
+			return append(events, e)
+		}},
 		{"resume replay", "B1", "yield_consumed_once", func(events []TraceEvent) []TraceEvent { return append(events, events[0]) }},
 		{"wrong manifest", "B2", "manifest_current", func(events []TraceEvent) []TraceEvent { events[0].CurrentManifest = "new-manifest"; return events }},
 		{"write repeated", "B5", "external_write_once", func(events []TraceEvent) []TraceEvent { return append(events, events[0]) }},

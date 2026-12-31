@@ -135,6 +135,7 @@ func RunDeterministicSimulation(seed uint64, lanes []SimulationLane) SimulationR
 	run := SimulationRun{Seed: seed}
 	clock := newVirtualClock()
 	activeLeases := make(map[string]simulatedLease)
+	activeTasks := make(map[string]string)
 	revoked := make(map[string]bool)
 	receipts := make(map[string]simulatedReceipt)
 	sequences := make(map[string]uint64)
@@ -196,9 +197,16 @@ func RunDeterministicSimulation(seed uint64, lanes []SimulationLane) SimulationR
 
 		switch command.Kind {
 		case "claim":
-			if revoked[command.CredentialID] {
+			if command.TaskID == "" || command.ResourceID == "" || revoked[command.CredentialID] {
 				observation.Outcome = OutcomeDenied
 				break
+			}
+			if activeID, occupied := activeTasks[command.TaskID]; occupied {
+				current := activeLeases[command.ResourceID]
+				if current.id != activeID {
+					observation.Outcome = OutcomeDenied
+					break
+				}
 			}
 			current, occupied := activeLeases[command.ResourceID]
 			if occupied {
@@ -219,6 +227,7 @@ func RunDeterministicSimulation(seed uint64, lanes []SimulationLane) SimulationR
 				attemptID:      command.AttemptID,
 				idempotencyKey: command.IdempotencyKey,
 			}
+			activeTasks[command.TaskID] = leaseID
 			observation.LeaseID = leaseID
 			observation.Applied = true
 		case "start":
@@ -233,6 +242,7 @@ func RunDeterministicSimulation(seed uint64, lanes []SimulationLane) SimulationR
 			current, occupied := activeLeases[command.ResourceID]
 			if occupied && (command.LeaseID == "" || command.LeaseID == current.id) {
 				delete(activeLeases, command.ResourceID)
+				delete(activeTasks, current.taskID)
 				observation.LeaseID = current.id
 				observation.Applied = true
 			} else {

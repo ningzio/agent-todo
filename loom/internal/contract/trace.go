@@ -247,7 +247,9 @@ func checkDispatchBinding(events []TraceEvent) []string {
 }
 
 func checkLeaseUnique(events []TraceEvent) []string {
-	active := make(map[string]string)
+	activeByResource := make(map[string]TraceEvent)
+	activeByTask := make(map[string]TraceEvent)
+	activeByLease := make(map[string]TraceEvent)
 	claims := 0
 	var failures []string
 	for _, event := range events {
@@ -256,21 +258,38 @@ func checkLeaseUnique(events []TraceEvent) []string {
 			resource = event.TaskID
 		}
 		if event.Kind == "lease_released" || event.Kind == "stop_ack" {
-			delete(active, resource)
+			lease, ok := activeByResource[resource]
+			if event.LeaseID != "" {
+				lease, ok = activeByLease[event.LeaseID]
+			}
+			if ok && (event.LeaseID == "" || event.LeaseID == lease.LeaseID) {
+				delete(activeByResource, lease.ResourceID)
+				delete(activeByTask, lease.TaskID)
+				delete(activeByLease, lease.LeaseID)
+			}
 			continue
 		}
 		if event.Kind != "claim" || event.Outcome != OutcomeAccepted {
 			continue
 		}
 		claims++
-		if event.LeaseID == "" || resource == "" {
-			failures = append(failures, "accepted claim lacks resource or lease identity")
+		if event.LeaseID == "" || resource == "" || event.TaskID == "" {
+			failures = append(failures, "accepted claim lacks task, resource, or lease identity")
 			continue
 		}
-		if previous, ok := active[resource]; ok && previous != event.LeaseID {
-			failures = append(failures, fmt.Sprintf("resource %q has overlapping leases %q and %q", resource, previous, event.LeaseID))
+		event.ResourceID = resource
+		if previous, ok := activeByResource[resource]; ok && (previous.LeaseID != event.LeaseID || previous.TaskID != event.TaskID) {
+			failures = append(failures, fmt.Sprintf("resource %q has overlapping leases %q and %q", resource, previous.LeaseID, event.LeaseID))
 		}
-		active[resource] = event.LeaseID
+		if previous, ok := activeByTask[event.TaskID]; ok && (previous.LeaseID != event.LeaseID || previous.ResourceID != resource) {
+			failures = append(failures, fmt.Sprintf("task %q has overlapping or rebound leases %q and %q", event.TaskID, previous.LeaseID, event.LeaseID))
+		}
+		if previous, ok := activeByLease[event.LeaseID]; ok && (previous.TaskID != event.TaskID || previous.ResourceID != resource) {
+			failures = append(failures, fmt.Sprintf("lease %q was rebound to task %q or resource %q", event.LeaseID, event.TaskID, resource))
+		}
+		activeByResource[resource] = event
+		activeByTask[event.TaskID] = event
+		activeByLease[event.LeaseID] = event
 	}
 	if claims == 0 {
 		failures = append(failures, "trace has no accepted claim")

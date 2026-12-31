@@ -13,25 +13,37 @@ const deterministicPropertySeedCount = 1024
 func generatedInvariantTraces(seed uint64) map[string][]TraceEvent {
 	random := rand.New(rand.NewSource(int64(seed)))
 	leaseEvents := make([]TraceEvent, 0, 64)
-	active := make(map[string]string)
+	type activeLease struct{ task, id string }
+	activeByResource := make(map[string]activeLease)
+	activeByTask := make(map[string]string)
 	for index := 0; index < 64; index++ {
 		resource := fmt.Sprintf("resource-%d", random.Intn(5))
+		task := fmt.Sprintf("task-%d", random.Intn(5))
 		if random.Intn(4) == 0 {
-			leaseEvents = append(leaseEvents, TraceEvent{Kind: "lease_released", ResourceID: resource})
-			delete(active, resource)
+			current := activeByResource[resource]
+			leaseEvents = append(leaseEvents, TraceEvent{Kind: "lease_released", ResourceID: resource, TaskID: current.task, LeaseID: current.id})
+			delete(activeByResource, resource)
+			delete(activeByTask, current.task)
 			continue
 		}
-		lease := active[resource]
+		current := activeByResource[resource]
+		lease := current.id
 		outcome := OutcomeAccepted
-		if lease == "" {
-			lease = fmt.Sprintf("lease-%d-%d", seed, index)
-			active[resource] = lease
-		} else if random.Intn(2) == 0 {
+		if current.id != "" {
+			if current.task != task {
+				lease = ""
+				outcome = OutcomeDenied
+			}
+		} else if activeByTask[task] != "" {
 			outcome = OutcomeDenied
+		} else {
+			lease = fmt.Sprintf("lease-%d-%d", seed, index)
+			activeByResource[resource] = activeLease{task: task, id: lease}
+			activeByTask[task] = lease
 		}
-		leaseEvents = append(leaseEvents, TraceEvent{Kind: "claim", ResourceID: resource, TaskID: resource, LeaseID: lease, Outcome: outcome})
+		leaseEvents = append(leaseEvents, TraceEvent{Kind: "claim", ResourceID: resource, TaskID: task, LeaseID: lease, Outcome: outcome})
 	}
-	if len(active) == 0 {
+	if len(activeByResource) == 0 {
 		leaseEvents = append(leaseEvents, TraceEvent{Kind: "claim", ResourceID: "resource-final", TaskID: "task-final", LeaseID: "lease-final", Outcome: OutcomeAccepted})
 	}
 
@@ -111,11 +123,11 @@ func FuzzCoreInvariantTraces(f *testing.F) {
 }
 
 func TestShrinkTracePreservesAndMinimizesCounterexample(t *testing.T) {
-	trace := []TraceEvent{{Kind: "claim", ResourceID: "slot-1", LeaseID: "lease-a", Outcome: OutcomeAccepted}}
+	trace := []TraceEvent{{Kind: "claim", ResourceID: "slot-1", TaskID: "task-1", LeaseID: "lease-a", Outcome: OutcomeAccepted}}
 	for index := 0; index < 20; index++ {
 		trace = append(trace, TraceEvent{Kind: "operation", TaskID: fmt.Sprintf("unrelated-%d", index), Outcome: OutcomeDenied})
 	}
-	trace = append(trace, TraceEvent{Kind: "claim", ResourceID: "slot-1", LeaseID: "lease-b", Outcome: OutcomeAccepted})
+	trace = append(trace, TraceEvent{Kind: "claim", ResourceID: "slot-1", TaskID: "task-1", LeaseID: "lease-b", Outcome: OutcomeAccepted})
 	original := append([]TraceEvent(nil), trace...)
 	shrunk := ShrinkTrace(trace, func(candidate []TraceEvent) bool { return len(checkLeaseUnique(candidate)) != 0 })
 	if len(shrunk) != 2 {
@@ -131,9 +143,9 @@ func TestShrinkTracePreservesAndMinimizesCounterexample(t *testing.T) {
 
 func TestShrinkCounterexampleKeepsTheOriginalRuleViolation(t *testing.T) {
 	trace := []TraceEvent{
-		{Kind: "claim", ResourceID: "slot-1", LeaseID: "lease-a", Outcome: OutcomeAccepted},
+		{Kind: "claim", ResourceID: "slot-1", TaskID: "task-1", LeaseID: "lease-a", Outcome: OutcomeAccepted},
 		{Kind: "operation", TaskID: "unrelated", Outcome: OutcomeDenied},
-		{Kind: "claim", ResourceID: "slot-1", LeaseID: "lease-b", Outcome: OutcomeAccepted},
+		{Kind: "claim", ResourceID: "slot-1", TaskID: "task-1", LeaseID: "lease-b", Outcome: OutcomeAccepted},
 	}
 	originalViolation := checkLeaseUnique(trace)[0]
 	shrunk := ShrinkCounterexample("lease_unique", trace)
