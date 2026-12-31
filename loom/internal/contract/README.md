@@ -16,4 +16,4 @@ The command prints a JSON verdict. It exits zero when all required rules pass, o
 
 `RunDeterministicSimulation` interleaves ordered lanes from a stable seed and exposes a virtual service clock with per-actor drift. `StandardFaultFixtures` provides crash-before-commit, crash-after-commit, dropped-response, network-partition, and forward/backward clock-drift inputs. The simulator is a contract reference model. Its result does not replace real PostgreSQL, process, or connector evidence.
 
-The CI transition gate is `scripts/check-contract-coverage.sh`. It requires 100% probes of the current baseline matrix's legal and illegal pairs and checks the unknown-state error path. The workflow invoking the gate remains manual-only.
+The CI transition gate is `scripts/check-contract-coverage.sh`. It requires 100% probes of the current baseline matrix's legal and illegal pairs and checks the unknown-state error path. The manual-only Loom workflow runs this gate and the complete Go test suite. The scope note in `testdata/contract.json` records that this does not sign off the unresolved persisted-state matrix.

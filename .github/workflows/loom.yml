@@ -45,6 +45,7 @@ jobs:
           golangci-lint config verify
           golangci-lint run
           ./scripts/test-depguard.sh
+          ./scripts/check-contract-coverage.sh
           go test ./...
           go test -race ./...
           go build ./cmd/loom ./cmd/loom-cli
