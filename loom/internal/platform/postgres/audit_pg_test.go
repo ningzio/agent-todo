@@ -4,6 +4,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"testing"
 
@@ -100,6 +101,11 @@ func TestMissingRestoreObjects(t *testing.T) {
 	mustPG(t, s.ApplyRef(c, a, intent, writer))
 	if _, e := s.SubmitResult(c, a, f.req.LeaseID, f.result, "omit-ref", []byte("{}")); e == nil {
 		t.Fatal("omitted delivery")
+	}
+	alias, err := json.Marshal(map[string]string{"Head": head, "repository": dir, "base": head, "ref": ref})
+	mustPG(t, err)
+	if _, e := s.SubmitResult(c, a, f.req.LeaseID, f.result, "aliased-ref", alias); e == nil {
+		t.Fatal("noncanonical code key bypassed stored head")
 	}
 	f.exec("DELETE FROM ref_issues WHERE owner_id=$1", a.OwnerID)
 	f.exec("DELETE FROM effects WHERE owner_id=$1", a.OwnerID)

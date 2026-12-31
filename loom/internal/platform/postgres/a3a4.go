@@ -415,12 +415,15 @@ FROM grants WHERE owner_id = $1 AND grant_id = $2`, actor.OwnerID, actor.GrantID
 		return authSnapshot{}, fmt.Errorf("decode grant actions: %w", err)
 	}
 
-	if actor.WorkflowID == "" {
+	authorizePrincipal := func() (authSnapshot, error) {
 		outer, e := normalizedScopes(actor.OuterScopes)
 		if e != nil || !scopeContains(intersectScopes(outer, credentialScopes, grantScopes), action) {
 			return authSnapshot{}, operationError(model.ErrorPermissionDenied, nil)
 		}
 		return authSnapshot{}, nil
+	}
+	if actor.WorkflowID == "" {
+		return authorizePrincipal()
 	}
 	// Lock even the absent Workflow grant. Its first creation must serialize
 	// with project-only commands, and its tombstone must never be skipped.
@@ -449,6 +452,9 @@ WHERE owner_id=$1 AND subject_key=$2 AND scope_key=$3 AND project_id=$4 AND work
 		grantScopes = intersectScopes(grantScopes, wscopes)
 	}
 
+	if action == "assignment.offer" && actor.TaskID == "" {
+		return authorizePrincipal()
+	}
 	var sessionAgent, sessionInstance model.ID
 	var sessionGeneration, sessionVersion int64
 	var sessionStatus string
@@ -1085,6 +1091,17 @@ func validResultPayload(payload json.RawMessage) ([]byte, string, error) {
 	decoder.UseNumber()
 	if err := decoder.Decode(&decoded); err != nil {
 		return nil, "", err
+	}
+	// Go struct decoding accepts aliases such as "Head", whereas JSONB key
+	// extraction is case-sensitive. Use one spelling throughout the chain.
+	if fields, ok := decoded.(map[string]any); ok {
+		for key := range fields {
+			for _, name := range []string{"repository", "base", "head", "ref", "tested", "manifest", "acceptance"} {
+				if key != name && strings.EqualFold(key, name) {
+					return nil, "", errors.New("noncanonical delivery field")
+				}
+			}
+		}
 	}
 	encoded, err := json.Marshal(decoded)
 	if err != nil {

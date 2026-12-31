@@ -48,28 +48,46 @@ func projectClock(ctx context.Context, tx *sql.Tx, a A3A4Actor) error {
 	return nil
 }
 
+// Only an offer can require a scheduler's additional Workflow ceiling.
+type SchedulerActor struct {
+	ProjectSubscriptionActor
+	WorkflowGrantID      model.ID
+	WorkflowGrantVersion int64
+}
+
+type offerAuthorization struct {
+	target    TaskExecutionActor
+	scheduler SchedulerActor
+}
+
 // Acquire the union in canonical order, including both principals on Offer.
-func (s *A3A4Store) project(ctx context.Context, p ProjectSubscriptionActor, action string, target *TaskExecutionActor, fn func(*sql.Tx) error) error {
+func (s *A3A4Store) project(ctx context.Context, p ProjectSubscriptionActor, action string, offer *offerAuthorization, fn func(*sql.Tx) error) error {
 	a := p.principal()
 	if a.GrantVersion < 1 || a.CredentialVersion < 1 || a.RecoveryEpoch == "" || action == "assignment.subscribe" && (p.Destination == "" || p.Filter != "dispatch.offered") {
 		return operationError(model.ErrorInvalidArgument, nil)
 	}
-	if e := s.journal.checkAuthority(a); e != nil {
-		return e
-	}
 	keys := a.guardKeys()[:2]
 	versions := map[string]int64{keys[0]: a.CredentialVersion, keys[1]: a.GrantVersion}
-	if target != nil {
+	if offer != nil {
+		target := offer.target
+		a.WorkflowID = target.WorkflowID
+		a.WorkflowGrantID = offer.scheduler.WorkflowGrantID
+		a.WorkflowGrantVersion = offer.scheduler.WorkflowGrantVersion
+		keys = append(keys, a.guardKeys()[2])
+		versions[keys[2]] = a.WorkflowGrantVersion
 		if target.OwnerID != a.OwnerID || target.ProjectID != a.ProjectID || target.AgentID == a.AgentID || target.RecoveryEpoch != a.RecoveryEpoch {
 			return operationError(model.ErrorPermissionDenied, nil)
 		}
-		if err := s.preflight(*target, permissionTaskClaim); err != nil {
+		if err := s.preflight(target, permissionTaskClaim); err != nil {
 			return err
 		}
 		for i, k := range target.guardKeys() {
 			keys = append(keys, k)
 			versions[k] = []int64{target.CredentialVersion, target.GrantVersion, target.WorkflowGrantVersion, target.SessionVersion}[i]
 		}
+	}
+	if e := s.journal.checkAuthority(a); e != nil {
+		return e
 	}
 	tx, err := beginA3A4(ctx, s.db)
 	if err != nil {
@@ -93,8 +111,8 @@ func (s *A3A4Store) project(ctx context.Context, p ProjectSubscriptionActor, act
 	if err = projectClock(ctx, tx, a); err != nil {
 		return err
 	}
-	if target != nil {
-		return commitAuthorized(ctx, tx, *target, time.Time{}, "", nil)
+	if offer != nil {
+		return commitAuthorized(ctx, tx, offer.target, time.Time{}, "", nil)
 	}
 	if action == "assignment.read" {
 		return nil

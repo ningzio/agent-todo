@@ -167,7 +167,7 @@ func subscriber(a A3A4Actor) ProjectSubscriptionActor {
 	return ProjectSubscriptionActor{a.OwnerID, a.ProjectID, a.AgentID, a.CredentialID, a.GrantID, a.CredentialVersion, a.GrantVersion, a.RecoveryEpoch, "fixture", "dispatch.offered", a.OnlineVerifiedAt, a.OuterScopes}
 }
 
-func (f *pgCase) scheduler(a A3A4Actor) ProjectSubscriptionActor {
+func (f *pgCase) scheduler(a A3A4Actor) SchedulerActor {
 	p := subscriber(a)
 	p.AgentID = fixtureID(f.t)
 	p.CredentialID = fixtureID(f.t)
@@ -186,7 +186,7 @@ func (f *pgCase) scheduler(a A3A4Actor) ProjectSubscriptionActor {
 	g.Actions = p.OuterScopes
 	_, e = f.first.CreateGrant(f.ctx, g)
 	mustPG(f.t, e)
-	return p
+	return SchedulerActor{ProjectSubscriptionActor: p}
 }
 
 func TestReviewProject(t *testing.T) {
@@ -206,7 +206,7 @@ func TestReviewProject(t *testing.T) {
 		_, _, e := s.SetTaskSessionPermissions(c, session)
 		mustPG(t, e)
 		f.exec("UPDATE tasks SET current_dispatch_id=NULL,current_dispatch_generation=NULL WHERE owner_id=$1 AND task_id=$2", a.OwnerID, r.Actor.TaskID)
-		if _, err := s.Offer(c, subscriber(a), r.Actor, time.Minute); err == nil {
+		if _, err := s.Offer(c, SchedulerActor{ProjectSubscriptionActor: subscriber(a)}, r.Actor, time.Minute); err == nil {
 			t.Fatal("self offer")
 		}
 		scheduler := f.scheduler(r.Actor)
@@ -241,4 +241,25 @@ func TestReviewProject(t *testing.T) {
 	if _, e = s.Claim(c, wrong); e == nil {
 		t.Fatal("claimed substitute")
 	}
+}
+
+func TestOfferWorkflowCeiling(t *testing.T) {
+	f := scenario(t)
+	a, s, c := f.req.Actor, f.first, f.ctx
+	scheduler := f.scheduler(a)
+	grant := f.grant
+	grant.GrantID = fixtureID(t)
+	grant.AgentID = scheduler.AgentID
+	grant.WorkflowID = a.WorkflowID
+	grant.Actions = []string{"assignment.read"}
+	_, e := s.CreateGrant(c, grant)
+	mustPG(t, e)
+	f.exec("UPDATE tasks SET current_dispatch_id=NULL,current_dispatch_generation=NULL WHERE owner_id=$1", a.OwnerID)
+	if _, e = s.Offer(c, scheduler, a, time.Minute); e == nil {
+		t.Fatal("scheduler ignored workflow ceiling")
+	}
+	scheduler.WorkflowGrantID = grant.GrantID
+	scheduler.WorkflowGrantVersion = 1
+	_, e = s.Offer(c, scheduler, a, time.Minute)
+	f.reject("workflow scope", e, model.ErrorPermissionDenied, nil)
 }

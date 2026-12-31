@@ -162,9 +162,9 @@ type Invitation struct {
 }
 
 // Offer is a scheduler operation for a preselected and authorized candidate.
-func (s *A3A4Store) Offer(ctx context.Context, scheduler ProjectSubscriptionActor, a TaskExecutionActor, ttl time.Duration) (Invitation, error) {
+func (s *A3A4Store) Offer(ctx context.Context, scheduler SchedulerActor, a TaskExecutionActor, ttl time.Duration) (Invitation, error) {
 	var v Invitation
-	err := s.project(ctx, scheduler, "assignment.offer", &a, func(tx *sql.Tx) error {
+	err := s.project(ctx, scheduler.ProjectSubscriptionActor, "assignment.offer", &offerAuthorization{a, scheduler}, func(tx *sql.Tx) error {
 		snap, err := s.authorize(ctx, tx, a, permissionTaskClaim)
 		if err != nil {
 			return err

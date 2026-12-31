@@ -93,15 +93,15 @@ func commitIntegration(ctx context.Context, tx *sql.Tx, a A3A4Actor, st leaseCon
 	if !parent {
 		return validateDelivery(ctx, tx, a, st, payload)
 	}
-	var result struct{ Acceptance, Manifest string }
-	if list == nil || json.Unmarshal(payload, &result) != nil || result.Acceptance != digest || result.Manifest != manifest {
+	var result struct{ Acceptance, Manifest, Head, Tested, Ref string }
+	if list == nil || json.Unmarshal(payload, &result) != nil || result.Acceptance != digest || result.Manifest != manifest || result.Head != "" {
 		return operationError(model.ErrorStaleInput, nil)
 	}
 	writes := false
 	for _, x := range list.Items {
 		writes = writes || x.Head != ""
 	}
-	if !writes && manifest == "" {
+	if !writes && manifest == "" && result.Tested == "" && result.Ref == "" {
 		return nil
 	}
 	if manifest == "" {

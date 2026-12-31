@@ -105,6 +105,13 @@ func TestAllTwentyHardScenariosReplayPassingTrace(t *testing.T) {
 			for _, rule := range scenario.Rules {
 				events = append(events, passingEvents(rule)...)
 			}
+			// A single causal chain supplies all rules in each of these cases.
+			switch scenario.ID {
+			case "A1":
+				events = passingEvents("start_claim_order")
+			case "C1":
+				events = passingEvents("slot_quarantine")
+			}
 			if violations := Replay(manifest, scenario.ID, events); len(violations) != 0 {
 				t.Fatalf("passing reference trace rejected: %+v", violations)
 			}
