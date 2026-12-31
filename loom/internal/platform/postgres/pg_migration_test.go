@@ -18,7 +18,10 @@ import (
 
 const defaultFixtureDSN = "postgres://loom_fixture:loom_fixture_local_only@127.0.0.1:55432/loom_test?sslmode=disable"
 
-const expectedMigrationChecksum = "e56db83f1a1189abdbb509f3a5e858dd43938d9d88da29786a5a00c009c05795"
+const (
+	expectedMigrationChecksum            = "e56db83f1a1189abdbb509f3a5e858dd43938d9d88da29786a5a00c009c05795"
+	expectedTaskSessionMigrationChecksum = "ff03af8b570c204ebe217da46b7b685690b44b818bd94172ea019a45ce41eebf"
+)
 
 func TestPostgresMigrationLifecycle(t *testing.T) {
 	if os.Getenv("LOOM_PG_FIXTURE") != "1" {
@@ -60,7 +63,7 @@ func TestPostgresMigrationLifecycle(t *testing.T) {
 		t.Fatalf("repeat embedded migrations: %v", err)
 	}
 	assertCoreSchema(t, ctx, db, true)
-	assertMigrationLedgerRows(t, ctx, db, 1)
+	assertMigrationLedgerRows(t, ctx, db, 2)
 	assertCoreStorageMappings(t, ctx, db)
 	assertIndexDriftDetected(t, ctx, db)
 
@@ -81,7 +84,7 @@ func TestPostgresMigrationLifecycle(t *testing.T) {
 		t.Fatalf("repeat re-applied migrations: %v", err)
 	}
 	assertCoreSchema(t, ctx, db, true)
-	assertMigrationLedgerRows(t, ctx, db, 1)
+	assertMigrationLedgerRows(t, ctx, db, 2)
 	assertLegacyMigrationLedgerRejected(t, ctx, db)
 }
 
@@ -94,7 +97,7 @@ WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name <> 'l
 	}
 	expectedTables := 0
 	if present {
-		expectedTables = 42
+		expectedTables = 43
 	}
 	if tableCount != expectedTables {
 		t.Fatalf("core table count = %d, want %d", tableCount, expectedTables)
@@ -111,7 +114,7 @@ WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name <> 'l
 		"artifact_links": {}, "blob_uploads": {}, "blob_upload_chunks": {}, "context_items": {},
 		"budget_ledgers": {}, "usage_updates": {}, "physical_slots": {}, "budget_requests": {}, "budget_reservations": {}, "budget_request_reservations": {},
 		"effects": {}, "command_receipts": {}, "once_use_consumptions": {}, "event_counters": {},
-		"events": {}, "wake_outbox": {},
+		"events": {}, "wake_outbox": {}, "task_session_permissions": {},
 	}
 	rows, err := db.QueryContext(ctx, `SELECT table_name FROM information_schema.tables
 WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name <> 'loom_schema_migrations'`)
@@ -223,6 +226,7 @@ WHERE namespaces.nspname = 'public' AND constraints.contype IN ('c', 'f', 'p')`)
 		"task_defs.task_defs_owner_task_revision_unique":                                "owner_id,task_id,definition_rev",
 		"task_edges.task_edges_owner_workflow_edge_revision_unique":                     "owner_id,workflow_id,edge_id,graph_rev",
 		"tasks.tasks_owner_task_unique":                                                 "owner_id,task_id",
+		"task_session_permissions.task_session_permissions_owner_task_session_unique":   "owner_id,task_id,session_key",
 		"usage_updates.usage_updates_owner_attempt_sequence_unique":                     "owner_id,attempt_id,usage_seq",
 		"wake_outbox.wake_outbox_owner_event_destination_unique":                        "owner_id,event_id,destination_key",
 		"workflows.workflows_owner_workflow_unique":                                     "owner_id,workflow_id",
@@ -274,8 +278,8 @@ GROUP BY relation_rows.relname, constraint_rows.conname`)
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pg_indexes WHERE schemaname = 'public'`).Scan(&indexes); err != nil {
 		t.Fatalf("count indexes: %v", err)
 	}
-	if len(actualUnique) != len(expectedUnique) || len(actualUnique) != 54 || indexes != 69 {
-		t.Fatalf("schema catalog counts = unique:%d all_indexes:%d, want 54/69", len(actualUnique), indexes)
+	if len(actualUnique) != len(expectedUnique) || len(actualUnique) != 55 || indexes != 70 {
+		t.Fatalf("schema catalog counts = unique:%d all_indexes:%d, want 55/70", len(actualUnique), indexes)
 	}
 	var nullableUniqueKeys int
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM (
@@ -394,13 +398,36 @@ func assertMigrationLedgerRows(t *testing.T, ctx context.Context, db *sql.DB, wa
 	if got != want {
 		t.Fatalf("migration ledger rows = %d, want %d", got, want)
 	}
-	if want == 1 {
-		var version, checksum string
-		if err := db.QueryRowContext(ctx, "SELECT version, checksum FROM loom_schema_migrations").Scan(&version, &checksum); err != nil {
-			t.Fatalf("read migration checksum: %v", err)
+	if want == 2 {
+		rows, err := db.QueryContext(ctx, "SELECT version, checksum FROM loom_schema_migrations ORDER BY version")
+		if err != nil {
+			t.Fatalf("read migration checksums: %v", err)
 		}
-		if version != "0001_kernel_core" || checksum != expectedMigrationChecksum {
-			t.Fatalf("unexpected migration ledger entry version=%q checksum=%q, want version=%q checksum=%q", version, checksum, "0001_kernel_core", expectedMigrationChecksum)
+		defer func() {
+			if err := rows.Close(); err != nil {
+				t.Errorf("close migration checksum rows: %v", err)
+			}
+		}()
+		wantRows := []struct{ version, checksum string }{
+			{"0001_kernel_core", expectedMigrationChecksum},
+			{"0002_task_session_permissions", expectedTaskSessionMigrationChecksum},
+		}
+		index := 0
+		for rows.Next() {
+			var version, checksum string
+			if err := rows.Scan(&version, &checksum); err != nil {
+				t.Fatalf("scan migration checksum: %v", err)
+			}
+			if index >= len(wantRows) || version != wantRows[index].version || checksum != wantRows[index].checksum {
+				t.Fatalf("unexpected migration ledger entry version=%q checksum=%q", version, checksum)
+			}
+			index++
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("finish migration checksum scan: %v", err)
+		}
+		if index != len(wantRows) {
+			t.Fatalf("read %d migration ledger entries, want %d", index, len(wantRows))
 		}
 	}
 }
@@ -448,6 +475,11 @@ VALUES ($1, $2, $3, 'open', 7)`, owner, workflow, project); err != nil {
 	if _, err := tx.ExecContext(ctx, `INSERT INTO tasks (owner_id, task_id, workflow_id, status, definition_rev)
 VALUES ($1, $2, $3, 'ready', 1)`, owner, task, workflow); err != nil {
 		t.Fatalf("insert mapping task: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO task_session_permissions
+(owner_id, task_id, session_key, agent_id, instance_id, instance_generation, scopes, version, status)
+VALUES ($1, $2, 'session-v1', $3, $4, 3, '["task.claim","task.submit"]', 1, 'active')`, owner, task, agent, instance); err != nil {
+		t.Fatalf("insert Task/session permission mapping: %v", err)
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO agent_cards (owner_id, agent_id, card_version, name, card_summary, permissions_ref, skills, capabilities)
 VALUES ($1, $2, 7, 'agent', 'card-summary-v7', 'permission-ref-v7', '[]', '[]')`, owner, agent); err != nil {

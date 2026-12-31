@@ -25,7 +25,7 @@ The Go module is rooted here at `github.com/ningzio/agent-todo/loom`.
 | `internal/event` | Event, cursor, filtering, and subscription rules | `model` |
 | `internal/store` | Transaction, locking, repository, and recovery ports | `model` |
 | package `loom` | Public use-case API boundary and orchestration | `model` and the seven domain packages |
-| `internal/platform/postgres` | Outer PostgreSQL and migration boundary | `database/sql`; the `pg` integration test uses the `pgx` stdlib driver |
+| `internal/platform/postgres` | Outer PostgreSQL and migration boundary | `database/sql`, `model` and grant transitions from `internal/agent`. The `pg` tests use the `pgx` stdlib driver. |
 | `cmd/loom`, `cmd/loom-cli` | Server and command-line entry points | Public API or wire client, added later |
 
 The seven domain packages do not import each other. The root API is the orchestration boundary. Transport, Git, vendor SDKs, and database drivers stay outside the domain packages.
@@ -140,7 +140,7 @@ The PostgreSQL integration test uses the `pgx` `database/sql` driver against thi
 
 ### Persisted contract mapping
 
-The initial migration creates 39 contract entity tables and three supporting mapping tables. All 42 tables have a non-null `owner_id`. The supporting tables track current subscription bindings, budget requests and their ledger allocations.
+Migration `0001_kernel_core` creates 39 contract entity tables and three supporting mapping tables. Migration `0002_task_session_permissions` adds a versioned current permission ceiling keyed by `(owner_id, task_id, session_key)`. The extra table is required because v4.1 makes Task/session permissions one of the four independent scope ceilings, and none of the frozen tables can preserve its binding and version without changing an existing table's meaning. The additive migration has a paired reverse migration and uses the existing DDL whitelist. All 43 current tables have a non-null `owner_id`.
 
 | Contract | Stored columns and rules |
 | --- | --- |
@@ -151,6 +151,7 @@ The initial migration creates 39 contract entity tables and three supporting map
 | Card and Attempt version | `agent_cards.card_summary` and `permissions_ref` are separate fields. `attempts.card_version` records the exact Card version used by that Attempt. |
 | Git effect intent | `effects.idempotency_key`, `execution_generation`, `expected_old_oid`, `expected_new_oid` and `observed_oid` preserve the requested intent and any observed remote value separately. |
 | Command receipt target | `command_receipts.target_type` and `target_id` identify the target. `execution_generation` and `attempt_id` are nullable for operations that do not refer to an execution. |
+| Task/session authorization | `task_session_permissions` stores the session binding to agent, instance ID and instance generation, the current scopes and a monotonically increasing version. A missing row denies access. |
 
 Foreign keys remain outside the DDL allowlist. Application transactions validate pointer targets and keep revisions monotonic. Legacy migration ledgers without the `checksum` column are not upgraded automatically. Applying or rolling back against one returns an explicit incompatibility error before a core migration executes. Development fixtures with the old bootstrap schema must be recreated as empty databases.
 
@@ -163,6 +164,16 @@ The explicit indexes follow the query shapes in the v4.1 contract. These shorter
 - `blob_upload_chunks_upload_offset_idx` exactly duplicated `blob_upload_chunks_owner_upload_offset_unique`.
 
 The former combined events index was split into `(owner_id, workflow_id, sequence)` and `(owner_id, task_id, sequence)`. The pair supports workflow cursor scans across Tasks and Task-filtered cursor reads with each filter followed by sequence order.
+
+### P0-3 A3/A4 local PostgreSQL path
+
+`internal/platform/postgres.A3A4Store` accepts a trusted host identity and an already verified outer scope ceiling. The host supplies non-secret IDs and expected versions. Administrative setters are storage operations for an authorized host. They do not authenticate the operator. The local path never accepts credential material.
+
+A protected transaction takes shared guards in stable key order for the credential, project grant, Workflow grant and Task/session binding. Initialization at generation zero grants no permission. A project grant is required. A Workflow grant, when present, can only narrow that grant. Both its ID and version must match. An unbound dispatch can omit the session key while retaining the session version. A successful claim seals the exact session, instance generation and effective scopes. Revocation takes the exclusive guard, advances the version, invalidates bound subscriptions and queues a cancellation hint in the same transaction. Historical lease rows and resource reservations survive loss of execution authority.
+
+Claim locks the Workflow, agent and instance, slot, budget ledgers, dispatch, Task and finally the event counter. The revisioned Task definition provides one quantity charged against owner, project or Workflow, and Task limits. The request, its three ledger shares, Input, Attempt, lease, receipt and event commit together. Receipt reads recheck the current binding and versions. Commands on the same authenticated instance serialize before reading receipts.
+
+Run `LOOM_PG_FIXTURE=1 go test -count=3 -tags=pg -v -run '^TestPostgresA3A4$' ./internal/platform/postgres` with the pinned fixture above. Test identities are synthetic. Channel barriers pause requests after preflight or inside the transaction. A third connection verifies the exact PostgreSQL blocker, waiter and table before releasing each contested lock. OAuth freshness, Dot callbacks, subscription delivery and physical stop acknowledgement remain outside this unit.
 
 ## Manual CI
 
