@@ -25,7 +25,7 @@ The Go module is rooted here at `github.com/ningzio/agent-todo/loom`.
 | `internal/event` | Event, cursor, filtering, and subscription rules | `model` |
 | `internal/store` | Transaction, locking, repository, and recovery ports | `model` |
 | package `loom` | Public use-case API boundary and orchestration | `model` and the seven domain packages |
-| `internal/platform/postgres` | Outer PostgreSQL and migration boundary | Database driver is added with the implementation stage |
+| `internal/platform/postgres` | Outer PostgreSQL and migration boundary | `database/sql`; the `pg` integration test uses the `pgx` stdlib driver |
 | `cmd/loom`, `cmd/loom-cli` | Server and command-line entry points | Public API or wire client, added later |
 
 The seven domain packages do not import each other. The root API is the orchestration boundary. Transport, Git, vendor SDKs, and database drivers stay outside the domain packages.
@@ -124,9 +124,9 @@ The 15-second heartbeat, 60-second lease and 30-second OAuth freshness window ar
 
 Run the contract tests from this directory with the full Go and lint commands above. Focused tests are `go test -count=1 ./model ./internal/agent ./internal/graph ./internal/sched ./internal/result ./internal/store`. The golden test checks both encoding and decoding. If a contract spelling or wire shape changes, update `contracts.golden.json` and identify each changed vector in the accompanying Node report.
 
-## Isolated PostgreSQL fixture
+## Isolated PostgreSQL fixture and schema migrations
 
-The Compose service uses the pinned PostgreSQL 18.7 image digest, database `loom_test`, and loopback port `55432`. It has no production connection, host data mount, or shared database volume. The build-tagged test checks the loopback port, queries the PostgreSQL 18.7 server, and applies the embedded bootstrap SQL through the fixture container.
+The Compose service uses the pinned PostgreSQL 18.7 image digest, database `loom_test`, and loopback port `55432`. It has no production connection or host data mount. Use a task-specific Compose project and remove its anonymous data volume after the test.
 
 ```sh
 docker compose --project-name loom-pg-fixture -f compose.pg.yaml up -d --wait
@@ -134,7 +134,9 @@ LOOM_PG_FIXTURE=1 go test -count=1 -tags=pg ./internal/platform/postgres
 docker compose --project-name loom-pg-fixture -f compose.pg.yaml down --volumes --remove-orphans
 ```
 
-`internal/platform/postgres.ApplyMigrations` is a small forward-only bootstrap seam. The current commands do not start a server or apply migrations automatically.
+`internal/platform/postgres.ApplyMigrations` validates each embedded forward migration before executing it, records the SHA-256 with the version, and rejects a changed migration that is already recorded. `RollbackMigrations` validates the matching reverse migration, removes its schema and ledger row in one transaction, and leaves the ledger table for a later reapply. Both paths accept only the migration DDL whitelist. The parser permits table, index and sequence creation in forward migrations, with approved column types, `UNIQUE`, `NOT NULL`, and literal or narrowly approved defaults. Reverse migrations permit only non-cascading table, index and sequence drops. Foreign keys, checks, comments, partial or expression indexes, arbitrary SQL statements and unsupported expressions fail closed.
+
+The PostgreSQL integration test uses the `pgx` `database/sql` driver against this isolated fixture. It applies twice, checks every core table for `owner_id` and checks for any primary-key, foreign-key or check constraints, rolls back twice, reapplies twice and checks the schema and ledger again. It is skipped unless `LOOM_PG_FIXTURE=1` is set.
 
 ## Manual CI
 
