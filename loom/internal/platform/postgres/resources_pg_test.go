@@ -31,7 +31,7 @@ func (f *pgCase) other(separate bool) ClaimRequest {
 	r.Actor.WorkflowID, r.Actor.TaskID = fixtureID(t), fixtureID(t)
 	if separate {
 		r.Actor.InstanceID = fixtureID(t)
-		r.SlotID = "two"
+		r.SlotID = string(r.Actor.InstanceID)
 	}
 	a := r.Actor
 	session := f.session

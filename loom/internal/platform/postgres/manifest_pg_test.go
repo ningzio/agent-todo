@@ -41,7 +41,6 @@ func TestManifest(t *testing.T) {
 					if err := s.ApplyRef(c, a, x, w, true); err != nil {
 						return err
 					}
-					f.exec(`INSERT INTO integration_steps(owner_id,parent_task_id,round_id,integration_generation,ordinal,step_no,expected_old_oid,source_head_oid,integrated_oid,effect_id,status,receipt) SELECT owner_id,$2,round_id,execution_generation,$3,1,expected_old_oid,$4,observed_oid,effect_id,'confirmed',jsonb_build_object('oid',observed_oid) FROM effects WHERE owner_id=$1 AND effect_id=$5 AND status='confirmed'`, a.OwnerID, a.TaskID, i, m.Items[i].Head, x.ID)
 					return nil
 				})
 				return tip, x, err
@@ -97,6 +96,10 @@ func TestManifest(t *testing.T) {
 			x.ID = fixtureID(t)
 			x.Old = gitlocal.Absent
 			x.Next = tip
+			if s.ApplyRef(c, a, x, gitlocal.Ref{Repo: dir, Allowed: x.Ref}, true) == nil {
+				t.Fatal("untested delivery")
+			}
+			mustPG(t, s.TestCandidate(c, a, x, "tree-verified"))
 			mustPG(t, s.ApplyRef(c, a, x, gitlocal.Ref{Repo: dir, Allowed: x.Ref}, true))
 			if gitRun(t, dir, "rev-parse", x.Ref) != tip {
 				t.Fatal("delivery")

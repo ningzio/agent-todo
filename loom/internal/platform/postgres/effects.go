@@ -4,6 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
+	"time"
+
+	"github.com/ningzio/agent-todo/loom/internal/adapters/gitlocal"
 
 	"github.com/ningzio/agent-todo/loom/model"
 )
@@ -33,7 +37,8 @@ func (s *A3A4Store) ApplyRef(ctx context.Context, a A3A4Actor, x GitIntent, w Re
 	}
 	confirmed := false
 	gate := func(confirm bool) error {
-		return s.protected(ctx, a, permissionTaskEffect, func(tx *sql.Tx, snap authSnapshot, _ int64) error {
+		var deadline time.Time
+		return s.protectedUntil(ctx, a, permissionTaskEffect, &deadline, func(tx *sql.Tx, snap authSnapshot, rev int64) error {
 			var domain string
 			if e := tx.QueryRowContext(ctx, `SELECT resource_domain FROM agent_instances WHERE owner_id=$1 AND instance_id=$2`, a.OwnerID, a.InstanceID).Scan(&domain); e != nil {
 				return e
@@ -42,18 +47,27 @@ func (s *A3A4Store) ApplyRef(ctx context.Context, a A3A4Actor, x GitIntent, w Re
 			if e != nil {
 				return e
 			}
+			deadline = st.leaseExpiresAt
 			if st.hint.fence != x.Fence || st.attemptStatus != "running" {
 				return operationError(model.ErrorStaleLease, nil)
 			}
 			if _, e = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", x.Ref); e != nil {
 				return e
 			}
-			var obsolete bool
-			if e = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM integrations WHERE owner_id=$1 AND parent_task_id=$2 AND manifest_digest=$3 AND (round_id<>$4 OR integration_generation<>$5 OR status NOT IN ('integrating','tested') OR executor_attempt_id<>$6 OR executor_fence<>$7))`, a.OwnerID, a.TaskID, x.Manifest, x.Round, x.Generation, st.hint.attemptID, x.Fence).Scan(&obsolete); e != nil {
-				return e
-			}
-			if obsolete {
-				return operationError(model.ErrorStaleInput, nil)
+			candidate := strings.HasPrefix(x.Ref, "refs/loom/candidate/")
+			delivery := strings.HasPrefix(x.Ref, "refs/loom/delivery/")
+			if candidate || delivery {
+				var valid bool
+				e = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM integrations i WHERE owner_id=$1 AND parent_task_id=$2 AND manifest_digest=$3 AND round_id=$4 AND integration_generation=$5 AND executor_attempt_id=$6 AND executor_fence=$7 AND recovery_epoch=$8 AND graph_rev=$9 AND
+ ((NOT $10 AND status='integrating') OR ($10 AND status IN ('tested','promoted') AND EXISTS(SELECT FROM integration_steps s WHERE s.owner_id=$1 AND s.parent_task_id=$2 AND s.round_id=$4 AND s.integration_generation=$5 AND s.integrated_oid=$11 AND s.receipt->>'manifest'=$3 AND s.receipt->>'test'<>''))))`, a.OwnerID, a.TaskID, x.Manifest, x.Round, x.Generation, st.hint.attemptID, x.Fence, a.RecoveryEpoch, rev, delivery, x.Next).Scan(&valid)
+				if e != nil {
+					return e
+				}
+				if !valid {
+					return operationError(model.ErrorStaleInput, nil)
+				}
+			} else if x.Ref != "refs/loom/child/"+string(st.hint.attemptID) || x.Generation != st.taskGeneration {
+				return operationError(model.ErrorPermissionDenied, nil)
 			}
 			var state string
 			e = tx.QueryRowContext(ctx, `SELECT status FROM effects WHERE owner_id=$1 AND effect_id=$2 AND idempotency_key=$3 AND recovery_epoch=$4 FOR UPDATE`, a.OwnerID, x.ID, key, a.RecoveryEpoch).Scan(&state)
@@ -82,7 +96,20 @@ func (s *A3A4Store) ApplyRef(ctx context.Context, a A3A4Actor, x GitIntent, w Re
 			}
 			if confirm {
 				_, e = tx.ExecContext(ctx, `UPDATE effects SET status='confirmed',observed_oid=expected_new_oid,evidence_ref=$3 WHERE owner_id=$1 AND effect_id=$2`, a.OwnerID, x.ID, x.Ref)
-				return e
+				if e != nil {
+					return e
+				}
+				if candidate && x.Old != gitlocal.Absent {
+					return recordGitStep(ctx, tx, a, x)
+				}
+				if delivery {
+					r, err := tx.ExecContext(ctx, `UPDATE integrations SET status='promoted' WHERE owner_id=$1 AND parent_task_id=$2 AND manifest_digest=$3 AND status='tested'`, a.OwnerID, a.TaskID, x.Manifest)
+					if err != nil {
+						return err
+					}
+					return requireOneRow(r, "delivery receipt")
+				}
+				return nil
 			}
 			return nil
 		})

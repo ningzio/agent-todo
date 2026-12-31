@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"time"
 
 	"github.com/ningzio/agent-todo/loom/model"
 )
@@ -43,7 +44,8 @@ func (s *A3A4Store) Rework(ctx context.Context, a A3A4Actor, rejected model.ID, 
 
 func (s *A3A4Store) Checkpoint(ctx context.Context, a A3A4Actor, lease model.ID, number int64, data json.RawMessage) (json.RawMessage, error) {
 	var raw []byte
-	err := s.protected(ctx, a, permissionTaskProgress, func(tx *sql.Tx, snap authSnapshot, _ int64) error {
+	var deadline time.Time
+	err := s.protectedUntil(ctx, a, permissionTaskProgress, &deadline, func(tx *sql.Tx, snap authSnapshot, _ int64) error {
 		var domain string
 		if e := tx.QueryRowContext(ctx, "SELECT resource_domain FROM agent_instances WHERE owner_id=$1 AND instance_id=$2", a.OwnerID, a.InstanceID).Scan(&domain); e != nil {
 			return e
@@ -52,6 +54,7 @@ func (s *A3A4Store) Checkpoint(ctx context.Context, a A3A4Actor, lease model.ID,
 		if e != nil {
 			return e
 		}
+		deadline = st.leaseExpiresAt
 		if st.attemptStatus != "running" {
 			return operationError(model.ErrorStaleLease, nil)
 		}

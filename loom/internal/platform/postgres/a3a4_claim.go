@@ -79,6 +79,16 @@ func (request ClaimRequest) validate() error {
 }
 
 func (store *A3A4Store) Claim(ctx context.Context, request ClaimRequest) (ClaimResult, error) {
+	return store.claim(ctx, request, false)
+}
+
+// ClaimNext receives a host-selected candidate. A push assignment, including
+// one installed between selection and the task lock, always wins over pull.
+func (store *A3A4Store) ClaimNext(ctx context.Context, request ClaimRequest) (ClaimResult, error) {
+	return store.claim(ctx, request, true)
+}
+
+func (store *A3A4Store) claim(ctx context.Context, request ClaimRequest, pull bool) (ClaimResult, error) {
 	if err := request.validate(); err != nil {
 		return ClaimResult{}, operationError(model.ErrorInvalidArgument, nil)
 	}
@@ -100,6 +110,24 @@ func (store *A3A4Store) Claim(ctx context.Context, request ClaimRequest) (ClaimR
 		return ClaimResult{}, withLockTrace(err, trace)
 	}
 	initialHint, err := readAssignmentHint(ctx, tx, request.Actor.OwnerID, request.DispatchID)
+	newPull := pull && errors.Is(err, sql.ErrNoRows)
+	if newPull {
+		a := request.Actor
+		initialHint = assignmentHint{projectID: a.ProjectID, taskID: a.TaskID, workflowID: a.WorkflowID, agentID: a.AgentID, instanceBindingKey: snapshot.InstanceBindingKey, recoveryEpoch: a.RecoveryEpoch, status: "offered"}
+		_, initialHint.authorizationRaw, err = digestJSON(snapshot)
+		if err != nil {
+			return ClaimResult{}, err
+		}
+		err = tx.QueryRowContext(ctx, `SELECT w.graph_rev,t.generation FROM workflows w JOIN tasks t USING(owner_id,workflow_id) WHERE t.owner_id=$1 AND t.task_id=$2 AND w.workflow_id=$3 AND t.current_dispatch_id IS NULL AND t.active_lease_id IS NULL AND t.status='ready'`, a.OwnerID, a.TaskID, a.WorkflowID).Scan(&initialHint.graphRevision, &initialHint.generation)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ClaimResult{}, nil
+		}
+	} else if pull && err == nil {
+		var marker struct{ Pull bool }
+		if json.Unmarshal(initialHint.authorizationRaw, &marker) != nil || !marker.Pull {
+			return ClaimResult{}, nil
+		}
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return ClaimResult{}, operationError(model.ErrorStaleDispatch, trace)
 	}
@@ -214,6 +242,25 @@ WHERE owner_id = $1 AND scope_type = $2 AND scope_id = $3 AND period_key = $4 FO
 		ledgers = append(ledgers, ledger)
 	}
 
+	if newPull {
+		a := request.Actor
+		err = tx.QueryRowContext(ctx, `INSERT INTO assignments(owner_id,dispatch_id,project_id,workflow_id,task_id,generation,round_id,graph_rev,agent_id,instance_binding_key,recovery_epoch,dispatch_expires_at,status,authorization_binding)
+ SELECT owner_id,$2,$3,workflow_id,task_id,generation,round_id,$6,$7,$8,$9,clock_timestamp()+interval '1 minute','offered',$10::jsonb||'{"Pull":true}'::jsonb FROM tasks WHERE owner_id=$1 AND workflow_id=$4 AND task_id=$5 AND current_dispatch_id IS NULL AND generation=$11
+ RETURNING authorization_binding,dispatch_expires_at`, a.OwnerID, request.DispatchID, a.ProjectID, a.WorkflowID, a.TaskID, graphRevision, a.AgentID, snapshot.InstanceBindingKey, a.RecoveryEpoch, initialHint.authorizationRaw, initialHint.generation).Scan(&initialHint.authorizationRaw, &initialHint.expiresAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ClaimResult{}, nil
+		}
+		if err != nil {
+			return ClaimResult{}, err
+		}
+		r, e := tx.ExecContext(ctx, `UPDATE tasks SET current_dispatch_id=$3,current_dispatch_generation=generation WHERE owner_id=$1 AND task_id=$2 AND current_dispatch_id IS NULL AND active_lease_id IS NULL AND status='ready'`, a.OwnerID, a.TaskID, request.DispatchID)
+		if e != nil {
+			return ClaimResult{}, e
+		}
+		if requireOneRow(r, "pull route") != nil {
+			return ClaimResult{}, nil
+		}
+	}
 	lockedHint, err := lockAssignment(ctx, tx, request.Actor.OwnerID, request.DispatchID, &trace)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ClaimResult{}, operationError(model.ErrorStaleDispatch, trace)
@@ -249,6 +296,13 @@ FROM tasks WHERE owner_id = $1 AND task_id = $2 AND workflow_id=$3 FOR UPDATE`, 
 		return ClaimResult{}, fmt.Errorf("lock task row: %w", err)
 	}
 	trace = append(trace, "task/"+string(lockedHint.taskID))
+	var sameRound bool
+	if err = tx.QueryRowContext(ctx, `SELECT d.round_id IS NOT DISTINCT FROM t.round_id FROM assignments d JOIN tasks t USING(owner_id,task_id) WHERE d.owner_id=$1 AND d.dispatch_id=$2`, request.Actor.OwnerID, request.DispatchID).Scan(&sameRound); err != nil {
+		return ClaimResult{}, err
+	}
+	if !sameRound {
+		return ClaimResult{}, operationError(model.ErrorStaleDispatch, trace)
+	}
 	if taskStatus != "ready" || taskGeneration != lockedHint.generation || taskDefinitionRevision != definitionRevisionHint || !currentDispatch.Valid || currentDispatch.String != string(request.DispatchID) || !currentDispatchGeneration.Valid || currentDispatchGeneration.Int64 != lockedHint.generation || activeLease.Valid {
 		return ClaimResult{}, operationError(model.ErrorAlreadyClaimed, trace)
 	}

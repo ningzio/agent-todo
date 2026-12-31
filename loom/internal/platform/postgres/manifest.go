@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"time"
 
 	"github.com/ningzio/agent-todo/loom/internal/adapters/gitlocal"
 	"github.com/ningzio/agent-todo/loom/model"
@@ -20,7 +21,8 @@ func (s *A3A4Store) PlanIntegration(ctx context.Context, r ClaimRequest, m gitlo
 		return "", err
 	}
 	a := r.Actor
-	err = s.protected(ctx, a, permissionTaskEffect, func(tx *sql.Tx, snap authSnapshot, rev int64) error {
+	var deadline time.Time
+	err = s.protectedUntil(ctx, a, permissionTaskEffect, &deadline, func(tx *sql.Tx, snap authSnapshot, rev int64) error {
 		var domain string
 		if e := tx.QueryRowContext(ctx, `SELECT resource_domain FROM agent_instances WHERE owner_id=$1 AND instance_id=$2`, a.OwnerID, a.InstanceID).Scan(&domain); e != nil {
 			return e
@@ -29,6 +31,7 @@ func (s *A3A4Store) PlanIntegration(ctx context.Context, r ClaimRequest, m gitlo
 		if e != nil {
 			return e
 		}
+		deadline = st.leaseExpiresAt
 		if st.hint.attemptID != r.AttemptID || st.attemptStatus != "running" {
 			return operationError(model.ErrorStaleLease, nil)
 		}
@@ -72,7 +75,7 @@ func commitIntegration(ctx context.Context, tx *sql.Tx, a A3A4Actor, st leaseCon
 	}
 	r, err := tx.ExecContext(ctx, `UPDATE integrations i SET status='committed'
  WHERE i.owner_id=$1 AND i.parent_task_id=$2 AND i.parent_generation=$3 AND i.executor_attempt_id=$4 AND i.executor_fence=$5
- AND i.recovery_epoch=$6 AND i.status='integrating' AND i.manifest_digest=$7::jsonb->>'manifest'
+ AND i.recovery_epoch=$6 AND i.status='promoted' AND i.manifest_digest=$7::jsonb->>'manifest'
  AND i.graph_rev=(SELECT graph_rev FROM workflows WHERE owner_id=$1 AND workflow_id=$8)
  AND EXISTS(SELECT FROM effects e WHERE e.owner_id=i.owner_id AND e.round_id=i.round_id AND e.manifest_digest=i.manifest_digest AND e.execution_generation=i.integration_generation AND e.status='confirmed' AND e.fence=i.executor_fence AND e.recovery_epoch=i.recovery_epoch
  AND e.expected_old_oid=repeat('0',40) AND e.target_ref LIKE 'refs/loom/delivery/%' AND e.target_ref=$7::jsonb->>'ref' AND e.observed_oid=$7::jsonb->>'tested' AND e.expected_new_oid=e.observed_oid)
@@ -89,4 +92,50 @@ func commitIntegration(ctx context.Context, tx *sql.Tx, a A3A4Actor, st leaseCon
 		return operationError(model.ErrorStaleInput, nil)
 	}
 	return nil
+}
+
+// TestCandidate records a host-verified acceptance against the last step only.
+// The exact terminal OID and evidence are immutable once delivery starts.
+func (s *A3A4Store) TestCandidate(ctx context.Context, a A3A4Actor, x GitIntent, evidence string) error {
+	if evidence == "" {
+		return operationError(model.ErrorBlocked, nil)
+	}
+	var deadline time.Time
+	return s.protectedUntil(ctx, a, permissionTaskEffect, &deadline, func(tx *sql.Tx, snap authSnapshot, rev int64) error {
+		var domain string
+		if e := tx.QueryRowContext(ctx, "SELECT resource_domain FROM agent_instances WHERE owner_id=$1 AND instance_id=$2", a.OwnerID, a.InstanceID).Scan(&domain); e != nil {
+			return e
+		}
+		st, e := s.lockLeaseContext(ctx, tx, a, x.Lease, snap, permissionTaskEffect, domain, new([]string))
+		if e != nil {
+			return e
+		}
+		deadline = st.leaseExpiresAt
+		if st.attemptStatus != "running" || st.hint.fence != x.Fence {
+			return operationError(model.ErrorStaleLease, nil)
+		}
+		r, e := tx.ExecContext(ctx, `WITH tested AS (
+ UPDATE integration_steps s SET receipt=receipt||jsonb_build_object('test',$7::text,'manifest',$5::text)
+ WHERE s.owner_id=$1 AND s.parent_task_id=$2 AND s.round_id=$3 AND s.integration_generation=$4 AND s.integrated_oid=$6 AND s.status='confirmed'
+ AND s.ordinal=(SELECT max(ordinal) FROM integration_items WHERE owner_id=$1 AND parent_task_id=$2 AND round_id=$3 AND integration_generation=$4)
+ RETURNING s.integrated_oid)
+ UPDATE integrations SET status='tested' WHERE owner_id=$1 AND parent_task_id=$2 AND round_id=$3 AND integration_generation=$4 AND manifest_digest=$5 AND status='integrating' AND graph_rev=$8 AND executor_attempt_id=$9 AND executor_fence=$10 AND recovery_epoch=$11 AND EXISTS(SELECT FROM tested)`, a.OwnerID, a.TaskID, x.Round, x.Generation, x.Manifest, x.Next, evidence, rev, st.hint.attemptID, x.Fence, a.RecoveryEpoch)
+		if e != nil {
+			return e
+		}
+		return requireOneRow(r, "candidate test")
+	})
+}
+
+func recordGitStep(ctx context.Context, tx *sql.Tx, a A3A4Actor, x GitIntent) error {
+	r, e := tx.ExecContext(ctx, `INSERT INTO integration_steps(owner_id,parent_task_id,round_id,integration_generation,ordinal,step_no,expected_old_oid,source_head_oid,integrated_oid,effect_id,status,receipt)
+ SELECT j.owner_id,j.parent_task_id,j.round_id,j.integration_generation,j.ordinal,1,$5,j.head_oid,$6,$7,'confirmed',jsonb_build_object('oid',$6::text)
+ FROM integration_items j JOIN integrations i USING(owner_id,parent_task_id,round_id,integration_generation)
+ WHERE j.owner_id=$1 AND j.parent_task_id=$2 AND j.round_id=$3 AND j.integration_generation=$4 AND i.status='integrating'
+ AND j.ordinal=(SELECT count(*) FROM integration_steps WHERE owner_id=$1 AND parent_task_id=$2 AND round_id=$3 AND integration_generation=$4)
+ AND $5=coalesce((SELECT integrated_oid FROM integration_steps WHERE owner_id=$1 AND parent_task_id=$2 AND round_id=$3 AND integration_generation=$4 ORDER BY ordinal DESC LIMIT 1),i.round_base)`, a.OwnerID, a.TaskID, x.Round, x.Generation, x.Old, x.Next, x.ID)
+	if e != nil {
+		return e
+	}
+	return requireOneRow(r, "integration step")
 }

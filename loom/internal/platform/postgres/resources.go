@@ -46,6 +46,16 @@ func quarantine(ctx context.Context, tx *sql.Tx, owner, attempt model.ID) error 
 // Interrupt invalidates a running attempt. Cancellation covers the Workflow,
 // expiry only the indicated lease. Neither implies physical termination.
 func (s *A3A4Store) Interrupt(ctx context.Context, a A3A4Actor, lease model.ID, cancel bool) error {
+	return s.interrupt(ctx, a, lease, cancel, false)
+}
+
+// ExitWithoutResult is a supervisor observation, including a clean process exit.
+// It never fabricates a successful Result or acknowledges physical cleanup.
+func (s *A3A4Store) ExitWithoutResult(ctx context.Context, a A3A4Actor, lease model.ID) error {
+	return s.interrupt(ctx, a, lease, false, true)
+}
+
+func (s *A3A4Store) interrupt(ctx context.Context, a A3A4Actor, lease model.ID, cancel, exit bool) error {
 	tx, err := beginA3A4(ctx, s.db)
 	if err != nil {
 		return err
@@ -56,7 +66,7 @@ func (s *A3A4Store) Interrupt(ctx context.Context, a A3A4Actor, lease model.ID, 
 	if err != nil {
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT t.task_id,l.attempt_id FROM tasks t LEFT JOIN leases l ON l.owner_id=t.owner_id AND l.lease_id=t.active_lease_id WHERE t.owner_id=$1 AND t.workflow_id=$2 AND t.status NOT IN ('succeeded','failed','cancelled') AND ($3 OR (l.lease_id=$4 AND l.expires_at<=clock_timestamp())) ORDER BY t.task_id`, a.OwnerID, a.WorkflowID, cancel, lease)
+	rows, err := tx.QueryContext(ctx, `SELECT t.task_id,l.attempt_id FROM tasks t LEFT JOIN leases l ON l.owner_id=t.owner_id AND l.lease_id=t.active_lease_id WHERE t.owner_id=$1 AND t.workflow_id=$2 AND t.status NOT IN ('succeeded','failed','cancelled') AND ($3 OR (l.lease_id=$4 AND ($5 OR l.expires_at<=clock_timestamp()))) ORDER BY t.task_id`, a.OwnerID, a.WorkflowID, cancel, lease, exit)
 	if err != nil {
 		return err
 	}
@@ -90,7 +100,7 @@ func (s *A3A4Store) Interrupt(ctx context.Context, a A3A4Actor, lease model.ID, 
 			if err = quarantine(ctx, tx, a.OwnerID, id); err != nil {
 				return err
 			}
-			if _, err = tx.ExecContext(ctx, `UPDATE attempts SET status=CASE WHEN $3 THEN 'revoked' ELSE 'expired' END WHERE owner_id=$1 AND attempt_id=$2`, a.OwnerID, id, cancel); err != nil {
+			if _, err = tx.ExecContext(ctx, `UPDATE attempts SET status=CASE WHEN $3 THEN 'revoked' WHEN $4 THEN 'failed' ELSE 'expired' END WHERE owner_id=$1 AND attempt_id=$2`, a.OwnerID, id, cancel, exit); err != nil {
 				return err
 			}
 			if _, err = tx.ExecContext(ctx, `UPDATE leases SET expires_at=now() WHERE owner_id=$1 AND attempt_id=$2`, a.OwnerID, id); err != nil {
@@ -202,6 +212,47 @@ func (s *A3A4Store) Account(ctx context.Context, owner, attempt model.ID, usage 
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE budget_requests SET status=$3,source_ref=$4 WHERE owner_id=$1 AND request_id=$2`, owner, string(attempt), status, ref); err != nil {
 		return err
+	}
+	return tx.Commit()
+}
+
+// ConfirmRestart is called only after the supervisor verifies the old instance
+// cannot survive. Active attempts must first lose their logical authority.
+func (s *A3A4Store) ConfirmRestart(ctx context.Context, a A3A4Actor, evidence string) error {
+	if evidence == "" {
+		return operationError(model.ErrorBlocked, nil)
+	}
+	tx, e := beginA3A4(ctx, s.db)
+	if e != nil {
+		return e
+	}
+	defer rollbackA3A4(tx)
+	var generation int64
+	if e = tx.QueryRowContext(ctx, `SELECT generation FROM agent_instances WHERE owner_id=$1 AND agent_id=$2 AND instance_id=$3 FOR UPDATE`, a.OwnerID, a.AgentID, a.InstanceID).Scan(&generation); e != nil {
+		return e
+	}
+	if generation != a.InstanceGeneration {
+		return operationError(model.ErrorAuthorizationChanged, nil)
+	}
+	var live bool
+	if e = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM attempts WHERE owner_id=$1 AND instance_id=$2 AND instance_generation=$3 AND status IN ('leased','running'))`, a.OwnerID, a.InstanceID, generation).Scan(&live); e != nil {
+		return e
+	}
+	if live {
+		return operationError(model.ErrorBlocked, nil)
+	}
+	if _, e = tx.ExecContext(ctx, `UPDATE physical_slots SET status='free',instance_id=NULL,instance_generation=NULL,attempt_id=NULL,isolation_evidence_ref=$4 WHERE owner_id=$1 AND instance_id=$2 AND instance_generation=$3`, a.OwnerID, a.InstanceID, generation, evidence); e != nil {
+		return e
+	}
+	if _, e = tx.ExecContext(ctx, `UPDATE agent_instances SET generation=generation+1,status='registered' WHERE owner_id=$1 AND instance_id=$2 AND generation=$3`, a.OwnerID, a.InstanceID, generation); e != nil {
+		return e
+	}
+	return appendAndCommitRestart(ctx, tx, a, generation, evidence)
+}
+
+func appendAndCommitRestart(ctx context.Context, tx *sql.Tx, a A3A4Actor, generation int64, evidence string) error {
+	if e := appendA3A4Event(ctx, tx, a.OwnerID, a.WorkflowID, a.OwnerID, a.RecoveryEpoch, "instance.restarted", generation+1, map[string]any{"instance": a.InstanceID, "evidence": evidence}, new([]string)); e != nil {
+		return e
 	}
 	return tx.Commit()
 }

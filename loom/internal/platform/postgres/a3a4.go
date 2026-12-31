@@ -471,6 +471,13 @@ FROM task_session_permissions WHERE owner_id = $1 AND task_id = $2 AND session_k
 // Check clocks after all potentially blocking locks, including the event counter.
 // The shared authorization, Workflow and instance locks cover non-time changes.
 func commitAuthorized(ctx context.Context, tx *sql.Tx, actor A3A4Actor, deadline time.Time, expired model.ErrorCode, trace []string) error {
+	if err := checkAuthorized(ctx, tx, actor, deadline, expired, trace); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func checkAuthorized(ctx context.Context, tx *sql.Tx, actor A3A4Actor, deadline time.Time, expired model.ErrorCode, trace []string) error {
 	var valid bool
 	var now time.Time
 	err := tx.QueryRowContext(ctx, `SELECT clock_timestamp(), EXISTS(
@@ -490,7 +497,7 @@ func commitAuthorized(ctx context.Context, tx *sql.Tx, actor A3A4Actor, deadline
 	if !deadline.IsZero() && !deadline.After(now) {
 		return operationError(expired, trace)
 	}
-	return tx.Commit()
+	return nil
 }
 
 func beginA3A4(ctx context.Context, db *sql.DB) (*sql.Tx, error) {

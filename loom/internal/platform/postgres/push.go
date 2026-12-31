@@ -13,6 +13,10 @@ import (
 // protected serializes commands for one authenticated session. No external I/O
 // runs inside the callback. Values may only escape after the final clock check.
 func (s *A3A4Store) protected(ctx context.Context, a A3A4Actor, action string, fn func(*sql.Tx, authSnapshot, int64) error) error {
+	return s.protectedUntil(ctx, a, action, nil, fn)
+}
+
+func (s *A3A4Store) protectedUntil(ctx context.Context, a A3A4Actor, action string, deadline *time.Time, fn func(*sql.Tx, authSnapshot, int64) error) error {
 	if err := s.preflight(a, action); err != nil {
 		return err
 	}
@@ -41,6 +45,13 @@ func (s *A3A4Store) protected(ctx context.Context, a A3A4Actor, action string, f
 	}
 	if err = fn(tx, snap, rev); err != nil {
 		return err
+	}
+	if action == "assignment.read" {
+		// Do not persist even an optional guard initialized by a pure query.
+		return checkAuthorized(ctx, tx, a, time.Time{}, "", trace)
+	}
+	if deadline != nil {
+		return commitAuthorized(ctx, tx, a, *deadline, model.ErrorStaleLease, trace)
 	}
 	return commitAuthorized(ctx, tx, a, time.Time{}, "", trace)
 }
@@ -257,4 +268,26 @@ func (s *A3A4Store) PullCandidate(ctx context.Context, a A3A4Actor) (bool, error
 		return tx.QueryRowContext(ctx, `SELECT status='ready' AND active_lease_id IS NULL AND current_dispatch_id IS NULL FROM tasks WHERE owner_id=$1 AND task_id=$2 AND workflow_id=$3 FOR UPDATE`, a.OwnerID, a.TaskID, a.WorkflowID).Scan(&ok)
 	})
 	return err == nil && ok, err
+}
+
+// ExpireOffer separates the dispatch TTL from the subscription and lease TTLs.
+func (s *A3A4Store) ExpireOffer(ctx context.Context, a A3A4Actor, id model.ID) error {
+	return s.protected(ctx, a, permissionTaskClaim, func(tx *sql.Tx, snap authSnapshot, _ int64) error {
+		hint, e := lockAssignment(ctx, tx, a.OwnerID, id, new([]string))
+		if e != nil {
+			return e
+		}
+		if hint.projectID != a.ProjectID || hint.workflowID != a.WorkflowID || hint.taskID != a.TaskID || hint.agentID != a.AgentID || hint.recoveryEpoch != a.RecoveryEpoch || validateDispatchAuthorization(hint.authorizationRaw, snap) != nil {
+			return operationError(model.ErrorStaleDispatch, nil)
+		}
+		r, e := tx.ExecContext(ctx, `WITH expired AS (UPDATE assignments SET status='expired' WHERE owner_id=$1 AND dispatch_id=$2 AND status='offered' AND dispatch_expires_at<=clock_timestamp() RETURNING task_id)
+ UPDATE tasks t SET current_dispatch_id=NULL,current_dispatch_generation=NULL FROM expired x WHERE t.owner_id=$1 AND t.task_id=x.task_id AND t.current_dispatch_id=$2 AND t.active_lease_id IS NULL`, a.OwnerID, id)
+		if e != nil {
+			return e
+		}
+		if e = requireOneRow(r, "expire dispatch"); e != nil {
+			return e
+		}
+		return appendA3A4Event(ctx, tx, a.OwnerID, a.WorkflowID, a.AgentID, a.RecoveryEpoch, "dispatch.expired", hint.generation, map[string]any{"dispatch_id": id, "task_id": a.TaskID}, new([]string))
+	})
 }

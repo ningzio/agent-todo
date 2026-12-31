@@ -4,29 +4,15 @@ import (
 	"context"
 	"database/sql"
 
+	"github.com/ningzio/agent-todo/loom/internal/event"
+
 	"github.com/ningzio/agent-todo/loom/model"
 )
 
 type (
-	TaskView struct {
-		Revision, Fence int64
-		Status, Result  string
-	}
-	Position struct {
-		Owner, Task     model.ID
-		Epoch           string
-		Fence, Sequence int64
-	}
-	Notice struct {
-		ID       model.ID
-		Sequence int64
-		Kind     string
-	}
-	Page struct {
-		View   TaskView
-		Next   Position
-		Events []Notice
-	}
+	Position = event.Position
+	Page     = event.Page
+	Notice   = event.Notice
 )
 
 // Snapshot returns a repeatable task view and ordered notifications from the
@@ -54,7 +40,7 @@ func (s *A3A4Store) Snapshot(ctx context.Context, a A3A4Actor, after Position, l
 	if err = tx.QueryRowContext(ctx, `SELECT fence,status,coalesce(current_result_id::text,'') FROM tasks WHERE owner_id=$1 AND workflow_id=$2 AND task_id=$3`, a.OwnerID, a.WorkflowID, a.TaskID).Scan(&p.View.Fence, &p.View.Status, &p.View.Result); err != nil {
 		return Page{}, err
 	}
-	p.Next = Position{a.OwnerID, a.TaskID, a.RecoveryEpoch, p.View.Fence, after.Sequence}
+	p.Next = Position{Owner: a.OwnerID, Task: a.TaskID, Epoch: a.RecoveryEpoch, Fence: p.View.Fence, Sequence: after.Sequence}
 	if after.Sequence < 0 || after != (Position{}) && after != p.Next {
 		return Page{}, operationError(model.ErrorCursorResetRequired, nil)
 	}
