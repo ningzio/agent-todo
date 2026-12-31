@@ -285,8 +285,8 @@ FROM tasks WHERE owner_id = $1 AND task_id = $2 AND workflow_id=$3 FOR UPDATE`, 
 	if err != nil {
 		return ClaimResult{}, fmt.Errorf("digest sealed Input: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO inputs (owner_id, input_id, task_id, generation, definition_rev, payload, digest)
-VALUES ($1, $2, $3, $4, $5, $6, $7)`, request.Actor.OwnerID, inputID, lockedHint.taskID, lockedHint.generation, taskDefinitionRevision, inputJSON, inputDigest); err != nil {
+	if err := tx.QueryRowContext(ctx, `INSERT INTO inputs (owner_id, input_id, task_id, generation, definition_rev, payload, digest)
+VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT(owner_id,task_id,generation) DO UPDATE SET digest=inputs.digest WHERE inputs.definition_rev=excluded.definition_rev RETURNING input_id`, request.Actor.OwnerID, inputID, lockedHint.taskID, lockedHint.generation, taskDefinitionRevision, inputJSON, inputDigest).Scan(&inputID); err != nil {
 		return ClaimResult{}, fmt.Errorf("save sealed Input: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO attempts
@@ -297,6 +297,12 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'leased')`, request.Actor.
 	permissionCeiling, err := json.Marshal(snapshot)
 	if err != nil {
 		return ClaimResult{}, fmt.Errorf("encode lease permission ceiling: %w", err)
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM leases l USING attempts a WHERE l.owner_id=$1 AND l.task_id=$2 AND l.expires_at<=clock_timestamp() AND a.owner_id=l.owner_id AND a.attempt_id=l.attempt_id AND a.status IN ('suspended','expired','failed','completed','revoked')`, request.Actor.OwnerID, lockedHint.taskID); err != nil {
+		return ClaimResult{}, err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE parent_yields y SET status='consumed',consumed_attempt_id=$3 FROM tasks t WHERE y.owner_id=$1 AND y.parent_task_id=$2 AND y.status='ready' AND t.owner_id=y.owner_id AND t.task_id=y.parent_task_id AND y.round_id=t.round_id AND y.parent_generation=t.generation`, request.Actor.OwnerID, lockedHint.taskID, request.AttemptID); err != nil {
+		return ClaimResult{}, err
 	}
 	var expiresAt time.Time
 	if err := tx.QueryRowContext(ctx, `INSERT INTO leases
