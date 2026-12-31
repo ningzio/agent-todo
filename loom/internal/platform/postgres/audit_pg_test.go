@@ -7,6 +7,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/ningzio/agent-todo/loom/internal/adapters/gitlocal"
 	"github.com/ningzio/agent-todo/loom/internal/transport/operator"
 	"github.com/ningzio/agent-todo/loom/model"
 )
@@ -88,13 +89,28 @@ func TestMissingRestoreObjects(t *testing.T) {
 	a, c, s := f.req.Actor, f.ctx, f.first
 	w := RecoveryWindow{Owner: a.OwnerID, OldEpoch: a.RecoveryEpoch, NewEpoch: "new", Permit: fixtureID(t), RestoreLSN: "0/1", ThroughLSN: "0/2", AuditRef: "fixture"}
 	mustPG(t, s.ConsumePermit(c, a, w.Permit, "send", "proof"))
+	dir := t.TempDir()
+	gitRun(t, dir, "init", "-q", "-b", "fixture")
+	head := gitCommit(t, dir, "file", "data")
+	f.code(dir, head)
 	f.claim(true)
-	mustPG(t, s.register(c, a.OwnerID, a.RecoveryEpoch, "issue", string(fixtureID(t)), f.req))
+	ref := PrivateRef("child", a, a.TaskID, 1, f.req.AttemptID)
+	writer := &faultRef{Ref: gitlocal.Ref{Repo: dir, Allowed: ref}}
+	intent := GitIntent{fixtureID(t), a.TaskID, f.req.LeaseID, 1, 1, f.input(a.TaskID), ref, gitlocal.Absent, head, dir, 1}
+	mustPG(t, s.ApplyRef(c, a, intent, writer))
+	if _, e := s.SubmitResult(c, a, f.req.LeaseID, f.result, "omit-ref", []byte("{}")); e == nil {
+		t.Fatal("omitted delivery")
+	}
+	f.exec("DELETE FROM ref_issues WHERE owner_id=$1", a.OwnerID)
+	f.exec("DELETE FROM effects WHERE owner_id=$1", a.OwnerID)
 	f.exec("DELETE FROM attempts WHERE owner_id=$1", a.OwnerID)
 	f.exec("DELETE FROM once_use_consumptions WHERE owner_id=$1", a.OwnerID)
 	mustPG(t, s.FreezeOwner(c, a.OwnerID, w.OldEpoch, w.NewEpoch))
 	sealFixture(t, s, &w)
 	mustPG(t, s.RestoreDenials(c, w))
+	if s.ApplyRef(c, a, intent, writer) == nil || writer.calls != 1 || f.number("SELECT count(*) FROM effects WHERE owner_id=$1", a.OwnerID) != 0 {
+		t.Fatal("reissued absent effect")
+	}
 	if f.number("SELECT count(*) FROM once_use_consumptions WHERE owner_id=$1", a.OwnerID) != 1 {
 		t.Fatal("lost permit")
 	}
@@ -137,5 +153,23 @@ func TestReviewMissingAudit(t *testing.T) {
 	}
 	if _, e = s.Claim(f.ctx, f.req); e == nil {
 		t.Fatal("issued execution without ledger")
+	}
+}
+
+func TestInterruptedAuthorization(t *testing.T) {
+	for _, kind := range []string{"grant.revoked", "missing"} {
+		t.Run(kind, func(t *testing.T) {
+			f := scenario(t)
+			f.claim(false)
+			a, s, c := f.req.Actor, f.first, f.ctx
+			if kind == "missing" {
+				mustPG(t, os.Remove(s.journal.Directory+"/head"))
+			} else {
+				mustPG(t, s.register(c, a.OwnerID, a.RecoveryEpoch, kind, string(a.GrantID)+"/1", a.GrantID))
+			}
+			if _, e := s.StartAttempt(c, a, f.req.LeaseID, "after"); e == nil || f.number("SELECT count(*) FROM attempts WHERE owner_id=$1 AND status='running'", a.OwnerID) != 0 {
+				t.Fatal("launched without authority")
+			}
+		})
 	}
 }

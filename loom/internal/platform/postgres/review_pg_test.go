@@ -25,16 +25,20 @@ func (w *barrierWriter) CAS(context.Context, string, string, string) error { w.c
 
 func TestReviewIssue(t *testing.T) {
 	f := scenario(t)
-	f.code("repo", "1111111111111111111111111111111111111111")
+	dir := t.TempDir()
+	gitRun(t, dir, "init", "-q", "-b", "fixture")
+	head := gitCommit(t, dir, "file", "data")
+	f.code(dir, head)
 	f.claim(true)
 	a, c := f.req.Actor, f.ctx
-	w := &barrierWriter{old: gitlocal.Absent, read: func() {
+	ref := PrivateRef("child", a, a.TaskID, 1, f.req.AttemptID)
+	w := &faultRef{Ref: gitlocal.Ref{Repo: dir, Allowed: ref}, afterRead: func() {
 		_, e := f.second.RevokeGrant(c, a.OwnerID, a.GrantID, a.OwnerID, a.RecoveryEpoch, 1)
 		mustPG(t, e)
 	}}
-	x := GitIntent{fixtureID(t), a.TaskID, f.req.LeaseID, 1, 1, f.input(a.TaskID), PrivateRef("child", a, a.TaskID, 1, f.req.AttemptID), w.old, "1111111111111111111111111111111111111111", "repo", 1}
-	if f.first.ApplyRef(c, a, x, w) == nil || w.called != 0 || f.number("SELECT count(*) FROM grants WHERE owner_id=$1 AND status='revoked'", a.OwnerID) != 1 {
-		t.Fatalf("CASCalls=%d after revoke", w.called)
+	x := GitIntent{fixtureID(t), a.TaskID, f.req.LeaseID, 1, 1, f.input(a.TaskID), ref, gitlocal.Absent, head, dir, 1}
+	if f.first.ApplyRef(c, a, x, w) == nil || w.calls != 0 || f.number("SELECT count(*) FROM grants WHERE owner_id=$1 AND status='revoked'", a.OwnerID) != 1 {
+		t.Fatalf("CASCalls=%d after revoke", w.calls)
 	}
 }
 

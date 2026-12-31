@@ -4,10 +4,7 @@ package postgres
 
 import (
 	"crypto/sha256"
-	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/ningzio/agent-todo/loom/internal/adapters/gitlocal"
@@ -21,6 +18,7 @@ func TestRestoreEffect(t *testing.T) {
 	gitRun(t, dir, "init", "-q", "-b", "fixture")
 	next := gitCommit(t, dir, "x", "delivered")
 	p.code(dir, next)
+	p.req.ProviderRequests = []ProviderRequest{{"provider-request-1", 3}}
 	p.claim(true)
 	ref := PrivateRef("child", a, a.TaskID, 1, p.req.AttemptID)
 	w := &faultRef{Ref: gitlocal.Ref{Repo: dir, Allowed: ref}}
@@ -30,14 +28,10 @@ func TestRestoreEffect(t *testing.T) {
 	sha := fmt.Sprintf("%x", sha256.Sum256(blob))
 	p.exec("INSERT INTO artifacts(owner_id,artifact_id,kind,object_uri,immutable_version,sha256,size_bytes,status) VALUES($1,$2,'file','fixture','v1',$3,$4,'verified')", a.OwnerID, artifact, sha, len(blob))
 	window := RecoveryWindow{Owner: a.OwnerID, OldEpoch: a.RecoveryEpoch, NewEpoch: "restored", RestoreLSN: p.point(t), AuditRef: "billing-and-git"}
-	record := ExternalRecord{window, p.req.AttemptID, artifact, x, "v1", "provider-request-1"}
-	path := filepath.Join(t.TempDir(), "intent")
-	mustPG(t, writeAudit(t, path, record))
+	record := ExternalRecord{window, p.req.AttemptID, artifact, x, "v1", "provider-request-1", "bill-1"}
 	mustPG(t, p.first.ApplyRef(c, a, x, w))
 	actual := int64(4)
-	mustPG(t, writeAudit(t, path+".usage", actual))
-	p.exec(`INSERT INTO usage_updates(owner_id,attempt_id,usage_seq,provider_ref,cumulative_usage) VALUES($1,$2,1,$3,'{"units":4}')`, a.OwnerID, p.req.AttemptID, record.Provider)
-	mustPG(t, p.first.Account(c, a.OwnerID, p.req.AttemptID, actual, true, record.Provider))
+	mustPG(t, p.first.AccountRequest(c, a.OwnerID, p.req.AttemptID, record.Provider, actual, true, record.Settlement))
 	var high string
 	mustPG(t, p.db.QueryRow("SELECT pg_current_wal_flush_lsn()::text").Scan(&high))
 	s := p.restore(t)
@@ -50,18 +44,17 @@ func TestRestoreEffect(t *testing.T) {
 		t.Fatal("past target")
 	}
 	mustPG(t, s.FreezeOwner(c, a.OwnerID, window.OldEpoch, window.NewEpoch))
-	var recovered ExternalRecord
-	b, e := os.ReadFile(path)
-	mustPG(t, e)
-	mustPG(t, json.Unmarshal(b, &recovered))
+	recovered := record
 	recovered.Window.ThroughLSN = high
 	sealFixture(t, s, &recovered.Window)
 	tip, e := w.Read(c, ref)
 	mustPG(t, e)
-	var usage int64
-	b, e = os.ReadFile(path + ".usage")
-	mustPG(t, e)
-	mustPG(t, json.Unmarshal(b, &usage))
+	usage := actual
+	badRecord := recovered
+	badRecord.Provider = "different-request"
+	if s.RecoverEffect(c, badRecord, Observation{tip, &usage, blob}) == nil || count() != 0 {
+		t.Fatal("misattributed settlement")
+	}
 	for _, bad := range []Observation{{x.Old, &usage, blob}, {tip, nil, blob}, {tip, &usage, nil}, {tip, &usage, []byte("bad")}} {
 		if s.RecoverEffect(c, recovered, bad) == nil || count() != 0 {
 			t.Fatal("partial reconciliation")

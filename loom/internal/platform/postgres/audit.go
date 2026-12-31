@@ -184,3 +184,31 @@ func (s *A3A4Store) ConsumePermit(ctx context.Context, a A3A4Actor, id model.ID,
 		return appendA3A4Event(ctx, tx, a.OwnerID, a.WorkflowID, a.AgentID, a.RecoveryEpoch, "permit.consumed", rev, map[string]any{"task_id": a.TaskID, "permit_id": id, "evidence": proof}, new([]string))
 	})
 }
+
+// A synced revocation is a denial even if the process lost its PG commit.
+// Check before opening a transaction. A concurrent change still takes the
+// exclusive authorization guard and invalidates the version in PostgreSQL.
+func (j *AuditJournal) checkAuthority(a A3A4Actor) error {
+	entries, _, err := j.scan(nil)
+	if err != nil {
+		return err
+	}
+	for _, r := range entries {
+		if r.Owner != a.OwnerID || r.Epoch != a.RecoveryEpoch {
+			continue
+		}
+		revoked := false
+		switch r.Kind {
+		case "grant.revoked":
+			revoked = r.SemanticID == fmt.Sprint(a.GrantID, "/", a.GrantVersion) || a.WorkflowGrantID != "" && r.SemanticID == fmt.Sprint(a.WorkflowGrantID, "/", a.WorkflowGrantVersion)
+		case "credential.revoked":
+			revoked = r.SemanticID == fmt.Sprint(a.CredentialID, "/", a.CredentialVersion)
+		case "session.revoked":
+			revoked = r.SemanticID == fmt.Sprint(a.TaskID, "/", a.SessionKey, "/", a.SessionVersion)
+		}
+		if revoked {
+			return operationError(model.ErrorAuthorizationChanged, nil)
+		}
+	}
+	return nil
+}

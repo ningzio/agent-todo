@@ -42,7 +42,7 @@ func (s *A3A4Store) protectedUntil(ctx context.Context, a A3A4Actor, action stri
 	if err != nil {
 		return err
 	}
-	if project != a.ProjectID || status != "running" && status != "open" {
+	if project != a.ProjectID || action != "grant.revoke" && status != "running" && status != "open" {
 		return operationError(model.ErrorAuthorizationChanged, nil)
 	}
 	if _, _, err = lockAgentAndInstance(ctx, tx, a, &trace); err != nil {

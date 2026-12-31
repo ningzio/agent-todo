@@ -241,6 +241,24 @@ func TestReviewMutations(t *testing.T) {
 			check("staleOrMissingAck", rule, msg, trace)
 		}
 	}
+	ack.LeaseID = e[0].LeaseID
+	for _, rule := range []string{"lease_unique", "slot_quarantine"} {
+		if got := checkRule(rule, append(e[:2:2], ack, next)); len(got) != 0 {
+			t.Fatal(rule, got)
+		}
+	}
+	for name, mutate := range map[string]func(*TraceEvent){
+		"lease":    func(v *TraceEvent) { v.LeaseID = "wrong" },
+		"attempt":  func(v *TraceEvent) { v.AttemptID = "" },
+		"instance": func(v *TraceEvent) { v.InstanceID = "different" },
+		"resource": func(v *TraceEvent) { v.ResourceID = "" },
+	} {
+		bad := ack
+		mutate(&bad)
+		trace := append(e[:2:2], bad, next)
+		check("ack-"+name, "slot_quarantine", "while quarantined", trace)
+		check("ack-"+name, "lease_unique", "overlapping leases", trace)
+	}
 	e = passingEvents("pitr_no_resurrection")
 	use := e[1]
 	use.Consumed = false

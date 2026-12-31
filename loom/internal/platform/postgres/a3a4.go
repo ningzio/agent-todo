@@ -306,7 +306,7 @@ func (store *A3A4Store) preflight(actor A3A4Actor, action string) error {
 	if err != nil || !scopeContains(outerScopes, action) {
 		return operationError(model.ErrorPermissionDenied, nil)
 	}
-	return nil
+	return store.journal.checkAuthority(actor)
 }
 
 func (actor A3A4Actor) guardKeys() []string {
@@ -575,10 +575,8 @@ func (store *A3A4Store) CreateGrant(ctx context.Context, spec GrantSpec) (GrantS
 	subject := subjectKey(spec.AgentID)
 	guard := grantGuardKey(subject, scopeKey)
 	trace := make([]string, 0, 3)
-	{
-		if e := store.admission(ctx, spec.OwnerID); e != nil {
-			return GrantState{}, e
-		}
+	if e := store.admission(ctx, spec.OwnerID); e != nil {
+		return GrantState{}, e
 	}
 	auditErr := store.register(ctx, spec.OwnerID, spec.RecoveryEpoch, "grant.create", string(spec.GrantID), spec)
 	if auditErr != nil {
@@ -669,6 +667,11 @@ func (store *A3A4Store) changeGrant(ctx context.Context, ownerID, grantID, actor
 			return GrantState{}, e
 		}
 	}
+	if op, controlled := ctx.Value(operatorActor{}).(A3A4Actor); controlled {
+		if err = store.protected(context.WithValue(ctx, approvalProbe{}, true), op, "grant.revoke", func(*sql.Tx, authSnapshot, int64) error { return nil }); err != nil {
+			return GrantState{}, err
+		}
+	}
 	auditErr := store.register(ctx, ownerID, recoveryEpoch, "grant."+nextStatus, fmt.Sprint(grantID, "/", expectedVersion), []any{actorID, grantID, expectedVersion, nextStatus, actions})
 	if auditErr != nil && nextStatus != "revoked" {
 		return GrantState{}, auditErr
@@ -681,9 +684,6 @@ func (store *A3A4Store) changeGrant(ctx context.Context, ownerID, grantID, actor
 	op, controlled := ctx.Value(operatorActor{}).(A3A4Actor)
 	keys := []string{guard}
 	if controlled {
-		if err = store.preflight(op, "grant.revoke"); err != nil {
-			return GrantState{}, err
-		}
 		keys = op.guardKeys()
 	}
 	if err = lockGuards(ctx, tx, ownerID, keys, nil, &trace); err != nil {

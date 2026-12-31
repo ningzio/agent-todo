@@ -770,3 +770,26 @@ func assertLegacyMigrationLedgerRejected(t *testing.T, ctx context.Context, db *
 		t.Fatalf("legacy ledger preservation = rows:%d core_tables:%d, want 1/0", legacyRows, coreTables)
 	}
 }
+
+func TestMigrationAtomicFailure(t *testing.T) {
+	if os.Getenv("LOOM_PG_FIXTURE") != "1" {
+		t.Skip("isolated fixture required")
+	}
+	db := fixturePool(t)
+	ctx := t.Context()
+	mustPG(t, ApplyMigrations(ctx, db))
+	bad := migration{version: "rollback_probe", checksum: "probe", up: `CREATE TABLE IF NOT EXISTS rollback_probe (owner_id uuid NOT NULL);
+ CREATE INDEX IF NOT EXISTS rollback_probe_idx ON rollback_probe (missing_column);`}
+	err := applyMigration(ctx, db, bad)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "42703" {
+		t.Fatalf("wanted PostgreSQL undefined_column after table creation, got %v", err)
+	}
+	var clean bool
+	mustPG(t, db.QueryRowContext(ctx, `SELECT to_regclass('rollback_probe') IS NULL AND NOT EXISTS(SELECT FROM loom_schema_migrations WHERE version='rollback_probe')`).Scan(&clean))
+	if !clean {
+		t.Fatal("partial schema or ledger survived failure")
+	}
+	assertMigrationLedgerRows(t, ctx, db, 3)
+	assertCoreSchema(t, ctx, db, true)
+}

@@ -5,11 +5,8 @@ package postgres
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
-	"errors"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -90,32 +87,10 @@ pg_ctl -D "$1" -l "$1/log" -w start || { tail -25 "$1/log"; exit 1; }`, "restore
 	return s
 }
 
-func writeAudit(t *testing.T, path string, v any) error {
-	t.Helper()
-	b, e := json.Marshal(v)
-	if e != nil {
-		return e
-	}
-	f, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if e != nil {
-		return e
-	}
-	if _, e = f.Write(b); e == nil {
-		e = f.Sync()
-	}
-	return errors.Join(e, f.Close())
-}
-
 func TestRestoreDenials(t *testing.T) {
 	p := backup(t)
 	c, a := p.ctx, p.req.Actor
 	w := RecoveryWindow{Owner: a.OwnerID, Credential: a.CredentialID, Permit: fixtureID(t), OldEpoch: a.RecoveryEpoch, NewEpoch: "next", RestoreLSN: p.point(t), AuditRef: "audit-1"}
-	dir := t.TempDir()
-	path := filepath.Join(dir, "intent")
-	if writeAudit(t, filepath.Join(dir, "missing", "intent"), w) == nil {
-		t.Fatal("audit available")
-	}
-	mustPG(t, writeAudit(t, path, w))
 	mustPG(t, p.first.ConsumePermit(c, a, w.Permit, "send", "initial"))
 	spec := p.cred
 	spec.Status = "revoked"
@@ -135,10 +110,7 @@ func TestRestoreDenials(t *testing.T) {
 	if s.RestoreDenials(c, w) == nil {
 		t.Fatal("unsealed coverage")
 	}
-	b, e := os.ReadFile(path)
-	mustPG(t, e)
-	var observed RecoveryWindow
-	mustPG(t, json.Unmarshal(b, &observed))
+	observed := w
 	observed.ThroughLSN = high
 	sealFixture(t, s, &observed)
 	t.Log("watermark", high, "permit", observed.Permit)

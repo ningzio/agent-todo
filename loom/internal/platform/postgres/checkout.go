@@ -49,7 +49,7 @@ func verifyCheckpoint(ctx context.Context, tx *sql.Tx, a A3A4Actor, st leaseCont
 }
 
 func validateDelivery(ctx context.Context, tx *sql.Tx, a A3A4Actor, st leaseContext, payload []byte) error {
-	var code struct{ Repository, Base, Head, Ref string }
+	var code struct{ Repository, Base, Head, Ref, Tested string }
 	if json.Unmarshal(payload, &code) != nil {
 		return operationError(model.ErrorInvalidArgument, nil)
 	}
@@ -58,7 +58,18 @@ func validateDelivery(ctx context.Context, tx *sql.Tx, a A3A4Actor, st leaseCont
 	if e != nil && !errors.Is(e, sql.ErrNoRows) {
 		return e
 	}
+	if code.Tested != "" {
+		return operationError(model.ErrorStaleInput, nil)
+	}
 	if code.Head == "" && code.Ref == "" && code.Repository == "" && code.Base == "" {
+		var written bool
+		e = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM effects e JOIN inputs i ON i.owner_id=e.owner_id AND i.digest=e.manifest_digest WHERE i.owner_id=$1 AND i.task_id=$2 AND i.generation=$3 AND e.fence=$4 AND e.recovery_epoch=$5)`, a.OwnerID, a.TaskID, st.taskGeneration, st.hint.fence, a.RecoveryEpoch).Scan(&written)
+		if e != nil {
+			return e
+		}
+		if written {
+			return operationError(model.ErrorStaleInput, nil)
+		}
 		return nil
 	}
 	if repo == "" || repo != code.Repository || base != code.Base {
@@ -79,7 +90,7 @@ func validateDelivery(ctx context.Context, tx *sql.Tx, a A3A4Actor, st leaseCont
 
 // Match the local worktree to the intent before testing or publishing code.
 // The transaction then checks the same input, task, lease and effect receipt.
-func (s *A3A4Store) verifyCheckout(ctx context.Context, a A3A4Actor, lease model.ID, payload []byte) error {
+func (s *A3A4Store) verifyCheckout(ctx context.Context, a A3A4Actor, lease model.ID, action string, payload []byte) error {
 	var repo, base, proof string
 	e := s.db.QueryRowContext(ctx, `SELECT i.payload#>>'{source,code,repository}',i.payload#>>'{source,code,commit}',i.payload#>>'{source,code,evidence}'
  FROM attempts t JOIN inputs i USING(owner_id,task_id,input_id,generation) JOIN leases l USING(owner_id,task_id,attempt_id)
@@ -93,7 +104,7 @@ func (s *A3A4Store) verifyCheckout(ctx context.Context, a A3A4Actor, lease model
 	if proof == "" || repo == "" || base == "" {
 		return operationError(model.ErrorBlocked, nil)
 	}
-	if e = s.revalidateRunning(ctx, a, lease, permissionTaskSubmit); e != nil {
+	if e = s.revalidateRunning(ctx, a, lease, action); e != nil {
 		return e
 	}
 	var delivery struct{ Head, Tested string }

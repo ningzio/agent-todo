@@ -72,8 +72,16 @@ func TestAdmission(t *testing.T) {
 		if _, e = s.Claim(c, wrong); e == nil {
 			t.Fatal("cross-project claim")
 		}
-		_, e = s.Bind(c, subscriber(a), "unsubscribe", sub, 0)
+		sub, e = s.Bind(c, subscriber(a), "unsubscribe", sub, 0)
 		mustPG(t, e)
+		sub, e = s.Bind(c, subscriber(a), "subscribe", sub, time.Minute)
+		mustPG(t, e)
+		f.exec("UPDATE subscriptions SET expires_at=now() WHERE owner_id=$1 AND subscription_id=$2", a.OwnerID, sub.ID)
+		expired, e := s.Bind(c, subscriber(a), "", Subscription{}, 0)
+		mustPG(t, e)
+		if expired.Status != "expired" {
+			t.Fatal("TTL", expired)
+		}
 		f.claim(true)
 		again, e := s.Claim(c, f.req)
 		mustPG(t, e)

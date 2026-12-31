@@ -249,6 +249,20 @@ func TestDependencyReopen(t *testing.T) {
 			t.Fatal("missing clean checkpoint")
 		}
 		mustPG(t, s.SaveCleanBase(c, f.req, 1))
+		bad := x
+		bad.Children = append([]ChildSpec(nil), x.Children...)
+		bad.Children[1].Ceiling = []string{"unauthorized"}
+		if e := s.Expand(c, a, bad); e == nil {
+			t.Fatal("delegation escalation")
+		}
+		bad.Children[0].DependsOn = []model.ID{x.Children[1].ID}
+		bad.Children[1] = x.Children[1]
+		if e := s.Expand(c, a, bad); e == nil {
+			t.Fatal("cyclic graph")
+		}
+		if f.number("SELECT count(*) FROM tasks WHERE owner_id=$1", a.OwnerID) != 1 {
+			t.Fatal("partial graph")
+		}
 		mustPG(t, s.Expand(c, a, x))
 		f.stop(f.req)
 		_, A := f.publish(x.Children[0].ID, x.Round, "", "", "")

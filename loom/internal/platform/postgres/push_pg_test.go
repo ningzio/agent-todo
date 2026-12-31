@@ -199,6 +199,12 @@ func TestReviewProject(t *testing.T) {
 	var reqs []ClaimRequest
 	for range 2 {
 		r := f.other(false)
+		session := f.session
+		session.TaskID = r.Actor.TaskID
+		session.SessionKey = "future/" + string(session.TaskID)
+		r.Actor.SessionKey = session.SessionKey
+		_, _, e := s.SetTaskSessionPermissions(c, session)
+		mustPG(t, e)
 		f.exec("UPDATE tasks SET current_dispatch_id=NULL,current_dispatch_generation=NULL WHERE owner_id=$1 AND task_id=$2", a.OwnerID, r.Actor.TaskID)
 		if _, err := s.Offer(c, subscriber(a), r.Actor, time.Minute); err == nil {
 			t.Fatal("self offer")

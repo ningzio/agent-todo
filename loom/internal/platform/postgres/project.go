@@ -54,6 +54,9 @@ func (s *A3A4Store) project(ctx context.Context, p ProjectSubscriptionActor, act
 	if a.GrantVersion < 1 || a.CredentialVersion < 1 || a.RecoveryEpoch == "" || action == "assignment.subscribe" && (p.Destination == "" || p.Filter != "dispatch.offered") {
 		return operationError(model.ErrorInvalidArgument, nil)
 	}
+	if e := s.journal.checkAuthority(a); e != nil {
+		return e
+	}
 	keys := a.guardKeys()[:2]
 	versions := map[string]int64{keys[0]: a.CredentialVersion, keys[1]: a.GrantVersion}
 	if target != nil {

@@ -644,11 +644,19 @@ func checkRemoteCAS(events []TraceEvent) []string {
 
 func checkSlotQuarantine(events []TraceEvent) []string {
 	blocked := map[string]TraceEvent{}
+	allocations := map[string]TraceEvent{}
 	blockedFound := false
 	var failures []string
 	for _, event := range events {
+		if event.Kind == "claim" && event.Outcome == OutcomeAccepted {
+			allocations[event.ResourceID] = event
+		}
 		if event.Kind == "slot" && (event.Status == "quarantine" || event.Status == "unknown" || event.Status == "occupied" && event.PhysicalRunning) {
 			if _, held := blocked[event.ResourceID]; !held {
+				prior := allocations[event.ResourceID]
+				if event.LeaseID == "" && event.AttemptID == prior.AttemptID && event.InstanceID == prior.InstanceID && event.InstanceGeneration == prior.InstanceGeneration {
+					event.LeaseID = prior.LeaseID
+				}
 				blocked[event.ResourceID] = event
 			}
 			blockedFound = true

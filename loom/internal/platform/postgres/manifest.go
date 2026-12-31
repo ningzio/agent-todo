@@ -139,7 +139,7 @@ func (s *A3A4Store) TestCandidate(ctx context.Context, a A3A4Actor, x GitIntent,
 	if err != nil {
 		return err
 	}
-	if err = s.verifyCheckout(ctx, a, x.Lease, raw); err != nil {
+	if err = s.verifyCheckout(ctx, a, x.Lease, permissionTaskEffect, raw); err != nil {
 		return err
 	}
 	var deadline time.Time

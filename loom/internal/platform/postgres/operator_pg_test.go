@@ -60,6 +60,7 @@ func TestCLI(t *testing.T) {
 	call("unblock", "", "blocked", false)
 	call("unblock", "approved-rework", "blocked", false)
 	call("unblock", "approved-unblock", "unblock committed", true)
+	call("unblock", "approved-unblock", "blocked", false)
 	call("candidates", "", "push_assigned", true)
 	f.claim(true)
 	_, e = f.first.SubmitResult(f.ctx, f.req.Actor, f.req.LeaseID, f.result, "done", json.RawMessage("{}"))

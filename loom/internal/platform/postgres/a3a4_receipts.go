@@ -610,7 +610,7 @@ func (store *A3A4Store) SubmitResult(ctx context.Context, actor A3A4Actor, lease
 	if err != nil {
 		return "", operationError(model.ErrorInvalidArgument, nil)
 	}
-	if err = store.verifyCheckout(ctx, actor, leaseID, resultPayload); err != nil {
+	if err = store.verifyCheckout(ctx, actor, leaseID, permissionTaskSubmit, resultPayload); err != nil {
 		return "", err
 	}
 	trace := make([]string, 0, 12)
@@ -730,6 +730,7 @@ active_lease_id = NULL, updated_at = now() WHERE owner_id = $2 AND task_id = $3 
 func (store *A3A4Store) RevalidateEffect(ctx context.Context, actor A3A4Actor, leaseID model.ID) error {
 	return store.revalidateRunning(ctx, actor, leaseID, permissionTaskEffect)
 }
+
 func (store *A3A4Store) revalidateRunning(ctx context.Context, actor A3A4Actor, leaseID model.ID, action string) error {
 	if err := store.preflight(actor, action); err != nil {
 		return err

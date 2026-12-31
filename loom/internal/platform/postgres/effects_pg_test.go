@@ -35,9 +35,10 @@ func gitCommit(t *testing.T, dir, file, data string) string {
 
 type faultRef struct {
 	gitlocal.Ref
-	calls  int
-	fail   bool
-	before bool
+	calls     int
+	fail      bool
+	before    bool
+	afterRead func()
 }
 
 func (w *faultRef) Read(ctx context.Context, ref string) (string, error) {
@@ -45,7 +46,11 @@ func (w *faultRef) Read(ctx context.Context, ref string) (string, error) {
 		w.before = false
 		return "", errors.New("read interrupted")
 	}
-	return w.Ref.Read(ctx, ref)
+	v, e := w.Ref.Read(ctx, ref)
+	if e == nil && w.afterRead != nil {
+		w.afterRead()
+	}
+	return v, e
 }
 
 func (w *faultRef) CAS(ctx context.Context, ref, old, next string) error {
