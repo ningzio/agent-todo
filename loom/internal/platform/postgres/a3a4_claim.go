@@ -202,7 +202,12 @@ WHERE owner_id = $1 AND scope_type = $2 AND scope_id = $3 AND period_key = $4 FO
 			return ClaimResult{}, fmt.Errorf("lock budget ledger %s/%s/%s: %w", need.ScopeType, need.ScopeID, need.PeriodKey, err)
 		}
 		trace = append(trace, "budget/"+need.ScopeType+"/"+string(need.ScopeID)+"/"+need.PeriodKey)
-		if ledger.consumedUnits < 0 || ledger.reservedUnits < 0 || ledger.limitUnits < ledger.consumedUnits || need.Units > ledger.limitUnits-ledger.consumedUnits-ledger.reservedUnits {
+		var frozen bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM budget_request_reservations b JOIN budget_requests r USING(owner_id,request_id) WHERE b.owner_id=$1 AND b.ledger_key=$2 AND b.status='unknown' AND b.confirmed_units>r.requested_units)`, request.Actor.OwnerID, need.ScopeType+"/"+string(need.ScopeID)+"/"+need.PeriodKey).Scan(&frozen)
+		if err != nil {
+			return ClaimResult{}, err
+		}
+		if frozen || ledger.consumedUnits < 0 || ledger.reservedUnits < 0 || ledger.limitUnits < ledger.consumedUnits || need.Units > ledger.limitUnits-ledger.consumedUnits-ledger.reservedUnits {
 			return ClaimResult{}, operationError(model.ErrorQuotaExceeded, trace)
 		}
 		ledgers = append(ledgers, ledger)
@@ -300,7 +305,7 @@ credential_id, grant_binding_key, permission_ceiling, expires_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, clock_timestamp()+$12*interval '1 microsecond') RETURNING expires_at`, request.Actor.OwnerID, request.LeaseID, lockedHint.taskID, request.AttemptID, request.Actor.AgentID, request.Actor.InstanceID, request.Actor.InstanceGeneration, fence, request.Actor.CredentialID, snapshot.GrantBindingKey, permissionCeiling, request.LeaseTTL.Microseconds()).Scan(&expiresAt); err != nil {
 		return ClaimResult{}, fmt.Errorf("create logical lease: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE physical_slots SET status = 'occupied', instance_id = $1,
+	if _, err := tx.ExecContext(ctx, `UPDATE physical_slots SET status = 'occupied', stop_evidence_ref='', isolation_evidence_ref='', instance_id = $1,
 instance_generation = $2, attempt_id = $3, updated_at = now()
 WHERE owner_id = $4 AND resource_domain = $5 AND slot_id = $6`, request.Actor.InstanceID, request.Actor.InstanceGeneration, request.AttemptID, request.Actor.OwnerID, resourceDomain, request.SlotID); err != nil {
 		return ClaimResult{}, fmt.Errorf("reserve physical slot: %w", err)
