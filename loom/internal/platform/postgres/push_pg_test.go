@@ -50,7 +50,7 @@ func TestPush(t *testing.T) {
 			}
 			switch mode {
 			case "renew":
-				_, err = s.Bind(c, subscriber(a), "renew", sub, time.Minute)
+				sub, err = s.Bind(c, subscriber(a), "renew", sub, time.Minute)
 				mustPG(t, err)
 			case "unsubscribe":
 				_, err = s.Bind(c, subscriber(a), "unsubscribe", sub, 0)
@@ -93,7 +93,7 @@ func TestPush(t *testing.T) {
 				return
 			}
 			sent, b, event, e := s.Dequeue(c, subscriber(a))
-			if mode != "signed" {
+			if mode != "signed" && mode != "renew" {
 				if e == nil || sent.Dispatch != "" {
 					t.Fatal("unexpected delivery")
 				}
@@ -121,7 +121,7 @@ func TestPush(t *testing.T) {
 				t.Fatal(sent, b)
 			}
 			now := time.Now().UTC()
-			raw, e := json.Marshal(envelope.Message{Owner: v.Owner, Project: v.Project, Task: v.Task, Dispatch: v.Dispatch, Subscription: b.ID, Event: event, Generation: 1, Revision: 2, Epoch: v.Epoch, Sent: now})
+			raw, e := json.Marshal(envelope.Message{Owner: v.Owner, Project: v.Project, Task: v.Task, Dispatch: v.Dispatch, Subscription: b.ID, Event: event, Generation: 1, Revision: model.Generation(b.Revision), Epoch: v.Epoch, Sent: now})
 			mustPG(t, e)
 			pub, priv, e := ed25519.GenerateKey(nil)
 			mustPG(t, e)
@@ -262,4 +262,102 @@ func TestOfferWorkflowCeiling(t *testing.T) {
 	scheduler.WorkflowGrantVersion = 1
 	_, e = s.Offer(c, scheduler, a, time.Minute)
 	f.reject("workflow scope", e, model.ErrorPermissionDenied, nil)
+}
+
+func TestRenewOutbox(t *testing.T) {
+	for _, mode := range []string{"pending", "retry", "ackRace", "rebind"} {
+		t.Run(mode, func(t *testing.T) {
+			f := scenario(t)
+			a, s, c := f.req.Actor, f.first, f.ctx
+			p := subscriber(a)
+			bind := func(op string, sub Subscription) Subscription {
+				b, e := s.Bind(c, p, op, sub, time.Minute)
+				mustPG(t, e)
+				return b
+			}
+			b := bind("subscribe", Subscription{Target: p.Destination})
+			other := p
+			other.ProjectID, other.GrantID = fixtureID(t), fixtureID(t)
+			g := f.grant
+			g.ProjectID, g.GrantID = other.ProjectID, other.GrantID
+			_, err := s.CreateGrant(c, g)
+			mustPG(t, err)
+			ob, err := s.Bind(c, other, "subscribe", Subscription{Target: p.Destination}, time.Minute)
+			mustPG(t, err)
+			f.exec("UPDATE tasks SET current_dispatch_id=NULL,current_dispatch_generation=NULL WHERE owner_id=$1", a.OwnerID)
+			v, err := s.Offer(c, f.scheduler(a), a, time.Minute)
+			mustPG(t, err)
+			f.req.DispatchID = v.Dispatch
+			empty := func(who ProjectSubscriptionActor) {
+				t.Helper()
+				if got, _, _, e := s.Dequeue(c, who); !errors.Is(e, sql.ErrNoRows) || got.Dispatch != "" {
+					t.Fatalf("unexpected delivery %+v %v", got, e)
+				}
+			}
+			var event model.ID
+			receive := func() {
+				t.Helper()
+				got, current, id, e := s.Dequeue(c, p)
+				mustPG(t, e)
+				if got != v || current != b || id == "" || event != "" && event != id {
+					t.Fatal(got, current, id)
+				}
+				event = id
+			}
+			if mode != "pending" {
+				receive()
+			}
+			if mode == "rebind" {
+				b = bind("unsubscribe", b)
+				empty(p)
+				if next := bind("subscribe", b); next.ID == b.ID {
+					t.Fatal("reused route")
+				}
+			} else {
+				ack := make(chan error, 1)
+				if mode == "ackRace" {
+					go func(id model.ID) { ack <- f.second.Acknowledge(c, p, event, id) }(b.ID)
+				}
+				b = bind("renew", b)
+				if mode == "ackRace" {
+					mustPG(t, <-ack)
+				}
+				ob, err = s.Bind(c, other, "renew", ob, time.Minute)
+				mustPG(t, err)
+				if ob.Revision != b.Revision {
+					t.Fatal("different revisions")
+				}
+				empty(other)
+				if mode == "retry" {
+					empty(p)
+				}
+			}
+			list, err := s.Assignments(c, p, v.Dispatch)
+			mustPG(t, err)
+			if len(list) != 1 || list[0] != v {
+				t.Fatal(list)
+			}
+			due := func() {
+				f.exec("UPDATE wake_outbox SET next_attempt_at=now() WHERE owner_id=$1 AND destination_key=$2", a.OwnerID, string(b.ID))
+			}
+			due()
+			if mode != "rebind" {
+				if mode == "ackRace" {
+					empty(p)
+				}
+				if mode != "ackRace" {
+					receive()
+				}
+				if s.Acknowledge(c, other, event, b.ID) == nil {
+					t.Fatal("other project acknowledged")
+				}
+				for range 2 {
+					mustPG(t, s.Acknowledge(c, p, event, b.ID))
+				}
+				due()
+			}
+			empty(p)
+			f.claim(false)
+		})
+	}
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/ningzio/agent-todo/loom/model"
@@ -256,9 +255,12 @@ func (s *A3A4Store) Dequeue(ctx context.Context, p ProjectSubscriptionActor) (In
 		if err != nil {
 			return err
 		}
+		// A renewal advances the revision but preserves the subscription ID.
+		// A new binding (even after expiry) gets a fresh ID. Keep the original
+		// event, retry deadline and acknowledgement across live renewals.
 		for _, v = range offers {
 			err = tx.QueryRowContext(ctx, `UPDATE wake_outbox SET retry_count=retry_count+1,next_attempt_at=clock_timestamp()+interval '15 seconds'
- WHERE owner_id=$1 AND destination_key=$2 AND delivery_metadata->>'revision'=$3 AND delivery_metadata->>'dispatch_id'=$4 AND delivered_at IS NULL AND next_attempt_at<=clock_timestamp() AND clock_timestamp()<$5 RETURNING event_id`, a.OwnerID, string(b.ID), fmt.Sprint(b.Revision), string(v.Dispatch), b.Expires).Scan(&event)
+ WHERE owner_id=$1 AND destination_key=$2 AND (delivery_metadata->>'revision')::bigint BETWEEN 1 AND $3 AND delivery_metadata->>'dispatch_id'=$4 AND delivered_at IS NULL AND next_attempt_at<=clock_timestamp() AND clock_timestamp()<$5 RETURNING event_id`, a.OwnerID, string(b.ID), b.Revision, string(v.Dispatch), b.Expires).Scan(&event)
 			if !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
