@@ -77,7 +77,9 @@ func validateList(ctx context.Context, tx *sql.Tx, a A3A4Actor, list *ChildList)
 			return err
 		}
 		var valid bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM inputs WHERE owner_id=$1 AND task_id=$2 AND generation=$3 AND digest=$4)`, a.OwnerID, x.Task, x.Generation, x.Input).Scan(&valid); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM inputs WHERE owner_id=$1 AND task_id=$2 AND generation=$3 AND digest=$4
+ AND payload#>'{source,dependencies}'=coalesce((SELECT jsonb_agg(jsonb_build_array(edge_id,result_id,result_version,result_digest,binding_status) ORDER BY edge_id)
+ FROM input_bindings WHERE owner_id=$1 AND task_id=$2 AND generation=$3),'[]'))`, a.OwnerID, x.Task, x.Generation, x.Input).Scan(&valid); err != nil {
 			return err
 		}
 		if !valid {
@@ -159,16 +161,22 @@ func checkItems(list *ChildList, m gitlocal.Manifest) error {
 	}
 	byID := map[model.ID]ChildResult{}
 	for _, x := range list.Items {
-		if x.Head != "" {
-			byID[x.Task] = x
-		}
+		byID[x.Task] = x
 	}
-	if len(m.Items) != len(byID) {
+	if len(m.Items)+len(m.Data) != len(byID) {
 		return stale
+	}
+	for _, d := range m.Data {
+		x, ok := byID[d.Task]
+		if !ok || x.Head != "" || d.Result != x.Result || d.Version != x.Version || d.Input != x.Input || !slices.Equal(d.Requires, x.Requires) {
+			return stale
+		}
+		delete(byID, d.Task)
 	}
 	for _, item := range m.Items {
 		x, ok := byID[item.Task]
-		if !ok || item.Result != x.Result || item.Version != x.Version || item.Input != x.Input || item.Base != x.Base || item.Head != x.Head || !slices.Equal(item.Requires, x.Requires) {
+		delete(byID, item.Task)
+		if !ok || x.Head == "" || item.Result != x.Result || item.Version != x.Version || item.Input != x.Input || item.Base != x.Base || item.Head != x.Head || !slices.Equal(item.Requires, x.Requires) {
 			return stale
 		}
 	}

@@ -98,6 +98,10 @@ func (s *A3A4Store) Expand(ctx context.Context, a A3A4Actor, x Expansion) error 
 	if err = invalidateAcceptance(ctx, tx, a.OwnerID, a.TaskID); err != nil {
 		return err
 	}
+	retired, err := retireRound(ctx, tx, a)
+	if err != nil {
+		return err
+	}
 	if _, err = tx.ExecContext(ctx, "UPDATE child_rounds SET status='superseded' WHERE owner_id=$1 AND parent_task_id=$2 AND status='active'", a.OwnerID, a.TaskID); err != nil {
 		return err
 	}
@@ -132,7 +136,7 @@ func (s *A3A4Store) Expand(ctx context.Context, a A3A4Actor, x Expansion) error 
 	if _, err = tx.ExecContext(ctx, `UPDATE tasks SET status='waiting_children',round_id=$3,active_lease_id=NULL,current_dispatch_id=NULL,current_dispatch_generation=NULL WHERE owner_id=$1 AND task_id=$2`, a.OwnerID, a.TaskID, x.Round); err != nil {
 		return err
 	}
-	if err = appendA3A4Event(ctx, tx, a.OwnerID, a.WorkflowID, a.AgentID, a.RecoveryEpoch, "parent.yield", rev+1, map[string]any{"task_id": a.TaskID, "round_id": x.Round, "cancel_previous": true, "attempt": st.hint.attemptID}, &trace); err != nil {
+	if err = appendA3A4Event(ctx, tx, a.OwnerID, a.WorkflowID, a.AgentID, a.RecoveryEpoch, "parent.yield", rev+1, map[string]any{"task_id": a.TaskID, "round_id": x.Round, "cancel_previous": true, "attempt": st.hint.attemptID, "retired_children": retired}, &trace); err != nil {
 		return err
 	}
 	return commitAuthorized(ctx, tx, a, st.leaseExpiresAt, model.ErrorStaleLease, trace)
@@ -279,4 +283,37 @@ func (s *A3A4Store) EditRound(ctx context.Context, a A3A4Actor, x Expansion, chi
 		return err
 	}
 	return commitAuthorized(ctx, tx, a, time.Time{}, "", trace)
+}
+
+// The workflow is locked for replacement. Withdraw old invitations and fence
+// workers before switching the parent pointer. Only ConfirmStop frees a slot.
+func retireRound(ctx context.Context, tx *sql.Tx, a A3A4Actor) ([]model.ID, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT t.task_id FROM tasks t JOIN child_rounds r USING(owner_id,parent_task_id,round_id)
+ WHERE t.owner_id=$1 AND t.parent_task_id=$2 AND r.status='active'
+ AND (t.active_lease_id IS NOT NULL OR t.status='ready' AND t.current_dispatch_id IS NOT NULL)
+ ORDER BY t.task_id`, a.OwnerID, a.TaskID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var ids []model.ID
+	for rows.Next() {
+		var id model.ID
+		if err = rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		if err = retireExecution(ctx, tx, a.OwnerID, id); err != nil {
+			return nil, err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE tasks SET active_lease_id=NULL,current_dispatch_id=NULL,current_dispatch_generation=NULL WHERE owner_id=$1 AND task_id=$2`, a.OwnerID, id); err != nil {
+			return nil, err
+		}
+	}
+	return ids, nil
 }

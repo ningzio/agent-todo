@@ -48,7 +48,7 @@ COALESCE(
  AND ag.status='active' AND ai.status='active' AND ai.generation=$8
  AND (ai.expires_at IS NULL OR ai.expires_at>clock_timestamp()),false),
 COALESCE(t.task_id IS NOT NULL AND t.workflow_id=$5 AND w.project_id=$4
- AND w.status NOT IN ('cancelled','failed') AND t.generation=cr.execution_generation,false),
+ AND w.status NOT IN ('cancelled','failed') AND t.generation=cr.execution_generation AND `+currentRound+`,false),
 COALESCE(l.lease_id IS NOT NULL AND l.task_id=$6 AND l.agent_id=$24 AND l.instance_id=$7
  AND l.instance_generation=$8 AND l.credential_id=$2 AND l.grant_binding_key=$18
  AND l.fence=t.fence AND a.attempt_id=cr.attempt_id AND a.task_id=t.task_id
@@ -414,7 +414,7 @@ WHERE owner_id = $1 AND lease_id = $2 AND task_id=$3 AND attempt_id=$4 AND agent
 	var lockedGeneration, lockedDefinitionRevision int64
 	var lockedDispatch, lockedActiveLease sql.NullString
 	err = tx.QueryRowContext(ctx, `SELECT status, generation, definition_rev, current_dispatch_id, active_lease_id
-FROM tasks WHERE owner_id = $1 AND task_id = $2 AND fence=$3 AND workflow_id=$4 FOR UPDATE`, actor.OwnerID, hint.taskID, hint.fence, actor.WorkflowID).
+FROM tasks t WHERE owner_id = $1 AND task_id = $2 AND fence=$3 AND workflow_id=$4 AND `+currentRound+` FOR UPDATE`, actor.OwnerID, hint.taskID, hint.fence, actor.WorkflowID).
 		Scan(&lockedTaskStatus, &lockedGeneration, &lockedDefinitionRevision, &lockedDispatch, &lockedActiveLease)
 	if errors.Is(err, sql.ErrNoRows) {
 		return state, operationError(model.ErrorStaleLease, *trace)

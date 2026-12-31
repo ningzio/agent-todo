@@ -7,6 +7,14 @@ import (
 	"github.com/ningzio/agent-todo/loom/model"
 )
 
+// A child cannot prove currency from its own round_id alone. All execution
+// queries use alias t for the task, under the workflow lock.
+const currentRound = `(t.parent_task_id IS NULL OR EXISTS (
+ SELECT FROM child_rounds crd JOIN tasks parent ON parent.owner_id=crd.owner_id
+ AND parent.task_id=crd.parent_task_id AND parent.round_id=crd.round_id
+ WHERE crd.owner_id=t.owner_id AND crd.parent_task_id=t.parent_task_id
+ AND crd.round_id=t.round_id AND crd.status='active' AND parent.workflow_id=t.workflow_id))`
+
 // Check both directions: an extra binding is as invalid as a missing edge.
 func currentInputs(ctx context.Context, tx *sql.Tx, a A3A4Actor) error {
 	var ok bool

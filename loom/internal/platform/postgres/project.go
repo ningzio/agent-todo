@@ -132,7 +132,7 @@ func projectOffers(ctx context.Context, tx *sql.Tx, a A3A4Actor, id model.ID) ([
  LEFT JOIN grants g ON g.owner_id=d.owner_id AND g.project_id=d.project_id AND g.workflow_id=d.workflow_id AND g.subject_key=$6
  WHERE d.owner_id=$1 AND d.project_id=$2 AND d.agent_id=$3 AND d.recovery_epoch=$4 AND ($5='' OR d.dispatch_id::text=$5)
  AND d.status='offered' AND d.dispatch_expires_at>clock_timestamp() AND w.status IN ('open','running') AND w.graph_rev=d.graph_rev
- AND t.current_dispatch_id=d.dispatch_id AND t.current_dispatch_generation=d.generation AND t.generation=d.generation AND t.status='ready' AND t.active_lease_id IS NULL AND d.round_id IS NOT DISTINCT FROM t.round_id
+ AND t.current_dispatch_id=d.dispatch_id AND t.current_dispatch_generation=d.generation AND t.generation=d.generation AND t.status='ready' AND t.active_lease_id IS NULL AND d.round_id IS NOT DISTINCT FROM t.round_id AND `+currentRound+`
  AND d.authorization_binding->>'credential_id'=$7 AND d.authorization_binding->>'credential_version'=$8 AND d.authorization_binding->>'grant_id'=$9 AND d.authorization_binding->>'grant_version'=$10
  AND i.status='active' AND (i.expires_at IS NULL OR i.expires_at>clock_timestamp()) AND s.status='active' AND s.version::text=d.authorization_binding->>'session_version'
  AND s.instance_id::text=d.authorization_binding->>'instance_id' AND s.instance_generation::text=d.authorization_binding->>'instance_generation'

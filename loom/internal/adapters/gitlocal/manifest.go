@@ -18,7 +18,18 @@ type Change struct {
 	Reused            bool
 	Revalidation      string
 }
+
+// DataResult is an accepted report, never a Git step. Its own upstream
+// dependencies still impose ordering on consumers of the report.
+type DataResult struct {
+	Task, Result model.ID
+	Version      int64
+	Input        string
+	Requires     []model.ID
+}
+
 type Manifest struct {
+	Data       []DataResult `json:",omitempty"`
 	Round      model.ID
 	Generation int64
 	Base       string
@@ -31,17 +42,52 @@ func (m Manifest) Validate() error {
 	}
 	seen := map[model.ID]bool{}
 	tasks := map[model.ID]bool{}
+	data := map[model.ID][]model.ID{}
+	for _, d := range m.Data {
+		_, duplicate := data[d.Result]
+		if d.Task == "" || d.Result == "" || d.Version < 1 || d.Input == "" || tasks[d.Task] || duplicate {
+			return errors.New("invalid data result")
+		}
+		tasks[d.Task] = true
+		data[d.Result] = d.Requires
+	}
+	// Resolve only reports whose complete dependency chain is already available.
+	// Removing a report before visiting its inputs also rejects cycles.
+	var ready func(model.ID) bool
+	ready = func(id model.ID) bool {
+		if seen[id] {
+			return true
+		}
+		deps, ok := data[id]
+		if !ok {
+			return false
+		}
+		delete(data, id)
+		for _, up := range deps {
+			if !ready(up) {
+				return false
+			}
+		}
+		seen[id] = true
+		return true
+	}
 	for _, item := range m.Items {
-		if item.Task == "" || item.Result == "" || item.Version <= 0 || item.Input == "" || tasks[item.Task] || seen[item.Result] || !oid.MatchString(item.Head) || item.Base != m.Base || item.Reused && item.Revalidation == "" {
+		_, report := data[item.Result]
+		if item.Task == "" || item.Result == "" || item.Version <= 0 || item.Input == "" || tasks[item.Task] || seen[item.Result] || report || !oid.MatchString(item.Head) || item.Base != m.Base || item.Reused && item.Revalidation == "" {
 			return errors.New("invalid or unverified item")
 		}
 		for _, id := range item.Requires {
-			if !seen[id] {
+			if !ready(id) {
 				return errors.New("dependency_invalidated")
 			}
 		}
 		seen[item.Result] = true
 		tasks[item.Task] = true
+	}
+	for id := range data {
+		if !ready(id) {
+			return errors.New("dependency_invalidated")
+		}
 	}
 	return nil
 }

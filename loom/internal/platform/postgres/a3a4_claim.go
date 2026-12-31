@@ -303,7 +303,7 @@ FROM tasks WHERE owner_id = $1 AND task_id = $2 AND workflow_id=$3 FOR UPDATE`, 
 	}
 	trace = append(trace, "task/"+string(lockedHint.taskID))
 	var sameRound bool
-	if err = tx.QueryRowContext(ctx, `SELECT d.round_id IS NOT DISTINCT FROM t.round_id FROM assignments d JOIN tasks t USING(owner_id,task_id) WHERE d.owner_id=$1 AND d.dispatch_id=$2`, request.Actor.OwnerID, request.DispatchID).Scan(&sameRound); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT d.round_id IS NOT DISTINCT FROM t.round_id AND `+currentRound+` FROM assignments d JOIN tasks t USING(owner_id,task_id) WHERE d.owner_id=$1 AND d.dispatch_id=$2`, request.Actor.OwnerID, request.DispatchID).Scan(&sameRound); err != nil {
 		return ClaimResult{}, err
 	}
 	if !sameRound {

@@ -298,3 +298,167 @@ func TestDependencyReopen(t *testing.T) {
 		}
 	}
 }
+
+func TestMixedManifest(t *testing.T) {
+	for _, mode := range []string{"deliver", "reopen"} {
+		t.Run(mode, func(t *testing.T) {
+			f := scenario(t)
+			a, s, c := f.req.Actor, f.first, f.ctx
+			dir := t.TempDir()
+			gitRun(t, dir, "init", "-q", "-b", "fixture")
+			base := gitCommit(t, dir, "base", "parent")
+			head := gitCommit(t, dir, "implementation", "tested")
+			gitRun(t, dir, "switch", "--detach", base)
+			f.code(dir, base)
+			f.claim(true)
+			mustPG(t, s.SaveCleanBase(c, f.req, 1))
+			x := Expansion{f.req.LeaseID, fixtureID(t), []ChildSpec{f.spec(), f.spec(), f.spec()}, 1}
+			for _, i := range []int{0, 2} {
+				x.Children[i].Ceiling = []string{"task.claim", "task.start", "task.submit"}
+			}
+			x.Children[1].DependsOn = []model.ID{x.Children[0].ID}
+			x.Children[2].DependsOn = []model.ID{x.Children[1].ID}
+			mustPG(t, s.Expand(c, a, x))
+			f.stop(f.req)
+			_, analysis := f.publish(x.Children[0].ID, x.Round, dir, base, "")
+			_, code := f.publish(x.Children[1].ID, x.Round, dir, base, head)
+			_, qc := f.publish(x.Children[2].ID, x.Round, dir, base, "")
+			mustPG(t, s.ReadyParent(c, a, x.Round))
+			parent, lease := f.runChild(a.TaskID)
+			accepted, e := s.AcceptChildren(c, parent, *lease.Children)
+			mustPG(t, e)
+			code.Requires = []model.ID{analysis.Result}
+			m := gitlocal.Manifest{Round: x.Round, Generation: 1, Base: base, Items: []gitlocal.Change{code}}
+			if len(lease.Children.Items) != 3 || qc.Head != "" {
+				t.Fatal("incomplete acceptance")
+			}
+			m.Data = []gitlocal.DataResult{
+				{Task: analysis.Task, Result: analysis.Result, Version: analysis.Version, Input: analysis.Input},
+				{Task: qc.Task, Result: qc.Result, Version: qc.Version, Input: qc.Input, Requires: []model.ID{code.Result}},
+			}
+			for _, mutate := range []func(*gitlocal.Manifest){
+				func(b *gitlocal.Manifest) { b.Data[0].Version++ },
+				func(b *gitlocal.Manifest) { b.Data[0].Input = "invented" },
+				func(b *gitlocal.Manifest) { b.Data[1].Requires = nil },
+				func(b *gitlocal.Manifest) { b.Items[0].Requires = nil },
+				func(b *gitlocal.Manifest) { b.Data = b.Data[1:] },
+				func(b *gitlocal.Manifest) { b.Data[0].Requires = []model.ID{code.Result} },
+			} {
+				bad := m
+				bad.Items = append([]gitlocal.Change(nil), m.Items...)
+				bad.Data = append([]gitlocal.DataResult(nil), m.Data...)
+				mutate(&bad)
+				if _, err := s.PlanIntegration(c, parent, bad); err == nil {
+					t.Fatal("bad report accepted")
+				}
+			}
+			digest, e := s.PlanIntegration(c, parent, m)
+			mustPG(t, e)
+			ref := PrivateRef("candidate", a, x.Round, 1, "")
+			w := gitlocal.Ref{Repo: dir, Allowed: ref}
+			intent := GitIntent{fixtureID(t), x.Round, parent.LeaseID, 1, lease.Fence, digest, ref, gitlocal.Absent, base, dir, lease.Children.Revision}
+			mustPG(t, s.ApplyRef(c, a, intent, w))
+			tip, e := m.Build(c, dir, func(i int, old, next string) error {
+				if i != 0 {
+					t.Fatal("report generated Git step")
+				}
+				intent.ID, intent.Old, intent.Next = fixtureID(t), old, next
+				return s.ApplyRef(c, a, intent, w)
+			})
+			mustPG(t, e)
+			gitRun(t, dir, "switch", "--detach", tip)
+			if gitRun(t, dir, "show", tip+":implementation") != "tested" {
+				t.Fatal("missing change")
+			}
+			mustPG(t, s.TestCandidate(c, a, intent, "verified tree"))
+			intent.Ref = PrivateRef("delivery", a, x.Round, 1, "")
+			intent.ID, intent.Old = fixtureID(t), gitlocal.Absent
+			mustPG(t, s.ApplyRef(c, a, intent, gitlocal.Ref{Repo: dir, Allowed: intent.Ref}))
+			payload, e := json.Marshal(map[string]string{"acceptance": accepted, "tested": tip, "manifest": digest, "ref": intent.Ref})
+			mustPG(t, e)
+			if mode == "reopen" {
+				mustPG(t, s.ReworkChild(c, a, ChildTarget{analysis.Task, x.Round, 1, lease.Children.Revision}, analysis.Result, analysis.Version, "analysis changed", "repeat analysis"))
+				if f.number("SELECT count(*) FROM tasks WHERE owner_id=$1 AND task_id IN ($2,$3) AND generation=2 AND status='waiting' AND current_result_id IS NULL", a.OwnerID, code.Task, qc.Task) != 2 ||
+					f.number("SELECT count(*) FROM integrations WHERE owner_id=$1 AND status='superseded' AND manifest_digest=$2", a.OwnerID, digest) != 1 ||
+					f.number("SELECT count(*) FROM child_acceptances WHERE owner_id=$1 AND invalidated_at IS NULL", a.OwnerID) != 0 {
+					t.Fatal("old graph retained")
+				}
+			}
+			_, e = s.SubmitResult(c, a, parent.LeaseID, f.result, "publish", payload)
+			if mode == "reopen" {
+				if e == nil || f.number("SELECT count(*) FROM results WHERE owner_id=$1 AND task_id=$2", a.OwnerID, a.TaskID) != 0 {
+					t.Fatal("obsolete parent")
+				}
+				return
+			}
+			mustPG(t, e)
+			if f.number("SELECT count(*) FROM integrations WHERE owner_id=$1 AND status='committed'", a.OwnerID) != 1 || f.number("SELECT count(*) FROM integration_items WHERE owner_id=$1", a.OwnerID) != 1 {
+				t.Fatal("wrong integration")
+			}
+		})
+	}
+}
+
+func TestSupersededRound(t *testing.T) {
+	for _, mode := range []string{"claim", "submit"} {
+		t.Run(mode, func(t *testing.T) {
+			f := scenario(t)
+			a, s, c := f.req.Actor, f.first, f.ctx
+			f.claim(true)
+			mustPG(t, s.SaveCleanBase(c, f.req, 1))
+			x := Expansion{f.req.LeaseID, fixtureID(t), []ChildSpec{f.spec()}, 1}
+			mustPG(t, s.Expand(c, a, x))
+			f.stop(f.req)
+			r := f.offer(x.Children[0].ID, "one")
+			if mode == "submit" {
+				_, e := s.Claim(c, r)
+				mustPG(t, e)
+				_, e = s.StartAttempt(c, r.Actor, r.LeaseID, "start")
+				mustPG(t, e)
+			}
+			// Isolate the round fence: leave the child's own pointers and graph revision intact.
+			f.exec("UPDATE child_rounds SET status='superseded' WHERE owner_id=$1 AND round_id=$2", a.OwnerID, x.Round)
+			if mode == "claim" {
+				got, e := s.Claim(c, r)
+				f.reject("old round claim", e, model.ErrorStaleDispatch, got)
+			} else {
+				got, e := s.SubmitResult(c, r.Actor, r.LeaseID, fixtureID(t), "late", []byte("{}"))
+				f.reject("old round publish", e, model.ErrorStaleLease, got)
+			}
+			if f.number("SELECT count(*) FROM results WHERE owner_id=$1", a.OwnerID) != 0 {
+				t.Fatal("published old result")
+			}
+		})
+	}
+}
+
+func TestReplaceRoundWithLiveChild(t *testing.T) {
+	f := scenario(t)
+	a, s, c := f.req.Actor, f.first, f.ctx
+	f.claim(true)
+	mustPG(t, s.SaveCleanBase(c, f.req, 1))
+	x := Expansion{f.req.LeaseID, fixtureID(t), []ChildSpec{f.spec()}, 1}
+	mustPG(t, s.Expand(c, a, x))
+	f.stop(f.req)
+	// Model a blocked child becoming runnable after the parent resumes.
+	id := x.Children[0].ID
+	f.exec("UPDATE tasks SET status='waiting',blocked_by='[1]' WHERE owner_id=$1 AND task_id=$2", a.OwnerID, id)
+	mustPG(t, s.ReadyParent(c, a, x.Round))
+	parent, lease := f.runChild(a.TaskID)
+	mustPG(t, s.SaveCleanBase(c, parent, 2))
+	f.exec("UPDATE tasks SET status='ready',blocked_by='[]' WHERE owner_id=$1 AND task_id=$2", a.OwnerID, id)
+	f.exec("INSERT INTO physical_slots(owner_id,resource_domain,slot_id,status) VALUES($1,$1::uuid::text,'two','free')", a.OwnerID)
+	child := f.offer(id, "two")
+	_, e := s.Claim(c, child)
+	mustPG(t, e)
+	_, e = s.StartAttempt(c, child.Actor, child.LeaseID, "start")
+	mustPG(t, e)
+	mustPG(t, s.Expand(c, a, Expansion{parent.LeaseID, fixtureID(t), []ChildSpec{f.spec()}, lease.Children.Revision}))
+	if f.number("SELECT count(*) FROM attempts WHERE owner_id=$1 AND attempt_id=$2 AND status='revoked'", a.OwnerID, child.AttemptID) != 1 ||
+		f.number("SELECT count(*) FROM physical_slots WHERE owner_id=$1 AND attempt_id=$2 AND status='quarantine'", a.OwnerID, child.AttemptID) != 1 {
+		t.Fatal("old child execution still live")
+	}
+	got, e := s.SubmitResult(c, child.Actor, child.LeaseID, fixtureID(t), "late", []byte("{}"))
+	f.reject("late child", e, model.ErrorStaleLease, got)
+	f.stop(child)
+}

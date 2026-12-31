@@ -195,7 +195,7 @@ func (s *A3A4Store) Offer(ctx context.Context, scheduler SchedulerActor, a TaskE
 		}
 		v = Invitation{a.OwnerID, a.ProjectID, a.WorkflowID, a.TaskID, id, 0, a.RecoveryEpoch}
 		var round sql.NullString
-		err = tx.QueryRowContext(ctx, `UPDATE tasks SET current_dispatch_id=$4,current_dispatch_generation=generation WHERE owner_id=$1 AND task_id=$2 AND workflow_id=$3 AND status='ready' AND active_lease_id IS NULL AND current_dispatch_id IS NULL RETURNING generation,round_id`, a.OwnerID, a.TaskID, a.WorkflowID, id).Scan(&v.Generation, &round)
+		err = tx.QueryRowContext(ctx, `UPDATE tasks t SET current_dispatch_id=$4,current_dispatch_generation=generation WHERE owner_id=$1 AND task_id=$2 AND workflow_id=$3 AND status='ready' AND active_lease_id IS NULL AND current_dispatch_id IS NULL AND `+currentRound+` RETURNING generation,round_id`, a.OwnerID, a.TaskID, a.WorkflowID, id).Scan(&v.Generation, &round)
 		if err != nil {
 			return err
 		}
@@ -289,7 +289,7 @@ func (s *A3A4Store) Acknowledge(ctx context.Context, p ProjectSubscriptionActor,
 func (s *A3A4Store) PullCandidate(ctx context.Context, a A3A4Actor) (bool, error) {
 	var ok bool
 	err := s.protected(ctx, a, permissionTaskClaim, func(tx *sql.Tx, _ authSnapshot, _ int64) error {
-		return tx.QueryRowContext(ctx, `SELECT status='ready' AND active_lease_id IS NULL AND current_dispatch_id IS NULL FROM tasks WHERE owner_id=$1 AND task_id=$2 AND workflow_id=$3 FOR UPDATE`, a.OwnerID, a.TaskID, a.WorkflowID).Scan(&ok)
+		return tx.QueryRowContext(ctx, `SELECT status='ready' AND active_lease_id IS NULL AND current_dispatch_id IS NULL AND `+currentRound+` FROM tasks t WHERE owner_id=$1 AND task_id=$2 AND workflow_id=$3 FOR UPDATE`, a.OwnerID, a.TaskID, a.WorkflowID).Scan(&ok)
 	})
 	return err == nil && ok, err
 }
