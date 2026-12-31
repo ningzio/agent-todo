@@ -405,6 +405,13 @@ FROM grants WHERE owner_id = $1 AND grant_id = $2`, actor.OwnerID, actor.GrantID
 		return authSnapshot{}, fmt.Errorf("decode grant actions: %w", err)
 	}
 
+	if actor.WorkflowID == "" {
+		outer, e := normalizedScopes(actor.OuterScopes)
+		if e != nil || !scopeContains(intersectScopes(outer, credentialScopes, grantScopes), action) {
+			return authSnapshot{}, operationError(model.ErrorPermissionDenied, nil)
+		}
+		return authSnapshot{}, nil
+	}
 	// Lock even the absent Workflow grant. Its first creation must serialize
 	// with project-only commands, and its tombstone must never be skipped.
 	var wid model.ID
@@ -942,7 +949,7 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10,($10::jsonb->>'task_id')::uui
 		if _, err := tx.ExecContext(ctx, `INSERT INTO wake_outbox(owner_id,event_id,destination_key,delivery_metadata)
  SELECT s.owner_id,$2,s.subscription_id::text,jsonb_build_object('revision',s.revision,'dispatch_id',$4::text)
  FROM subscriptions s JOIN subscription_bindings b ON b.owner_id=s.owner_id AND b.binding_key=s.binding_key AND b.current_subscription_id=s.subscription_id AND b.revision=s.revision
- WHERE s.owner_id=$1 AND s.binding_key=$3 AND s.status='active' AND s.expires_at>clock_timestamp()`, ownerID, eventID, payload["binding"], payload["dispatch_id"]); err != nil {
+ WHERE s.owner_id=$1 AND s.filters->>'audience'=$3 AND s.status='active' AND s.expires_at>clock_timestamp()`, ownerID, eventID, payload["binding"], payload["dispatch_id"]); err != nil {
 			return err
 		}
 	}

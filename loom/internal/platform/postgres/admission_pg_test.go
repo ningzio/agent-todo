@@ -56,15 +56,15 @@ func TestAdmission(t *testing.T) {
 		f.exec("INSERT INTO budget_ledgers(owner_id,scope_type,scope_id,period_key,limit_units) VALUES($1,'project',$2,'test',30)", a.OwnerID, b.Actor.ProjectID)
 		f.exec("UPDATE tasks SET current_dispatch_id=NULL,current_dispatch_generation=NULL WHERE owner_id=$1", a.OwnerID)
 		for _, r := range []*ClaimRequest{&f.req, &b} {
-			_, e = s.Bind(c, r.Actor, "subscribe", Subscription{Target: "test"}, time.Minute)
+			_, e = s.Bind(c, subscriber(r.Actor), "subscribe", Subscription{Target: "fixture"}, time.Minute)
 			mustPG(t, e)
-			inv, e := s.Offer(c, r.Actor, time.Minute)
+			inv, e := s.Offer(c, f.scheduler(r.Actor), r.Actor, time.Minute)
 			mustPG(t, e)
 			r.DispatchID = inv.Dispatch
 		}
-		av, sub, _, e := s.Dequeue(c, a)
+		av, sub, _, e := s.Dequeue(c, subscriber(a))
 		mustPG(t, e)
-		if _, e = s.Assignments(c, b.Actor, av.Dispatch); e == nil {
+		if _, e = s.Assignments(c, subscriber(b.Actor), av.Dispatch); e == nil {
 			t.Fatal("cross-project context")
 		}
 		wrong := b
@@ -72,7 +72,7 @@ func TestAdmission(t *testing.T) {
 		if _, e = s.Claim(c, wrong); e == nil {
 			t.Fatal("cross-project claim")
 		}
-		_, e = s.Bind(c, a, "unsubscribe", sub, 0)
+		_, e = s.Bind(c, subscriber(a), "unsubscribe", sub, 0)
 		mustPG(t, e)
 		f.claim(true)
 		again, e := s.Claim(c, f.req)
@@ -83,7 +83,7 @@ func TestAdmission(t *testing.T) {
 		if f.number("SELECT count(*) FROM attempts WHERE owner_id=$1 AND task_id=$2", a.OwnerID, b.Actor.TaskID) != 0 {
 			t.Fatal("B claimed")
 		}
-		bv, _, _, e := s.Dequeue(c, b.Actor)
+		bv, _, _, e := s.Dequeue(c, subscriber(b.Actor))
 		mustPG(t, e)
 		if bv.Dispatch != b.DispatchID {
 			t.Fatal("independence")

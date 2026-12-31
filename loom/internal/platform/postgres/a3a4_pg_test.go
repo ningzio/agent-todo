@@ -132,10 +132,10 @@ func (f *pgCase) read(label string) readings {
 	a := f.req.Actor
 	var r readings
 	err := f.db.QueryRowContext(f.ctx, `SELECT
- (SELECT count(*) FROM grants WHERE owner_id=$1 AND workflow_id IS NULL AND project_id=$5),
- (SELECT count(*) FROM grants WHERE owner_id=$1 AND workflow_id IS NULL AND project_id=$5 AND status='active'),
- (SELECT coalesce(max(version),0) FROM grants WHERE owner_id=$1 AND workflow_id IS NULL AND project_id=$5),
- (SELECT coalesce(max(generation),0) FROM grants WHERE owner_id=$1 AND workflow_id IS NULL AND project_id=$5),
+ (SELECT count(*) FROM grants WHERE owner_id=$1 AND workflow_id IS NULL AND project_id=$5 AND grant_id=$6),
+ (SELECT count(*) FROM grants WHERE owner_id=$1 AND workflow_id IS NULL AND project_id=$5 AND grant_id=$6 AND status='active'),
+ (SELECT coalesce(max(version),0) FROM grants WHERE owner_id=$1 AND workflow_id IS NULL AND project_id=$5 AND grant_id=$6),
+ (SELECT coalesce(max(generation),0) FROM grants WHERE owner_id=$1 AND workflow_id IS NULL AND project_id=$5 AND grant_id=$6),
  (SELECT count(*) FROM auth_guards WHERE owner_id=$1 AND auth_scope_key=$2),
  (SELECT coalesce(max(generation),0) FROM auth_guards WHERE owner_id=$1 AND auth_scope_key=$2),
  (SELECT version FROM credential_ceilings WHERE owner_id=$1 AND credential_id=$3),
@@ -155,7 +155,7 @@ func (f *pgCase) read(label string) readings {
  (SELECT count(*) FROM budget_request_reservations WHERE owner_id=$1 AND reserved_units=3 AND status='reserved'),
  (SELECT sum(reserved_units) FROM budget_ledgers WHERE owner_id=$1),
  (SELECT count(*) FROM command_receipts WHERE owner_id=$1),(SELECT count(*) FROM results WHERE owner_id=$1 AND status='succeeded'),
- (SELECT count(*) FROM subscriptions WHERE owner_id=$1 AND status='active')`, a.OwnerID, grantGuardKey(subjectKey(a.AgentID), projectScope(a.ProjectID)), a.CredentialID, a.SessionKey, a.ProjectID).
+ (SELECT count(*) FROM subscriptions WHERE owner_id=$1 AND status='active')`, a.OwnerID, grantGuardKey(subjectKey(a.AgentID), projectScope(a.ProjectID)), a.CredentialID, a.SessionKey, a.ProjectID, a.GrantID).
 		Scan(&r.Grants, &r.ActiveGrants, &r.GrantV, &r.Generation, &r.GuardRows, &r.GuardV, &r.CredentialV, &r.SessionV, &r.Attempts, &r.Leases, &r.Effective, &r.Slots, &r.Requests, &r.Totals, &r.Shares, &r.Units, &r.Receipts, &r.Results, &r.ActiveSubscriptions)
 	mustPG(f.t, err)
 	f.t.Logf("%s %+v", label, r)

@@ -22,7 +22,7 @@ func (f *pgCase) offer(task model.ID, slot string) ClaimRequest {
 		_, _, err := f.first.SetTaskSessionPermissions(f.ctx, session)
 		mustPG(t, err)
 	}
-	v, err := f.first.Offer(f.ctx, r.Actor, time.Minute)
+	v, err := f.first.Offer(f.ctx, f.scheduler(r.Actor), r.Actor, time.Minute)
 	mustPG(t, err)
 	r.DispatchID = v.Dispatch
 	return r

@@ -31,16 +31,16 @@ func TestPush(t *testing.T) {
 			f := scenario(t)
 			c, s, a := f.ctx, f.first, f.req.Actor
 			f.exec("UPDATE tasks SET current_dispatch_id=NULL,current_dispatch_generation=NULL WHERE owner_id=$1", a.OwnerID)
-			sub, err := s.Bind(c, a, "subscribe", Subscription{Target: "fixture"}, time.Minute)
+			sub, err := s.Bind(c, subscriber(a), "subscribe", Subscription{Target: "fixture"}, time.Minute)
 			mustPG(t, err)
-			sub, err = s.Bind(c, a, "renew", sub, time.Minute)
+			sub, err = s.Bind(c, subscriber(a), "renew", sub, time.Minute)
 			mustPG(t, err)
-			got, err := s.Bind(c, a, "", Subscription{}, 0)
+			got, err := s.Bind(c, subscriber(a), "", Subscription{}, 0)
 			mustPG(t, err)
 			if got != sub || sub.Revision != 2 {
 				t.Fatal(got)
 			}
-			v, err := s.Offer(c, a, time.Minute)
+			v, err := s.Offer(c, f.scheduler(a), a, time.Minute)
 			mustPG(t, err)
 			f.req.DispatchID = v.Dispatch
 			ok, err := s.PullCandidate(c, a)
@@ -50,10 +50,10 @@ func TestPush(t *testing.T) {
 			}
 			switch mode {
 			case "renew":
-				_, err = s.Bind(c, a, "renew", sub, time.Minute)
+				_, err = s.Bind(c, subscriber(a), "renew", sub, time.Minute)
 				mustPG(t, err)
 			case "unsubscribe":
-				_, err = s.Bind(c, a, "unsubscribe", sub, 0)
+				_, err = s.Bind(c, subscriber(a), "unsubscribe", sub, 0)
 				mustPG(t, err)
 			case "ttl":
 				f.exec("UPDATE subscriptions SET expires_at=now() WHERE owner_id=$1", a.OwnerID)
@@ -92,7 +92,7 @@ func TestPush(t *testing.T) {
 				f.claim(true)
 				return
 			}
-			sent, b, event, e := s.Dequeue(c, a)
+			sent, b, event, e := s.Dequeue(c, subscriber(a))
 			if mode != "signed" {
 				if e == nil || sent.Dispatch != "" {
 					t.Fatal("unexpected delivery")
@@ -107,7 +107,7 @@ func TestPush(t *testing.T) {
 					t.Fatal(e)
 				}
 				for _, id := range []model.ID{"", v.Dispatch} {
-					list, e := s.Assignments(c, a, id)
+					list, e := s.Assignments(c, subscriber(a), id)
 					mustPG(t, e)
 					if len(list) != 1 || list[0] != v {
 						t.Fatal(list)
@@ -153,12 +153,84 @@ func TestPush(t *testing.T) {
 					t.Fatal(lease, started)
 				}
 			}
-			mustPG(t, s.Acknowledge(c, a, event, b.ID))
+			mustPG(t, s.Acknowledge(c, subscriber(a), event, b.ID))
 			_, err = s.ReportProgress(c, a, f.req.LeaseID, "progress", 1)
 			mustPG(t, err)
 			_, err = s.SubmitResult(c, a, f.req.LeaseID, f.result, "done", json.RawMessage(`{"ok":true}`))
 			mustPG(t, err)
 			f.read("signed synthetic")
 		})
+	}
+}
+
+func subscriber(a A3A4Actor) ProjectSubscriptionActor {
+	return ProjectSubscriptionActor{a.OwnerID, a.ProjectID, a.AgentID, a.CredentialID, a.GrantID, a.CredentialVersion, a.GrantVersion, a.RecoveryEpoch, "fixture", "dispatch.offered", a.OnlineVerifiedAt, a.OuterScopes}
+}
+func (f *pgCase) scheduler(a A3A4Actor) ProjectSubscriptionActor {
+	p := subscriber(a)
+	p.AgentID = fixtureID(f.t)
+	p.CredentialID = fixtureID(f.t)
+	p.GrantID = fixtureID(f.t)
+	p.OuterScopes = []string{"assignment.offer"}
+	cred := f.cred
+	cred.SubjectKey = subjectKey(p.AgentID)
+	cred.CredentialID = p.CredentialID
+	cred.Scopes = p.OuterScopes
+	_, _, e := f.first.SetCredentialCeiling(f.ctx, cred)
+	mustPG(f.t, e)
+	g := f.grant
+	g.ProjectID = a.ProjectID
+	g.AgentID = p.AgentID
+	g.GrantID = p.GrantID
+	g.Actions = p.OuterScopes
+	_, e = f.first.CreateGrant(f.ctx, g)
+	mustPG(f.t, e)
+	return p
+}
+func TestReviewProject(t *testing.T) {
+	f := scenario(t)
+	a := f.req.Actor
+	s := f.first
+	c := f.ctx
+	_, e := s.Bind(c, subscriber(a), "subscribe", Subscription{Target: "fixture"}, time.Minute)
+	mustPG(t, e)
+	var reqs []ClaimRequest
+	for range 2 {
+		r := f.other(false)
+		f.exec("UPDATE tasks SET current_dispatch_id=NULL,current_dispatch_generation=NULL WHERE owner_id=$1 AND task_id=$2", a.OwnerID, r.Actor.TaskID)
+		if _, err := s.Offer(c, subscriber(a), r.Actor, time.Minute); err == nil {
+			t.Fatal("self offer")
+		}
+		scheduler := f.scheduler(r.Actor)
+		narrow := scheduler
+		narrow.OuterScopes = []string{"task.claim"}
+		if _, err := s.Offer(c, narrow, r.Actor, time.Minute); err == nil {
+			t.Fatal("narrow offer")
+		}
+		v, e := s.Offer(c, scheduler, r.Actor, time.Minute)
+		r.DispatchID = v.Dispatch
+		reqs = append(reqs, r)
+		mustPG(t, e)
+	}
+	if f.number("SELECT count(*) FROM wake_outbox WHERE owner_id=$1 AND delivery_metadata ? 'dispatch_id'", a.OwnerID) != 2 {
+		t.Fatal("future tasks missed")
+	}
+	list, e := s.Assignments(c, subscriber(a), "")
+	mustPG(t, e)
+	if len(list) != 2 {
+		t.Fatal(list)
+	}
+	for range 2 {
+		v, _, _, err := s.Dequeue(c, subscriber(a))
+		mustPG(t, err)
+		if v.Dispatch != list[0].Dispatch {
+			t.Fatal(v)
+		}
+		list = list[1:]
+	}
+	wrong := reqs[0]
+	wrong.DispatchID = reqs[1].DispatchID
+	if _, e = s.Claim(c, wrong); e == nil {
+		t.Fatal("claimed substitute")
 	}
 }

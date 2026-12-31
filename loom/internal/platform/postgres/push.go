@@ -63,12 +63,6 @@ type Subscription struct {
 	Expires        time.Time
 }
 
-func bindingKey(snap authSnapshot) string {
-	snap.Scopes = nil
-	key, _, _ := digestJSON(snap)
-	return key
-}
-
 func subscription(ctx context.Context, tx *sql.Tx, a A3A4Actor, key string) (Subscription, error) {
 	var b Subscription
 	err := tx.QueryRowContext(ctx, `SELECT s.subscription_id,s.revision,CASE WHEN s.status='active' AND s.expires_at<=clock_timestamp() THEN 'expired' ELSE s.status END,s.target_ref,s.expires_at
@@ -78,10 +72,11 @@ func subscription(ctx context.Context, tx *sql.Tx, a A3A4Actor, key string) (Sub
 }
 
 // Bind uses an empty operation to query. The target is a host-verified reference.
-func (s *A3A4Store) Bind(ctx context.Context, a A3A4Actor, op string, expected Subscription, ttl time.Duration) (Subscription, error) {
+func (s *A3A4Store) Bind(ctx context.Context, p ProjectSubscriptionActor, op string, expected Subscription, ttl time.Duration) (Subscription, error) {
+	a := p.principal()
 	var b Subscription
-	err := s.protected(ctx, a, "assignment.subscribe", func(tx *sql.Tx, snap authSnapshot, _ int64) error {
-		key := bindingKey(snap)
+	err := s.project(ctx, p, "assignment.subscribe", nil, func(tx *sql.Tx) error {
+		key := p.key()
 		old, err := subscription(ctx, tx, a, key)
 		if err != nil && (!errors.Is(err, sql.ErrNoRows) || op != "subscribe") {
 			return err
@@ -98,7 +93,7 @@ func (s *A3A4Store) Bind(ctx context.Context, a A3A4Actor, op string, expected S
 		}
 		switch op {
 		case "subscribe":
-			if old.Status == "active" || expected.Target == "" {
+			if old.Status == "active" || expected.Target != p.Destination {
 				return operationError(model.ErrorConflict, nil)
 			}
 			if old.Status == "expired" {
@@ -110,12 +105,12 @@ func (s *A3A4Store) Bind(ctx context.Context, a A3A4Actor, op string, expected S
 			if err != nil {
 				return err
 			}
-			_, filters, err := digestJSON(map[string]any{"authorization_binding": snap, "event": "dispatch.offered"})
+			_, filters, err := digestJSON(map[string]any{"audience": audience(a), "event": "dispatch.offered"})
 			if err != nil {
 				return err
 			}
 			if _, err = tx.ExecContext(ctx, `INSERT INTO subscriptions(owner_id,subscription_id,binding_key,agent_id,instance_binding_key,filters,revision,expires_at,status,target_ref)
- VALUES($1,$2,$3,$4,$5,$6,$7,clock_timestamp()+$8*interval '1 microsecond','active',$9)`, a.OwnerID, id, key, a.AgentID, snap.InstanceBindingKey, filters, old.Revision+1, ttl.Microseconds(), expected.Target); err != nil {
+ VALUES($1,$2,$3,$4,$5,$6,$7,clock_timestamp()+$8*interval '1 microsecond','active',$9)`, a.OwnerID, id, key, a.AgentID, "unbound", filters, old.Revision+1, ttl.Microseconds(), expected.Target); err != nil {
 				return err
 			}
 			_, err = tx.ExecContext(ctx, `INSERT INTO subscription_bindings(owner_id,binding_key,current_subscription_id,revision) VALUES($1,$2,$3,$4)
@@ -158,9 +153,31 @@ type Invitation struct {
 }
 
 // Offer is a scheduler operation for a preselected and authorized candidate.
-func (s *A3A4Store) Offer(ctx context.Context, a A3A4Actor, ttl time.Duration) (Invitation, error) {
+func (s *A3A4Store) Offer(ctx context.Context, scheduler ProjectSubscriptionActor, a TaskExecutionActor, ttl time.Duration) (Invitation, error) {
 	var v Invitation
-	err := s.protected(ctx, a, permissionTaskClaim, func(tx *sql.Tx, snap authSnapshot, rev int64) error {
+	err := s.project(ctx, scheduler, "assignment.offer", &a, func(tx *sql.Tx) error {
+		snap, err := s.authorize(ctx, tx, a, permissionTaskClaim)
+		if err != nil {
+			return err
+		}
+		project, status, rev, err := lockWorkflow(ctx, tx, a.OwnerID, a.WorkflowID, new([]string))
+		if err != nil {
+			return err
+		}
+		if project != a.ProjectID || status != "running" {
+			return operationError(model.ErrorConflict, nil)
+		}
+		_, card, err := lockAgentAndInstance(ctx, tx, a, new([]string))
+		if err != nil {
+			return err
+		}
+		def, _, err := readTaskDefinitionHint(ctx, tx, a.OwnerID, a.TaskID)
+		if err != nil {
+			return err
+		}
+		if err = cardEligible(ctx, tx, a, card, def); err != nil {
+			return err
+		}
 		if ttl.Microseconds() <= 0 {
 			return operationError(model.ErrorInvalidArgument, nil)
 		}
@@ -183,7 +200,7 @@ func (s *A3A4Store) Offer(ctx context.Context, a A3A4Actor, ttl time.Duration) (
 		if err != nil {
 			return err
 		}
-		return appendA3A4Event(ctx, tx, a.OwnerID, a.WorkflowID, a.AgentID, a.RecoveryEpoch, "dispatch.offered", v.Generation, map[string]any{"binding": bindingKey(snap), "dispatch_id": id, "task_id": a.TaskID, "project_id": a.ProjectID, "generation": v.Generation}, new([]string))
+		return appendA3A4Event(ctx, tx, a.OwnerID, a.WorkflowID, scheduler.AgentID, a.RecoveryEpoch, "dispatch.offered", v.Generation, map[string]any{"binding": audience(a), "dispatch_id": id, "task_id": a.TaskID, "project_id": a.ProjectID, "generation": v.Generation}, new([]string))
 	})
 	if err != nil {
 		return Invitation{}, err
@@ -191,58 +208,49 @@ func (s *A3A4Store) Offer(ctx context.Context, a A3A4Actor, ttl time.Duration) (
 	return v, nil
 }
 
-func currentOffer(ctx context.Context, tx *sql.Tx, a A3A4Actor, snap authSnapshot, rev int64, id model.ID) (Invitation, error) {
-	v := Invitation{Owner: a.OwnerID, Project: a.ProjectID, Workflow: a.WorkflowID, Task: a.TaskID, Epoch: a.RecoveryEpoch}
-	var raw []byte
-	err := tx.QueryRowContext(ctx, `SELECT d.dispatch_id,d.generation,d.authorization_binding FROM tasks t JOIN assignments d ON d.owner_id=t.owner_id AND d.task_id=t.task_id AND d.workflow_id=t.workflow_id AND d.dispatch_id=t.current_dispatch_id AND d.generation=t.generation AND d.generation=t.current_dispatch_generation AND d.round_id IS NOT DISTINCT FROM t.round_id
- WHERE d.owner_id=$1 AND d.project_id=$2 AND d.workflow_id=$3 AND d.task_id=$4 AND d.agent_id=$5 AND d.recovery_epoch=$6 AND d.graph_rev=$7 AND d.instance_binding_key IN ('unbound',$8) AND ($9::text='' OR d.dispatch_id::text=$9) AND d.status='offered' AND t.status='ready' AND t.active_lease_id IS NULL AND d.dispatch_expires_at>clock_timestamp()`, a.OwnerID, a.ProjectID, a.WorkflowID, a.TaskID, a.AgentID, a.RecoveryEpoch, rev, snap.InstanceBindingKey, string(id)).Scan(&v.Dispatch, &v.Generation, &raw)
-	if err != nil {
-		return Invitation{}, err
-	}
-	if err = validateDispatchAuthorization(raw, snap); err != nil {
-		return Invitation{}, err
-	}
-	return v, nil
-}
-
-// Assignments lists the authorized Task session or looks up one exact invitation.
-func (s *A3A4Store) Assignments(ctx context.Context, a A3A4Actor, id model.ID) ([]Invitation, error) {
-	var v Invitation
-	err := s.protected(ctx, a, "assignment.read", func(tx *sql.Tx, snap authSnapshot, rev int64) error {
-		var err error
-		v, err = currentOffer(ctx, tx, a, snap, rev, id)
-		return err
+// Assignments lists the authorized project or looks up one exact invitation.
+func (s *A3A4Store) Assignments(ctx context.Context, p ProjectSubscriptionActor, id model.ID) ([]Invitation, error) {
+	a := p.principal()
+	var list []Invitation
+	err := s.project(ctx, p, "assignment.read", nil, func(tx *sql.Tx) error {
+		var e error
+		list, e = projectOffers(ctx, tx, a, id)
+		return e
 	})
-	if errors.Is(err, sql.ErrNoRows) && id == "" {
-		return nil, nil
-	}
 	if err != nil {
 		return nil, err
 	}
-	return []Invitation{v}, nil
+	return list, nil
 }
 
 // Dequeue leases a wakeup for redelivery until acknowledged. A missed wakeup
 // never affects manual access to a still valid assignment.
-func (s *A3A4Store) Dequeue(ctx context.Context, a A3A4Actor) (Invitation, Subscription, model.ID, error) {
+func (s *A3A4Store) Dequeue(ctx context.Context, p ProjectSubscriptionActor) (Invitation, Subscription, model.ID, error) {
+	a := p.principal()
 	var v Invitation
 	var b Subscription
 	var event model.ID
-	err := s.protected(ctx, a, "assignment.subscribe", func(tx *sql.Tx, snap authSnapshot, rev int64) error {
+	err := s.project(ctx, p, "assignment.subscribe", nil, func(tx *sql.Tx) error {
 		var err error
-		b, err = subscription(ctx, tx, a, bindingKey(snap))
+		b, err = subscription(ctx, tx, a, p.key())
 		if err != nil {
 			return err
 		}
 		if b.Status != "active" {
 			return sql.ErrNoRows
 		}
-		v, err = currentOffer(ctx, tx, a, snap, rev, "")
+		offers, err := projectOffers(ctx, tx, a, "")
 		if err != nil {
 			return err
 		}
-		return tx.QueryRowContext(ctx, `UPDATE wake_outbox SET retry_count=retry_count+1,next_attempt_at=clock_timestamp()+interval '15 seconds'
+		for _, v = range offers {
+			err = tx.QueryRowContext(ctx, `UPDATE wake_outbox SET retry_count=retry_count+1,next_attempt_at=clock_timestamp()+interval '15 seconds'
  WHERE owner_id=$1 AND destination_key=$2 AND delivery_metadata->>'revision'=$3 AND delivery_metadata->>'dispatch_id'=$4 AND delivered_at IS NULL AND next_attempt_at<=clock_timestamp() AND clock_timestamp()<$5 RETURNING event_id`, a.OwnerID, string(b.ID), fmt.Sprint(b.Revision), string(v.Dispatch), b.Expires).Scan(&event)
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		return sql.ErrNoRows
 	})
 	if err != nil {
 		return Invitation{}, Subscription{}, "", err
@@ -250,10 +258,11 @@ func (s *A3A4Store) Dequeue(ctx context.Context, a A3A4Actor) (Invitation, Subsc
 	return v, b, event, nil
 }
 
-func (s *A3A4Store) Acknowledge(ctx context.Context, a A3A4Actor, event, sub model.ID) error {
-	return s.protected(ctx, a, "assignment.subscribe", func(tx *sql.Tx, snap authSnapshot, _ int64) error {
+func (s *A3A4Store) Acknowledge(ctx context.Context, p ProjectSubscriptionActor, event, sub model.ID) error {
+	a := p.principal()
+	return s.project(ctx, p, "assignment.subscribe", nil, func(tx *sql.Tx) error {
 		r, err := tx.ExecContext(ctx, `UPDATE wake_outbox w SET delivered_at=coalesce(delivered_at,now()) FROM subscriptions s
- WHERE w.owner_id=$1 AND w.event_id=$2 AND w.destination_key=$3 AND s.owner_id=w.owner_id AND s.subscription_id::text=w.destination_key AND s.binding_key=$4 AND w.retry_count>0`, a.OwnerID, event, string(sub), bindingKey(snap))
+ WHERE w.owner_id=$1 AND w.event_id=$2 AND w.destination_key=$3 AND s.owner_id=w.owner_id AND s.subscription_id::text=w.destination_key AND s.binding_key=$4 AND w.retry_count>0`, a.OwnerID, event, string(sub), p.key())
 		if err != nil {
 			return err
 		}

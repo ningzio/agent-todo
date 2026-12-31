@@ -80,7 +80,7 @@ func TestInput(t *testing.T) {
 					mustPG(t, s.Interrupt(c, a, f.req.LeaseID, false))
 					mustPG(t, s.ConfirmStop(c, f.alloc(), "wait"))
 				}
-				if _, e = s.Offer(c, a, time.Minute); e == nil || f.number("SELECT count(*) FROM results WHERE owner_id=$1 AND status='failed'", a.OwnerID) != 1 || f.number("SELECT count(*) FROM inputs WHERE owner_id=$1", a.OwnerID) != 1 {
+				if _, e = s.Offer(c, f.scheduler(a), a, time.Minute); e == nil || f.number("SELECT count(*) FROM results WHERE owner_id=$1 AND status='failed'", a.OwnerID) != 1 || f.number("SELECT count(*) FROM inputs WHERE owner_id=$1", a.OwnerID) != 1 {
 					t.Fatal("retry cap")
 				}
 			}
