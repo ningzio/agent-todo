@@ -12,4 +12,8 @@ go run ./cmd/loom-contract-replay A1 < scenario-a1.jsonl
 
 The command prints a JSON verdict. It exits zero when all required rules pass, one when the trace violates a rule, and two when the scenario or input is invalid. Traces should contain only synthetic or authorized evidence and should not include credential material.
 
+`TestDeterministicCoreInvariantSeeds` runs 1,024 fixed seeds over lease, revocation, receipt, event-sequence, and pointer-generation properties. `FuzzCoreInvariantTraces` is a native Go fuzz target. Run it with `go test -run '^$' -fuzz '^FuzzCoreInvariantTraces$' -fuzztime=30s ./internal/contract`. Go stores a discovered failing input under `testdata/fuzz/FuzzCoreInvariantTraces`, where ordinary test runs replay it. `ShrinkTrace` provides delta debugging for normalized event traces.
+
+`RunDeterministicSimulation` interleaves ordered lanes from a stable seed and exposes a virtual service clock with per-actor drift. `StandardFaultFixtures` provides crash-before-commit, crash-after-commit, dropped-response, network-partition, and forward/backward clock-drift inputs. The simulator is a contract reference model. Its result does not replace real PostgreSQL, process, or connector evidence.
+
 The CI transition gate is `scripts/check-contract-coverage.sh`. It requires 100% probes of the current baseline matrix's legal and illegal pairs and checks the unknown-state error path. The workflow invoking the gate remains manual-only.

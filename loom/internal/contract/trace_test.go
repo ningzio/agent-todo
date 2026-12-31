@@ -87,6 +87,8 @@ func passingEvents(rule string) []TraceEvent {
 		}
 	case "graph_limits":
 		return []TraceEvent{{Kind: "graph_edit", RoundNodes: 9, WorkflowNodes: 9, Depth: 1, Outcome: OutcomeDenied}}
+	case "pointer_generation_consistent":
+		return []TraceEvent{{Kind: "task_pointer", Generation: 5, CurrentGeneration: 5, Outcome: OutcomeAccepted}, {Kind: "result_pointer", Generation: 4, CurrentGeneration: 5, Outcome: OutcomeDenied}}
 	default:
 		panic("unimplemented passing trace for rule " + rule)
 	}
@@ -133,6 +135,7 @@ func TestReplayRejectsContractViolations(t *testing.T) {
 		{"old generation accepted", "C2", "stale_attempt_denied", func(events []TraceEvent) []TraceEvent { events[0].Outcome = OutcomeAccepted; return events }},
 		{"non-monotonic events", "C6", "sequence_strict", func(events []TraceEvent) []TraceEvent { events[1].Seq = events[0].Seq; return events }},
 		{"wrong head", "D1", "input_head_match", func(events []TraceEvent) []TraceEvent { events[0].HeadOID = "oid-other"; return events }},
+		{"pointer generation mismatch", "B2", "pointer_generation_consistent", func(events []TraceEvent) []TraceEvent { events[0].Generation--; return events }},
 		{"capability called", "D2", "capability_mismatch_no_call", func(events []TraceEvent) []TraceEvent { events[0].Calls = 1; return events }},
 		{"page gap", "D3", "artifact_pages", func(events []TraceEvent) []TraceEvent { events[1].Offset++; return events }},
 	}

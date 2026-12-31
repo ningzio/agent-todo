@@ -26,7 +26,7 @@ var supportedRules = []string{
 	"external_write_once", "intent_fenced", "ref_scope_acl", "remote_cas", "slot_quarantine",
 	"stale_attempt_denied", "unknown_budget_held", "pitr_no_resurrection", "unknown_effect_blocked",
 	"sequence_strict", "input_head_match", "exit0_not_sufficient", "capability_mismatch_no_call",
-	"artifact_pages", "graph_limits",
+	"artifact_pages", "graph_limits", "pointer_generation_consistent",
 }
 
 // TraceEvent is the normalized evidence envelope accepted by the replay tool.
@@ -212,6 +212,8 @@ func checkRule(rule string, events []TraceEvent) []string {
 		return checkArtifactPages(events)
 	case "graph_limits":
 		return checkGraphLimits(events)
+	case "pointer_generation_consistent":
+		return checkPointerGeneration(events)
 	default:
 		return []string{"rule is not supported"}
 	}
@@ -840,6 +842,24 @@ func checkGraphLimits(events []TraceEvent) []string {
 	}
 	if !found {
 		failures = append(failures, "trace has no graph-limit observation")
+	}
+	return failures
+}
+
+func checkPointerGeneration(events []TraceEvent) []string {
+	found := false
+	var failures []string
+	for _, event := range events {
+		if event.Kind != "task_pointer" && event.Kind != "result_pointer" {
+			continue
+		}
+		found = true
+		if event.Outcome == OutcomeAccepted && (event.Generation <= 0 || event.Generation != event.CurrentGeneration) {
+			failures = append(failures, "accepted current pointer does not match its target generation")
+		}
+	}
+	if !found {
+		failures = append(failures, "trace has no pointer-generation observation")
 	}
 	return failures
 }
