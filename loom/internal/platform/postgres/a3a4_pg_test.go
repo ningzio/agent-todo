@@ -426,6 +426,7 @@ func TestPostgresA3A4(t *testing.T) {
 		{"renewDeadline", (*pgCase).renewDeadline},
 		{"permissionSubsetReplay", (*pgCase).permissionSubsetReplay},
 		{"dispatchGenerationReceipt", (*pgCase).dispatchGenerationReceipt},
+		{"receiptShapeIntegrity", (*pgCase).receiptShapeIntegrity},
 	} {
 		t.Run(tc.name, func(t *testing.T) { tc.run(newPGCase(t, db, tc.name != "missingGrant" && tc.name != "projectCeiling")) })
 	}
@@ -747,28 +748,120 @@ func (f *pgCase) dispatchGenerationReceipt() {
 	f.claim(false)
 	a := f.req.Actor
 	scope := "dispatch/" + string(f.req.DispatchID)
-	reached, resume := f.pause("receipt_pre_query")
-	pending := asyncPG(func() (json.RawMessage, error) {
-		return f.first.ReadReceipt(f.ctx, a, "claim", scope, f.req.IdempotencyKey)
-	})
-	awaitPause(f, reached, pending)
-	f.exec("UPDATE tasks SET current_dispatch_generation=2 WHERE owner_id=$1 AND task_id=$2", a.OwnerID, a.TaskID)
-	resume()
-	readback := <-pending
-	f.reject("dispatch pointer generation changed before receipt snapshot", readback.err, model.ErrorStaleLease, readback.value)
-	f.first.observe = nil
-	claim, err := f.first.Claim(f.ctx, f.req)
-	f.reject("claim replay after dispatch pointer generation change", err, model.ErrorStaleLease, claim)
-	var taskGeneration, currentDispatchGeneration, assignmentGeneration int64
-	mustPG(t, f.db.QueryRowContext(f.ctx, `SELECT t.generation,t.current_dispatch_generation,d.generation
+	for _, scenario := range []struct {
+		name string
+	}{
+		{"pointer_only"},
+		{"pointer_null"},
+		{"assignment_only"},
+		{"pointer_and_assignment"},
+	} {
+		reached, resume := f.pause("receipt_pre_query")
+		pending := asyncPG(func() (json.RawMessage, error) {
+			return f.first.ReadReceipt(f.ctx, a, "claim", scope, f.req.IdempotencyKey)
+		})
+		awaitPause(f, reached, pending)
+		switch scenario.name {
+		case "pointer_only":
+			f.exec("UPDATE tasks SET current_dispatch_generation=2 WHERE owner_id=$1 AND task_id=$2", a.OwnerID, a.TaskID)
+		case "pointer_null":
+			f.exec("UPDATE tasks SET current_dispatch_generation=NULL WHERE owner_id=$1 AND task_id=$2", a.OwnerID, a.TaskID)
+		case "assignment_only":
+			f.exec("UPDATE assignments SET generation=2 WHERE owner_id=$1 AND dispatch_id=$2", a.OwnerID, f.req.DispatchID)
+		case "pointer_and_assignment":
+			tx, err := f.db.BeginTx(f.ctx, nil)
+			mustPG(t, err)
+			_, err = tx.ExecContext(f.ctx, "UPDATE tasks SET current_dispatch_generation=2 WHERE owner_id=$1 AND task_id=$2", a.OwnerID, a.TaskID)
+			mustPG(t, err)
+			_, err = tx.ExecContext(f.ctx, "UPDATE assignments SET generation=2 WHERE owner_id=$1 AND dispatch_id=$2", a.OwnerID, f.req.DispatchID)
+			mustPG(t, err)
+			mustPG(t, tx.Commit())
+		default:
+			t.Fatalf("unknown dispatch receipt scenario %q", scenario.name)
+		}
+		resume()
+		readback := <-pending
+		f.reject(scenario.name+" dispatch receipt snapshot", readback.err, model.ErrorStaleLease, readback.value)
+		f.first.observe = nil
+		claim, err := f.first.Claim(f.ctx, f.req)
+		f.reject(scenario.name+" claim receipt replay", err, model.ErrorStaleLease, claim)
+
+		var taskGeneration int64
+		var currentDispatchGeneration, assignmentGeneration sql.NullInt64
+		mustPG(t, f.db.QueryRowContext(f.ctx, `SELECT t.generation,t.current_dispatch_generation,d.generation
 FROM tasks t JOIN assignments d ON d.owner_id=t.owner_id AND d.dispatch_id=t.current_dispatch_id
 WHERE t.owner_id=$1 AND t.task_id=$2`, a.OwnerID, a.TaskID).
-		Scan(&taskGeneration, &currentDispatchGeneration, &assignmentGeneration))
-	if taskGeneration != 1 || currentDispatchGeneration != 2 || assignmentGeneration != 1 {
-		t.Fatalf("dispatch generation race not reproduced task=%d pointer=%d assignment=%d", taskGeneration, currentDispatchGeneration, assignmentGeneration)
+			Scan(&taskGeneration, &currentDispatchGeneration, &assignmentGeneration))
+		switch scenario.name {
+		case "pointer_only":
+			if taskGeneration != 1 || !currentDispatchGeneration.Valid || currentDispatchGeneration.Int64 != 2 || !assignmentGeneration.Valid || assignmentGeneration.Int64 != 1 {
+				t.Fatalf("pointer-only mismatch not reproduced task=%d pointer=%+v assignment=%+v", taskGeneration, currentDispatchGeneration, assignmentGeneration)
+			}
+		case "pointer_null":
+			if taskGeneration != 1 || currentDispatchGeneration.Valid || !assignmentGeneration.Valid || assignmentGeneration.Int64 != 1 {
+				t.Fatalf("null-pointer mismatch not reproduced task=%d pointer=%+v assignment=%+v", taskGeneration, currentDispatchGeneration, assignmentGeneration)
+			}
+		case "assignment_only":
+			if taskGeneration != 1 || !currentDispatchGeneration.Valid || currentDispatchGeneration.Int64 != 1 || !assignmentGeneration.Valid || assignmentGeneration.Int64 != 2 {
+				t.Fatalf("assignment-only mismatch not reproduced task=%d pointer=%+v assignment=%+v", taskGeneration, currentDispatchGeneration, assignmentGeneration)
+			}
+		case "pointer_and_assignment":
+			if taskGeneration != 1 || !currentDispatchGeneration.Valid || currentDispatchGeneration.Int64 != 2 || !assignmentGeneration.Valid || assignmentGeneration.Int64 != 2 {
+				t.Fatalf("two-field mismatch not reproduced task=%d pointer=%+v assignment=%+v", taskGeneration, currentDispatchGeneration, assignmentGeneration)
+			}
+		}
+		if after := f.read(scenario.name + " dispatch generation mismatch"); after.Leases != 1 || after.Slots != 1 || after.Requests != 1 || after.Receipts != 1 || after.Results != 0 {
+			t.Fatal("dispatch generation mismatch changed historical state")
+		}
+		f.exec("UPDATE tasks SET current_dispatch_generation=1 WHERE owner_id=$1 AND task_id=$2", a.OwnerID, a.TaskID)
+		f.exec("UPDATE assignments SET generation=1 WHERE owner_id=$1 AND dispatch_id=$2", a.OwnerID, f.req.DispatchID)
 	}
-	if after := f.read("dispatch generation mismatch"); after.Leases != 1 || after.Slots != 1 || after.Requests != 1 || after.Receipts != 1 || after.Results != 0 {
-		t.Fatal("dispatch generation mismatch changed historical state")
+}
+
+func (f *pgCase) receiptShapeIntegrity() {
+	t := f.t
+	f.claim(false)
+	a := f.req.Actor
+	_, err := f.first.StartAttempt(f.ctx, a, f.req.LeaseID, "shape-start")
+	mustPG(t, err)
+	progressKey := "shape-progress"
+	_, err = f.first.ReportProgress(f.ctx, a, f.req.LeaseID, progressKey, 1)
+	mustPG(t, err)
+	var originalCeiling, originalReceipt []byte
+	mustPG(t, f.db.QueryRowContext(f.ctx, "SELECT permission_ceiling FROM leases WHERE owner_id=$1 AND lease_id=$2", a.OwnerID, f.req.LeaseID).Scan(&originalCeiling))
+	mustPG(t, f.db.QueryRowContext(f.ctx, "SELECT response_payload FROM command_receipts WHERE owner_id=$1 AND operation='progress' AND idempotency_key=$2", a.OwnerID, progressKey).Scan(&originalReceipt))
+
+	for _, scenario := range []struct {
+		name string
+	}{
+		{"non_array_scopes"},
+		{"missing_lease_id"},
+		{"mismatched_lease_id"},
+	} {
+		switch scenario.name {
+		case "non_array_scopes":
+			f.exec(`UPDATE leases SET permission_ceiling=jsonb_set(permission_ceiling,'{scopes}','{"task.progress":false}'::jsonb)
+WHERE owner_id=$1 AND lease_id=$2`, a.OwnerID, f.req.LeaseID)
+		case "missing_lease_id":
+			f.exec("UPDATE command_receipts SET response_payload=response_payload #- '{response,lease_id}' WHERE owner_id=$1 AND operation='progress' AND idempotency_key=$2", a.OwnerID, progressKey)
+		case "mismatched_lease_id":
+			f.exec("UPDATE command_receipts SET response_payload=jsonb_set(response_payload,'{response,lease_id}',to_jsonb($3::text),false) WHERE owner_id=$1 AND operation='progress' AND idempotency_key=$2", a.OwnerID, progressKey, fixtureID(t))
+		default:
+			t.Fatalf("unknown receipt shape scenario %q", scenario.name)
+		}
+
+		replayed, replayErr := f.first.ReportProgress(f.ctx, a, f.req.LeaseID, progressKey, 1)
+		f.reject(scenario.name+" progress receipt replay", replayErr, model.ErrorStaleLease, replayed)
+		body, readErr := f.second.ReadReceipt(f.ctx, a, "progress", "lease/"+string(f.req.LeaseID), progressKey)
+		f.reject(scenario.name+" progress receipt read", readErr, model.ErrorStaleLease, body)
+		var progressSeq int64
+		mustPG(t, f.db.QueryRowContext(f.ctx, "SELECT last_progress_seq FROM leases WHERE owner_id=$1 AND lease_id=$2", a.OwnerID, f.req.LeaseID).Scan(&progressSeq))
+		if after := f.read(scenario.name); progressSeq != 1 || after.Leases != 1 || after.Slots != 1 || after.Requests != 1 ||
+			after.Totals != 3 || after.Shares != 3 || after.Units != 9 || after.Receipts != 3 || after.Results != 0 {
+			t.Fatalf("malformed receipt changed state progress=%d readings=%+v", progressSeq, after)
+		}
+		f.exec("UPDATE leases SET permission_ceiling=$3::jsonb WHERE owner_id=$1 AND lease_id=$2", a.OwnerID, f.req.LeaseID, originalCeiling)
+		f.exec("UPDATE command_receipts SET response_payload=$3::jsonb WHERE owner_id=$1 AND operation='progress' AND idempotency_key=$2", a.OwnerID, progressKey, originalReceipt)
 	}
 }
 

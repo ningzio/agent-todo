@@ -53,19 +53,33 @@ COALESCE(l.lease_id IS NOT NULL AND l.task_id=$6 AND l.agent_id=$24 AND l.instan
  AND l.instance_generation=$8 AND l.credential_id=$2 AND l.grant_binding_key=$18
  AND l.fence=t.fence AND a.attempt_id=cr.attempt_id AND a.task_id=t.task_id
  AND a.generation=t.generation AND a.fence=l.fence
- AND (cr.response_payload #>> '{response,lease_id}' IS NULL OR l.lease_id::text=cr.response_payload #>> '{response,lease_id}')
-	 AND (l.permission_ceiling - 'scopes'::text)=((cr.response_payload->'authorization') - 'scopes'::text)
- AND jsonb_exists(l.permission_ceiling->'scopes',CASE cr.operation
-      WHEN 'claim' THEN 'task.claim' WHEN 'start' THEN 'task.start' WHEN 'progress' THEN 'task.progress'
-      WHEN 'renew' THEN 'task.renew' WHEN 'submit' THEN 'task.submit' ELSE '' END),false),
+ AND CASE WHEN cr.operation='submit' THEN
+      cr.response_payload #> '{response,lease_id}' IS NULL
+      OR (jsonb_typeof(cr.response_payload #> '{response,lease_id}')='string'
+          AND l.lease_id::text=cr.response_payload #>> '{response,lease_id}')
+     ELSE jsonb_typeof(cr.response_payload #> '{response,lease_id}')='string'
+      AND l.lease_id::text=cr.response_payload #>> '{response,lease_id}'
+     END
+ AND (l.permission_ceiling - 'scopes'::text)=((cr.response_payload->'authorization') - 'scopes'::text)
+ AND CASE WHEN jsonb_typeof(l.permission_ceiling->'scopes')='array' THEN
+      jsonb_exists(l.permission_ceiling->'scopes',CASE cr.operation
+        WHEN 'claim' THEN 'task.claim' WHEN 'start' THEN 'task.start' WHEN 'progress' THEN 'task.progress'
+        WHEN 'renew' THEN 'task.renew' WHEN 'submit' THEN 'task.submit' ELSE '' END)
+      AND NOT EXISTS (
+        SELECT 1
+        FROM jsonb_array_elements(l.permission_ceiling->'scopes') AS sealed_scope(value)
+        WHERE jsonb_typeof(sealed_scope.value)<>'string')
+     ELSE false END,false),
 COALESCE(l.lease_id IS NOT NULL AND l.task_id=$6 AND l.agent_id=$24 AND l.instance_id=$7
  AND l.instance_generation=$8 AND l.credential_id=$2 AND l.grant_binding_key=$18
  AND l.fence=t.fence AND a.attempt_id=cr.attempt_id
  AND l.expires_at>clock_timestamp() AND t.active_lease_id=l.lease_id AND t.status IN ('ready','running')
  AND a.task_id=t.task_id AND a.generation=t.generation AND a.fence=l.fence AND a.status IN ('leased','running')
+ AND t.current_dispatch_id IS NOT NULL AND t.current_dispatch_generation IS NOT NULL
  AND d.dispatch_id=t.current_dispatch_id AND d.status='claimed' AND d.claim_lease_id=l.lease_id
  AND d.task_id=t.task_id AND d.workflow_id=t.workflow_id AND d.project_id=w.project_id
  AND d.recovery_epoch=$19 AND d.generation=t.current_dispatch_generation
+ AND d.generation=t.generation AND d.generation=cr.execution_generation
  AND d.instance_binding_key IN ('unbound',$20)
  AND d.authorization_binding->>'grant_id'=$3::text
  AND d.authorization_binding->>'grant_version'=$10::text
@@ -75,8 +89,10 @@ COALESCE(l.lease_id IS NOT NULL AND l.task_id=$6 AND l.agent_id=$24 AND l.instan
  AND COALESCE(d.authorization_binding->>'workflow_grant_version','0')=$12::text
  AND COALESCE(d.authorization_binding->>'session_key','') IN ('',$13)
  AND COALESCE(d.authorization_binding->>'session_version','')=$14::text,false),
-COALESCE(d.dispatch_id IS NOT NULL AND d.dispatch_id=t.current_dispatch_id
- AND t.current_dispatch_generation IS NOT NULL AND d.generation=t.current_dispatch_generation
+COALESCE(d.dispatch_id IS NOT NULL AND t.current_dispatch_id IS NOT NULL
+ AND t.current_dispatch_generation IS NOT NULL AND d.dispatch_id=t.current_dispatch_id
+ AND d.generation=t.current_dispatch_generation AND d.generation=t.generation
+ AND d.generation=cr.execution_generation
  AND d.status='claimed' AND d.claim_lease_id=l.lease_id
  AND d.task_id=t.task_id AND d.workflow_id=t.workflow_id AND d.project_id=w.project_id
  AND d.recovery_epoch=$19 AND d.instance_binding_key IN ('unbound',$20)
