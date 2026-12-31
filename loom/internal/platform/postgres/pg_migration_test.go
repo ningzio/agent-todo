@@ -6,17 +6,19 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 const defaultFixtureDSN = "postgres://loom_fixture:loom_fixture_local_only@127.0.0.1:55432/loom_test?sslmode=disable"
 
-const expectedMigrationChecksum = "ec6c1f9ced028cb66d2fe95bee2118855063ae3a24c3f734a987283e13439bf0"
+const expectedMigrationChecksum = "e56db83f1a1189abdbb509f3a5e858dd43938d9d88da29786a5a00c009c05795"
 
 func TestPostgresMigrationLifecycle(t *testing.T) {
 	if os.Getenv("LOOM_PG_FIXTURE") != "1" {
@@ -60,6 +62,7 @@ func TestPostgresMigrationLifecycle(t *testing.T) {
 	assertCoreSchema(t, ctx, db, true)
 	assertMigrationLedgerRows(t, ctx, db, 1)
 	assertCoreStorageMappings(t, ctx, db)
+	assertIndexDriftDetected(t, ctx, db)
 
 	if err := RollbackMigrations(ctx, db); err != nil {
 		t.Fatalf("roll back embedded migrations: %v", err)
@@ -91,7 +94,7 @@ WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name <> 'l
 	}
 	expectedTables := 0
 	if present {
-		expectedTables = 41
+		expectedTables = 42
 	}
 	if tableCount != expectedTables {
 		t.Fatalf("core table count = %d, want %d", tableCount, expectedTables)
@@ -106,7 +109,7 @@ WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name <> 'l
 		"integrations": {}, "integration_items": {}, "integration_steps": {}, "inputs": {}, "attempts": {},
 		"leases": {}, "checkpoints": {}, "results": {}, "rework_requests": {}, "artifacts": {},
 		"artifact_links": {}, "blob_uploads": {}, "blob_upload_chunks": {}, "context_items": {},
-		"budget_ledgers": {}, "usage_updates": {}, "physical_slots": {}, "budget_requests": {}, "budget_reservations": {},
+		"budget_ledgers": {}, "usage_updates": {}, "physical_slots": {}, "budget_requests": {}, "budget_reservations": {}, "budget_request_reservations": {},
 		"effects": {}, "command_receipts": {}, "once_use_consumptions": {}, "event_counters": {},
 		"events": {}, "wake_outbox": {},
 	}
@@ -186,7 +189,7 @@ WHERE namespaces.nspname = 'public' AND constraints.contype IN ('c', 'f', 'p')`)
 		"budget_requests.budget_requests_owner_request_unique":                          "owner_id,request_id",
 		"budget_reservations.budget_reservations_owner_reservation_unique":              "owner_id,reservation_id",
 		"budget_reservations.budget_reservations_owner_attempt_ledger_unique":           "owner_id,attempt_id,ledger_key",
-		"budget_reservations.budget_reservations_owner_request_ledger_unique":           "owner_id,request_id,ledger_key",
+		"budget_request_reservations.budget_shares_owner_request_ledger_unique":         "owner_id,request_id,ledger_key",
 		"checkpoints.checkpoints_owner_task_generation_number_unique":                   "owner_id,task_id,generation,checkpoint_no",
 		"child_rounds.child_rounds_owner_parent_number_unique":                          "owner_id,parent_task_id,round_no",
 		"child_rounds.child_rounds_owner_round_unique":                                  "owner_id,round_id",
@@ -263,66 +266,16 @@ GROUP BY relation_rows.relname, constraint_rows.conname`)
 		}
 	}
 
-	expectedIndexes := map[string]string{
-		"assignments_task_generation_idx":  "assignments|owner_id,task_id,generation",
-		"subscriptions_status_expiry_idx":  "subscriptions|owner_id,status,expires_at",
-		"workflows_project_status_idx":     "workflows|owner_id,project_id,status",
-		"task_edges_workflow_revision_idx": "task_edges|owner_id,workflow_id,graph_rev",
-		"tasks_workflow_status_idx":        "tasks|owner_id,workflow_id,status",
-		"parent_yields_parent_status_idx":  "parent_yields|owner_id,parent_task_id,status",
-		"attempts_task_generation_idx":     "attempts|owner_id,task_id,generation",
-		"results_task_created_idx":         "results|owner_id,task_id,created_at",
-		"context_items_workflow_type_idx":  "context_items|owner_id,workflow_id,item_type",
-		"budget_reservations_status_idx":   "budget_reservations|owner_id,status",
-		"effects_status_idx":               "effects|owner_id,status",
-		"events_workflow_sequence_idx":     "events|owner_id,workflow_id,sequence",
-		"events_task_sequence_idx":         "events|owner_id,task_id,sequence",
-		"wake_outbox_pending_idx":          "wake_outbox|owner_id,next_attempt_at",
-	}
-	actualIndexes := make(map[string]string)
-	indexRows, err := db.QueryContext(ctx, `SELECT indexname, tablename, indexdef
-FROM pg_indexes WHERE schemaname = 'public' AND indexdef LIKE 'CREATE INDEX %'`)
-	if err != nil {
-		t.Fatalf("read explicit index definitions: %v", err)
-	}
-	defer func() {
-		if err := indexRows.Close(); err != nil {
-			t.Errorf("close explicit index scan: %v", err)
-		}
-	}()
-	for indexRows.Next() {
-		var indexName, tableName, definition string
-		if err := indexRows.Scan(&indexName, &tableName, &definition); err != nil {
-			t.Fatalf("scan explicit index definition: %v", err)
-		}
-		open := strings.LastIndex(definition, " (")
-		close := strings.LastIndex(definition, ")")
-		if open < 0 || close <= open {
-			t.Fatalf("unexpected explicit index definition %q", definition)
-		}
-		columns := strings.ReplaceAll(definition[open+2:close], " ", "")
-		actualIndexes[indexName] = tableName + "|" + columns
-	}
-	if err := indexRows.Err(); err != nil {
-		t.Fatalf("finish explicit index scan: %v", err)
-	}
-	for name, want := range expectedIndexes {
-		if got, ok := actualIndexes[name]; !ok || got != want {
-			t.Errorf("index %s definition = %q, want %q", name, got, want)
-		}
-	}
-	for name := range actualIndexes {
-		if _, ok := expectedIndexes[name]; !ok {
-			t.Errorf("unexpected explicit index %s", name)
-		}
+	if err := checkExplicitIndexes(t, ctx, db); err != nil {
+		t.Fatal(err)
 	}
 
 	var indexes int
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pg_indexes WHERE schemaname = 'public'`).Scan(&indexes); err != nil {
 		t.Fatalf("count indexes: %v", err)
 	}
-	if len(actualUnique) != len(expectedUnique) || len(actualUnique) != 54 || len(actualIndexes) != len(expectedIndexes) || indexes != 69 {
-		t.Fatalf("schema catalog counts = unique:%d explicit_indexes:%d all_indexes:%d, want 54/14/69", len(actualUnique), len(actualIndexes), indexes)
+	if len(actualUnique) != len(expectedUnique) || len(actualUnique) != 54 || indexes != 69 {
+		t.Fatalf("schema catalog counts = unique:%d all_indexes:%d, want 54/69", len(actualUnique), indexes)
 	}
 	var nullableUniqueKeys int
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM (
@@ -340,6 +293,95 @@ FROM pg_indexes WHERE schemaname = 'public' AND indexdef LIKE 'CREATE INDEX %'`)
 	}
 	if nullableUniqueKeys != 0 {
 		t.Fatalf("%d unique constraints include nullable columns", nullableUniqueKeys)
+	}
+}
+
+type indexQuerier interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+// pg_indexes.indexdef is the complete canonical pg_get_indexdef output.
+// Keep the method, ordered keys, options and any predicate in the comparison.
+func checkExplicitIndexes(t *testing.T, ctx context.Context, q indexQuerier) error {
+	t.Helper()
+	expected := map[string]string{
+		"assignments_task_generation_idx":  "public.assignments USING btree (owner_id, task_id, generation)",
+		"subscriptions_status_expiry_idx":  "public.subscriptions USING btree (owner_id, status, expires_at)",
+		"workflows_project_status_idx":     "public.workflows USING btree (owner_id, project_id, status)",
+		"task_edges_workflow_revision_idx": "public.task_edges USING btree (owner_id, workflow_id, graph_rev)",
+		"tasks_workflow_status_idx":        "public.tasks USING btree (owner_id, workflow_id, status)",
+		"parent_yields_parent_status_idx":  "public.parent_yields USING btree (owner_id, parent_task_id, status)",
+		"attempts_task_generation_idx":     "public.attempts USING btree (owner_id, task_id, generation)",
+		"results_task_created_idx":         "public.results USING btree (owner_id, task_id, created_at)",
+		"context_items_workflow_type_idx":  "public.context_items USING btree (owner_id, workflow_id, item_type)",
+		"budget_reservations_status_idx":   "public.budget_reservations USING btree (owner_id, status)",
+		"effects_status_idx":               "public.effects USING btree (owner_id, status)",
+		"events_workflow_sequence_idx":     "public.events USING btree (owner_id, workflow_id, sequence)",
+		"events_task_sequence_idx":         "public.events USING btree (owner_id, task_id, sequence)",
+		"wake_outbox_pending_idx":          "public.wake_outbox USING btree (owner_id, next_attempt_at)",
+	}
+	rows, err := q.QueryContext(ctx, `SELECT indexname, indexdef FROM pg_indexes
+WHERE schemaname = 'public' AND indexdef LIKE 'CREATE INDEX %'`)
+	if err != nil {
+		t.Fatalf("read explicit index definitions: %v", err)
+	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			t.Errorf("close explicit index scan: %v", err)
+		}
+	}()
+	for rows.Next() {
+		var name, definition string
+		if err := rows.Scan(&name, &definition); err != nil {
+			t.Fatalf("scan explicit index definition: %v", err)
+		}
+		suffix, ok := expected[name]
+		if !ok {
+			return fmt.Errorf("unexpected explicit index %s", name)
+		}
+		if want := "CREATE INDEX " + name + " ON " + suffix; definition != want {
+			return fmt.Errorf("index %s definition = %q, want %q", name, definition, want)
+		}
+		delete(expected, name)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("finish explicit index scan: %v", err)
+	}
+	if len(expected) != 0 {
+		return fmt.Errorf("missing explicit indexes: %v", expected)
+	}
+	return nil
+}
+
+func assertIndexDriftDetected(t *testing.T, ctx context.Context, db *sql.DB) {
+	t.Helper()
+	for _, test := range []struct{ name, replacement string }{
+		{"method", "USING brin (owner_id, workflow_id, sequence)"},
+		{"order", "USING btree (owner_id, sequence, workflow_id)"},
+		{"predicate", "USING btree (owner_id, workflow_id, sequence) WHERE sequence > 0"},
+	} {
+		t.Run("index_drift_"+test.name, func(t *testing.T) {
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := tx.Rollback(); err != nil {
+					t.Errorf("roll back index replacement: %v", err)
+				}
+			}()
+			if _, err := tx.ExecContext(ctx, "DROP INDEX events_workflow_sequence_idx"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.ExecContext(ctx, "CREATE INDEX events_workflow_sequence_idx ON events "+test.replacement); err != nil {
+				t.Fatal(err)
+			}
+			mismatch := checkExplicitIndexes(t, ctx, tx)
+			if mismatch == nil || !strings.HasPrefix(mismatch.Error(), "index events_workflow_sequence_idx definition =") {
+				t.Fatalf("index replacement %q: expected definition mismatch, got %v", test.replacement, mismatch)
+			}
+			t.Logf("detected index drift: %v", mismatch)
+		})
 	}
 }
 
@@ -389,8 +431,6 @@ func assertCoreStorageMappings(t *testing.T, ctx context.Context, db *sql.DB) {
 	const credential = "10000000-0000-4000-8000-000000000012"
 	const effect = "10000000-0000-4000-8000-000000000013"
 	const artifact = "10000000-0000-4000-8000-000000000014"
-	const requestAttemptA = "10000000-0000-4000-8000-000000000015"
-	const requestAttemptB = "10000000-0000-4000-8000-000000000016"
 
 	exec := func(statement string, args ...any) sql.Result {
 		t.Helper()
@@ -540,47 +580,7 @@ WHERE subscription_bindings.owner_id = $1 AND subscription_bindings.binding_key 
 		t.Fatalf("current subscription pointer = %s/%s, want %s/active", activeSubscription, activeStatus, newSubscription)
 	}
 
-	requestIDs := []string{"request-owner-project-task", "request-independent-reconciliation"}
-	requestAttempts := []string{requestAttemptA, requestAttemptB}
-	for i, requestID := range requestIDs {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO budget_requests (owner_id, request_id, attempt_id, requested_units, status, source_ref)
-VALUES ($1, $2, $3, 3, 'reserved', 'provider-request')`, owner, requestID, requestAttempts[i]); err != nil {
-			t.Fatalf("insert budget request %q: %v", requestID, err)
-		}
-		for ledgerIndex, ledger := range []string{"owner-ledger", "project-ledger", "task-ledger"} {
-			reservationID := []string{
-				"10000000-0000-4000-8000-000000000022", "10000000-0000-4000-8000-000000000023", "10000000-0000-4000-8000-000000000024",
-				"10000000-0000-4000-8000-000000000025", "10000000-0000-4000-8000-000000000026", "10000000-0000-4000-8000-000000000027",
-			}[i*3+ledgerIndex]
-			if _, err := tx.ExecContext(ctx, `INSERT INTO budget_reservations
-(owner_id, reservation_id, attempt_id, ledger_key, request_id, reserved_units, status, source_ref)
-VALUES ($1, $2, $3, $4, $5, 3, 'reserved', 'provider-request')`, owner, reservationID, requestAttempts[i], ledger, requestID); err != nil {
-				t.Fatalf("insert %s reservation for request %q: %v", ledger, requestID, err)
-			}
-		}
-	}
-	var budgetRows int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM budget_reservations WHERE owner_id = $1 AND request_id = $2`, owner, requestIDs[0]).Scan(&budgetRows); err != nil {
-		t.Fatalf("count first request ledger reservations: %v", err)
-	}
-	if budgetRows != 3 {
-		t.Fatalf("first request maps to %d ledger reservations, want 3", budgetRows)
-	}
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM budget_reservations WHERE owner_id = $1 AND request_id = $2`, owner, requestIDs[1]).Scan(&budgetRows); err != nil {
-		t.Fatalf("count second request ledger reservations: %v", err)
-	}
-	if budgetRows != 3 {
-		t.Fatalf("second request maps to %d ledger reservations, want 3", budgetRows)
-	}
-	exec(`UPDATE budget_requests SET status = 'settled' WHERE owner_id = $1 AND request_id = $2`, owner, requestIDs[0])
-	var firstRequestStatus, secondRequestStatus string
-	if err := tx.QueryRowContext(ctx, `SELECT (SELECT status FROM budget_requests WHERE owner_id = $1 AND request_id = $2),
-(SELECT status FROM budget_requests WHERE owner_id = $1 AND request_id = $3)`, owner, requestIDs[0], requestIDs[1]).Scan(&firstRequestStatus, &secondRequestStatus); err != nil {
-		t.Fatalf("read independent budget request states: %v", err)
-	}
-	if firstRequestStatus != "settled" || secondRequestStatus != "reserved" {
-		t.Fatalf("budget request states = %s/%s, want settled/reserved", firstRequestStatus, secondRequestStatus)
-	}
+	assertBudgetRequestShares(t, ctx, tx, owner, attempt)
 
 	if _, err := tx.ExecContext(ctx, `INSERT INTO effects
 (owner_id, effect_id, effect_type, target_ref, idempotency_key, execution_generation, expected_old_oid, expected_new_oid, observed_oid, recovery_epoch, fence, round_id, manifest_digest, status)
@@ -611,6 +611,71 @@ WHERE owner_id = $1 AND credential_id = $2 AND operation = 'report_progress' AND
 	if targetType != "task" || targetID != task || receiptGeneration != 4 {
 		t.Fatalf("command receipt target mapping = %s/%s/%d", targetType, targetID, receiptGeneration)
 	}
+}
+
+func assertBudgetRequestShares(t *testing.T, ctx context.Context, tx *sql.Tx, owner, attempt string) {
+	t.Helper()
+	exec := func(statement string, args ...any) {
+		t.Helper()
+		if _, err := tx.ExecContext(ctx, statement, args...); err != nil {
+			t.Fatalf("budget fixture: %v, SQL %s", err, statement)
+		}
+	}
+	exec(`INSERT INTO budget_requests (owner_id, request_id, attempt_id, requested_units, status, source_ref)
+VALUES ($1, 'first', $2, 3, 'unknown', 'provider-a'), ($1, 'second', $2, 7, 'unknown', 'provider-b')`, owner, attempt)
+	ledgers := []string{"owner", "project", "task"}
+	for _, ledger := range ledgers {
+		exec(`INSERT INTO budget_reservations
+(owner_id, reservation_id, attempt_id, ledger_key, reserved_units, unknown_units, status, source_ref)
+VALUES ($1, gen_random_uuid(), $2, $3, 10, 10, 'unknown', 'attempt')`, owner, attempt, ledger)
+		exec(`INSERT INTO budget_request_reservations
+(owner_id, request_id, ledger_key, reserved_units, unknown_units, status, source_ref)
+SELECT owner_id, request_id, $3, requested_units, requested_units, status, source_ref
+FROM budget_requests WHERE owner_id = $1 AND attempt_id = $2`, owner, attempt, ledger)
+	}
+
+	// Check both shares against the same attempt total on each ledger.
+	check := func(firstStatus string, confirmed, unknown int) {
+		t.Helper()
+		for _, ledger := range ledgers {
+			var matches int
+			err := tx.QueryRowContext(ctx, `SELECT count(*)
+FROM budget_requests q
+JOIN budget_request_reservations s USING (owner_id, request_id)
+JOIN budget_reservations r USING (owner_id, attempt_id, ledger_key)
+WHERE q.owner_id = $1 AND q.attempt_id = $2 AND s.ledger_key = $3
+  AND r.reserved_units = 10 AND r.confirmed_units = $4 AND r.unknown_units = $5::bigint + 7
+  AND q.status = s.status AND q.requested_units = s.reserved_units
+  AND ((q.request_id = 'first' AND s.status = $6 AND s.reserved_units = 3
+        AND s.confirmed_units = $4 AND s.unknown_units = $5)
+    OR (q.request_id = 'second' AND s.status = 'unknown' AND s.reserved_units = 7
+        AND s.confirmed_units = 0 AND s.unknown_units = 7))`,
+				owner, attempt, ledger, confirmed, unknown, firstStatus).Scan(&matches)
+			if err != nil || matches != 2 {
+				t.Fatalf("ledger %s with first request %s: matched %d shares, want 2, err=%v", ledger, firstStatus, matches, err)
+			}
+		}
+		t.Logf("one attempt, ledgers %v: first=%s confirmed=%d unknown=%d, second=unknown confirmed=0 unknown=7, total unknown=%d per ledger",
+			ledgers, firstStatus, confirmed, unknown, unknown+7)
+	}
+	check("unknown", 0, 3)
+	exec(`UPDATE budget_requests SET status = 'settled' WHERE owner_id = $1 AND request_id = 'first'`, owner)
+	exec(`UPDATE budget_request_reservations SET status = 'settled', confirmed_units = 3, unknown_units = 0
+WHERE owner_id = $1 AND request_id = 'first'`, owner)
+	exec(`UPDATE budget_reservations SET confirmed_units = confirmed_units + 3, unknown_units = unknown_units - 3
+WHERE owner_id = $1 AND attempt_id = $2`, owner, attempt)
+	check("settled", 3, 0)
+
+	exec("SAVEPOINT duplicate_share")
+	_, err := tx.ExecContext(ctx, `INSERT INTO budget_request_reservations
+(owner_id, request_id, ledger_key, reserved_units, status, source_ref)
+VALUES ($1, 'second', 'task', 1, 'reserved', 'duplicate')`, owner)
+	var conflict *pgconn.PgError
+	if !errors.As(err, &conflict) || conflict.Code != "23505" || conflict.ConstraintName != "budget_shares_owner_request_ledger_unique" {
+		t.Fatalf("expected duplicate request/ledger rejection, got %v", err)
+	}
+	exec("ROLLBACK TO SAVEPOINT duplicate_share")
+	t.Logf("duplicate request/ledger rejected: SQLSTATE %s, %s", conflict.Code, conflict.ConstraintName)
 }
 
 func assertLegacyMigrationLedgerRejected(t *testing.T, ctx context.Context, db *sql.DB) {

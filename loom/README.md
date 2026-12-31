@@ -140,13 +140,13 @@ The PostgreSQL integration test uses the `pgx` `database/sql` driver against thi
 
 ### Persisted contract mapping
 
-The initial migration creates 39 contract entity tables and two supporting mapping tables. All 41 tables have a non-null `owner_id`. The supporting tables keep history and request metadata independent from their one-to-many pointers.
+The initial migration creates 39 contract entity tables and three supporting mapping tables. All 42 tables have a non-null `owner_id`. The supporting tables track current subscription bindings, budget requests and their ledger allocations.
 
 | Contract | Stored columns and rules |
 | --- | --- |
 | Assignment snapshot and task dispatch | `assignments.round_id` and `assignments.graph_rev` retain the offered round and graph revision. `tasks.current_dispatch_id` and `current_dispatch_generation` identify the current dispatch for a Task. Root assignments may have a null `round_id`. |
 | Subscription history and current binding | `subscriptions` keeps every `subscription_id` and its lifecycle status. `subscription_bindings` has one unique row per owner and `binding_key`, plus a unique current subscription pointer. Rebind transactions advance the pointer revision. Stale revisions do not replace a newer pointer. |
-| Budget request and ledger reservations | `budget_requests` stores each request ID, attempt, requested units, status and source reference. `budget_reservations` stores one attempt/ledger reservation and the request-to-ledger rows. A request can have owner, project and Task ledger rows. |
+| Budget request and ledger reservations | `budget_requests` stores each request ID, attempt, requested units, status and source reference. `budget_reservations` stores one total per owner, attempt and ledger. `budget_request_reservations` stores reserved, confirmed and unknown units per owner, request and ledger. Join on owner and request ID to obtain the attempt, then on owner, attempt and ledger key to find the total. Application transactions update each affected total and request share together, preserving other requests’ unknown units. |
 | Lease references and clocks | `leases.lease_id` is owner-unique and is the stored target of `assignments.claim_lease_id`, `tasks.claim_lease_id` and `tasks.active_lease_id`. `liveness_at` records heartbeats independently from `progress_at` and `last_progress_seq`. |
 | Card and Attempt version | `agent_cards.card_summary` and `permissions_ref` are separate fields. `attempts.card_version` records the exact Card version used by that Attempt. |
 | Git effect intent | `effects.idempotency_key`, `execution_generation`, `expected_old_oid`, `expected_new_oid` and `observed_oid` preserve the requested intent and any observed remote value separately. |

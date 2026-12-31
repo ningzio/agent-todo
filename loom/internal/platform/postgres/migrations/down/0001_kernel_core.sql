@@ -4,6 +4,7 @@ DROP TABLE IF EXISTS event_counters;
 DROP TABLE IF EXISTS once_use_consumptions;
 DROP TABLE IF EXISTS command_receipts;
 DROP TABLE IF EXISTS effects;
+DROP TABLE IF EXISTS budget_request_reservations;
 DROP TABLE IF EXISTS budget_reservations;
 DROP TABLE IF EXISTS budget_requests;
 DROP TABLE IF EXISTS physical_slots;

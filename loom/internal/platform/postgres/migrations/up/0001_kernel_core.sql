@@ -493,7 +493,6 @@ CREATE TABLE IF NOT EXISTS budget_reservations (
     reservation_id uuid NOT NULL,
     attempt_id uuid NOT NULL,
     ledger_key text NOT NULL,
-    request_id text NOT NULL,
     reserved_units bigint NOT NULL,
     confirmed_units bigint NOT NULL DEFAULT 0,
     unknown_units bigint NOT NULL DEFAULT 0,
@@ -501,8 +500,20 @@ CREATE TABLE IF NOT EXISTS budget_reservations (
     source_ref text NOT NULL,
     updated_at timestamptz NOT NULL DEFAULT now(),
     CONSTRAINT budget_reservations_owner_reservation_unique UNIQUE (owner_id, reservation_id),
-    CONSTRAINT budget_reservations_owner_attempt_ledger_unique UNIQUE (owner_id, attempt_id, ledger_key),
-    CONSTRAINT budget_reservations_owner_request_ledger_unique UNIQUE (owner_id, request_id, ledger_key)
+    CONSTRAINT budget_reservations_owner_attempt_ledger_unique UNIQUE (owner_id, attempt_id, ledger_key)
+);
+
+CREATE TABLE IF NOT EXISTS budget_request_reservations (
+    owner_id uuid NOT NULL,
+    request_id text NOT NULL,
+    ledger_key text NOT NULL,
+    reserved_units bigint NOT NULL,
+    confirmed_units bigint NOT NULL DEFAULT 0,
+    unknown_units bigint NOT NULL DEFAULT 0,
+    status text NOT NULL,
+    source_ref text NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT budget_shares_owner_request_ledger_unique UNIQUE (owner_id, request_id, ledger_key)
 );
 
 CREATE TABLE IF NOT EXISTS effects (
