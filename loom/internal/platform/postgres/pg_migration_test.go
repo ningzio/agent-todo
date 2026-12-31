@@ -5,7 +5,9 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +15,8 @@ import (
 )
 
 const defaultFixtureDSN = "postgres://loom_fixture:loom_fixture_local_only@127.0.0.1:55432/loom_test?sslmode=disable"
+
+const expectedMigrationChecksum = "ec6c1f9ced028cb66d2fe95bee2118855063ae3a24c3f734a987283e13439bf0"
 
 func TestPostgresMigrationLifecycle(t *testing.T) {
 	if os.Getenv("LOOM_PG_FIXTURE") != "1" {
@@ -34,7 +38,7 @@ func TestPostgresMigrationLifecycle(t *testing.T) {
 			t.Errorf("close isolated PostgreSQL fixture: %v", err)
 		}
 	}()
-	db.SetMaxOpenConns(4)
+	db.SetMaxOpenConns(1)
 	if err := db.PingContext(ctx); err != nil {
 		t.Fatalf("connect to isolated PostgreSQL fixture: %v", err)
 	}
@@ -55,6 +59,7 @@ func TestPostgresMigrationLifecycle(t *testing.T) {
 	}
 	assertCoreSchema(t, ctx, db, true)
 	assertMigrationLedgerRows(t, ctx, db, 1)
+	assertCoreStorageMappings(t, ctx, db)
 
 	if err := RollbackMigrations(ctx, db); err != nil {
 		t.Fatalf("roll back embedded migrations: %v", err)
@@ -74,6 +79,7 @@ func TestPostgresMigrationLifecycle(t *testing.T) {
 	}
 	assertCoreSchema(t, ctx, db, true)
 	assertMigrationLedgerRows(t, ctx, db, 1)
+	assertLegacyMigrationLedgerRejected(t, ctx, db)
 }
 
 func assertCoreSchema(t *testing.T, ctx context.Context, db *sql.DB, present bool) {
@@ -85,7 +91,7 @@ WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name <> 'l
 	}
 	expectedTables := 0
 	if present {
-		expectedTables = 39
+		expectedTables = 41
 	}
 	if tableCount != expectedTables {
 		t.Fatalf("core table count = %d, want %d", tableCount, expectedTables)
@@ -95,12 +101,12 @@ WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name <> 'l
 	}
 	expectedNames := map[string]struct{}{
 		"agents": {}, "agent_cards": {}, "agent_instances": {}, "grants": {}, "credential_ceilings": {},
-		"auth_guards": {}, "assignments": {}, "subscriptions": {}, "workflows": {}, "task_defs": {},
+		"auth_guards": {}, "assignments": {}, "subscriptions": {}, "subscription_bindings": {}, "workflows": {}, "task_defs": {},
 		"task_edges": {}, "tasks": {}, "child_rounds": {}, "input_bindings": {}, "parent_yields": {},
 		"integrations": {}, "integration_items": {}, "integration_steps": {}, "inputs": {}, "attempts": {},
 		"leases": {}, "checkpoints": {}, "results": {}, "rework_requests": {}, "artifacts": {},
 		"artifact_links": {}, "blob_uploads": {}, "blob_upload_chunks": {}, "context_items": {},
-		"budget_ledgers": {}, "usage_updates": {}, "physical_slots": {}, "budget_reservations": {},
+		"budget_ledgers": {}, "usage_updates": {}, "physical_slots": {}, "budget_requests": {}, "budget_reservations": {},
 		"effects": {}, "command_receipts": {}, "once_use_consumptions": {}, "event_counters": {},
 		"events": {}, "wake_outbox": {},
 	}
@@ -162,12 +168,161 @@ WHERE namespaces.nspname = 'public' AND constraints.contype IN ('c', 'f', 'p')`)
 		t.Fatalf("found %d CHECK, FOREIGN KEY, or PRIMARY KEY constraints", forbiddenConstraints)
 	}
 
-	var uniqueConstraints, indexes int
-	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pg_constraint AS constraint_rows
+	expectedUnique := map[string]string{
+		"agent_cards.agent_cards_owner_agent_version_unique":                            "owner_id,agent_id,card_version",
+		"agent_instances.agent_instances_owner_agent_instance_unique":                   "owner_id,agent_id,instance_id",
+		"agent_instances.agent_instances_owner_instance_generation_unique":              "owner_id,instance_id,generation",
+		"agents.agents_owner_agent_unique":                                              "owner_id,agent_id",
+		"artifact_links.artifact_links_owner_subject_artifact_unique":                   "owner_id,subject_type,subject_id,artifact_id",
+		"artifacts.artifacts_owner_artifact_unique":                                     "owner_id,artifact_id",
+		"assignments.assignments_owner_dispatch_unique":                                 "owner_id,dispatch_id",
+		"attempts.attempts_owner_attempt_unique":                                        "owner_id,attempt_id",
+		"attempts.attempts_owner_task_fence_unique":                                     "owner_id,task_id,fence",
+		"attempts.attempts_owner_launch_unique":                                         "owner_id,launch_id",
+		"auth_guards.auth_guards_owner_scope_unique":                                    "owner_id,auth_scope_key",
+		"blob_upload_chunks.blob_upload_chunks_owner_upload_offset_unique":              "owner_id,upload_id,byte_offset",
+		"blob_uploads.blob_uploads_owner_upload_unique":                                 "owner_id,upload_id",
+		"budget_ledgers.budget_ledgers_owner_scope_period_unique":                       "owner_id,scope_type,scope_id,period_key",
+		"budget_requests.budget_requests_owner_request_unique":                          "owner_id,request_id",
+		"budget_reservations.budget_reservations_owner_reservation_unique":              "owner_id,reservation_id",
+		"budget_reservations.budget_reservations_owner_attempt_ledger_unique":           "owner_id,attempt_id,ledger_key",
+		"budget_reservations.budget_reservations_owner_request_ledger_unique":           "owner_id,request_id,ledger_key",
+		"checkpoints.checkpoints_owner_task_generation_number_unique":                   "owner_id,task_id,generation,checkpoint_no",
+		"child_rounds.child_rounds_owner_parent_number_unique":                          "owner_id,parent_task_id,round_no",
+		"child_rounds.child_rounds_owner_round_unique":                                  "owner_id,round_id",
+		"command_receipts.command_receipts_owner_scope_key_unique":                      "owner_id,credential_id,grant_binding_key,instance_binding_key,operation,operation_scope_key,idempotency_key",
+		"context_items.context_items_owner_workflow_item_version_unique":                "owner_id,workflow_id,item_id,version",
+		"credential_ceilings.credential_ceilings_owner_credential_unique":               "owner_id,credential_id",
+		"effects.effects_owner_effect_unique":                                           "owner_id,effect_id",
+		"event_counters.event_counters_owner_stream_unique":                             "owner_id,stream_id",
+		"events.events_owner_id_unique":                                                 "owner_id,event_id",
+		"events.events_owner_epoch_stream_sequence_unique":                              "owner_id,recovery_epoch,stream_id,sequence",
+		"grants.grants_owner_id_unique":                                                 "owner_id,grant_id",
+		"grants.grants_owner_subject_scope_unique":                                      "owner_id,subject_key,scope_key",
+		"input_bindings.input_bindings_owner_task_generation_edge_unique":               "owner_id,task_id,generation,edge_id",
+		"inputs.inputs_owner_input_unique":                                              "owner_id,input_id",
+		"inputs.inputs_owner_task_generation_unique":                                    "owner_id,task_id,generation",
+		"integration_items.integration_items_owner_scope_ordinal_unique":                "owner_id,parent_task_id,round_id,integration_generation,ordinal",
+		"integration_steps.integration_steps_owner_scope_ordinal_unique":                "owner_id,parent_task_id,round_id,integration_generation,ordinal",
+		"integrations.integrations_owner_parent_round_generation_unique":                "owner_id,parent_task_id,round_id,integration_generation",
+		"leases.leases_owner_lease_unique":                                              "owner_id,lease_id",
+		"leases.leases_owner_task_unique":                                               "owner_id,task_id",
+		"leases.leases_owner_attempt_unique":                                            "owner_id,attempt_id",
+		"once_use_consumptions.once_use_consumptions_owner_permit_unique":               "owner_id,permit_id",
+		"parent_yields.parent_yields_owner_parent_generation_round_yield_unique":        "owner_id,parent_task_id,parent_generation,round_id,yield_no",
+		"physical_slots.physical_slots_owner_domain_slot_unique":                        "owner_id,resource_domain,slot_id",
+		"results.results_owner_result_unique":                                           "owner_id,result_id",
+		"results.results_owner_task_version_unique":                                     "owner_id,task_id,version",
+		"rework_requests.rework_requests_owner_task_generation_unique":                  "owner_id,task_id,generation",
+		"subscription_bindings.subscription_bindings_owner_binding_unique":              "owner_id,binding_key",
+		"subscription_bindings.subscription_bindings_owner_current_subscription_unique": "owner_id,current_subscription_id",
+		"subscriptions.subscriptions_owner_id_unique":                                   "owner_id,subscription_id",
+		"task_defs.task_defs_owner_task_revision_unique":                                "owner_id,task_id,definition_rev",
+		"task_edges.task_edges_owner_workflow_edge_revision_unique":                     "owner_id,workflow_id,edge_id,graph_rev",
+		"tasks.tasks_owner_task_unique":                                                 "owner_id,task_id",
+		"usage_updates.usage_updates_owner_attempt_sequence_unique":                     "owner_id,attempt_id,usage_seq",
+		"wake_outbox.wake_outbox_owner_event_destination_unique":                        "owner_id,event_id,destination_key",
+		"workflows.workflows_owner_workflow_unique":                                     "owner_id,workflow_id",
+	}
+	actualUnique := make(map[string]string)
+	constraintRows, err := db.QueryContext(ctx, `SELECT relation_rows.relname, constraint_rows.conname,
+string_agg(attribute_rows.attname, ',' ORDER BY key_columns.ordinality)
+FROM pg_constraint AS constraint_rows
 JOIN pg_class AS relation_rows ON relation_rows.oid = constraint_rows.conrelid
 JOIN pg_namespace AS namespace_rows ON namespace_rows.oid = relation_rows.relnamespace
-WHERE namespace_rows.nspname = 'public' AND constraint_rows.contype = 'u' AND relation_rows.relname <> 'loom_schema_migrations'`).Scan(&uniqueConstraints); err != nil {
-		t.Fatalf("count unique constraints: %v", err)
+JOIN LATERAL unnest(constraint_rows.conkey) WITH ORDINALITY AS key_columns(attnum, ordinality) ON true
+JOIN pg_attribute AS attribute_rows ON attribute_rows.attrelid = relation_rows.oid AND attribute_rows.attnum = key_columns.attnum
+WHERE namespace_rows.nspname = 'public' AND constraint_rows.contype = 'u' AND relation_rows.relname <> 'loom_schema_migrations'
+GROUP BY relation_rows.relname, constraint_rows.conname`)
+	if err != nil {
+		t.Fatalf("read unique constraint columns: %v", err)
+	}
+	defer func() {
+		if err := constraintRows.Close(); err != nil {
+			t.Errorf("close unique constraint scan: %v", err)
+		}
+	}()
+	for constraintRows.Next() {
+		var tableName, constraintName, columns string
+		if err := constraintRows.Scan(&tableName, &constraintName, &columns); err != nil {
+			t.Fatalf("scan unique constraint columns: %v", err)
+		}
+		actualUnique[tableName+"."+constraintName] = columns
+	}
+	if err := constraintRows.Err(); err != nil {
+		t.Fatalf("finish unique constraint scan: %v", err)
+	}
+	for name, want := range expectedUnique {
+		if got, ok := actualUnique[name]; !ok || got != want {
+			t.Errorf("unique constraint %s columns = %q, want %q", name, got, want)
+		}
+	}
+	for name := range actualUnique {
+		if _, ok := expectedUnique[name]; !ok {
+			t.Errorf("unexpected unique constraint %s", name)
+		}
+	}
+
+	expectedIndexes := map[string]string{
+		"assignments_task_generation_idx":  "assignments|owner_id,task_id,generation",
+		"subscriptions_status_expiry_idx":  "subscriptions|owner_id,status,expires_at",
+		"workflows_project_status_idx":     "workflows|owner_id,project_id,status",
+		"task_edges_workflow_revision_idx": "task_edges|owner_id,workflow_id,graph_rev",
+		"tasks_workflow_status_idx":        "tasks|owner_id,workflow_id,status",
+		"parent_yields_parent_status_idx":  "parent_yields|owner_id,parent_task_id,status",
+		"attempts_task_generation_idx":     "attempts|owner_id,task_id,generation",
+		"results_task_created_idx":         "results|owner_id,task_id,created_at",
+		"context_items_workflow_type_idx":  "context_items|owner_id,workflow_id,item_type",
+		"budget_reservations_status_idx":   "budget_reservations|owner_id,status",
+		"effects_status_idx":               "effects|owner_id,status",
+		"events_workflow_sequence_idx":     "events|owner_id,workflow_id,sequence",
+		"events_task_sequence_idx":         "events|owner_id,task_id,sequence",
+		"wake_outbox_pending_idx":          "wake_outbox|owner_id,next_attempt_at",
+	}
+	actualIndexes := make(map[string]string)
+	indexRows, err := db.QueryContext(ctx, `SELECT indexname, tablename, indexdef
+FROM pg_indexes WHERE schemaname = 'public' AND indexdef LIKE 'CREATE INDEX %'`)
+	if err != nil {
+		t.Fatalf("read explicit index definitions: %v", err)
+	}
+	defer func() {
+		if err := indexRows.Close(); err != nil {
+			t.Errorf("close explicit index scan: %v", err)
+		}
+	}()
+	for indexRows.Next() {
+		var indexName, tableName, definition string
+		if err := indexRows.Scan(&indexName, &tableName, &definition); err != nil {
+			t.Fatalf("scan explicit index definition: %v", err)
+		}
+		open := strings.LastIndex(definition, " (")
+		close := strings.LastIndex(definition, ")")
+		if open < 0 || close <= open {
+			t.Fatalf("unexpected explicit index definition %q", definition)
+		}
+		columns := strings.ReplaceAll(definition[open+2:close], " ", "")
+		actualIndexes[indexName] = tableName + "|" + columns
+	}
+	if err := indexRows.Err(); err != nil {
+		t.Fatalf("finish explicit index scan: %v", err)
+	}
+	for name, want := range expectedIndexes {
+		if got, ok := actualIndexes[name]; !ok || got != want {
+			t.Errorf("index %s definition = %q, want %q", name, got, want)
+		}
+	}
+	for name := range actualIndexes {
+		if _, ok := expectedIndexes[name]; !ok {
+			t.Errorf("unexpected explicit index %s", name)
+		}
+	}
+
+	var indexes int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pg_indexes WHERE schemaname = 'public'`).Scan(&indexes); err != nil {
+		t.Fatalf("count indexes: %v", err)
+	}
+	if len(actualUnique) != len(expectedUnique) || len(actualUnique) != 54 || len(actualIndexes) != len(expectedIndexes) || indexes != 69 {
+		t.Fatalf("schema catalog counts = unique:%d explicit_indexes:%d all_indexes:%d, want 54/14/69", len(actualUnique), len(actualIndexes), indexes)
 	}
 	var nullableUniqueKeys int
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM (
@@ -186,12 +341,6 @@ WHERE namespace_rows.nspname = 'public' AND constraint_rows.contype = 'u' AND re
 	if nullableUniqueKeys != 0 {
 		t.Fatalf("%d unique constraints include nullable columns", nullableUniqueKeys)
 	}
-	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pg_indexes WHERE schemaname = 'public'`).Scan(&indexes); err != nil {
-		t.Fatalf("count indexes: %v", err)
-	}
-	if uniqueConstraints != 50 || indexes < 69 {
-		t.Fatalf("schema has too few unique constraints or indexes: unique=%d indexes=%d", uniqueConstraints, indexes)
-	}
 }
 
 func assertMigrationLedgerRows(t *testing.T, ctx context.Context, db *sql.DB, want int) {
@@ -208,8 +357,305 @@ func assertMigrationLedgerRows(t *testing.T, ctx context.Context, db *sql.DB, wa
 		if err := db.QueryRowContext(ctx, "SELECT version, checksum FROM loom_schema_migrations").Scan(&version, &checksum); err != nil {
 			t.Fatalf("read migration checksum: %v", err)
 		}
-		if version != "0001_kernel_core" || len(checksum) != 64 {
-			t.Fatalf("unexpected migration ledger entry version=%q checksum_length=%d", version, len(checksum))
+		if version != "0001_kernel_core" || checksum != expectedMigrationChecksum {
+			t.Fatalf("unexpected migration ledger entry version=%q checksum=%q, want version=%q checksum=%q", version, checksum, "0001_kernel_core", expectedMigrationChecksum)
 		}
+	}
+}
+
+func assertCoreStorageMappings(t *testing.T, ctx context.Context, db *sql.DB) {
+	t.Helper()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin storage mapping assertions: %v", err)
+	}
+	defer func() {
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			t.Errorf("roll back storage mapping assertions: %v", err)
+		}
+	}()
+
+	const owner = "10000000-0000-4000-8000-000000000001"
+	const agent = "10000000-0000-4000-8000-000000000002"
+	const workflow = "10000000-0000-4000-8000-000000000003"
+	const project = "10000000-0000-4000-8000-000000000004"
+	const task = "10000000-0000-4000-8000-000000000005"
+	const round = "10000000-0000-4000-8000-000000000006"
+	const dispatch = "10000000-0000-4000-8000-000000000007"
+	const input = "10000000-0000-4000-8000-000000000008"
+	const attempt = "10000000-0000-4000-8000-000000000009"
+	const lease = "10000000-0000-4000-8000-000000000010"
+	const instance = "10000000-0000-4000-8000-000000000011"
+	const credential = "10000000-0000-4000-8000-000000000012"
+	const effect = "10000000-0000-4000-8000-000000000013"
+	const artifact = "10000000-0000-4000-8000-000000000014"
+	const requestAttemptA = "10000000-0000-4000-8000-000000000015"
+	const requestAttemptB = "10000000-0000-4000-8000-000000000016"
+
+	exec := func(statement string, args ...any) sql.Result {
+		t.Helper()
+		result, err := tx.ExecContext(ctx, statement, args...)
+		if err != nil {
+			t.Fatalf("storage mapping statement failed: %v\n%s", err, statement)
+		}
+		return result
+	}
+
+	if _, err := tx.ExecContext(ctx, `INSERT INTO workflows (owner_id, workflow_id, project_id, status, graph_rev)
+VALUES ($1, $2, $3, 'open', 7)`, owner, workflow, project); err != nil {
+		t.Fatalf("insert mapping workflow: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO tasks (owner_id, task_id, workflow_id, status, definition_rev)
+VALUES ($1, $2, $3, 'ready', 1)`, owner, task, workflow); err != nil {
+		t.Fatalf("insert mapping task: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO agent_cards (owner_id, agent_id, card_version, name, card_summary, permissions_ref, skills, capabilities)
+VALUES ($1, $2, 7, 'agent', 'card-summary-v7', 'permission-ref-v7', '[]', '[]')`, owner, agent); err != nil {
+		t.Fatalf("insert mapping agent card: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO assignments
+(owner_id, dispatch_id, project_id, workflow_id, task_id, generation, round_id, graph_rev, agent_id, instance_binding_key, recovery_epoch, dispatch_expires_at, status, authorization_binding)
+VALUES ($1, $2, $3, $4, $5, 4, $6, 7, $7, 'instance-binding', 'epoch-1', now() + interval '1 hour', 'offered', '{}')`, owner, dispatch, project, workflow, task, round, agent); err != nil {
+		t.Fatalf("insert mapping assignment: %v", err)
+	}
+	exec(`UPDATE tasks SET current_dispatch_id = $1, current_dispatch_generation = 4 WHERE owner_id = $2 AND task_id = $3`, dispatch, owner, task)
+	exec(`UPDATE workflows SET graph_rev = 8 WHERE owner_id = $1 AND workflow_id = $2`, owner, workflow)
+
+	if _, err := tx.ExecContext(ctx, `INSERT INTO attempts
+(owner_id, attempt_id, task_id, generation, fence, input_id, agent_id, card_version, instance_id, instance_generation, launch_id, status)
+VALUES ($1, $2, $3, 4, 9, $4, $5, 7, $6, 3, '10000000-0000-4000-8000-000000000017', 'leased')`, owner, attempt, task, input, agent, instance); err != nil {
+		t.Fatalf("insert mapping attempt: %v", err)
+	}
+	progressAt := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	livenessAt := time.Date(2026, time.January, 2, 3, 5, 5, 0, time.UTC)
+	nextLivenessAt := livenessAt.Add(time.Minute)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO leases
+(owner_id, lease_id, task_id, attempt_id, agent_id, instance_id, instance_generation, fence, credential_id, grant_binding_key, permission_ceiling, last_progress_seq, liveness_at, progress_at, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6, 3, 9, $7, 'grant-binding', '{}', 11, $8, $9, $10)`, owner, lease, task, attempt, agent, instance, credential, livenessAt, progressAt, livenessAt.Add(10*time.Minute)); err != nil {
+		t.Fatalf("insert mapping lease: %v", err)
+	}
+	exec(`UPDATE tasks SET claim_lease_id = $1, active_lease_id = $1 WHERE owner_id = $2 AND task_id = $3`, lease, owner, task)
+	exec(`UPDATE assignments SET claim_lease_id = $1 WHERE owner_id = $2 AND dispatch_id = $3`, lease, owner, dispatch)
+	exec(`UPDATE leases SET liveness_at = $1 WHERE owner_id = $2 AND lease_id = $3`, nextLivenessAt, owner, lease)
+
+	var storedDispatch, storedClaimLease, storedActiveLease, storedAssignmentLease, storedLease, storedRound string
+	var frozenGraphRev, currentGraphRev, dispatchGeneration int64
+	if err := tx.QueryRowContext(ctx, `SELECT tasks.current_dispatch_id, tasks.current_dispatch_generation,
+tasks.claim_lease_id, tasks.active_lease_id, assignments.claim_lease_id, leases.lease_id,
+assignments.round_id, assignments.graph_rev, workflows.graph_rev
+FROM tasks
+JOIN assignments ON assignments.owner_id = tasks.owner_id AND assignments.dispatch_id = tasks.current_dispatch_id
+JOIN leases ON leases.owner_id = tasks.owner_id AND leases.lease_id = tasks.active_lease_id
+JOIN workflows ON workflows.owner_id = tasks.owner_id AND workflows.workflow_id = tasks.workflow_id
+WHERE tasks.owner_id = $1 AND tasks.task_id = $2`, owner, task).Scan(&storedDispatch, &dispatchGeneration, &storedClaimLease, &storedActiveLease, &storedAssignmentLease, &storedLease, &storedRound, &frozenGraphRev, &currentGraphRev); err != nil {
+		t.Fatalf("read frozen assignment and lease references: %v", err)
+	}
+	if storedDispatch != dispatch || dispatchGeneration != 4 || storedClaimLease != lease || storedActiveLease != lease || storedAssignmentLease != lease || storedLease != lease || storedRound != round || frozenGraphRev != 7 || currentGraphRev != 8 {
+		t.Fatalf("frozen assignment/lease mapping mismatch dispatch=%s generation=%d claim=%s active=%s assignment_claim=%s lease=%s round=%s graph=%d current_graph=%d", storedDispatch, dispatchGeneration, storedClaimLease, storedActiveLease, storedAssignmentLease, storedLease, storedRound, frozenGraphRev, currentGraphRev)
+	}
+	var storedCardSummary, storedPermissionsRef string
+	var storedCardVersion int64
+	if err := tx.QueryRowContext(ctx, `SELECT agent_cards.card_summary, agent_cards.permissions_ref, attempts.card_version
+FROM attempts JOIN agent_cards ON agent_cards.owner_id = attempts.owner_id AND agent_cards.agent_id = attempts.agent_id AND agent_cards.card_version = attempts.card_version
+WHERE attempts.owner_id = $1 AND attempts.attempt_id = $2`, owner, attempt).Scan(&storedCardSummary, &storedPermissionsRef, &storedCardVersion); err != nil {
+		t.Fatalf("read exact Card version recorded by Attempt: %v", err)
+	}
+	if storedCardSummary != "card-summary-v7" || storedPermissionsRef != "permission-ref-v7" || storedCardVersion != 7 {
+		t.Fatalf("Card mapping mismatch summary=%q permission_ref=%q version=%d", storedCardSummary, storedPermissionsRef, storedCardVersion)
+	}
+	var storedLivenessAt, storedProgressAt time.Time
+	var storedProgressSeq int64
+	if err := tx.QueryRowContext(ctx, `SELECT liveness_at, progress_at, last_progress_seq FROM leases WHERE owner_id = $1 AND lease_id = $2`, owner, lease).Scan(&storedLivenessAt, &storedProgressAt, &storedProgressSeq); err != nil {
+		t.Fatalf("read lease liveness and progress: %v", err)
+	}
+	if !storedLivenessAt.Equal(nextLivenessAt) || !storedProgressAt.Equal(progressAt) || storedProgressSeq != 11 {
+		t.Fatalf("heartbeat liveness changed progress: liveness=%s progress=%s seq=%d", storedLivenessAt, storedProgressAt, storedProgressSeq)
+	}
+
+	stepInsert := `INSERT INTO integration_steps
+(owner_id, parent_task_id, round_id, integration_generation, ordinal, step_no, expected_old_oid, source_head_oid, effect_id, status)
+VALUES ($1, $2, $3, $4, 1, $5, 'old', 'head', $6, 'prepared')`
+	if got, err := tx.ExecContext(ctx, stepInsert, owner, task, round, 1, 1, effect); err != nil {
+		t.Fatalf("insert first integration step: %v", err)
+	} else if rows, _ := got.RowsAffected(); rows != 1 {
+		t.Fatalf("first integration step affected %d rows, want 1", rows)
+	}
+	if got, err := tx.ExecContext(ctx, stepInsert+` ON CONFLICT (owner_id, parent_task_id, round_id, integration_generation, ordinal) DO NOTHING`, owner, task, round, 1, 2, "10000000-0000-4000-8000-000000000018"); err != nil {
+		t.Fatalf("insert duplicate integration ordinal: %v", err)
+	} else if rows, _ := got.RowsAffected(); rows != 0 {
+		t.Fatalf("duplicate integration ordinal affected %d rows, want 0", rows)
+	}
+	if got, err := tx.ExecContext(ctx, stepInsert+` ON CONFLICT (owner_id, parent_task_id, round_id, integration_generation, ordinal) DO NOTHING`, owner, task, round, 2, 1, "10000000-0000-4000-8000-000000000019"); err != nil {
+		t.Fatalf("insert integration ordinal in a distinct candidate generation: %v", err)
+	} else if rows, _ := got.RowsAffected(); rows != 1 {
+		t.Fatalf("distinct integration generation affected %d rows, want 1", rows)
+	}
+
+	linkInsert := `INSERT INTO artifact_links (owner_id, subject_type, subject_id, artifact_id, role) VALUES ($1, 'result', $2, $3, $4)`
+	if _, err := tx.ExecContext(ctx, linkInsert, owner, task, artifact, "proof"); err != nil {
+		t.Fatalf("insert artifact link: %v", err)
+	}
+	if got, err := tx.ExecContext(ctx, linkInsert+` ON CONFLICT (owner_id, subject_type, subject_id, artifact_id) DO NOTHING`, owner, task, artifact, "report"); err != nil {
+		t.Fatalf("insert duplicate artifact association: %v", err)
+	} else if rows, _ := got.RowsAffected(); rows != 0 {
+		t.Fatalf("duplicate artifact association affected %d rows, want 0", rows)
+	}
+
+	oldSubscription := "10000000-0000-4000-8000-000000000020"
+	newSubscription := "10000000-0000-4000-8000-000000000021"
+	subscriptionInsert := `INSERT INTO subscriptions
+(owner_id, subscription_id, binding_key, agent_id, instance_binding_key, filters, revision, expires_at, status, target_ref)
+VALUES ($1, $2, 'stable-binding', $3, 'instance-binding', '{}', $4, $5, $6, 'callback-ref')`
+	if _, err := tx.ExecContext(ctx, subscriptionInsert, owner, oldSubscription, agent, 1, time.Now().Add(-time.Hour), "expired"); err != nil {
+		t.Fatalf("insert expired subscription history: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, subscriptionInsert, owner, newSubscription, agent, 2, time.Now().Add(time.Hour), "active"); err != nil {
+		t.Fatalf("insert replacement subscription history: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO subscription_bindings (owner_id, binding_key, current_subscription_id, revision)
+VALUES ($1, 'stable-binding', $2, 2)`, owner, newSubscription); err != nil {
+		t.Fatalf("point stable binding at replacement subscription: %v", err)
+	}
+	if got, err := tx.ExecContext(ctx, `INSERT INTO subscription_bindings (owner_id, binding_key, current_subscription_id, revision)
+VALUES ($1, 'stable-binding', $2, 1)
+ON CONFLICT (owner_id, binding_key) DO UPDATE SET current_subscription_id = EXCLUDED.current_subscription_id, revision = EXCLUDED.revision
+WHERE subscription_bindings.revision < EXCLUDED.revision`, owner, oldSubscription); err != nil {
+		t.Fatalf("replay stale subscription pointer: %v", err)
+	} else if rows, _ := got.RowsAffected(); rows != 0 {
+		t.Fatalf("stale subscription pointer affected %d rows, want 0", rows)
+	}
+	if got, err := tx.ExecContext(ctx, `INSERT INTO subscription_bindings (owner_id, binding_key, current_subscription_id, revision)
+VALUES ($1, 'another-binding', $2, 2) ON CONFLICT DO NOTHING`, owner, newSubscription); err != nil {
+		t.Fatalf("check subscription target uniqueness: %v", err)
+	} else if rows, _ := got.RowsAffected(); rows != 0 {
+		t.Fatalf("reused subscription target affected %d rows, want 0", rows)
+	}
+	var activeSubscription, activeStatus string
+	if err := tx.QueryRowContext(ctx, `SELECT subscription_bindings.current_subscription_id, subscriptions.status
+FROM subscription_bindings JOIN subscriptions ON subscriptions.owner_id = subscription_bindings.owner_id AND subscriptions.subscription_id = subscription_bindings.current_subscription_id
+WHERE subscription_bindings.owner_id = $1 AND subscription_bindings.binding_key = 'stable-binding'`, owner).Scan(&activeSubscription, &activeStatus); err != nil {
+		t.Fatalf("read current subscription pointer: %v", err)
+	}
+	if activeSubscription != newSubscription || activeStatus != "active" {
+		t.Fatalf("current subscription pointer = %s/%s, want %s/active", activeSubscription, activeStatus, newSubscription)
+	}
+
+	requestIDs := []string{"request-owner-project-task", "request-independent-reconciliation"}
+	requestAttempts := []string{requestAttemptA, requestAttemptB}
+	for i, requestID := range requestIDs {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO budget_requests (owner_id, request_id, attempt_id, requested_units, status, source_ref)
+VALUES ($1, $2, $3, 3, 'reserved', 'provider-request')`, owner, requestID, requestAttempts[i]); err != nil {
+			t.Fatalf("insert budget request %q: %v", requestID, err)
+		}
+		for ledgerIndex, ledger := range []string{"owner-ledger", "project-ledger", "task-ledger"} {
+			reservationID := []string{
+				"10000000-0000-4000-8000-000000000022", "10000000-0000-4000-8000-000000000023", "10000000-0000-4000-8000-000000000024",
+				"10000000-0000-4000-8000-000000000025", "10000000-0000-4000-8000-000000000026", "10000000-0000-4000-8000-000000000027",
+			}[i*3+ledgerIndex]
+			if _, err := tx.ExecContext(ctx, `INSERT INTO budget_reservations
+(owner_id, reservation_id, attempt_id, ledger_key, request_id, reserved_units, status, source_ref)
+VALUES ($1, $2, $3, $4, $5, 3, 'reserved', 'provider-request')`, owner, reservationID, requestAttempts[i], ledger, requestID); err != nil {
+				t.Fatalf("insert %s reservation for request %q: %v", ledger, requestID, err)
+			}
+		}
+	}
+	var budgetRows int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM budget_reservations WHERE owner_id = $1 AND request_id = $2`, owner, requestIDs[0]).Scan(&budgetRows); err != nil {
+		t.Fatalf("count first request ledger reservations: %v", err)
+	}
+	if budgetRows != 3 {
+		t.Fatalf("first request maps to %d ledger reservations, want 3", budgetRows)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM budget_reservations WHERE owner_id = $1 AND request_id = $2`, owner, requestIDs[1]).Scan(&budgetRows); err != nil {
+		t.Fatalf("count second request ledger reservations: %v", err)
+	}
+	if budgetRows != 3 {
+		t.Fatalf("second request maps to %d ledger reservations, want 3", budgetRows)
+	}
+	exec(`UPDATE budget_requests SET status = 'settled' WHERE owner_id = $1 AND request_id = $2`, owner, requestIDs[0])
+	var firstRequestStatus, secondRequestStatus string
+	if err := tx.QueryRowContext(ctx, `SELECT (SELECT status FROM budget_requests WHERE owner_id = $1 AND request_id = $2),
+(SELECT status FROM budget_requests WHERE owner_id = $1 AND request_id = $3)`, owner, requestIDs[0], requestIDs[1]).Scan(&firstRequestStatus, &secondRequestStatus); err != nil {
+		t.Fatalf("read independent budget request states: %v", err)
+	}
+	if firstRequestStatus != "settled" || secondRequestStatus != "reserved" {
+		t.Fatalf("budget request states = %s/%s, want settled/reserved", firstRequestStatus, secondRequestStatus)
+	}
+
+	if _, err := tx.ExecContext(ctx, `INSERT INTO effects
+(owner_id, effect_id, effect_type, target_ref, idempotency_key, execution_generation, expected_old_oid, expected_new_oid, observed_oid, recovery_epoch, fence, round_id, manifest_digest, status)
+VALUES ($1, $2, 'git_ref_update', 'repo:ref', 'effect-key-1', 4, 'expected-old', 'expected-new', 'observed-third', 'epoch-1', 9, $3, 'manifest-sha', 'blocked')`, owner, effect, round); err != nil {
+		t.Fatalf("insert Git effect intent: %v", err)
+	}
+	var oldOID, newOID, observedOID, effectKey string
+	var effectGeneration int64
+	if err := tx.QueryRowContext(ctx, `SELECT expected_old_oid, expected_new_oid, observed_oid, idempotency_key, execution_generation
+FROM effects WHERE owner_id = $1 AND effect_id = $2`, owner, effect).Scan(&oldOID, &newOID, &observedOID, &effectKey, &effectGeneration); err != nil {
+		t.Fatalf("read Git effect intent: %v", err)
+	}
+	if oldOID != "expected-old" || newOID != "expected-new" || observedOID != "observed-third" || effectKey != "effect-key-1" || effectGeneration != 4 {
+		t.Fatalf("Git effect fields = %s/%s/%s/%s/%d", oldOID, newOID, observedOID, effectKey, effectGeneration)
+	}
+
+	if _, err := tx.ExecContext(ctx, `INSERT INTO command_receipts
+(owner_id, credential_id, grant_binding_key, instance_binding_key, operation, operation_scope_key, target_type, target_id, execution_generation, attempt_id, idempotency_key, request_digest, authorization_version, response_payload)
+VALUES ($1, $2, 'grant-binding', 'instance-binding', 'report_progress', 'task-scope', 'task', $3, 4, $4, 'receipt-key', 'request-sha', 8, '{}')`, owner, credential, task, attempt); err != nil {
+		t.Fatalf("insert command receipt target: %v", err)
+	}
+	var targetType, targetID string
+	var receiptGeneration int64
+	if err := tx.QueryRowContext(ctx, `SELECT target_type, target_id, execution_generation FROM command_receipts
+WHERE owner_id = $1 AND credential_id = $2 AND operation = 'report_progress' AND idempotency_key = 'receipt-key'`, owner, credential).Scan(&targetType, &targetID, &receiptGeneration); err != nil {
+		t.Fatalf("read command receipt target and generation: %v", err)
+	}
+	if targetType != "task" || targetID != task || receiptGeneration != 4 {
+		t.Fatalf("command receipt target mapping = %s/%s/%d", targetType, targetID, receiptGeneration)
+	}
+}
+
+func assertLegacyMigrationLedgerRejected(t *testing.T, ctx context.Context, db *sql.DB) {
+	t.Helper()
+	const schema = "loom_legacy_migration_fixture"
+	if _, err := db.ExecContext(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatalf("create legacy migration test schema: %v", err)
+	}
+	defer func() {
+		if _, err := db.ExecContext(context.Background(), "SET search_path TO public"); err != nil {
+			t.Errorf("restore PostgreSQL test search path: %v", err)
+		}
+		if _, err := db.ExecContext(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); err != nil {
+			t.Errorf("remove isolated legacy test schema: %v", err)
+		}
+	}()
+	if _, err := db.ExecContext(ctx, "SET search_path TO "+schema); err != nil {
+		t.Fatalf("select legacy migration test schema: %v", err)
+	}
+	for _, statement := range []string{
+		`CREATE TABLE loom_schema_migrations (version text NOT NULL UNIQUE, applied_at timestamptz NOT NULL DEFAULT now())`,
+		`CREATE TABLE loom_kernel_bootstrap (name text NOT NULL UNIQUE, installed_at timestamptz NOT NULL DEFAULT now())`,
+		`INSERT INTO loom_schema_migrations (version) VALUES ('0001_kernel_bootstrap')`,
+	} {
+		if _, err := db.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("prepare legacy migration fixture: %v", err)
+		}
+	}
+	for name, operation := range map[string]func() error{
+		"apply":    func() error { return ApplyMigrations(ctx, db) },
+		"rollback": func() error { return RollbackMigrations(ctx, db) },
+	} {
+		err := operation()
+		if err == nil || !strings.Contains(err.Error(), "migration ledger is incompatible") || strings.Contains(err.Error(), "SQLSTATE 42703") {
+			t.Errorf("legacy %s result = %v, want clear incompatible-ledger error", name, err)
+		}
+	}
+	var legacyRows, coreTables int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM loom_schema_migrations`).Scan(&legacyRows); err != nil {
+		t.Fatalf("read preserved legacy migration ledger: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' AND table_name NOT IN ('loom_schema_migrations', 'loom_kernel_bootstrap')`).Scan(&coreTables); err != nil {
+		t.Fatalf("check no core tables were applied to legacy schema: %v", err)
+	}
+	if legacyRows != 1 || coreTables != 0 {
+		t.Fatalf("legacy ledger preservation = rows:%d core_tables:%d, want 1/0", legacyRows, coreTables)
 	}
 }

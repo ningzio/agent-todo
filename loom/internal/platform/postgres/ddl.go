@@ -70,10 +70,14 @@ func parseDDL(source string, mode ddlMode) ([]string, error) {
 			return nil, err
 		}
 		end := parser.tokens[parser.index-1].end
-		if parser.acceptSymbol(";") {
+		terminated := parser.acceptSymbol(";")
+		if terminated {
 			end = parser.tokens[parser.index-1].end
 		}
 		statements = append(statements, strings.TrimSpace(source[start:end]))
+		if parser.index < len(parser.tokens) && !terminated {
+			return nil, parser.errorAtCurrent("expected semicolon between DDL statements")
+		}
 	}
 	return statements, nil
 }

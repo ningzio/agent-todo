@@ -138,6 +138,32 @@ docker compose --project-name loom-pg-fixture -f compose.pg.yaml down --volumes 
 
 The PostgreSQL integration test uses the `pgx` `database/sql` driver against this isolated fixture. It applies twice, checks every core table for `owner_id` and checks for any primary-key, foreign-key or check constraints, rolls back twice, reapplies twice and checks the schema and ledger again. It is skipped unless `LOOM_PG_FIXTURE=1` is set.
 
+### Persisted contract mapping
+
+The initial migration creates 39 contract entity tables and two supporting mapping tables. All 41 tables have a non-null `owner_id`. The supporting tables keep history and request metadata independent from their one-to-many pointers.
+
+| Contract | Stored columns and rules |
+| --- | --- |
+| Assignment snapshot and task dispatch | `assignments.round_id` and `assignments.graph_rev` retain the offered round and graph revision. `tasks.current_dispatch_id` and `current_dispatch_generation` identify the current dispatch for a Task. Root assignments may have a null `round_id`. |
+| Subscription history and current binding | `subscriptions` keeps every `subscription_id` and its lifecycle status. `subscription_bindings` has one unique row per owner and `binding_key`, plus a unique current subscription pointer. Rebind transactions advance the pointer revision. Stale revisions do not replace a newer pointer. |
+| Budget request and ledger reservations | `budget_requests` stores each request ID, attempt, requested units, status and source reference. `budget_reservations` stores one attempt/ledger reservation and the request-to-ledger rows. A request can have owner, project and Task ledger rows. |
+| Lease references and clocks | `leases.lease_id` is owner-unique and is the stored target of `assignments.claim_lease_id`, `tasks.claim_lease_id` and `tasks.active_lease_id`. `liveness_at` records heartbeats independently from `progress_at` and `last_progress_seq`. |
+| Card and Attempt version | `agent_cards.card_summary` and `permissions_ref` are separate fields. `attempts.card_version` records the exact Card version used by that Attempt. |
+| Git effect intent | `effects.idempotency_key`, `execution_generation`, `expected_old_oid`, `expected_new_oid` and `observed_oid` preserve the requested intent and any observed remote value separately. |
+| Command receipt target | `command_receipts.target_type` and `target_id` identify the target. `execution_generation` and `attempt_id` are nullable for operations that do not refer to an execution. |
+
+Foreign keys remain outside the DDL allowlist. Application transactions validate pointer targets and keep revisions monotonic. Legacy migration ledgers without the `checksum` column are not upgraded automatically. Applying or rolling back against one returns an explicit incompatibility error before a core migration executes. Development fixtures with the old bootstrap schema must be recreated as empty databases.
+
+The explicit indexes follow the query shapes in the v4.1 contract. These shorter indexes were removed because their leading columns already exist in a UNIQUE index and this unit defines no independent query needing a second index.
+
+- `input_bindings_task_generation_idx` duplicates the leading `(owner_id, task_id, generation)` columns of `input_bindings_owner_task_generation_edge_unique`.
+- `integration_items_generation_idx` duplicates the leading owner, parent, round and integration-generation columns of `integration_items_owner_scope_ordinal_unique`.
+- `checkpoints_task_generation_idx` duplicates the leading `(owner_id, task_id, generation)` columns of `checkpoints_owner_task_generation_number_unique`.
+- `artifact_links_subject_idx` duplicates the leading `(owner_id, subject_type, subject_id)` columns of `artifact_links_owner_subject_artifact_unique`.
+- `blob_upload_chunks_upload_offset_idx` exactly duplicated `blob_upload_chunks_owner_upload_offset_unique`.
+
+The former combined events index was split into `(owner_id, workflow_id, sequence)` and `(owner_id, task_id, sequence)`. The pair supports workflow cursor scans across Tasks and Task-filtered cursor reads with each filter followed by sequence order.
+
 ## Manual CI
 
 `../.github/workflows/loom.yml` is `workflow_dispatch` only. It checks native ARM64 builds on `ubuntu-24.04-arm` and `macos-15`, and runs the PostgreSQL fixture on the Linux runner. Automatic triggers remain disabled until Actions capacity is confirmed.

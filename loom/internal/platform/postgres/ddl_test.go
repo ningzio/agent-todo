@@ -46,26 +46,32 @@ DROP SEQUENCE IF EXISTS event_sequence;
 
 func TestValidateMigrationDDLRejectsUnsupportedConstructs(t *testing.T) {
 	tests := map[string]string{
-		"table foreign key":   `CREATE TABLE tasks (owner_id uuid NOT NULL, workflow_id uuid NOT NULL, CONSTRAINT tasks_workflow_fk FOREIGN KEY (owner_id, workflow_id) REFERENCES workflows (owner_id, workflow_id))`,
-		"inline references":   `CREATE TABLE tasks (workflow_id uuid REFERENCES workflows (workflow_id))`,
-		"table check":         `CREATE TABLE tasks (owner_id uuid NOT NULL, CONSTRAINT tasks_state_check CHECK (state <> 'bad'))`,
-		"inline check":        `CREATE TABLE tasks (state text CHECK (state <> 'bad'))`,
-		"primary key":         `CREATE TABLE tasks (owner_id uuid NOT NULL, task_id uuid NOT NULL, PRIMARY KEY (owner_id, task_id))`,
-		"alter table":         `ALTER TABLE tasks ADD COLUMN status text`,
-		"cascade drop":        `DROP TABLE tasks CASCADE`,
-		"view":                `CREATE VIEW active_tasks AS SELECT * FROM tasks`,
-		"extension":           `CREATE EXTENSION pgcrypto`,
-		"serial alias":        `CREATE TABLE tasks (task_id serial NOT NULL)`,
-		"identity column":     `CREATE TABLE tasks (task_id bigint GENERATED ALWAYS AS IDENTITY)`,
-		"partial index":       `CREATE INDEX tasks_active_idx ON tasks (owner_id) WHERE state = 'ready'`,
-		"arbitrary default":   `CREATE TABLE tasks (created_at timestamptz DEFAULT clock_timestamp())`,
-		"compound default":    `CREATE TABLE tasks (expires_at timestamptz DEFAULT now() + interval '1 minute')`,
-		"grant statement":     `GRANT SELECT ON tasks TO public`,
-		"line comment":        `CREATE TABLE tasks (owner_id uuid) -- CHECK (false)`,
-		"block comment":       `CREATE TABLE tasks (owner_id uuid) /* REFERENCES other */`,
-		"quoted identifier":   `CREATE TABLE "tasks" (owner_id uuid)`,
-		"empty statement":     `;`,
-		"multiple semicolons": `CREATE TABLE tasks (owner_id uuid);;`,
+		"table foreign key":                `CREATE TABLE tasks (owner_id uuid NOT NULL, workflow_id uuid NOT NULL, CONSTRAINT tasks_workflow_fk FOREIGN KEY (owner_id, workflow_id) REFERENCES workflows (owner_id, workflow_id))`,
+		"inline references":                `CREATE TABLE tasks (workflow_id uuid REFERENCES workflows (workflow_id))`,
+		"table check":                      `CREATE TABLE tasks (owner_id uuid NOT NULL, CONSTRAINT tasks_state_check CHECK (state <> 'bad'))`,
+		"inline check":                     `CREATE TABLE tasks (state text CHECK (state <> 'bad'))`,
+		"primary key":                      `CREATE TABLE tasks (owner_id uuid NOT NULL, task_id uuid NOT NULL, PRIMARY KEY (owner_id, task_id))`,
+		"alter table":                      `ALTER TABLE tasks ADD COLUMN status text`,
+		"cascade drop":                     `DROP TABLE tasks CASCADE`,
+		"view":                             `CREATE VIEW active_tasks AS SELECT * FROM tasks`,
+		"extension":                        `CREATE EXTENSION pgcrypto`,
+		"serial alias":                     `CREATE TABLE tasks (task_id serial NOT NULL)`,
+		"identity column":                  `CREATE TABLE tasks (task_id bigint GENERATED ALWAYS AS IDENTITY)`,
+		"partial index":                    `CREATE INDEX tasks_active_idx ON tasks (owner_id) WHERE state = 'ready'`,
+		"arbitrary default":                `CREATE TABLE tasks (created_at timestamptz DEFAULT clock_timestamp())`,
+		"compound default":                 `CREATE TABLE tasks (expires_at timestamptz DEFAULT now() + interval '1 minute')`,
+		"grant statement":                  `GRANT SELECT ON tasks TO public`,
+		"line comment":                     `CREATE TABLE tasks (owner_id uuid) -- CHECK (false)`,
+		"block comment":                    `CREATE TABLE tasks (owner_id uuid) /* REFERENCES other */`,
+		"quoted identifier":                `CREATE TABLE "tasks" (owner_id uuid)`,
+		"empty statement":                  `;`,
+		"multiple semicolons":              `CREATE TABLE tasks (owner_id uuid);;`,
+		"missing forward separator":        "CREATE TABLE a (id uuid)\nCREATE TABLE b (id uuid);",
+		"nested default expression":        `CREATE TABLE tasks (expires_at timestamptz DEFAULT ((now())));`,
+		"serial alias variant":             `CREATE TABLE tasks (task_id bigserial NOT NULL)`,
+		"length type masquerade":           `CREATE TABLE tasks (label varchar ( 24 ) NOT NULL)`,
+		"comment marker inside expression": `CREATE TABLE tasks (label text DEFAULT ('x' || '-- not a comment'))`,
+		"malformed function nesting":       `CREATE TABLE tasks (created_at timestamptz DEFAULT now(()))`,
 	}
 	for name, ddl := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -83,6 +89,7 @@ func TestValidateRollbackDDLRejectsNonDropAndCascade(t *testing.T) {
 		`DROP TABLE tasks; CREATE TABLE unrelated (id uuid)`,
 		`DROP DATABASE loom_test`,
 		`TRUNCATE TABLE tasks`,
+		"DROP TABLE a\nDROP TABLE b;",
 	}
 	for _, ddl := range tests {
 		t.Run(ddl, func(t *testing.T) {
@@ -90,6 +97,17 @@ func TestValidateRollbackDDLRejectsNonDropAndCascade(t *testing.T) {
 				t.Fatal("ValidateRollbackDDL() accepted unsupported DDL")
 			}
 		})
+	}
+}
+
+func TestDDLKeywordCaseAndWhitespaceVariantsRemainWhitelisted(t *testing.T) {
+	const up = "cReAtE\tTaBlE records (id UUID NOT NULL, label TEXT DEFAULT 'semi;--') ;"
+	if err := ValidateMigrationDDL(up); err != nil {
+		t.Fatalf("case and whitespace variants of supported syntax were rejected: %v", err)
+	}
+	const down = "dRoP\tTaBlE records"
+	if err := ValidateRollbackDDL(down); err != nil {
+		t.Fatalf("case and whitespace variants of supported rollback were rejected: %v", err)
 	}
 }
 

@@ -49,6 +49,9 @@ func ApplyMigrations(ctx context.Context, db *sql.DB) error {
 	if err := executeValidatedDDL(ctx, db, createMigrationLedger, ddlMigrationMode); err != nil {
 		return fmt.Errorf("create migration ledger: %w", err)
 	}
+	if err := validateMigrationLedger(ctx, db); err != nil {
+		return err
+	}
 	for _, item := range plan {
 		if err := applyMigration(ctx, db, item); err != nil {
 			return fmt.Errorf("apply migration %q: %w", item.version, err)
@@ -70,10 +73,28 @@ func RollbackMigrations(ctx context.Context, db *sql.DB) error {
 	if err := executeValidatedDDL(ctx, db, createMigrationLedger, ddlMigrationMode); err != nil {
 		return fmt.Errorf("create migration ledger: %w", err)
 	}
+	if err := validateMigrationLedger(ctx, db); err != nil {
+		return err
+	}
 	for index := len(plan) - 1; index >= 0; index-- {
 		if err := rollbackMigration(ctx, db, plan[index]); err != nil {
 			return fmt.Errorf("roll back migration %q: %w", plan[index].version, err)
 		}
+	}
+	return nil
+}
+
+func validateMigrationLedger(ctx context.Context, db *sql.DB) error {
+	var requiredColumns int
+	if err := db.QueryRowContext(ctx, `SELECT count(*)
+FROM information_schema.columns
+WHERE table_schema = current_schema()
+  AND table_name = 'loom_schema_migrations'
+  AND column_name IN ('version', 'checksum', 'applied_at')`).Scan(&requiredColumns); err != nil {
+		return fmt.Errorf("inspect migration ledger schema: %w", err)
+	}
+	if requiredColumns != 3 {
+		return fmt.Errorf("migration ledger is incompatible: require version, checksum, and applied_at columns; legacy ledgers are not upgraded automatically, use a fresh database or explicitly recreate an empty development fixture")
 	}
 	return nil
 }

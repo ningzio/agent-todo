@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS agent_cards (
     card_version bigint NOT NULL,
     name text NOT NULL,
     description text NOT NULL DEFAULT '',
+    card_summary text NOT NULL DEFAULT '',
+    permissions_ref text NOT NULL DEFAULT '',
     skills jsonb NOT NULL,
     capabilities jsonb NOT NULL,
     slot_capacity bigint NOT NULL DEFAULT 0,
@@ -82,6 +84,8 @@ CREATE TABLE IF NOT EXISTS assignments (
     workflow_id uuid NOT NULL,
     task_id uuid NOT NULL,
     generation bigint NOT NULL,
+    round_id uuid,
+    graph_rev bigint NOT NULL,
     agent_id uuid NOT NULL,
     instance_binding_key text NOT NULL,
     recovery_epoch text NOT NULL,
@@ -107,8 +111,17 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     target_ref text NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
-    CONSTRAINT subscriptions_owner_id_unique UNIQUE (owner_id, subscription_id),
-    CONSTRAINT subscriptions_owner_binding_unique UNIQUE (owner_id, binding_key)
+    CONSTRAINT subscriptions_owner_id_unique UNIQUE (owner_id, subscription_id)
+);
+
+CREATE TABLE IF NOT EXISTS subscription_bindings (
+    owner_id uuid NOT NULL,
+    binding_key text NOT NULL,
+    current_subscription_id uuid NOT NULL,
+    revision bigint NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT subscription_bindings_owner_binding_unique UNIQUE (owner_id, binding_key),
+    CONSTRAINT subscription_bindings_owner_current_subscription_unique UNIQUE (owner_id, current_subscription_id)
 );
 
 CREATE TABLE IF NOT EXISTS workflows (
@@ -163,6 +176,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     definition_rev bigint NOT NULL,
     fence bigint NOT NULL DEFAULT 0,
     execution_failure_count bigint NOT NULL DEFAULT 0,
+    current_dispatch_id uuid,
+    current_dispatch_generation bigint,
+    claim_lease_id uuid,
     active_lease_id uuid,
     current_result_id uuid,
     blocked_by jsonb NOT NULL DEFAULT '[]',
@@ -264,7 +280,7 @@ CREATE TABLE IF NOT EXISTS integration_steps (
     receipt jsonb NOT NULL DEFAULT '{}',
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
-    CONSTRAINT integration_steps_owner_scope_step_unique UNIQUE (owner_id, parent_task_id, round_id, integration_generation, ordinal, step_no)
+    CONSTRAINT integration_steps_owner_scope_ordinal_unique UNIQUE (owner_id, parent_task_id, round_id, integration_generation, ordinal)
 );
 
 CREATE TABLE IF NOT EXISTS inputs (
@@ -288,6 +304,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     fence bigint NOT NULL,
     input_id uuid NOT NULL,
     agent_id uuid NOT NULL,
+    card_version bigint NOT NULL,
     instance_id uuid NOT NULL,
     instance_generation bigint NOT NULL,
     launch_id uuid NOT NULL,
@@ -302,6 +319,7 @@ CREATE TABLE IF NOT EXISTS attempts (
 
 CREATE TABLE IF NOT EXISTS leases (
     owner_id uuid NOT NULL,
+    lease_id uuid NOT NULL,
     task_id uuid NOT NULL,
     attempt_id uuid NOT NULL,
     agent_id uuid NOT NULL,
@@ -312,9 +330,11 @@ CREATE TABLE IF NOT EXISTS leases (
     grant_binding_key text NOT NULL,
     permission_ceiling jsonb NOT NULL,
     last_progress_seq bigint NOT NULL DEFAULT 0,
+    liveness_at timestamptz NOT NULL DEFAULT now(),
     progress_at timestamptz,
     expires_at timestamptz NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT leases_owner_lease_unique UNIQUE (owner_id, lease_id),
     CONSTRAINT leases_owner_task_unique UNIQUE (owner_id, task_id),
     CONSTRAINT leases_owner_attempt_unique UNIQUE (owner_id, attempt_id)
 );
@@ -379,7 +399,7 @@ CREATE TABLE IF NOT EXISTS artifact_links (
     artifact_id uuid NOT NULL,
     role text NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
-    CONSTRAINT artifact_links_owner_subject_artifact_role_unique UNIQUE (owner_id, subject_type, subject_id, artifact_id, role)
+    CONSTRAINT artifact_links_owner_subject_artifact_unique UNIQUE (owner_id, subject_type, subject_id, artifact_id)
 );
 
 CREATE TABLE IF NOT EXISTS blob_uploads (
@@ -456,8 +476,21 @@ CREATE TABLE IF NOT EXISTS physical_slots (
     CONSTRAINT physical_slots_owner_domain_slot_unique UNIQUE (owner_id, resource_domain, slot_id)
 );
 
+CREATE TABLE IF NOT EXISTS budget_requests (
+    owner_id uuid NOT NULL,
+    request_id text NOT NULL,
+    attempt_id uuid NOT NULL,
+    requested_units bigint NOT NULL,
+    status text NOT NULL,
+    source_ref text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT budget_requests_owner_request_unique UNIQUE (owner_id, request_id)
+);
+
 CREATE TABLE IF NOT EXISTS budget_reservations (
     owner_id uuid NOT NULL,
+    reservation_id uuid NOT NULL,
     attempt_id uuid NOT NULL,
     ledger_key text NOT NULL,
     request_id text NOT NULL,
@@ -467,8 +500,9 @@ CREATE TABLE IF NOT EXISTS budget_reservations (
     status text NOT NULL,
     source_ref text NOT NULL,
     updated_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT budget_reservations_owner_reservation_unique UNIQUE (owner_id, reservation_id),
     CONSTRAINT budget_reservations_owner_attempt_ledger_unique UNIQUE (owner_id, attempt_id, ledger_key),
-    CONSTRAINT budget_reservations_owner_request_unique UNIQUE (owner_id, request_id)
+    CONSTRAINT budget_reservations_owner_request_ledger_unique UNIQUE (owner_id, request_id, ledger_key)
 );
 
 CREATE TABLE IF NOT EXISTS effects (
@@ -476,8 +510,11 @@ CREATE TABLE IF NOT EXISTS effects (
     effect_id uuid NOT NULL,
     effect_type text NOT NULL,
     target_ref text NOT NULL,
-    expected_oid text NOT NULL,
-    actual_oid text NOT NULL DEFAULT '',
+    idempotency_key text NOT NULL,
+    execution_generation bigint NOT NULL,
+    expected_old_oid text NOT NULL,
+    expected_new_oid text NOT NULL,
+    observed_oid text NOT NULL DEFAULT '',
     recovery_epoch text NOT NULL,
     fence bigint NOT NULL,
     round_id uuid NOT NULL,
@@ -496,6 +533,10 @@ CREATE TABLE IF NOT EXISTS command_receipts (
     instance_binding_key text NOT NULL,
     operation text NOT NULL,
     operation_scope_key text NOT NULL,
+    target_type text NOT NULL,
+    target_id text NOT NULL,
+    execution_generation bigint,
+    attempt_id uuid,
     idempotency_key text NOT NULL,
     request_digest text NOT NULL,
     authorization_version bigint NOT NULL,
@@ -556,16 +597,12 @@ CREATE INDEX IF NOT EXISTS subscriptions_status_expiry_idx ON subscriptions (own
 CREATE INDEX IF NOT EXISTS workflows_project_status_idx ON workflows (owner_id, project_id, status);
 CREATE INDEX IF NOT EXISTS task_edges_workflow_revision_idx ON task_edges (owner_id, workflow_id, graph_rev);
 CREATE INDEX IF NOT EXISTS tasks_workflow_status_idx ON tasks (owner_id, workflow_id, status);
-CREATE INDEX IF NOT EXISTS input_bindings_task_generation_idx ON input_bindings (owner_id, task_id, generation);
 CREATE INDEX IF NOT EXISTS parent_yields_parent_status_idx ON parent_yields (owner_id, parent_task_id, status);
-CREATE INDEX IF NOT EXISTS integration_items_generation_idx ON integration_items (owner_id, parent_task_id, round_id, integration_generation);
 CREATE INDEX IF NOT EXISTS attempts_task_generation_idx ON attempts (owner_id, task_id, generation);
-CREATE INDEX IF NOT EXISTS checkpoints_task_generation_idx ON checkpoints (owner_id, task_id, generation);
 CREATE INDEX IF NOT EXISTS results_task_created_idx ON results (owner_id, task_id, created_at);
-CREATE INDEX IF NOT EXISTS artifact_links_subject_idx ON artifact_links (owner_id, subject_type, subject_id);
-CREATE INDEX IF NOT EXISTS blob_upload_chunks_upload_offset_idx ON blob_upload_chunks (owner_id, upload_id, byte_offset);
 CREATE INDEX IF NOT EXISTS context_items_workflow_type_idx ON context_items (owner_id, workflow_id, item_type);
 CREATE INDEX IF NOT EXISTS budget_reservations_status_idx ON budget_reservations (owner_id, status);
 CREATE INDEX IF NOT EXISTS effects_status_idx ON effects (owner_id, status);
-CREATE INDEX IF NOT EXISTS events_workflow_task_idx ON events (owner_id, workflow_id, task_id, sequence);
+CREATE INDEX IF NOT EXISTS events_workflow_sequence_idx ON events (owner_id, workflow_id, sequence);
+CREATE INDEX IF NOT EXISTS events_task_sequence_idx ON events (owner_id, task_id, sequence);
 CREATE INDEX IF NOT EXISTS wake_outbox_pending_idx ON wake_outbox (owner_id, next_attempt_at);

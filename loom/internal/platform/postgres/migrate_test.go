@@ -1,9 +1,20 @@
 package postgres
 
 import (
+	"context"
+	"database/sql"
 	"strings"
 	"testing"
 )
+
+type ddlRecordingExecer struct {
+	statements []string
+}
+
+func (execer *ddlRecordingExecer) ExecContext(_ context.Context, statement string, _ ...any) (sql.Result, error) {
+	execer.statements = append(execer.statements, statement)
+	return nil, nil
+}
 
 func TestEmbeddedMigrationPlanIsValidatedAndPaired(t *testing.T) {
 	plan, err := loadMigrationPlan()
@@ -46,5 +57,16 @@ func TestApplyAndRollbackRejectNilDatabase(t *testing.T) {
 				t.Fatal("migration operation accepted a nil database")
 			}
 		})
+	}
+}
+
+func TestExecuteValidatedDDLRejectsWholeDocumentBeforeExecuting(t *testing.T) {
+	execer := &ddlRecordingExecer{}
+	ddl := "CREATE TABLE a (id uuid)\nCREATE TABLE b (id uuid);"
+	if err := executeValidatedDDL(context.Background(), execer, ddl, ddlMigrationMode); err == nil {
+		t.Fatal("executeValidatedDDL accepted statements without an intervening semicolon")
+	}
+	if len(execer.statements) != 0 {
+		t.Fatalf("executeValidatedDDL executed %d statements before validation failed", len(execer.statements))
 	}
 }
