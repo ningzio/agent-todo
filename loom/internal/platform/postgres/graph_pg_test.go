@@ -5,6 +5,8 @@ package postgres
 import (
 	"encoding/json"
 	"testing"
+
+	"github.com/ningzio/agent-todo/loom/model"
 )
 
 func TestGraphBounds(t *testing.T) {
@@ -25,7 +27,15 @@ func TestGraphBounds(t *testing.T) {
 			case "disabled":
 				f.exec("UPDATE task_defs SET allow_expand=false WHERE owner_id=$1", a.OwnerID)
 			case "secondLevel":
-				f.exec("UPDATE tasks SET parent_task_id=$2 WHERE owner_id=$1", a.OwnerID, fixtureID(t))
+				parent, round := fixtureID(t), fixtureID(t)
+				f.exec("UPDATE tasks SET parent_task_id=$2 WHERE owner_id=$1", a.OwnerID, parent)
+				got, e := s.Claim(c, f.req)
+				f.reject("orphan child", e, model.ErrorStaleDispatch, got)
+				// Exercise the depth check with a live first-level child.
+				f.exec("INSERT INTO tasks(owner_id,task_id,workflow_id,definition_rev,status,round_id) VALUES($1,$2,$3,1,'waiting_children',$4)", a.OwnerID, parent, a.WorkflowID, round)
+				f.exec("INSERT INTO child_rounds(owner_id,parent_task_id,round_no,round_id,graph_rev,status) VALUES($1,$2,1,$3,1,'active')", a.OwnerID, parent, round)
+				f.exec("UPDATE tasks SET round_id=$3 WHERE owner_id=$1 AND task_id=$2", a.OwnerID, a.TaskID, round)
+				f.exec("UPDATE assignments SET round_id=$3 WHERE owner_id=$1 AND task_id=$2", a.OwnerID, a.TaskID, round)
 			case "edit":
 				n = 1
 			case "pin":
@@ -42,7 +52,11 @@ func TestGraphBounds(t *testing.T) {
 				x.Children = append(x.Children, f.spec())
 			}
 			e := s.Expand(c, a, x)
-			if mode == "9" || mode == "61" || mode == "disabled" || mode == "secondLevel" {
+			if mode == "secondLevel" {
+				f.reject("second-level expansion", e, model.ErrorConflict, nil)
+				return
+			}
+			if mode == "9" || mode == "61" || mode == "disabled" {
 				if e == nil {
 					t.Fatal("invalid expansion")
 				}
