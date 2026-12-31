@@ -112,6 +112,9 @@ func TestMatrixCoverageRejectsMutation(t *testing.T) {
 		ID: "test", States: []string{"open", "closed"},
 		Allows: func(from, to string) bool { return from != to },
 		Check: func(from, to string) (string, bool) {
+			if from == "__unknown_contract_state__" {
+				return "invalid_argument", true
+			}
 			if from == "open" && to == "closed" {
 				return "", false
 			}
@@ -119,11 +122,9 @@ func TestMatrixCoverageRejectsMutation(t *testing.T) {
 		},
 	}
 	_, failures := MeasureMatrix(spec, observed)
-	if len(failures) == 0 {
-		t.Fatal("mutated matrix unexpectedly matched the contract")
-	}
-	if got := failures[0].Error(); got == "" {
-		t.Fatal("matrix mismatch has no diagnostic")
+	want := MatrixMismatch{Matrix: "test", Pair: [2]string{"closed", "open"}, Want: "rejected with conflict", Got: "allowed=true error=conflict"}
+	if len(failures) != 1 || failures[0] != want {
+		t.Fatalf("expected %v, got %v", want, failures)
 	}
 }
 

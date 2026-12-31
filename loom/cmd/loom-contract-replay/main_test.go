@@ -8,8 +8,8 @@ import (
 
 func TestRunProducesMechanicalPassAndFailureVerdicts(t *testing.T) {
 	valid := strings.Join([]string{
-		`{"kind":"assignment","project_id":"project-a","task_id":"task-a","dispatch_id":"dispatch-a","generation":1}`,
-		`{"kind":"claim","outcome":"accepted","project_id":"project-a","task_id":"task-a","dispatch_id":"dispatch-a","generation":1,"attempt_id":"attempt-a","lease_id":"lease-a","resource_id":"resource-a"}`,
+		`{"kind":"assignment","owner_id":"o","workflow_id":"w","agent_id":"a","instance_id":"i","instance_generation":1,"recovery_epoch":"e","credential_id":"c","grant_binding":"g","project_id":"project-a","task_id":"task-a","dispatch_id":"dispatch-a","generation":1}`,
+		`{"kind":"claim","outcome":"accepted","owner_id":"o","workflow_id":"w","agent_id":"a","instance_id":"i","instance_generation":1,"recovery_epoch":"e","credential_id":"c","grant_binding":"g","project_id":"project-a","task_id":"task-a","dispatch_id":"dispatch-a","generation":1,"attempt_id":"attempt-a","lease_id":"lease-a","resource_id":"resource-a"}`,
 		`{"kind":"start","outcome":"accepted","attempt_id":"attempt-a","lease_id":"lease-a"}`,
 	}, "\n")
 	var output, diagnostics bytes.Buffer

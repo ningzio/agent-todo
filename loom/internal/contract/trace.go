@@ -33,6 +33,13 @@ var supportedRules = []string{
 // Evidence can be produced by an implementation adapter without importing this
 // package into the implementation itself.
 type TraceEvent struct {
+	AgentID            string `json:"agent_id,omitempty"`
+	WorkflowID         string `json:"workflow_id,omitempty"`
+	InstanceGeneration int64  `json:"instance_generation,omitempty"`
+	PermitID           string `json:"permit_id,omitempty"`
+	Consumed           bool   `json:"consumed,omitempty"`
+	ArtifactVersion    string `json:"artifact_version,omitempty"`
+	RepoID             string `json:"repo_id,omitempty"`
 	Seq                uint64 `json:"seq,omitempty"`
 	Stream             string `json:"stream,omitempty"`
 	Kind               string `json:"kind"`
@@ -225,6 +232,10 @@ func checkDispatchBinding(events []TraceEvent) []string {
 	var failures []string
 	for _, event := range events {
 		if event.Kind == "assignment" {
+			if _, seen := assignments[event.DispatchID]; seen {
+				failures = append(failures, "duplicate dispatch identity")
+				continue
+			}
 			assignments[event.DispatchID] = event
 		}
 		if event.Kind != "claim" {
@@ -232,7 +243,17 @@ func checkDispatchBinding(events []TraceEvent) []string {
 		}
 		claims++
 		assignment, ok := assignments[event.DispatchID]
-		matches := ok && assignment.ProjectID == event.ProjectID && assignment.TaskID == event.TaskID && assignment.Generation == event.Generation
+		matches := ok && event.DispatchID != "" && event.Generation > 0 && event.InstanceGeneration > 0 &&
+			assignment.Generation == event.Generation && assignment.InstanceGeneration == event.InstanceGeneration &&
+			event.OwnerID != "" && assignment.OwnerID == event.OwnerID &&
+			event.ProjectID != "" && assignment.ProjectID == event.ProjectID &&
+			event.WorkflowID != "" && assignment.WorkflowID == event.WorkflowID &&
+			event.TaskID != "" && assignment.TaskID == event.TaskID &&
+			event.AgentID != "" && assignment.AgentID == event.AgentID &&
+			event.InstanceID != "" && assignment.InstanceID == event.InstanceID &&
+			event.RecoveryEpoch != "" && assignment.RecoveryEpoch == event.RecoveryEpoch &&
+			event.CredentialID != "" && assignment.CredentialID == event.CredentialID &&
+			event.GrantBinding != "" && assignment.GrantBinding == event.GrantBinding
 		if event.Outcome == OutcomeAccepted && !matches {
 			failures = append(failures, fmt.Sprintf("claim for task %q accepted without its exact dispatch binding", event.TaskID))
 		}
@@ -244,6 +265,12 @@ func checkDispatchBinding(events []TraceEvent) []string {
 		failures = append(failures, "trace has no claim observation")
 	}
 	return failures
+}
+
+func matchesStop(ack, held TraceEvent) bool {
+	return ack.Outcome == OutcomeAccepted && ack.ResourceID != "" && ack.ResourceID == held.ResourceID &&
+		ack.AttemptID != "" && ack.AttemptID == held.AttemptID && ack.InstanceID != "" && ack.InstanceID == held.InstanceID &&
+		ack.InstanceGeneration > 0 && ack.InstanceGeneration == held.InstanceGeneration && (ack.LeaseID == "" || ack.LeaseID == held.LeaseID)
 }
 
 func checkLeaseUnique(events []TraceEvent) []string {
@@ -262,7 +289,7 @@ func checkLeaseUnique(events []TraceEvent) []string {
 			if event.LeaseID != "" {
 				lease, ok = activeByLease[event.LeaseID]
 			}
-			if ok && (event.LeaseID == "" || event.LeaseID == lease.LeaseID) {
+			if ok && (event.Kind == "stop_ack" && matchesStop(event, lease) || event.Kind == "lease_released" && event.LeaseID != "" && event.LeaseID == lease.LeaseID) {
 				delete(activeByResource, lease.ResourceID)
 				delete(activeByTask, lease.TaskID)
 				delete(activeByLease, lease.LeaseID)
@@ -299,6 +326,7 @@ func checkLeaseUnique(events []TraceEvent) []string {
 
 func checkStartClaimOrder(events []TraceEvent) []string {
 	claimed := make(map[string]string)
+	byAttempt, byLease := map[string]bool{}, map[string]bool{}
 	starts := 0
 	var failures []string
 	for _, event := range events {
@@ -307,7 +335,11 @@ func checkStartClaimOrder(events []TraceEvent) []string {
 		}
 		if event.Kind == "start" && event.Outcome == OutcomeAccepted {
 			starts++
-			if lease, ok := claimed[event.AttemptID]; !ok || lease == "" || lease != event.LeaseID {
+			if byAttempt[event.AttemptID] || byLease[event.LeaseID] {
+				failures = append(failures, "duplicate Start for attempt or lease")
+			}
+			byAttempt[event.AttemptID], byLease[event.LeaseID] = true, true
+			if lease, ok := claimed[event.AttemptID]; !ok || event.AttemptID == "" || lease == "" || lease != event.LeaseID {
 				failures = append(failures, "Start accepted without the matching successful claim")
 			}
 		}
@@ -347,7 +379,7 @@ func checkRevocationReplay(events []TraceEvent) []string {
 		if event.Kind == "credential_revoked" {
 			revoked[event.CredentialID] = true
 		}
-		if event.Kind != "claim" && event.Kind != "submit" && event.Kind != "operation" {
+		if event.Kind != "claim" && event.Kind != "submit" && event.Kind != "operation" && event.Kind != "receipt" {
 			continue
 		}
 		if !revoked[event.CredentialID] {
@@ -515,6 +547,7 @@ func checkDrift(events []TraceEvent) []string {
 }
 
 func checkWriteOnce(events []TraceEvent) []string {
+	deliveries := map[[3]string]bool{}
 	writes := make(map[string]int)
 	var failures []string
 	for _, event := range events {
@@ -524,6 +557,18 @@ func checkWriteOnce(events []TraceEvent) []string {
 		if event.IntentID == "" || event.ExpectedOID == "" || event.NewOID == "" {
 			failures = append(failures, "external write lacks durable intent or expected OID")
 			continue
+		}
+		if event.RefScope == "delivery" {
+			key := [3]string{event.RepoID, event.TaskID, event.ManifestSHA256}
+			if event.RepoID == "" || event.TaskID == "" || event.ManifestSHA256 == "" || event.Ref == "" {
+				failures = append(failures, "incomplete delivery identity")
+			}
+			if deliveries[key] {
+				failures = append(failures, "second delivery for the same manifest")
+			}
+			deliveries[key] = true
+		} else if event.RefScope != "child" && event.RefScope != "candidate" {
+			failures = append(failures, "missing external ref scope")
 		}
 		writes[event.IntentID]++
 		if writes[event.IntentID] > 1 {
@@ -598,18 +643,21 @@ func checkRemoteCAS(events []TraceEvent) []string {
 }
 
 func checkSlotQuarantine(events []TraceEvent) []string {
-	blocked := make(map[string]bool)
+	blocked := map[string]TraceEvent{}
 	blockedFound := false
 	var failures []string
 	for _, event := range events {
-		if event.Kind == "slot" {
-			blocked[event.ResourceID] = event.Status == "quarantine" || event.Status == "unknown" || event.Status == "occupied" && event.PhysicalRunning
-			blockedFound = blockedFound || blocked[event.ResourceID]
+		if event.Kind == "slot" && (event.Status == "quarantine" || event.Status == "unknown" || event.Status == "occupied" && event.PhysicalRunning) {
+			if _, held := blocked[event.ResourceID]; !held {
+				blocked[event.ResourceID] = event
+			}
+			blockedFound = true
 		}
-		if event.Kind == "stop_ack" {
-			blocked[event.ResourceID] = false
+		held, ok := blocked[event.ResourceID]
+		if event.Kind == "stop_ack" && ok && matchesStop(event, held) {
+			delete(blocked, event.ResourceID)
 		}
-		if event.Kind == "claim" && event.Outcome == OutcomeAccepted && blocked[event.ResourceID] {
+		if event.Kind == "claim" && event.Outcome == OutcomeAccepted && ok {
 			failures = append(failures, "resource was claimed while quarantined, unknown, or physically occupied")
 		}
 	}
@@ -666,6 +714,7 @@ func checkUnknownBudget(events []TraceEvent) []string {
 }
 
 func checkPITR(events []TraceEvent) []string {
+	consumed := map[string]bool{}
 	restored := false
 	oldEpoch := ""
 	replay := false
@@ -674,6 +723,17 @@ func checkPITR(events []TraceEvent) []string {
 		if event.Kind == "restore" {
 			restored = true
 			oldEpoch = event.PreviousEpoch
+		}
+		if event.Kind == "permit_use" {
+			if event.PermitID == "" || event.RecoveryEpoch == "" {
+				failures = append(failures, "permit lacks identity or epoch")
+			}
+			if event.Outcome == OutcomeAccepted && (consumed[event.PermitID] || event.Consumed) {
+				failures = append(failures, "permit already consumed")
+			}
+			if event.Consumed || event.Outcome == OutcomeAccepted || restored && event.RecoveryEpoch == oldEpoch {
+				consumed[event.PermitID] = true
+			}
 		}
 		if restored && (event.Kind == "permit_use" || event.Kind == "operation") && event.RecoveryEpoch == oldEpoch {
 			replay = true
@@ -811,12 +871,24 @@ func checkArtifactPages(events []TraceEvent) []string {
 	var failures []string
 	for artifact, artifactPages := range pages {
 		var whole []byte
-		var totalSize int64
-		var totalHash string
+		first := artifactPages[0].event
+		totalSize, totalHash := first.TotalSize, first.TotalSHA256
+		if artifact == "" || first.ArtifactVersion == "" {
+			failures = append(failures, "missing artifact identity or version")
+		}
 		var next int64
 		for index, wrapped := range artifactPages {
 			event := wrapped.event
-			if index > 0 && event.Offset != next {
+			if event.ArtifactVersion != first.ArtifactVersion || event.TotalSize != totalSize || event.TotalSHA256 != totalHash {
+				failures = append(failures, "artifact changed declaration")
+			}
+			if event.Offset < 0 || event.Offset > totalSize || int64(len(event.Data)) > totalSize-event.Offset {
+				failures = append(failures, "artifact exceeds declared size")
+			}
+			if index < len(artifactPages)-1 && (event.NextOffset == nil || len(event.Data) == 0) {
+				failures = append(failures, "early EOF or empty continuation")
+			}
+			if event.Offset != next {
 				failures = append(failures, fmt.Sprintf("artifact %q offset %d does not follow %d", artifact, event.Offset, next))
 			}
 			chunkHash := sha256.Sum256(event.Data)
@@ -824,8 +896,7 @@ func checkArtifactPages(events []TraceEvent) []string {
 				failures = append(failures, fmt.Sprintf("artifact %q has a bad chunk digest", artifact))
 			}
 			whole = append(whole, event.Data...)
-			totalSize = event.TotalSize
-			totalHash = event.TotalSHA256
+
 			if event.NextOffset == nil {
 				next = event.Offset + int64(len(event.Data))
 			} else {
