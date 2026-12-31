@@ -11,7 +11,9 @@ import (
 // RecoveryWindow is supplied by a trusted audit reader outside the restored
 // database. Its sealed high-water mark includes isolation of the old primary.
 type RecoveryWindow struct {
-	Owner, Credential, Permit                            model.ID
+	Owner                                                model.ID
+	Credential                                           model.ID `json:",omitempty"`
+	Permit                                               model.ID `json:",omitempty"`
 	OldEpoch, NewEpoch, RestoreLSN, ThroughLSN, AuditRef string
 	Isolated                                             bool
 }
