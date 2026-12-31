@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ningzio/agent-todo/loom/internal/sched"
 	"github.com/ningzio/agent-todo/loom/model"
 )
 
@@ -271,6 +272,9 @@ FROM tasks WHERE owner_id = $1 AND task_id = $2 AND workflow_id=$3 FOR UPDATE`, 
 		return ClaimResult{}, operationError(model.ErrorStaleDispatch, trace)
 	}
 
+	if err = cardEligible(ctx, tx, request.Actor, cardVersion, taskDefinitionRevision); err != nil {
+		return ClaimResult{}, err
+	}
 	inputID, err := model.NewID()
 	if err != nil {
 		return ClaimResult{}, fmt.Errorf("generate Input ID: %w", err)
@@ -558,4 +562,30 @@ func validBudgetNeeds(needs []BudgetNeed, actor A3A4Actor) bool {
 		delete(expected, need.ScopeType)
 	}
 	return len(expected) == 0
+}
+
+// Check the selected Card under the same lock as admission. A pin cannot
+// relax any of the capability or authorization requirements.
+func cardEligible(ctx context.Context, tx *sql.Tx, a A3A4Actor, card, definition int64) error {
+	var pin, needs, raw []byte
+	if e := tx.QueryRowContext(ctx, `SELECT d.pin,d.capability_requirements,c.capabilities FROM task_defs d JOIN agent_cards c USING(owner_id) WHERE d.owner_id=$1 AND d.task_id=$2 AND d.definition_rev=$3 AND c.agent_id=$4 AND c.card_version=$5`, a.OwnerID, a.TaskID, definition, a.AgentID, card).Scan(&pin, &needs, &raw); e != nil {
+		return e
+	}
+	var binding struct {
+		Agent string `json:"agent_id"`
+	}
+	if json.Unmarshal(pin, &binding) != nil || string(pin) != "{}" && binding.Agent != string(a.AgentID) {
+		return operationError(model.ErrorPermissionDenied, nil)
+	}
+	var list []sched.BrowserRequest
+	var caps map[string]any
+	if json.Unmarshal(needs, &list) != nil || list == nil || json.Unmarshal(raw, &caps) != nil {
+		return operationError(model.ErrorInvalidArgument, nil)
+	}
+	for _, r := range list {
+		if sched.CheckBrowser(r, caps) != "" {
+			return operationError(model.ErrorPermissionDenied, nil)
+		}
+	}
+	return nil
 }
