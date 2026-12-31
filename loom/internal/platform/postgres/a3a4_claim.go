@@ -276,7 +276,12 @@ FROM tasks WHERE owner_id = $1 AND task_id = $2 AND workflow_id=$3 FOR UPDATE`, 
 		return ClaimResult{}, fmt.Errorf("generate Input ID: %w", err)
 	}
 	fence := taskFence + 1
+	source, err := inputSource(ctx, tx, request.Actor)
+	if err != nil {
+		return ClaimResult{}, err
+	}
 	inputPayload := map[string]any{
+		"source": source, "workflow_id": request.Actor.WorkflowID, "card_version": cardVersion,
 		"task_id": lockedHint.taskID, "generation": lockedHint.generation,
 		"definition_revision": taskDefinitionRevision, "dispatch_id": request.DispatchID,
 		"authorization": snapshot,
@@ -286,7 +291,7 @@ FROM tasks WHERE owner_id = $1 AND task_id = $2 AND workflow_id=$3 FOR UPDATE`, 
 		return ClaimResult{}, fmt.Errorf("digest sealed Input: %w", err)
 	}
 	if err := tx.QueryRowContext(ctx, `INSERT INTO inputs (owner_id, input_id, task_id, generation, definition_rev, payload, digest)
-VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT(owner_id,task_id,generation) DO UPDATE SET digest=inputs.digest WHERE inputs.definition_rev=excluded.definition_rev RETURNING input_id`, request.Actor.OwnerID, inputID, lockedHint.taskID, lockedHint.generation, taskDefinitionRevision, inputJSON, inputDigest).Scan(&inputID); err != nil {
+VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT(owner_id,task_id,generation) DO UPDATE SET digest=inputs.digest WHERE inputs.definition_rev=excluded.definition_rev AND inputs.payload->'source'=excluded.payload->'source' RETURNING input_id`, request.Actor.OwnerID, inputID, lockedHint.taskID, lockedHint.generation, taskDefinitionRevision, inputJSON, inputDigest).Scan(&inputID); err != nil {
 		return ClaimResult{}, fmt.Errorf("save sealed Input: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO attempts

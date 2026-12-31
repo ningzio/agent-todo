@@ -98,20 +98,26 @@ func (s *A3A4Store) Interrupt(ctx context.Context, a A3A4Actor, lease model.ID, 
 			}
 		}
 		var result any
-		if cancel {
+		var failures int
+		if !cancel {
+			if err = tx.QueryRowContext(ctx, "UPDATE tasks SET execution_failure_count=execution_failure_count+1 WHERE owner_id=$1 AND task_id=$2 RETURNING execution_failure_count", a.OwnerID, i.task).Scan(&failures); err != nil {
+				return err
+			}
+		}
+		if cancel || failures >= 3 {
 			id, e := model.NewID()
 			if e != nil {
 				return e
 			}
 			result = id
-			if _, err = tx.ExecContext(ctx, `INSERT INTO results(owner_id,result_id,task_id,version,status,cause,input_digest,payload) SELECT $1,$2,$3,coalesce(max(version),0)+1,'cancelled','workflow',coalesce((SELECT digest FROM inputs WHERE owner_id=$1 AND task_id=$3 ORDER BY generation DESC LIMIT 1),''),'{}' FROM results WHERE owner_id=$1 AND task_id=$3`, a.OwnerID, id, i.task); err != nil {
+			if _, err = tx.ExecContext(ctx, `INSERT INTO results(owner_id,result_id,task_id,version,status,cause,input_digest,payload) SELECT $1,$2,$3,coalesce(max(version),0)+1,CASE WHEN $4 THEN 'cancelled' ELSE 'failed' END,CASE WHEN $4 THEN 'workflow' ELSE 'attempts_exhausted' END,coalesce((SELECT digest FROM inputs WHERE owner_id=$1 AND task_id=$3 ORDER BY generation DESC LIMIT 1),''),'{}' FROM results WHERE owner_id=$1 AND task_id=$3`, a.OwnerID, id, i.task, cancel); err != nil {
 				return err
 			}
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE assignments SET status='revoked' WHERE owner_id=$1 AND task_id=$2 AND status='offered'`, a.OwnerID, i.task); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE tasks SET active_lease_id=NULL,current_dispatch_id=NULL,current_dispatch_generation=NULL,current_result_id=$3,status=CASE WHEN $4 THEN 'cancelled' ELSE 'ready' END WHERE owner_id=$1 AND task_id=$2`, a.OwnerID, i.task, result, cancel); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE tasks SET active_lease_id=NULL,current_dispatch_id=NULL,current_dispatch_generation=NULL,current_result_id=$3,status=CASE WHEN $4 THEN 'cancelled' WHEN execution_failure_count>=3 THEN 'failed' ELSE 'ready' END WHERE owner_id=$1 AND task_id=$2`, a.OwnerID, i.task, result, cancel); err != nil {
 			return err
 		}
 	}

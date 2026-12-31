@@ -45,3 +45,16 @@ func (r Ref) CAS(ctx context.Context, ref, old, next string) error {
 	}
 	return exec.CommandContext(ctx, "git", "-C", r.Repo, "update-ref", "--no-deref", ref, next, old).Run()
 }
+
+// AcceptAt checks the actual clean worktree before invoking acceptance.
+func AcceptAt(ctx context.Context, repo, expected string, accept func() error) error {
+	head, e := exec.CommandContext(ctx, "git", "-C", repo, "rev-parse", "HEAD").Output()
+	if e != nil || !oid.MatchString(expected) || strings.TrimSpace(string(head)) != expected {
+		return errors.New("checkout mismatch")
+	}
+	status, e := exec.CommandContext(ctx, "git", "-C", repo, "status", "--porcelain").Output()
+	if e != nil || len(status) != 0 {
+		return errors.New("unclean worktree")
+	}
+	return accept()
+}

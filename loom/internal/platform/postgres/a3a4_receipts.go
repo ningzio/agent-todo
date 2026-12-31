@@ -658,6 +658,17 @@ func (store *A3A4Store) SubmitResult(ctx context.Context, actor A3A4Actor, lease
 	if state.attemptStatus != "running" || state.taskStatus != "running" {
 		return "", operationError(model.ErrorStaleLease, trace)
 	}
+	source, err := inputSource(ctx, tx, actor)
+	if err != nil {
+		return "", err
+	}
+	var current bool
+	if err = tx.QueryRowContext(ctx, `SELECT payload->'source'=$3::jsonb FROM inputs WHERE owner_id=$1 AND task_id=$2 AND generation=$4`, actor.OwnerID, actor.TaskID, []byte(source), state.taskGeneration).Scan(&current); err != nil {
+		return "", err
+	}
+	if !current {
+		return "", operationError(model.ErrorStaleInput, nil)
+	}
 	if err = commitIntegration(ctx, tx, actor, state, resultPayload); err != nil {
 		return "", err
 	}
