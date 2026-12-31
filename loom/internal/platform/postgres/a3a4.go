@@ -29,7 +29,10 @@ const (
 // A3A4Store provides local credential and grant barriers over the existing
 // PostgreSQL contract tables. It never receives credential material.
 type A3A4Store struct {
-	db *sql.DB
+	Supervisor Supervisor
+	Recovery   RecoveryAuthority
+	db         *sql.DB
+	journal    *AuditJournal
 	// Test probe at the host boundary and at the last lock before commit.
 	observe         func(string, []string)
 	observeDeadline func(string, time.Time, []string)
@@ -49,11 +52,11 @@ func (store *A3A4Store) checkpoint(point string, trace []string) {
 }
 
 // NewA3A4Store creates the local A3/A4 store boundary.
-func NewA3A4Store(db *sql.DB) (*A3A4Store, error) {
-	if db == nil {
+func NewA3A4Store(db *sql.DB, journal *AuditJournal) (*A3A4Store, error) {
+	if db == nil || journal == nil {
 		return nil, errors.New("A3/A4 PostgreSQL database is nil")
 	}
-	return &A3A4Store{db: db}, nil
+	return &A3A4Store{db: db, journal: journal}, nil
 }
 
 // OperationError carries a registered error code and the lock trace completed
@@ -93,12 +96,12 @@ type A3A4Actor struct {
 	CredentialID         model.ID
 	GrantID              model.ID
 	ProjectID            model.ID
-	WorkflowID           model.ID
+	WorkflowID           model.ID `json:",omitempty"`
 	TaskID               model.ID
 	InstanceID           model.ID
 	InstanceGeneration   int64
 	SessionKey           string
-	WorkflowGrantID      model.ID
+	WorkflowGrantID      model.ID `json:",omitempty"`
 	WorkflowGrantVersion int64
 	RecoveryEpoch        string
 	CredentialVersion    int64
@@ -112,7 +115,7 @@ type GrantSpec struct {
 	OwnerID       model.ID
 	GrantID       model.ID
 	ProjectID     model.ID
-	WorkflowID    model.ID
+	WorkflowID    model.ID `json:",omitempty"`
 	AgentID       model.ID
 	Actions       []string
 	ActorID       model.ID
@@ -365,6 +368,13 @@ WHERE owner_id = $1 AND auth_scope_key = $2 AND generation=$3 RETURNING generati
 }
 
 func (store *A3A4Store) authorize(ctx context.Context, tx *sql.Tx, actor A3A4Actor, action string) (authSnapshot, error) {
+	var frozen bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT FROM owner_freezes WHERE owner_id=$1)", actor.OwnerID).Scan(&frozen); err != nil {
+		return authSnapshot{}, err
+	}
+	if frozen {
+		return authSnapshot{}, operationError(model.ErrorBlocked, nil)
+	}
 	var credentialSubject, credentialStatus string
 	var credentialVersion int64
 	var credentialRaw []byte
@@ -551,6 +561,15 @@ func (store *A3A4Store) CreateGrant(ctx context.Context, spec GrantSpec) (GrantS
 	subject := subjectKey(spec.AgentID)
 	guard := grantGuardKey(subject, scopeKey)
 	trace := make([]string, 0, 3)
+	{
+		if e := store.admission(ctx, spec.OwnerID); e != nil {
+			return GrantState{}, e
+		}
+	}
+	auditErr := store.register(ctx, spec.OwnerID, spec.RecoveryEpoch, "grant.create", string(spec.GrantID), spec)
+	if auditErr != nil {
+		return GrantState{}, auditErr
+	}
 	tx, err := beginA3A4(ctx, store.db)
 	if err != nil {
 		return GrantState{}, err
@@ -590,6 +609,9 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, 1, 1, 'active')`, spec.OwnerID, spec.GrantID
 	}
 	if err := tx.Commit(); err != nil {
 		return GrantState{}, fmt.Errorf("commit grant creation: %w", err)
+	}
+	if auditErr != nil {
+		return GrantState{}, auditErr
 	}
 	return GrantState{GrantID: spec.GrantID, Generation: 1, Version: 1, Status: "active", Guard: guardGeneration, LockTrace: trace}, nil
 }
@@ -631,13 +653,44 @@ func (store *A3A4Store) changeGrant(ctx context.Context, ownerID, grantID, actor
 	}
 	guard := grantGuardKey(hint.subjectKey, hint.scopeKey)
 	trace := make([]string, 0, 3)
+	if !(nextStatus == "revoked") {
+		if e := store.admission(ctx, ownerID); e != nil {
+			return GrantState{}, e
+		}
+	}
+	auditErr := store.register(ctx, ownerID, recoveryEpoch, "grant."+nextStatus, fmt.Sprint(grantID, "/", expectedVersion), []any{actorID, grantID, expectedVersion, nextStatus, actions})
+	if auditErr != nil && !(nextStatus == "revoked") {
+		return GrantState{}, auditErr
+	}
 	tx, err := beginA3A4(ctx, store.db)
 	if err != nil {
 		return GrantState{}, err
 	}
 	defer rollbackA3A4(tx)
-	if err := lockGuards(ctx, tx, ownerID, []string{guard}, nil, &trace); err != nil {
+	op, controlled := ctx.Value(operatorActor{}).(A3A4Actor)
+	keys := []string{guard}
+	if controlled {
+		if err = store.preflight(op, "grant.revoke"); err != nil {
+			return GrantState{}, err
+		}
+		keys = op.guardKeys()
+	}
+	if err = lockGuards(ctx, tx, ownerID, keys, nil, &trace); err != nil {
 		return GrantState{}, err
+	}
+	if controlled {
+		if _, err = store.authorize(ctx, tx, op, "grant.revoke"); err != nil {
+			return GrantState{}, err
+		}
+		if _, _, _, err = lockWorkflow(ctx, tx, ownerID, op.WorkflowID, &trace); err != nil {
+			return GrantState{}, err
+		}
+		if _, _, err = lockAgentAndInstance(ctx, tx, op, &trace); err != nil {
+			return GrantState{}, err
+		}
+		if err = checkTarget(ctx, tx, op); err != nil {
+			return GrantState{}, err
+		}
 	}
 	var row grantRow
 	err = tx.QueryRowContext(ctx, `SELECT project_id, workflow_id, subject_key, scope_key, generation, version, status
@@ -695,8 +748,16 @@ version = version + 1, updated_at = now() WHERE owner_id = $2 AND grant_id = $3`
 	if err := appendA3A4Event(ctx, tx, ownerID, "", actorID, recoveryEpoch, "grant."+nextStatus, row.version+1, map[string]any{"grant_id": grantID, "version": row.version + 1, "cancel_previous": nextStatus == "revoked"}, &trace); err != nil {
 		return GrantState{}, err
 	}
+	if controlled {
+		if err = checkAuthorized(ctx, tx, op, time.Time{}, "", trace); err != nil {
+			return GrantState{}, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return GrantState{}, fmt.Errorf("commit grant version: %w", err)
+	}
+	if auditErr != nil {
+		return GrantState{}, auditErr
 	}
 	return GrantState{GrantID: grantID, Generation: row.generation + 1, Version: row.version + 1, Status: nextStatus, Guard: guardGeneration, LockTrace: trace}, nil
 }
@@ -722,6 +783,15 @@ func (store *A3A4Store) SetCredentialCeiling(ctx context.Context, spec Credentia
 	}
 	guard := credentialGuardKey(spec.CredentialID)
 	trace := make([]string, 0, 2)
+	if !(spec.Status == "revoked") {
+		if e := store.admission(ctx, spec.OwnerID); e != nil {
+			return 0, nil, e
+		}
+	}
+	auditErr := store.register(ctx, spec.OwnerID, spec.RecoveryEpoch, "credential."+spec.Status, fmt.Sprint(spec.CredentialID, "/", spec.ExpectedVersion), spec)
+	if auditErr != nil && !(spec.Status == "revoked") {
+		return 0, nil, auditErr
+	}
 	tx, err := beginA3A4(ctx, store.db)
 	if err != nil {
 		return 0, nil, err
@@ -773,6 +843,9 @@ status = $2, updated_at = now() WHERE owner_id = $3 AND credential_id = $4 AND s
 	if err := tx.Commit(); err != nil {
 		return 0, nil, fmt.Errorf("commit credential ceiling: %w", err)
 	}
+	if auditErr != nil {
+		return 0, nil, auditErr
+	}
 	return currentVersion, trace, nil
 }
 
@@ -802,6 +875,15 @@ func (store *A3A4Store) SetTaskSessionPermissions(ctx context.Context, spec Sess
 	}
 	guard := sessionGuardKey(spec.TaskID, spec.SessionKey)
 	trace := make([]string, 0, 2)
+	if !(spec.Status == "revoked") {
+		if e := store.admission(ctx, spec.OwnerID); e != nil {
+			return 0, nil, e
+		}
+	}
+	auditErr := store.register(ctx, spec.OwnerID, spec.RecoveryEpoch, "session."+spec.Status, fmt.Sprint(spec.TaskID, "/", spec.SessionKey, "/", spec.ExpectedVersion), spec)
+	if auditErr != nil && !(spec.Status == "revoked") {
+		return 0, nil, auditErr
+	}
 	tx, err := beginA3A4(ctx, store.db)
 	if err != nil {
 		return 0, nil, err
@@ -851,6 +933,9 @@ WHERE owner_id = $6 AND task_id = $7 AND session_key = $8`, spec.AgentID, spec.I
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, nil, fmt.Errorf("commit task/session permissions: %w", err)
+	}
+	if auditErr != nil {
+		return 0, nil, auditErr
 	}
 	return currentVersion, trace, nil
 }

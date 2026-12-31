@@ -3,6 +3,7 @@
 package postgres
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -84,7 +85,7 @@ pg_ctl -D "$1" -l "$1/log" -w start || { tail -25 "$1/log"; exit 1; }`, "restore
 	var replay string
 	mustPG(t, db.QueryRow("SELECT pg_last_wal_replay_lsn()::text").Scan(&replay))
 	t.Log("replayed", replay, "elapsed since fixture start", time.Since(p.start))
-	s, e := NewA3A4Store(db)
+	s, e := NewA3A4Store(db, p.first.journal)
 	mustPG(t, e)
 	return s
 }
@@ -115,12 +116,12 @@ func TestRestoreDenials(t *testing.T) {
 		t.Fatal("audit available")
 	}
 	mustPG(t, writeAudit(t, path, w))
+	mustPG(t, p.first.ConsumePermit(c, a, w.Permit, "send", "initial"))
 	spec := p.cred
 	spec.Status = "revoked"
 	spec.ExpectedVersion = 1
 	_, _, e := p.first.SetCredentialCeiling(c, spec)
 	mustPG(t, e)
-	p.exec("INSERT INTO once_use_consumptions(owner_id,permit_id,semantic_scope_key,evidence_ref) VALUES($1,$2,'send','initial')", a.OwnerID, w.Permit)
 	var high string
 	mustPG(t, p.db.QueryRow("SELECT pg_current_wal_flush_lsn()::text").Scan(&high))
 	s := p.restore(t)
@@ -139,7 +140,7 @@ func TestRestoreDenials(t *testing.T) {
 	var observed RecoveryWindow
 	mustPG(t, json.Unmarshal(b, &observed))
 	observed.ThroughLSN = high
-	observed.Isolated = true
+	sealFixture(t, s, &observed)
 	t.Log("watermark", high, "permit", observed.Permit)
 	mustPG(t, s.RestoreDenials(c, observed))
 	if _, e = s.db.Exec("INSERT INTO once_use_consumptions(owner_id,permit_id,semantic_scope_key,evidence_ref) VALUES($1,$2,'another','new')", a.OwnerID, w.Permit); e == nil {
@@ -152,4 +153,19 @@ func TestRestoreDenials(t *testing.T) {
 			t.Fatal("revoked claim")
 		}
 	}
+}
+
+type fixtureAuthority struct{ window RecoveryWindow }
+
+func (f fixtureAuthority) ResolveWindow(context.Context, string) (RecoveryWindow, error) {
+	return f.window, nil
+}
+func sealFixture(t *testing.T, s *A3A4Store, w *RecoveryWindow) {
+	_, mark, e := s.journal.scan(nil)
+	mustPG(t, e)
+	w.Mark = mark
+	w.PrimaryIsolation = "fixture/primary"
+	w.ProcessIsolation = "fixture/process"
+	w.WriterIsolation = "fixture/writer"
+	s.Recovery = fixtureAuthority{*w}
 }

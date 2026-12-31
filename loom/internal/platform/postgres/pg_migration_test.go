@@ -63,7 +63,7 @@ func TestPostgresMigrationLifecycle(t *testing.T) {
 		t.Fatalf("repeat embedded migrations: %v", err)
 	}
 	assertCoreSchema(t, ctx, db, true)
-	assertMigrationLedgerRows(t, ctx, db, 2)
+	assertMigrationLedgerRows(t, ctx, db, 3)
 	assertCoreStorageMappings(t, ctx, db)
 	assertIndexDriftDetected(t, ctx, db)
 
@@ -84,7 +84,7 @@ func TestPostgresMigrationLifecycle(t *testing.T) {
 		t.Fatalf("repeat re-applied migrations: %v", err)
 	}
 	assertCoreSchema(t, ctx, db, true)
-	assertMigrationLedgerRows(t, ctx, db, 2)
+	assertMigrationLedgerRows(t, ctx, db, 3)
 	assertLegacyMigrationLedgerRejected(t, ctx, db)
 }
 
@@ -97,7 +97,7 @@ WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name <> 'l
 	}
 	expectedTables := 0
 	if present {
-		expectedTables = 43
+		expectedTables = 49
 	}
 	if tableCount != expectedTables {
 		t.Fatalf("core table count = %d, want %d", tableCount, expectedTables)
@@ -106,7 +106,13 @@ WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name <> 'l
 		return
 	}
 	expectedNames := map[string]struct{}{
-		"agents": {}, "agent_cards": {}, "agent_instances": {}, "grants": {}, "credential_ceilings": {},
+		"supervisor_facts":  {},
+		"ref_issues":        {},
+		"child_acceptances": {},
+		"task_policies":     {},
+		"owner_freezes":     {},
+		"resource_owners":   {},
+		"agents":            {}, "agent_cards": {}, "agent_instances": {}, "grants": {}, "credential_ceilings": {},
 		"auth_guards": {}, "assignments": {}, "subscriptions": {}, "subscription_bindings": {}, "workflows": {}, "task_defs": {},
 		"task_edges": {}, "tasks": {}, "child_rounds": {}, "input_bindings": {}, "parent_yields": {},
 		"integrations": {}, "integration_items": {}, "integration_steps": {}, "inputs": {}, "attempts": {},
@@ -175,6 +181,13 @@ WHERE namespaces.nspname = 'public' AND constraints.contype IN ('c', 'f', 'p')`)
 	}
 
 	expectedUnique := map[string]string{
+		"supervisor_facts.supervisor_facts_ref_unique":                                  "owner_id,operation,evidence_ref",
+		"ref_issues.ref_issues_step_unique":                                             "repository,target_ref,expected_old_oid",
+		"ref_issues.ref_issues_effect_unique":                                           "owner_id,effect_id",
+		"child_acceptances.child_acceptances_attempt_unique":                            "owner_id,attempt_id",
+		"task_policies.task_policies_task_unique":                                       "owner_id,task_id",
+		"owner_freezes.owner_freezes_owner_unique":                                      "owner_id",
+		"resource_owners.resource_owners_domain_unique":                                 "resource_domain",
 		"agent_cards.agent_cards_owner_agent_version_unique":                            "owner_id,agent_id,card_version",
 		"agent_instances.agent_instances_owner_agent_instance_unique":                   "owner_id,agent_id,instance_id",
 		"agent_instances.agent_instances_owner_instance_generation_unique":              "owner_id,instance_id,generation",
@@ -278,8 +291,8 @@ GROUP BY relation_rows.relname, constraint_rows.conname`)
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pg_indexes WHERE schemaname = 'public'`).Scan(&indexes); err != nil {
 		t.Fatalf("count indexes: %v", err)
 	}
-	if len(actualUnique) != len(expectedUnique) || len(actualUnique) != 55 || indexes != 70 {
-		t.Fatalf("schema catalog counts = unique:%d all_indexes:%d, want 55/70", len(actualUnique), indexes)
+	if len(actualUnique) != len(expectedUnique) || len(actualUnique) != 62 || indexes != 77 {
+		t.Fatalf("schema catalog counts = unique:%d all_indexes:%d, want 62/77", len(actualUnique), indexes)
 	}
 	var nullableUniqueKeys int
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM (
@@ -398,7 +411,7 @@ func assertMigrationLedgerRows(t *testing.T, ctx context.Context, db *sql.DB, wa
 	if got != want {
 		t.Fatalf("migration ledger rows = %d, want %d", got, want)
 	}
-	if want == 2 {
+	if want == 3 {
 		rows, err := db.QueryContext(ctx, "SELECT version, checksum FROM loom_schema_migrations ORDER BY version")
 		if err != nil {
 			t.Fatalf("read migration checksums: %v", err)
@@ -411,6 +424,7 @@ func assertMigrationLedgerRows(t *testing.T, ctx context.Context, db *sql.DB, wa
 		wantRows := []struct{ version, checksum string }{
 			{"0001_kernel_core", expectedMigrationChecksum},
 			{"0002_task_session_permissions", expectedTaskSessionMigrationChecksum},
+			{"0003_execution_evidence", "281db3aafb6fea4500d5eec7eaea725b9a692aa28f04038100a9ded71831dd2c"},
 		}
 		index := 0
 		for rows.Next() {

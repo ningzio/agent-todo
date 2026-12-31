@@ -24,14 +24,15 @@ type BudgetNeed struct {
 
 // ClaimRequest identifies one exact dispatch and one host-allocated lease attempt.
 type ClaimRequest struct {
-	Actor          A3A4Actor
-	DispatchID     model.ID
-	LeaseID        model.ID
-	AttemptID      model.ID
-	LaunchID       model.ID
-	SlotID         string
-	IdempotencyKey string
-	LeaseTTL       time.Duration
+	ProviderRequests []ProviderRequest
+	Actor            A3A4Actor
+	DispatchID       model.ID
+	LeaseID          model.ID
+	AttemptID        model.ID
+	LaunchID         model.ID
+	SlotID           string
+	IdempotencyKey   string
+	LeaseTTL         time.Duration
 }
 
 // ClaimResult is the only success envelope returned by Claim.
@@ -94,6 +95,9 @@ func (store *A3A4Store) claim(ctx context.Context, request ClaimRequest, pull bo
 	}
 	if err := store.preflight(request.Actor, permissionTaskClaim); err != nil {
 		return ClaimResult{}, err
+	}
+	if e := store.register(ctx, request.Actor.OwnerID, request.Actor.RecoveryEpoch, "claim", string(request.AttemptID), request); e != nil {
+		return ClaimResult{}, e
 	}
 	store.checkpoint("preflight", nil)
 	trace := make([]string, 0, 12)
@@ -159,13 +163,14 @@ func (store *A3A4Store) claim(ctx context.Context, request ClaimRequest, pull bo
 	}
 	store.checkpoint("claim_receipt", trace)
 	requestDigest, _, err := digestJSON(struct {
-		DispatchID model.ID
-		LeaseID    model.ID
-		AttemptID  model.ID
-		LaunchID   model.ID
-		SlotID     string
-		LeaseTTL   int64
-	}{request.DispatchID, request.LeaseID, request.AttemptID, request.LaunchID, request.SlotID, int64(request.LeaseTTL)})
+		DispatchID       model.ID
+		LeaseID          model.ID
+		AttemptID        model.ID
+		LaunchID         model.ID
+		SlotID           string
+		ProviderRequests []ProviderRequest
+		LeaseTTL         int64
+	}{request.DispatchID, request.LeaseID, request.AttemptID, request.LaunchID, request.SlotID, request.ProviderRequests, int64(request.LeaseTTL)})
 	if err != nil {
 		return ClaimResult{}, fmt.Errorf("digest claim request: %w", err)
 	}
@@ -190,7 +195,7 @@ func (store *A3A4Store) claim(ctx context.Context, request ClaimRequest, pull bo
 	var slotInstance sql.NullString
 	var slotGeneration sql.NullInt64
 	err = tx.QueryRowContext(ctx, `SELECT status, attempt_id, instance_id, instance_generation
-FROM physical_slots WHERE owner_id = $1 AND resource_domain = $2 AND slot_id = $3 FOR UPDATE`, request.Actor.OwnerID, resourceDomain, request.SlotID).
+FROM physical_slots WHERE owner_id = $1 AND resource_domain = $2 AND slot_id = $3 AND EXISTS(SELECT FROM resource_owners WHERE owner_id=$1 AND resource_domain=$2 AND isolation_ref<>'') FOR UPDATE`, request.Actor.OwnerID, resourceDomain, request.SlotID).
 		Scan(&slotStatus, &slotAttempt, &slotInstance, &slotGeneration)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ClaimResult{}, operationError(model.ErrorPermissionDenied, trace)
@@ -379,7 +384,7 @@ instance_generation = $2, attempt_id = $3, updated_at = now()
 WHERE owner_id = $4 AND resource_domain = $5 AND slot_id = $6`, request.Actor.InstanceID, request.Actor.InstanceGeneration, request.AttemptID, request.Actor.OwnerID, resourceDomain, request.SlotID); err != nil {
 		return ClaimResult{}, fmt.Errorf("reserve physical slot: %w", err)
 	}
-	if err := reserveBudgetLedgers(ctx, tx, request.Actor.OwnerID, request.AttemptID, ledgers); err != nil {
+	if err := reserveBudgetLedgers(ctx, tx, request.Actor.OwnerID, request.AttemptID, ledgers, request.ProviderRequests); err != nil {
 		return ClaimResult{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE assignments SET status = 'claimed', claim_lease_id = $1, updated_at = now()
@@ -557,16 +562,34 @@ func validateDispatchAuthorization(raw []byte, snapshot authSnapshot) error {
 	return nil
 }
 
-func reserveBudgetLedgers(ctx context.Context, tx *sql.Tx, ownerID, attemptID model.ID, ledgers []budgetLedgerState) error {
+type ProviderRequest struct {
+	ID    string
+	Units int64
+}
+
+func reserveBudgetLedgers(ctx context.Context, tx *sql.Tx, ownerID, attemptID model.ID, ledgers []budgetLedgerState, requests []ProviderRequest) error {
 	if len(ledgers) == 0 {
 		return nil
 	}
 	requestID := string(attemptID)
 	units := ledgers[0].need.Units
-	if _, err := tx.ExecContext(ctx, `INSERT INTO budget_requests
+	if len(requests) == 0 {
+		requests = []ProviderRequest{{requestID, units}}
+	}
+	left := units
+	for _, q := range requests {
+		if q.ID == "" || q.Units <= 0 || q.Units > left {
+			return operationError(model.ErrorQuotaExceeded, nil)
+		}
+		left -= q.Units
+		if _, err := tx.ExecContext(ctx, `INSERT INTO budget_requests
 (owner_id, request_id, attempt_id, requested_units, status, source_ref)
-VALUES ($1, $2, $3, $4, 'reserved', 'loom-claim')`, ownerID, requestID, attemptID, units); err != nil {
-		return fmt.Errorf("save budget request: %w", err)
+VALUES ($1, $2, $3, $4, 'reserved', 'loom-claim')`, ownerID, q.ID, attemptID, q.Units); err != nil {
+			return fmt.Errorf("save budget request: %w", err)
+		}
+	}
+	if left != 0 {
+		return operationError(model.ErrorQuotaExceeded, nil)
 	}
 	for _, ledger := range ledgers {
 		reservationID, err := model.NewID()
@@ -583,10 +606,12 @@ WHERE owner_id = $2 AND scope_type = $3 AND scope_id = $4 AND period_key = $5`, 
 VALUES ($1, $2, $3, $4, $5, 0, 0, 'reserved', $6)`, ownerID, reservationID, attemptID, key, ledger.need.Units, requestID); err != nil {
 			return fmt.Errorf("create budget reservation: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO budget_request_reservations
+		for _, q := range requests {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO budget_request_reservations
 (owner_id, request_id, ledger_key, reserved_units, confirmed_units, unknown_units, status, source_ref)
-VALUES ($1, $2, $3, $4, 0, 0, 'reserved', $5)`, ownerID, requestID, key, ledger.need.Units, "loom-claim"); err != nil {
-			return fmt.Errorf("create budget request share: %w", err)
+VALUES ($1, $2, $3, $4, 0, 0, 'reserved', $5)`, ownerID, q.ID, key, q.Units, "loom-claim"); err != nil {
+				return fmt.Errorf("create budget request share: %w", err)
+			}
 		}
 	}
 	return nil
@@ -601,16 +626,12 @@ func withLockTrace(err error, trace []string) error {
 }
 
 func validBudgetNeeds(needs []BudgetNeed, actor A3A4Actor) bool {
-	if len(needs) != 3 {
+	if len(needs) != 4 {
 		return false
 	}
-	expected := map[string]model.ID{"owner": actor.OwnerID, "project": actor.ProjectID, "task": actor.TaskID}
-	if needs[2].ScopeType == "workflow" {
-		delete(expected, "project")
-		expected["workflow"] = actor.WorkflowID
-	}
+	expected := map[string]model.ID{"owner": actor.OwnerID, "project": actor.ProjectID, "workflow": actor.WorkflowID, "task": actor.TaskID}
 	for _, need := range needs {
-		if expected[need.ScopeType] != need.ScopeID || need.Units != needs[0].Units {
+		if need.Units <= 0 || need.ScopeID == "" || expected[need.ScopeType] != need.ScopeID || need.Units != needs[0].Units {
 			return false
 		}
 		delete(expected, need.ScopeType)

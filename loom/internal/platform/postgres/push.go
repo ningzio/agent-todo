@@ -43,6 +43,9 @@ func (s *A3A4Store) protectedUntil(ctx context.Context, a A3A4Actor, action stri
 	if _, _, err = lockAgentAndInstance(ctx, tx, a, &trace); err != nil {
 		return err
 	}
+	if err = checkTarget(ctx, tx, a); err != nil {
+		return err
+	}
 	if err = fn(tx, snap, rev); err != nil {
 		return err
 	}
@@ -105,7 +108,7 @@ func (s *A3A4Store) Bind(ctx context.Context, p ProjectSubscriptionActor, op str
 			if err != nil {
 				return err
 			}
-			_, filters, err := digestJSON(map[string]any{"audience": audience(a), "event": "dispatch.offered"})
+			_, filters, err := digestJSON(map[string]any{"audience": audience(a), "authorization_binding": map[string]any{"credential_id": a.CredentialID, "credential_version": a.CredentialVersion, "grant_id": a.GrantID, "grant_version": a.GrantVersion}, "event": "dispatch.offered"})
 			if err != nil {
 				return err
 			}

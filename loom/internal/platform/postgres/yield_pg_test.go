@@ -36,7 +36,7 @@ func (f *pgCase) finish(r ClaimRequest) {
 	p := f.alloc()
 	p.Attempt = r.AttemptID
 	p.Slot = r.SlotID
-	mustPG(f.t, f.first.ConfirmStop(f.ctx, p, "supervisor"))
+	mustPG(f.t, f.first.ConfirmStop(f.ctx, p, f.proof("stop", p)))
 }
 
 func TestYield(t *testing.T) {
@@ -60,7 +60,7 @@ func TestYield(t *testing.T) {
 			if _, err := s.Claim(c, r); err == nil {
 				t.Fatal("missing stop")
 			}
-			mustPG(t, s.ConfirmStop(c, f.alloc(), "stopped"))
+			mustPG(t, s.ConfirmStop(c, f.alloc(), f.proof("stop", f.alloc())))
 			_, err := s.Claim(c, r)
 			mustPG(t, err)
 			slot := "one"
@@ -68,7 +68,7 @@ func TestYield(t *testing.T) {
 				f.finish(r)
 			} else {
 				slot = "two"
-				f.exec("INSERT INTO physical_slots(owner_id,resource_domain,slot_id,status) VALUES($1,'pool','two','free')", a.OwnerID)
+				f.exec("INSERT INTO physical_slots(owner_id,resource_domain,slot_id,status) VALUES($1,$1::uuid::text,'two','free')", a.OwnerID)
 			}
 			b := f.offer(x.Children[1], slot)
 			_, err = s.Claim(c, b)

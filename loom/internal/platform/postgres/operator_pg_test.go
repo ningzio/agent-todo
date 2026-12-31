@@ -27,7 +27,11 @@ func TestCLI(t *testing.T) {
 	mustPG(t, e)
 	defer func() { _ = l.Close() }()
 	h := Control{Store: f.first, Request: f.req, Resolve: func(_ context.Context, ref string) (Decision, error) {
-		return Decision{Ref: ref, Approver: f.req.Actor.OwnerID, Evidence: "fixture", Action: strings.TrimPrefix(ref, "approved-"), Version: 1, Result: f.result, Reason: "revise", Criteria: "new check", Usage: 2}, nil
+		gen := int64(1)
+		if ref == "approved-cancel" || ref == "approved-revoke" {
+			gen = 2
+		}
+		return Decision{Target: TargetFor(f.req, gen, 1), Provider: string(f.req.AttemptID), Ref: ref, Approver: f.req.Actor.OwnerID, Evidence: "fixture", Action: strings.TrimPrefix(ref, "approved-"), Version: 1, Result: f.result, Reason: "revise", Criteria: "new check", Usage: 2}, nil
 	}}
 	call := func(action, approval, want string, success bool) {
 		t.Helper()

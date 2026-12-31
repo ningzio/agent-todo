@@ -24,6 +24,23 @@ type Observation struct {
 // Account is independently idempotent via the request status and usage total.
 func (s *A3A4Store) RecoverEffect(ctx context.Context, r ExternalRecord, o Observation) error {
 	w, x := r.Window, r.Intent
+	entries, e := s.coverage(ctx, w)
+	if e != nil {
+		return e
+	}
+	var issue, usage bool
+	for _, v := range entries {
+		if v.Kind == "issue" && v.SemanticID == string(x.ID) && string(v.Facts) == string(mustIntent(x)) {
+			issue = true
+		}
+		if v.Kind == "usage" && o.Usage != nil {
+			_, want, _ := digestJSON([]any{r.Attempt, *o.Usage, true, r.Provider})
+			usage = usage || string(v.Facts) == string(want)
+		}
+	}
+	if !issue || !usage {
+		return operationError(model.ErrorBlocked, nil)
+	}
 	if o.Tip == "" || o.Tip != x.Next || x.Next == x.Old || o.Usage == nil || *o.Usage < 0 || o.Blob == nil || r.Provider == "" {
 		return operationError(model.ErrorBlocked, nil)
 	}
@@ -79,3 +96,5 @@ func (s *A3A4Store) RecoverEffect(ctx context.Context, r ExternalRecord, o Obser
 	}
 	return s.Account(ctx, w.Owner, r.Attempt, *o.Usage, true, r.Provider)
 }
+
+func mustIntent(x GitIntent) []byte { _, raw, _ := digestJSON(x); return raw }

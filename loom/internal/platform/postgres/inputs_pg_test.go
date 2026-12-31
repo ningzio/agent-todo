@@ -49,7 +49,7 @@ func TestInput(t *testing.T) {
 			case "feedback":
 				_, e := s.SubmitResult(c, a, f.req.LeaseID, f.result, "submit", json.RawMessage("{}"))
 				mustPG(t, e)
-				mustPG(t, s.ConfirmStop(c, f.alloc(), "wait"))
+				mustPG(t, s.ConfirmStop(c, f.alloc(), f.proof("stop", f.alloc())))
 				mustPG(t, s.Rework(c, a, f.result, 1, "keep "+old, "use "+next))
 				f.exec("UPDATE tasks SET status='ready' WHERE owner_id=$1", a.OwnerID)
 				r := f.offer(a.TaskID, "one")
@@ -78,7 +78,7 @@ func TestInput(t *testing.T) {
 					}
 					f.exec("UPDATE leases SET expires_at=now() WHERE owner_id=$1", a.OwnerID)
 					mustPG(t, s.Interrupt(c, a, f.req.LeaseID, false))
-					mustPG(t, s.ConfirmStop(c, f.alloc(), "wait"))
+					mustPG(t, s.ConfirmStop(c, f.alloc(), f.proof("stop", f.alloc())))
 				}
 				if _, e = s.Offer(c, f.scheduler(a), a, time.Minute); e == nil || f.number("SELECT count(*) FROM results WHERE owner_id=$1 AND status='failed'", a.OwnerID) != 1 || f.number("SELECT count(*) FROM inputs WHERE owner_id=$1", a.OwnerID) != 1 {
 					t.Fatal("retry cap")

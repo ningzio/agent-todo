@@ -103,8 +103,8 @@ func TestAdmission(t *testing.T) {
 		if s.ConfirmRestart(c, a, "") == nil || s.ConfirmRestart(c, a, "before-stop") == nil {
 			t.Fatal("unverified restart")
 		}
-		mustPG(t, s.ExitWithoutResult(c, a, f.req.LeaseID))
-		mustPG(t, s.ConfirmRestart(c, a, "trusted isolation"))
+		mustPG(t, s.ExitWithoutResult(c, a, f.req.LeaseID, f.proof("exit", f.alloc())))
+		mustPG(t, s.ConfirmRestart(c, a, f.proof("restart", f.alloc())))
 		if s.ConfirmStop(c, f.alloc(), "old") == nil {
 			t.Fatal("old stop")
 		}
@@ -150,7 +150,7 @@ func TestAdmission(t *testing.T) {
 func (f *pgCase) finishStarted() {
 	_, e := f.first.SubmitResult(f.ctx, f.req.Actor, f.req.LeaseID, f.result, "finish", []byte("{}"))
 	mustPG(f.t, e)
-	mustPG(f.t, f.first.ConfirmStop(f.ctx, f.alloc(), "stopped"))
+	mustPG(f.t, f.first.ConfirmStop(f.ctx, f.alloc(), f.proof("stop", f.alloc())))
 }
 
 func TestOwnerStreamPressure(t *testing.T) {
@@ -165,7 +165,7 @@ func TestOwnerStreamPressure(t *testing.T) {
 	start := make(chan struct{})
 	results := make(chan outcome[time.Duration], 20)
 	for _, r := range reqs {
-		s, e := NewA3A4Store(fixturePool(t))
+		s, e := NewA3A4Store(fixturePool(t), f.first.journal)
 		mustPG(t, e)
 		mustPG(t, s.db.PingContext(f.ctx))
 		go func() {

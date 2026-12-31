@@ -72,13 +72,17 @@ func (f *pgCase) exec(query string, args ...any) {
 func newPGCase(t *testing.T, db *sql.DB, withGrant bool) *pgCase {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
-	first, err := NewA3A4Store(fixturePool(t))
+	journal, err := CreateJournal(t.TempDir() + "/journal")
 	mustPG(t, err)
-	second, err := NewA3A4Store(fixturePool(t))
+	first, err := NewA3A4Store(fixturePool(t), journal)
 	mustPG(t, err)
+	second, err := NewA3A4Store(fixturePool(t), journal)
+	mustPG(t, err)
+	first.Supervisor = &fixtureSupervisor{map[string]ProcessFact{}}
+	second.Supervisor = first.Supervisor
 	t.Cleanup(cancel)
 	id := func() model.ID { return fixtureID(t) }
-	scopes := []string{"task.claim", "task.start", "task.renew", "task.progress", "task.submit", "task.effect", "assignment.read", "assignment.subscribe", "task.expand", "task.rework", "task.unblock", "graph.edit"}
+	scopes := []string{"task.cancel", "task.permit", "task.reconcile", "grant.revoke", "task.claim", "task.start", "task.renew", "task.progress", "task.submit", "task.effect", "assignment.read", "assignment.subscribe", "task.expand", "task.rework", "task.unblock", "graph.edit"}
 	a := A3A4Actor{
 		OwnerID: id(), ProjectID: id(), WorkflowID: id(), TaskID: id(), AgentID: id(), InstanceID: id(), InstanceGeneration: 1,
 		CredentialID: id(), CredentialVersion: 1, GrantID: id(), GrantVersion: 1, SessionKey: "session-1", SessionVersion: 1, RecoveryEpoch: "fixture", OuterScopes: scopes,
@@ -94,7 +98,7 @@ func newPGCase(t *testing.T, db *sql.DB, withGrant bool) *pgCase {
 	f.exec("INSERT INTO agent_cards(owner_id,agent_id,card_version,name,skills,capabilities,slot_capacity) VALUES($1,$2,1,'fixture','[]','{}',2)", a.OwnerID, a.AgentID)
 	f.exec("INSERT INTO workflows(owner_id,workflow_id,project_id,status) VALUES($1,$2,$3,'running')", a.OwnerID, a.WorkflowID, a.ProjectID)
 	f.exec("INSERT INTO tasks(owner_id,task_id,workflow_id,status,definition_rev,current_dispatch_id,current_dispatch_generation) VALUES($1,$2,$3,'ready',1,$4,1)", a.OwnerID, a.TaskID, a.WorkflowID, f.req.DispatchID)
-	needs := []BudgetNeed{{"task", a.TaskID, "test", 3}, {"project", a.ProjectID, "test", 3}, {"owner", a.OwnerID, "test", 3}}
+	needs := []BudgetNeed{{"task", a.TaskID, "test", 3}, {"project", a.ProjectID, "test", 3}, {"owner", a.OwnerID, "test", 3}, {"workflow", a.WorkflowID, "test", 3}}
 	raw, err := json.Marshal(needs)
 	mustPG(t, err)
 	f.exec("INSERT INTO task_defs(owner_id,task_id,workflow_id,definition_rev,task_type,brief,acceptance,budget) VALUES($1,$2,$3,1,'fixture','{}','{}',$4)", a.OwnerID, a.TaskID, a.WorkflowID, raw)
@@ -116,8 +120,9 @@ func newPGCase(t *testing.T, db *sql.DB, withGrant bool) *pgCase {
 }
 
 func (f *pgCase) instance(s SessionPermissionSpec, slot string) {
-	f.exec("INSERT INTO agent_instances(owner_id,agent_id,instance_id,generation,status,resource_domain) VALUES($1,$2,$3,1,'active','pool')", s.OwnerID, s.AgentID, s.InstanceID)
-	f.exec("INSERT INTO physical_slots(owner_id,resource_domain,slot_id,status) VALUES($1,'pool',$2,'free')", s.OwnerID, slot)
+	mustPG(f.t, f.first.RegisterDomain(f.ctx, s.OwnerID, string(s.OwnerID), "isolated fixture"))
+	f.exec("INSERT INTO agent_instances(owner_id,agent_id,instance_id,generation,status,resource_domain) VALUES($1,$2,$3,1,'active',$1::uuid::text)", s.OwnerID, s.AgentID, s.InstanceID)
+	f.exec("INSERT INTO physical_slots(owner_id,resource_domain,slot_id,status) VALUES($1,$1::uuid::text,$2,'free')", s.OwnerID, slot)
 	_, _, err := f.first.SetTaskSessionPermissions(f.ctx, s)
 	mustPG(f.t, err)
 }
@@ -159,7 +164,7 @@ func (f *pgCase) read(label string) readings {
 		Scan(&r.Grants, &r.ActiveGrants, &r.GrantV, &r.Generation, &r.GuardRows, &r.GuardV, &r.CredentialV, &r.SessionV, &r.Attempts, &r.Leases, &r.Effective, &r.Slots, &r.Requests, &r.Totals, &r.Shares, &r.Units, &r.Receipts, &r.Results, &r.ActiveSubscriptions)
 	mustPG(f.t, err)
 	f.t.Logf("%s %+v", label, r)
-	if r.Grants > 1 || r.GuardRows > 1 || r.GrantV != r.Generation || r.GuardV != r.GrantV || r.Leases > 1 || r.Leases != r.Attempts || r.Leases != r.Slots || r.Leases != r.Requests || r.Totals != 3*r.Leases || r.Shares != r.Totals || r.Units != 3*r.Totals {
+	if r.Grants > 1 || r.GuardRows > 1 || r.GrantV != r.Generation || r.GuardV != r.GrantV || r.Leases > 1 || r.Leases != r.Attempts || r.Leases != r.Slots || r.Leases != r.Requests || r.Totals != 4*r.Leases || r.Shares != r.Totals || r.Units != 3*r.Totals {
 		f.t.Fatal("inconsistent grant or reservations")
 	}
 	return r
@@ -685,7 +690,7 @@ func (f *pgCase) replay() {
 	body, err = s.ReadReceipt(f.ctx, r.Actor, "claim", scope, r.IdempotencyKey)
 	f.reject("same PAT downgraded receipt", err, model.ErrorAuthorizationChanged, body)
 	if after := f.read("after"); after.CredentialV != 2 || after.Receipts != 1 || after.Effective != 0 ||
-		after.Leases != 1 || after.Slots != 1 || after.Requests != 1 || after.Totals != 3 || after.Shares != 3 || after.Units != 9 || after.Results != 0 {
+		after.Leases != 1 || after.Slots != 1 || after.Requests != 1 || after.Totals != 4 || after.Shares != 4 || after.Units != 12 || after.Results != 0 {
 		t.Fatal("replay changed state")
 	}
 }
@@ -742,7 +747,7 @@ func (f *pgCase) permissionSubsetReplay() {
 	f.trace("subset progress", progress.LockTrace)
 	f.trace("subset renew", renew.LockTrace)
 	if after := f.read("subset receipt replay"); after.Leases != 1 || after.Effective != 1 || after.Slots != 1 || after.Requests != 1 ||
-		after.Totals != 3 || after.Shares != 3 || after.Units != 9 || after.Receipts != 4 || after.Results != 0 {
+		after.Totals != 4 || after.Shares != 4 || after.Units != 12 || after.Receipts != 4 || after.Results != 0 {
 		t.Fatal("subset replays changed execution reservations or receipt count")
 	}
 }
@@ -861,7 +866,7 @@ WHERE owner_id=$1 AND lease_id=$2`, a.OwnerID, f.req.LeaseID)
 		var progressSeq int64
 		mustPG(t, f.db.QueryRowContext(f.ctx, "SELECT last_progress_seq FROM leases WHERE owner_id=$1 AND lease_id=$2", a.OwnerID, f.req.LeaseID).Scan(&progressSeq))
 		if after := f.read(scenario.name); progressSeq != 1 || after.Leases != 1 || after.Slots != 1 || after.Requests != 1 ||
-			after.Totals != 3 || after.Shares != 3 || after.Units != 9 || after.Receipts != 3 || after.Results != 0 {
+			after.Totals != 4 || after.Shares != 4 || after.Units != 12 || after.Receipts != 3 || after.Results != 0 {
 			t.Fatalf("malformed receipt changed state progress=%d readings=%+v", progressSeq, after)
 		}
 		f.exec("UPDATE leases SET permission_ceiling=$3::jsonb WHERE owner_id=$1 AND lease_id=$2", a.OwnerID, f.req.LeaseID, originalCeiling)

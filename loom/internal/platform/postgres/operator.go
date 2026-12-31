@@ -11,8 +11,11 @@ import (
 // Decision is resolved by a trusted operator host, never from CLI parameters.
 // Each approval binds the exact action, target and independently observed data.
 type Decision struct {
+	Target                                  ApprovalTarget
+	Provider                                string
 	Action, Ref, Evidence, Reason, Criteria string
-	Approver, Result                        model.ID
+	Approver                                model.ID
+	Result                                  model.ID `json:",omitempty"`
 	Version, Usage                          int64
 }
 type Control struct {
@@ -51,9 +54,14 @@ func (h Control) Execute(ctx context.Context, c operator.Command) (string, error
 		return "", denied
 	}
 	d, e := h.Resolve(ctx, c.Approval)
-	if e != nil || d.Action != c.Action || d.Ref != c.Approval || d.Evidence == "" || d.Approver == "" {
+	if e != nil || d.Target != TargetFor(h.Request, d.Target.Generation, d.Target.GraphRevision) || d.Target.Generation < 1 || d.Target.GraphRevision < 1 || d.Action != c.Action || d.Ref != c.Approval || d.Evidence == "" || d.Approver == "" {
 		return "", denied
 	}
+	if e = s.register(ctx, a.OwnerID, a.RecoveryEpoch, "permit", "approval/"+d.Ref, d); e != nil {
+		return "", e
+	}
+	ctx = context.WithValue(ctx, approvalKey{}, d)
+	ctx = context.WithValue(ctx, operatorActor{}, a)
 	switch c.Action {
 	case "rework":
 		e = s.Rework(ctx, a, d.Result, d.Version, d.Reason, d.Criteria)
@@ -62,7 +70,7 @@ func (h Control) Execute(ctx context.Context, c operator.Command) (string, error
 	case "revoke":
 		_, e = s.RevokeGrant(ctx, a.OwnerID, a.GrantID, d.Approver, a.RecoveryEpoch, a.GrantVersion)
 	case "reconcile":
-		e = s.Account(ctx, a.OwnerID, h.Request.AttemptID, d.Usage, true, d.Evidence)
+		e = s.AccountRequest(ctx, a.OwnerID, h.Request.AttemptID, d.Provider, d.Usage, true, d.Evidence)
 	case "unblock":
 		e = s.protected(ctx, a, "task.unblock", func(tx *sql.Tx, _ authSnapshot, _ int64) error {
 			r, err := tx.ExecContext(ctx, `UPDATE tasks SET status='ready',blocked_by='[]' WHERE owner_id=$1 AND task_id=$2 AND workflow_id=$3 AND status='waiting' AND generation=$4 AND active_lease_id IS NULL AND blocked_by='[]'
@@ -85,4 +93,36 @@ func (h Control) Execute(ctx context.Context, c operator.Command) (string, error
 		return "", e
 	}
 	return c.Action + " committed", nil
+}
+
+type approvalKey struct{}
+type operatorActor struct{}
+type ApprovalTarget struct {
+	Owner, Project, Workflow, Task, Agent, Instance, Credential, Grant, Attempt, Lease             model.ID
+	Epoch, Session                                                                                 string
+	InstanceGeneration, CredentialVersion, GrantVersion, SessionVersion, Generation, GraphRevision int64
+}
+
+func TargetFor(r ClaimRequest, generation, revision int64) ApprovalTarget {
+	a := r.Actor
+	return ApprovalTarget{a.OwnerID, a.ProjectID, a.WorkflowID, a.TaskID, a.AgentID, a.InstanceID, a.CredentialID, a.GrantID, r.AttemptID, r.LeaseID, a.RecoveryEpoch, a.SessionKey, a.InstanceGeneration, a.CredentialVersion, a.GrantVersion, a.SessionVersion, generation, revision}
+}
+func checkTarget(ctx context.Context, tx *sql.Tx, a A3A4Actor) error {
+	d, approved := ctx.Value(approvalKey{}).(Decision)
+	var gen, rev int64
+	if err := tx.QueryRowContext(ctx, `SELECT generation,graph_rev FROM tasks JOIN workflows USING(owner_id,workflow_id) WHERE owner_id=$1 AND project_id=$2 AND workflow_id=$3 AND task_id=$4`, a.OwnerID, a.ProjectID, a.WorkflowID, a.TaskID).Scan(&gen, &rev); err != nil {
+		return err
+	}
+	if !approved {
+		return nil
+	}
+	if gen != d.Target.Generation || rev != d.Target.GraphRevision {
+		return operationError(model.ErrorConflict, nil)
+	}
+	_, raw, err := digestJSON(d)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO supervisor_facts(owner_id,evidence_ref,operation,observation) VALUES($1,$2,'operator',$3)`, a.OwnerID, d.Ref, raw)
+	return err
 }

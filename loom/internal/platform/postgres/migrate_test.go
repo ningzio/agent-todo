@@ -21,10 +21,10 @@ func TestEmbeddedMigrationPlanIsValidatedAndPaired(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load embedded migration plan: %v", err)
 	}
-	if len(plan) != 2 {
-		t.Fatalf("expected core and Task/session permission migrations, got %d", len(plan))
+	if len(plan) != 3 {
+		t.Fatalf("expected three migrations, got %d", len(plan))
 	}
-	if plan[0].version != "0001_kernel_core" || plan[1].version != "0002_task_session_permissions" {
+	if plan[0].version != "0001_kernel_core" || plan[1].version != "0002_task_session_permissions" || plan[2].version != "0003_execution_evidence" {
 		t.Fatalf("unexpected migration versions %q and %q", plan[0].version, plan[1].version)
 	}
 	for _, item := range plan {

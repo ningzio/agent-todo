@@ -53,7 +53,7 @@ func TestRestoreEffect(t *testing.T) {
 	mustPG(t, e)
 	mustPG(t, json.Unmarshal(b, &recovered))
 	recovered.Window.ThroughLSN = high
-	recovered.Window.Isolated = true
+	sealFixture(t, s, &recovered.Window)
 	tip, e := w.Read(c, ref)
 	mustPG(t, e)
 	var usage int64
@@ -70,8 +70,8 @@ func TestRestoreEffect(t *testing.T) {
 	}
 	var units int
 	mustPG(t, s.db.QueryRow("SELECT sum(consumed_units) FROM budget_ledgers WHERE owner_id=$1", a.OwnerID).Scan(&units))
-	t.Log("coverage", high, "artifact", artifact, sha, "tip", tip, "writes", w.calls, "usage across 3 ledgers", units)
-	if count() != 2 || w.calls != 1 || units != 12 {
+	t.Log("coverage", high, "artifact", artifact, sha, "tip", tip, "writes", w.calls, "usage across 4 ledgers", units)
+	if count() != 2 || w.calls != 1 || units != 16 {
 		t.Fatal("replayed effect")
 	}
 }
