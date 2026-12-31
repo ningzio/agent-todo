@@ -128,6 +128,7 @@ func (store *A3A4Store) Claim(ctx context.Context, request ClaimRequest) (ClaimR
 	if err != nil {
 		return ClaimResult{}, err
 	}
+	store.checkpoint("claim_receipt", trace)
 	requestDigest, _, err := digestJSON(struct {
 		DispatchID model.ID
 		LeaseID    model.ID
@@ -473,9 +474,12 @@ func validateDispatchAuthorization(raw []byte, snapshot authSnapshot) error {
 	if err := json.Unmarshal(raw, &binding); err != nil {
 		return operationError(model.ErrorAuthorizationChanged, nil)
 	}
+	// Dispatches may be credential-neutral. If a credential is pinned, its
+	// identity and version must match the caller's current credential ceiling.
 	if binding.GrantID != snapshot.GrantID || binding.GrantVersion != snapshot.GrantVersion ||
 		binding.WorkflowGrantID != snapshot.WorkflowGrantID || binding.WorkflowGrantVersion != snapshot.WorkflowGrantVersion ||
-		binding.CredentialID != snapshot.CredentialID || binding.CredentialVersion != snapshot.CredentialVersion ||
+		binding.CredentialID != "" && (binding.CredentialID != snapshot.CredentialID || binding.CredentialVersion != snapshot.CredentialVersion) ||
+		binding.CredentialID == "" && binding.CredentialVersion != 0 ||
 		binding.SessionKey != "" && binding.SessionKey != snapshot.SessionKey || binding.SessionVersion != snapshot.SessionVersion {
 		return operationError(model.ErrorAuthorizationChanged, nil)
 	}

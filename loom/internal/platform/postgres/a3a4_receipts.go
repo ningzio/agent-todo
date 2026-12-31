@@ -18,82 +18,100 @@ type receiptEnvelope struct {
 	Response      json.RawMessage `json:"response"`
 }
 
+type receiptQueryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
 func sameAuthSnapshot(left, right authSnapshot) bool {
 	return reflect.DeepEqual(left, right)
 }
 
-func readCommandReceipt(ctx context.Context, tx *sql.Tx, actor A3A4Actor, snapshot authSnapshot, operation, scope, key, digest string, checkLease bool) (json.RawMessage, bool, error) {
+func readCommandReceipt(ctx context.Context, tx receiptQueryer, actor A3A4Actor, snapshot authSnapshot, operation, scope, key, digest string, checkLease bool) (json.RawMessage, bool, error) {
 	if key == "" || strings.TrimSpace(key) != key {
 		return nil, false, operationError(model.ErrorInvalidArgument, nil)
 	}
 	var previousDigest string
 	var authorizationVersion int64
 	var raw []byte
-	err := tx.QueryRowContext(ctx, `SELECT request_digest, authorization_version, response_payload
-FROM command_receipts WHERE owner_id = $1 AND credential_id = $2 AND grant_binding_key = $3
-AND instance_binding_key = $4 AND operation = $5 AND operation_scope_key = $6 AND idempotency_key = $7`,
-		actor.OwnerID, actor.CredentialID, snapshot.GrantBindingKey, snapshot.InstanceBindingKey, operation, scope, key).
-		Scan(&previousDigest, &authorizationVersion, &raw)
+	var authorizationCurrent, taskCurrent, leaseCurrent, resultCurrent bool
+	err := tx.QueryRowContext(ctx, `SELECT cr.request_digest, cr.authorization_version, cr.response_payload,
+COALESCE(
+ c.subject_key=$15 AND c.version=$9 AND c.status='active'
+ AND (c.expires_at IS NULL OR c.expires_at>clock_timestamp())
+ AND g.project_id=$4 AND g.workflow_id IS NULL AND g.subject_key=$15 AND g.scope_key=$16
+ AND g.version=$10 AND g.status='active'
+ AND (($11='' AND wg.grant_id IS NULL AND wg.version IS NULL)
+      OR (wg.grant_id::text=$11 AND wg.version=$12 AND wg.status='active'
+          AND wg.project_id=$4 AND wg.workflow_id=$5 AND wg.subject_key=$15 AND wg.scope_key=$17))
+ AND sp.agent_id=$24 AND sp.instance_id=$7 AND sp.instance_generation=$8
+ AND sp.version=$14 AND sp.status='active'
+ AND ag.status='active' AND ai.status='active' AND ai.generation=$8
+ AND (ai.expires_at IS NULL OR ai.expires_at>clock_timestamp()),false),
+COALESCE(t.task_id IS NOT NULL AND t.workflow_id=$5 AND w.project_id=$4
+ AND w.status NOT IN ('cancelled','failed') AND t.generation=cr.execution_generation,false),
+COALESCE(l.lease_id IS NOT NULL AND l.task_id=$6 AND l.agent_id=$24 AND l.instance_id=$7
+ AND l.instance_generation=$8 AND l.credential_id=$2 AND l.grant_binding_key=$18
+ AND l.fence=t.fence AND l.permission_ceiling=cr.response_payload->'authorization'
+ AND l.expires_at>clock_timestamp() AND t.active_lease_id=l.lease_id AND t.status IN ('ready','running')
+ AND a.task_id=t.task_id AND a.generation=t.generation AND a.fence=l.fence AND a.status IN ('leased','running')
+ AND d.dispatch_id=t.current_dispatch_id AND d.status='claimed' AND d.claim_lease_id=l.lease_id
+ AND d.task_id=t.task_id AND d.workflow_id=t.workflow_id AND d.project_id=w.project_id
+ AND d.recovery_epoch=$19 AND d.generation=t.generation
+ AND d.instance_binding_key IN ('unbound',$20)
+ AND d.authorization_binding->>'grant_id'=$3::text
+ AND d.authorization_binding->>'grant_version'=$10::text
+ AND ((COALESCE(d.authorization_binding->>'credential_id','')=$2::text
+       AND COALESCE(d.authorization_binding->>'credential_version','')=$9::text)
+      OR (COALESCE(d.authorization_binding->>'credential_id','')=''
+          AND COALESCE(d.authorization_binding->>'credential_version','0')='0'))
+ AND COALESCE(d.authorization_binding->>'workflow_grant_id','')=$11::text
+ AND COALESCE(d.authorization_binding->>'workflow_grant_version','0')=$12::text
+ AND COALESCE(d.authorization_binding->>'session_key','') IN ('',$13)
+ AND COALESCE(d.authorization_binding->>'session_version','')=$14::text,false),
+COALESCE(res.result_id IS NOT NULL AND res.task_id=t.task_id AND res.result_id::text=cr.response_payload #>> '{response,result_id}'
+ AND res.result_id=t.current_result_id AND res.status='succeeded' AND t.status='succeeded',false)
+FROM command_receipts cr
+LEFT JOIN credential_ceilings c ON c.owner_id=cr.owner_id AND c.credential_id=$2
+LEFT JOIN grants g ON g.owner_id=cr.owner_id AND g.grant_id=$3
+LEFT JOIN grants wg ON wg.owner_id=cr.owner_id AND wg.project_id=$4 AND wg.workflow_id=$5
+ AND wg.subject_key=$15 AND wg.scope_key=$17
+LEFT JOIN task_session_permissions sp ON sp.owner_id=cr.owner_id AND sp.task_id=$6 AND sp.session_key=$13
+LEFT JOIN agents ag ON ag.owner_id=cr.owner_id AND ag.agent_id=$24
+LEFT JOIN agent_instances ai ON ai.owner_id=cr.owner_id AND ai.agent_id=$24 AND ai.instance_id=$7
+LEFT JOIN tasks t ON t.owner_id=cr.owner_id AND t.task_id=$6
+LEFT JOIN workflows w ON w.owner_id=cr.owner_id AND w.workflow_id=t.workflow_id
+LEFT JOIN leases l ON l.owner_id=cr.owner_id AND l.lease_id::text=cr.response_payload #>> '{response,lease_id}'
+LEFT JOIN attempts a ON a.owner_id=l.owner_id AND a.attempt_id=l.attempt_id
+LEFT JOIN assignments d ON d.owner_id=t.owner_id AND d.dispatch_id=t.current_dispatch_id
+LEFT JOIN results res ON res.owner_id=cr.owner_id AND res.result_id::text=cr.response_payload #>> '{response,result_id}'
+WHERE cr.owner_id=$1 AND cr.credential_id=$2 AND cr.grant_binding_key=$18 AND cr.instance_binding_key=$20
+AND cr.operation=$21 AND cr.operation_scope_key=$22 AND cr.idempotency_key=$23`,
+		actor.OwnerID, actor.CredentialID, actor.GrantID, actor.ProjectID, actor.WorkflowID, actor.TaskID,
+		actor.InstanceID, actor.InstanceGeneration, snapshot.CredentialVersion, snapshot.GrantVersion,
+		snapshot.WorkflowGrantID, snapshot.WorkflowGrantVersion, actor.SessionKey, snapshot.SessionVersion,
+		subjectKey(actor.AgentID), projectScope(actor.ProjectID), workflowScope(actor.ProjectID, actor.WorkflowID),
+		snapshot.GrantBindingKey, actor.RecoveryEpoch, snapshot.InstanceBindingKey, operation, scope, key, actor.AgentID).
+		Scan(&previousDigest, &authorizationVersion, &raw, &authorizationCurrent, &taskCurrent, &leaseCurrent, &resultCurrent)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("read command receipt: %w", err)
+		return nil, false, fmt.Errorf("read command receipt snapshot: %w", err)
 	}
-
 	var envelope receiptEnvelope
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return nil, true, fmt.Errorf("decode command receipt envelope: %w", err)
 	}
-	if authorizationVersion != envelope.Authorization.GrantVersion || !sameAuthSnapshot(envelope.Authorization, snapshot) {
+	if !authorizationCurrent || authorizationVersion != envelope.Authorization.GrantVersion || !sameAuthSnapshot(envelope.Authorization, snapshot) {
 		return nil, true, operationError(model.ErrorAuthorizationChanged, nil)
 	}
 	if digest != "" && previousDigest != digest {
 		return nil, true, operationError(model.ErrorIdempotencyConflict, nil)
 	}
-	if checkLease {
-		var response struct {
-			LeaseID model.ID `json:"lease_id"`
-		}
-		if err := json.Unmarshal(envelope.Response, &response); err != nil {
-			return nil, true, fmt.Errorf("decode lease ID from receipt: %w", err)
-		}
-		var active bool
-		err := tx.QueryRowContext(ctx, `SELECT leases.expires_at > clock_timestamp() AND tasks.active_lease_id IS NOT DISTINCT FROM leases.lease_id
-AND tasks.fence=leases.fence AND tasks.status IN ('ready','running') AND leases.credential_id=$3
-AND leases.instance_id=$4 AND leases.instance_generation=$5 AND leases.task_id=$6 AND leases.grant_binding_key=$7
-FROM leases JOIN tasks ON tasks.owner_id = leases.owner_id AND tasks.task_id = leases.task_id
-JOIN attempts a ON a.owner_id=leases.owner_id AND a.attempt_id=leases.attempt_id AND a.generation=tasks.generation
- AND a.fence=leases.fence AND a.status IN ('leased','running')
-JOIN assignments d ON d.owner_id=leases.owner_id AND d.dispatch_id=tasks.current_dispatch_id
- AND d.claim_lease_id=leases.lease_id AND d.status='claimed' AND d.generation=tasks.generation
-WHERE leases.owner_id = $1 AND leases.lease_id = $2`, actor.OwnerID, response.LeaseID, actor.CredentialID, actor.InstanceID, actor.InstanceGeneration, actor.TaskID, snapshot.GrantBindingKey).Scan(&active)
-		if errors.Is(err, sql.ErrNoRows) || err == nil && !active {
-			return nil, true, operationError(model.ErrorStaleLease, nil)
-		}
-		if err != nil {
-			return nil, true, fmt.Errorf("revalidate claim receipt lease: %w", err)
-		}
+	if !taskCurrent || checkLease && !leaseCurrent || operation == "submit" && !resultCurrent {
+		return nil, true, operationError(model.ErrorStaleLease, nil)
 	}
-	if operation == "submit" {
-		var response struct {
-			ResultID model.ID `json:"result_id"`
-		}
-		if err := json.Unmarshal(envelope.Response, &response); err != nil {
-			return nil, true, err
-		}
-		var current bool
-		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tasks t JOIN results r
-          ON r.owner_id=t.owner_id AND r.task_id=t.task_id AND r.result_id=t.current_result_id
-          WHERE t.owner_id=$1 AND t.task_id=$2 AND t.status='succeeded' AND r.result_id=$3)`, actor.OwnerID, actor.TaskID, response.ResultID).Scan(&current)
-		if err != nil {
-			return nil, true, err
-		}
-		if !current {
-			return nil, true, operationError(model.ErrorStaleLease, nil)
-		}
-	}
-	return envelope.Response, true, nil
+	return append(json.RawMessage(nil), envelope.Response...), true, nil
 }
 
 func writeCommandReceipt(ctx context.Context, tx *sql.Tx, actor A3A4Actor, snapshot authSnapshot, operation, scope, key, digest, targetType string, targetID model.ID, generation int64, attemptID model.ID, response any) error {
@@ -163,7 +181,9 @@ func (store *A3A4Store) ReadReceipt(ctx context.Context, actor A3A4Actor, operat
 	if _, err := lockExecutionIdentity(ctx, tx, actor, &trace); err != nil {
 		return nil, err
 	}
+	store.checkpoint("receipt_pre_query", trace)
 	response, found, err := readCommandReceipt(ctx, tx, actor, snapshot, operation, scope, key, "", checkLease)
+	store.checkpoint("receipt_snapshot", trace)
 	if err != nil {
 		return nil, withLockTrace(err, trace)
 	}
@@ -524,7 +544,12 @@ WHERE owner_id = $2 AND lease_id = $3`, sequence, actor.OwnerID, leaseID); err !
 		return LeaseCommandResult{}, err
 	}
 	result.LockTrace = append([]string(nil), trace...)
-	if err := commitAuthorized(ctx, tx, actor, state.leaseExpiresAt, model.ErrorStaleLease, trace); err != nil {
+	commitDeadline := state.leaseExpiresAt
+	if kind == leaseCommandRenew && result.ExpiresAt.Before(commitDeadline) {
+		commitDeadline = result.ExpiresAt
+		store.checkpointDeadline("renew_deadline", commitDeadline, trace)
+	}
+	if err := commitAuthorized(ctx, tx, actor, commitDeadline, model.ErrorStaleLease, trace); err != nil {
 		return LeaseCommandResult{}, fmt.Errorf("commit lease command: %w", err)
 	}
 	return result, nil

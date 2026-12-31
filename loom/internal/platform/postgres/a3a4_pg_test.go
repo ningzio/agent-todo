@@ -228,6 +228,16 @@ func asyncPG[T any](fn func() (T, error)) <-chan outcome[T] {
 	return ch
 }
 
+type receiptQueryCounter struct {
+	tx         *sql.Tx
+	statements int
+}
+
+func (counter *receiptQueryCounter) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	counter.statements++
+	return counter.tx.QueryRowContext(ctx, query, args...)
+}
+
 func (f *pgCase) pause(point string) (<-chan []string, func()) {
 	reached := make(chan []string, 1)
 	release := make(chan struct{})
@@ -305,6 +315,10 @@ func (f *pgCase) business(s *A3A4Store, command string) (model.ID, error) {
 func (f *pgCase) denyContinuation(a A3A4Actor) {
 	l := f.req.LeaseID
 	s := f.second
+	req := f.req
+	req.Actor = a
+	claim, err := s.Claim(f.ctx, req)
+	f.reject("old claim command replay", err, model.ErrorAuthorizationChanged, claim)
 	start, err := s.StartAttempt(f.ctx, a, l, "start")
 	f.reject("start", err, model.ErrorAuthorizationChanged, start)
 	progress, err := s.ReportProgress(f.ctx, a, l, "progress", 1)
@@ -409,6 +423,7 @@ func TestPostgresA3A4(t *testing.T) {
 		{"regrant", (*pgCase).regrant},
 		{"replay", (*pgCase).replay},
 		{"expired", (*pgCase).expired},
+		{"renewDeadline", (*pgCase).renewDeadline},
 	} {
 		t.Run(tc.name, func(t *testing.T) { tc.run(newPGCase(t, db, tc.name != "missingGrant" && tc.name != "projectCeiling")) })
 	}
@@ -510,6 +525,9 @@ func (f *pgCase) regrant() {
 	if f.read("active").ActiveSubscriptions != 1 {
 		t.Fatal("missing subscription")
 	}
+	barrier, resume := f.pause("preflight")
+	oldReplay := asyncPG(func() (ClaimResult, error) { return f.first.Claim(f.ctx, f.req) })
+	awaitPause(f, barrier, oldReplay)
 	trace, err := f.revoke("grant")
 	mustPG(t, err)
 	f.trace("revoked", trace)
@@ -525,6 +543,10 @@ func (f *pgCase) regrant() {
 	grant, err = f.first.ReauthorizeGrant(f.ctx, a.OwnerID, a.GrantID, a.OwnerID, a.RecoveryEpoch, 2, a.OuterScopes)
 	mustPG(t, err)
 	f.trace("regranted", grant.LockTrace)
+	resume()
+	replayResult := <-oldReplay
+	f.reject("claim replay across soft revoke/regrant", replayResult.err, model.ErrorAuthorizationChanged, replayResult.value)
+	f.first.observe = nil
 	if grant.GrantID != a.GrantID || grant.Version != 3 || grant.Generation != 3 || grant.Guard != 3 {
 		t.Fatal("grant reset")
 	}
@@ -550,58 +572,79 @@ func (f *pgCase) replay() {
 	r := f.req
 	s := f.first
 	scope := "dispatch/" + string(r.DispatchID)
-	original, err := s.Claim(f.ctx, r)
+
+	// A narrow credential has a distinct scoped key even for the same agent.
+	other := f.cred
+	other.CredentialID = fixtureID(t)
+	other.Scopes = []string{"task.claim"}
+	_, _, err := s.SetCredentialCeiling(f.ctx, other)
 	mustPG(t, err)
-	if !original.Replayed || original.LeaseID != r.LeaseID {
+	f.exec(`UPDATE assignments SET authorization_binding=jsonb_build_object('grant_id',$2::text,'grant_version',1,'session_key',$3::text,'session_version',1) WHERE owner_id=$1`, r.Actor.OwnerID, r.Actor.GrantID, r.Actor.SessionKey)
+	narrow := r
+	narrow.Actor.CredentialID = other.CredentialID
+
+	holder, waiter := f.pid(f.first), f.pid(f.second)
+	reached, resume := f.pause("claim_receipt")
+	broadReplay := asyncPG(func() (ClaimResult, error) { return f.first.Claim(f.ctx, r) })
+	awaitPause(f, reached, broadReplay)
+	narrowReplay := asyncPG(func() (ClaimResult, error) { return f.second.Claim(f.ctx, narrow) })
+	f.blocked(holder, waiter, "FROM agent_instances")
+	resume()
+	original := <-broadReplay
+	mustPG(t, original.err)
+	if !original.value.Replayed || original.value.LeaseID != r.LeaseID {
 		t.Fatal("not original lease")
 	}
-	f.trace("replay", original.LockTrace)
-	body, err := s.ReadReceipt(f.ctx, r.Actor, "claim", scope, r.IdempotencyKey)
+	f.trace("broad replay", original.value.LockTrace)
+	rejected := <-narrowReplay
+	f.reject("narrow PAT concurrent replay", rejected.err, model.ErrorAlreadyClaimed, rejected.value)
+	f.first.observe = nil
+	body, err := s.ReadReceipt(f.ctx, narrow.Actor, "claim", scope, r.IdempotencyKey)
+	f.reject("narrow PAT receipt", err, model.ErrorNotFound, body)
+
+	// Same instance serializes the same key with a different request digest.
+	changed := r
+	changed.LeaseTTL *= 2
+	holder, waiter = f.pid(f.first), f.pid(f.second)
+	reached, resume = f.pause("claim_receipt")
+	firstDigest := asyncPG(func() (ClaimResult, error) { return f.first.Claim(f.ctx, r) })
+	awaitPause(f, reached, firstDigest)
+	conflicting := asyncPG(func() (ClaimResult, error) { return f.second.Claim(f.ctx, changed) })
+	f.blocked(holder, waiter, "FROM agent_instances")
+	resume()
+	replay := <-firstDigest
+	mustPG(t, replay.err)
+	conflict := <-conflicting
+	f.reject("concurrent digest", conflict.err, model.ErrorIdempotencyConflict, conflict.value)
+	f.first.observe = nil
+
+	body, err = s.ReadReceipt(f.ctx, r.Actor, "claim", scope, r.IdempotencyKey)
 	mustPG(t, err)
 	var decoded ClaimResult
 	mustPG(t, json.Unmarshal(body, &decoded))
 	if decoded.LeaseID != r.LeaseID {
 		t.Fatal("wrong receipt")
 	}
-	changed := r
-	changed.LeaseTTL *= 2
-	got, err := s.Claim(f.ctx, changed)
-	f.reject("digest", err, model.ErrorIdempotencyConflict, got)
-	other := f.cred
-	other.CredentialID = fixtureID(t)
-	other.Scopes = []string{"task.submit"}
-	_, _, err = s.SetCredentialCeiling(f.ctx, other)
-	mustPG(t, err)
-	narrow := r
-	narrow.Actor.CredentialID = other.CredentialID
-	got, err = s.Claim(f.ctx, narrow)
-	f.reject("same agent narrow PAT", err, model.ErrorPermissionDenied, got)
-	body, err = s.ReadReceipt(f.ctx, narrow.Actor, "claim", scope, r.IdempotencyKey)
-	f.reject("narrow PAT receipt", err, model.ErrorPermissionDenied, body)
-	other.CredentialID = fixtureID(t)
-	other.Scopes = []string{"task.claim"}
-	_, _, err = s.SetCredentialCeiling(f.ctx, other)
-	mustPG(t, err)
-	narrow.Actor.CredentialID = other.CredentialID
-	body, err = s.ReadReceipt(f.ctx, narrow.Actor, "claim", scope, r.IdempotencyKey)
-	f.reject("claim-only PAT receipt", err, model.ErrorNotFound, body)
-	got, err = s.Claim(f.ctx, narrow)
-	f.reject("claim-only PAT", err, model.ErrorAuthorizationChanged, got)
-	narrow = r
-	narrow.Actor.OuterScopes = []string{"task.claim"}
-	got, err = s.Claim(f.ctx, narrow)
-	f.reject("outer ceiling reduced", err, model.ErrorAuthorizationChanged, got)
+	// A preflight accepted under credential v1 must not survive a concurrent
+	// committed scope reduction to v2.
 	reduced := f.cred
 	reduced.ExpectedVersion = 1
 	reduced.Scopes = []string{"task.claim"}
-	v, trace, err := s.SetCredentialCeiling(f.ctx, reduced)
+	reached, resume = f.pause("preflight")
+	staleActor := asyncPG(func() (ClaimResult, error) { return f.first.Claim(f.ctx, r) })
+	awaitPause(f, reached, staleActor)
+	v, trace, err := f.second.SetCredentialCeiling(f.ctx, reduced)
 	mustPG(t, err)
 	f.trace("ceiling reduced", trace)
+	resume()
+	stale := <-staleActor
+	f.reject("claim after credential downgrade", stale.err, model.ErrorAuthorizationChanged, stale.value)
+	f.first.observe = nil
 	r.Actor.CredentialVersion = v
-	got, err = s.Claim(f.ctx, r)
-	f.reject("same PAT updated version", err, model.ErrorAuthorizationChanged, got)
+	downgradedReplay, err := s.Claim(f.ctx, r)
+	f.reject("same PAT downgraded claim replay", err, model.ErrorAuthorizationChanged, downgradedReplay)
 	body, err = s.ReadReceipt(f.ctx, r.Actor, "claim", scope, r.IdempotencyKey)
-	f.reject("same PAT updated receipt", err, model.ErrorAuthorizationChanged, body)
+	f.reject("same PAT downgraded receipt", err, model.ErrorAuthorizationChanged, body)
 	if after := f.read("after"); after.CredentialV != 2 || after.Receipts != 1 || after.Effective != 0 {
 		t.Fatal("replay changed state")
 	}
@@ -619,7 +662,16 @@ func (f *pgCase) expired() {
 	f.trace("renew", renewed.LockTrace)
 	mustPG(t, s.RevalidateEffect(f.ctx, r.Actor, r.LeaseID))
 	before := f.read("live")
+	reached, resume := f.pause("receipt_pre_query")
+	pending := asyncPG(func() (json.RawMessage, error) {
+		return f.first.ReadReceipt(f.ctx, r.Actor, "claim", "dispatch/"+string(r.DispatchID), r.IdempotencyKey)
+	})
+	awaitPause(f, reached, pending)
 	f.exec("UPDATE leases SET expires_at='2000-01-01 UTC' WHERE owner_id=$1", r.Actor.OwnerID)
+	resume()
+	expiredReceipt := <-pending
+	f.reject("expiry commits before receipt snapshot", expiredReceipt.err, model.ErrorStaleLease, expiredReceipt.value)
+	f.first.observe = nil
 	got, err := s.Claim(f.ctx, r)
 	f.reject("expired claim", err, model.ErrorStaleLease, got)
 	renewed, err = s.RenewLease(f.ctx, r.Actor, r.LeaseID, "renew", time.Minute)
@@ -760,28 +812,91 @@ func (f *pgCase) resultReceipt() {
 		t.Fatal("Result replay mismatch")
 	}
 	a := f.req.Actor
-	body, err := f.second.ReadReceipt(f.ctx, a, "submit", "task/"+string(a.TaskID), "submit")
+	body, statements, err := f.readSubmitReceiptWithStatementCount(a)
 	mustPG(t, err)
-	if !strings.Contains(string(body), string(id)) {
-		t.Fatal("missing Result ID")
+	if statements != 1 || !strings.Contains(string(body), string(id)) {
+		t.Fatalf("receipt and current Result were not assembled by one statement: count=%d response=%s", statements, body)
 	}
+	t.Logf("submit receipt snapshot statements=%d result_id=%s", statements, id)
 	got, err := f.second.SubmitResult(f.ctx, a, f.req.LeaseID, f.result, "submit", json.RawMessage(`{"answer":41}`))
 	f.reject("Result digest", err, model.ErrorIdempotencyConflict, got)
+
+	// Pause after authorization locking and before the snapshot statement. A
+	// committed pointer change must be seen by the same statement that reads
+	// the receipt, so the old Result cannot be returned.
+	barrier, resume := f.pause("receipt_pre_query")
+	staleRead := asyncPG(func() (json.RawMessage, error) {
+		return f.first.ReadReceipt(f.ctx, a, "submit", "task/"+string(a.TaskID), "submit")
+	})
+	awaitPause(f, barrier, staleRead)
+	replacementPointer := fixtureID(t)
+	f.exec("UPDATE tasks SET current_result_id=$2 WHERE owner_id=$1", a.OwnerID, replacementPointer)
+	resume()
+	changedView := <-staleRead
+	f.reject("pointer changed before receipt snapshot", changedView.err, model.ErrorStaleLease, changedView.value)
+	f.first.observe = nil
+	var currentPointer model.ID
+	mustPG(t, f.db.QueryRowContext(f.ctx, "SELECT current_result_id FROM tasks WHERE owner_id=$1", a.OwnerID).Scan(&currentPointer))
+	if currentPointer != replacementPointer {
+		t.Fatal("concurrent pointer update missing")
+	}
+	t.Logf("current Result pointer changed before snapshot old=%s current=%s reply=zero", id, currentPointer)
 	if r := f.read("after"); r.Results != 1 || r.Receipts != 3 || r.Effective != 0 {
 		t.Fatal("duplicate Result")
 	}
+}
+
+func (f *pgCase) readSubmitReceiptWithStatementCount(actor A3A4Actor) (json.RawMessage, int, error) {
+	if err := f.first.preflight(actor, permissionTaskSubmit); err != nil {
+		return nil, 0, err
+	}
+	tx, err := beginA3A4(f.ctx, f.db)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rollbackA3A4(tx)
+	trace := make([]string, 0, 3)
+	if err := lockActor(f.ctx, tx, actor, &trace); err != nil {
+		return nil, 0, err
+	}
+	snapshot, err := f.first.authorize(f.ctx, tx, actor, permissionTaskSubmit)
+	if err != nil {
+		return nil, 0, withLockTrace(err, trace)
+	}
+	if _, err := lockExecutionIdentity(f.ctx, tx, actor, &trace); err != nil {
+		return nil, 0, err
+	}
+	query := &receiptQueryCounter{tx: tx}
+	response, found, err := readCommandReceipt(f.ctx, query, actor, snapshot, "submit", "task/"+string(actor.TaskID), "submit", "", false)
+	if err != nil {
+		return nil, query.statements, err
+	}
+	if !found {
+		return nil, query.statements, operationError(model.ErrorNotFound, trace)
+	}
+	if err := commitAuthorized(f.ctx, tx, actor, time.Time{}, "", trace); err != nil {
+		return nil, query.statements, err
+	}
+	return response, query.statements, nil
 }
 
 func (f *pgCase) dispatchVersion() {
 	t := f.t
 	f.read("before")
 	a := f.req.Actor
+	reached, resume := f.pause("preflight")
+	pending := asyncPG(func() (ClaimResult, error) { return f.first.Claim(f.ctx, f.req) })
+	awaitPause(f, reached, pending)
 	trace, err := f.revoke("grant")
 	mustPG(t, err)
 	f.trace("revoked", trace)
 	g, err := f.first.ReauthorizeGrant(f.ctx, a.OwnerID, a.GrantID, a.OwnerID, a.RecoveryEpoch, 2, a.OuterScopes)
 	mustPG(t, err)
 	f.trace("regranted", g.LockTrace)
+	resume()
+	preflightResult := <-pending
+	f.reject("claim preflight across revoke/regrant", preflightResult.err, model.ErrorAuthorizationChanged, preflightResult.value)
+	f.first.observe = nil
 	f.req.Actor.GrantVersion = g.Version
 	got, err := f.first.Claim(f.ctx, f.req)
 	f.reject("old offer under new grant", err, model.ErrorAuthorizationChanged, got)
@@ -837,4 +952,83 @@ func (f *pgCase) projectCeiling() {
 	if r := f.read("after"); r.Leases != 0 || r.Receipts != 0 || r.GrantV != 1 {
 		t.Fatal("project ceiling bypass")
 	}
+}
+
+func (f *pgCase) renewDeadline() {
+	t := f.t
+	f.claim(true)
+	a := f.req.Actor
+	var original time.Time
+	mustPG(t, f.db.QueryRowContext(f.ctx, "SELECT expires_at FROM leases WHERE owner_id=$1 AND lease_id=$2", a.OwnerID, f.req.LeaseID).Scan(&original))
+	reached := make(chan time.Time, 1)
+	release := make(chan struct{})
+	f.first.observeDeadline = func(point string, deadline time.Time, trace []string) {
+		if point == "renew_deadline" {
+			f.trace("renew deadline", trace)
+			reached <- deadline
+			select {
+			case <-release:
+			case <-f.ctx.Done():
+			}
+		}
+	}
+	done := asyncPG(func() (LeaseCommandResult, error) {
+		return f.first.RenewLease(f.ctx, a, f.req.LeaseID, "renew-short", 50*time.Millisecond)
+	})
+	var deadline time.Time
+	select {
+	case deadline = <-reached:
+	case result := <-done:
+		t.Fatalf("renew returned before final deadline barrier: %+v", result)
+	case <-f.ctx.Done():
+		t.Fatal(f.ctx.Err())
+	}
+	if !deadline.Before(original) {
+		t.Fatalf("short renewal deadline %s did not precede existing deadline %s", deadline, original)
+	}
+	var checkedAt time.Time
+	for {
+		var elapsed bool
+		mustPG(t, f.db.QueryRowContext(f.ctx, "SELECT clock_timestamp(),clock_timestamp()>=$1", deadline).Scan(&checkedAt, &elapsed))
+		if elapsed {
+			break
+		}
+		select {
+		case <-f.ctx.Done():
+			t.Fatal("database clock did not reach the requested renewal deadline")
+		default:
+		}
+	}
+	f.t.Logf("renew old_deadline=%s proposed_deadline=%s final_check_observed_at=%s", original.UTC().Format(time.RFC3339Nano), deadline.UTC().Format(time.RFC3339Nano), checkedAt.UTC().Format(time.RFC3339Nano))
+	close(release)
+	result := <-done
+	f.reject("new renewal deadline elapsed", result.err, model.ErrorStaleLease, result.value)
+	f.first.observeDeadline = nil
+	var stored time.Time
+	mustPG(t, f.db.QueryRowContext(f.ctx, "SELECT expires_at FROM leases WHERE owner_id=$1 AND lease_id=$2", a.OwnerID, f.req.LeaseID).Scan(&stored))
+	if !stored.Equal(original) {
+		t.Fatalf("failed renewal left expiry %s, want original %s", stored, original)
+	}
+	f.t.Logf("renew rollback stored_deadline=%s receipts=0 events=0", stored.UTC().Format(time.RFC3339Nano))
+	var failedReceipt, failedEvent int
+	mustPG(t, f.db.QueryRowContext(f.ctx, `SELECT
+      (SELECT count(*) FROM command_receipts WHERE owner_id=$1 AND operation='renew' AND idempotency_key='renew-short'),
+      (SELECT count(*) FROM events WHERE owner_id=$1 AND event_type='lease.renew')`, a.OwnerID).Scan(&failedReceipt, &failedEvent))
+	if failedReceipt != 0 || failedEvent != 0 {
+		t.Fatalf("failed renewal persisted receipt/event %d/%d", failedReceipt, failedEvent)
+	}
+	ok, err := f.first.RenewLease(f.ctx, a, f.req.LeaseID, "renew-normal", time.Minute)
+	mustPG(t, err)
+	if !ok.ExpiresAt.After(time.Now().Add(30 * time.Second)) {
+		t.Fatalf("normal renewal deadline %s", ok.ExpiresAt)
+	}
+	f.trace("normal renewal", ok.LockTrace)
+	var receipts, events int
+	mustPG(t, f.db.QueryRowContext(f.ctx, `SELECT
+      (SELECT count(*) FROM command_receipts WHERE owner_id=$1 AND operation='renew'),
+      (SELECT count(*) FROM events WHERE owner_id=$1 AND event_type='lease.renew')`, a.OwnerID).Scan(&receipts, &events))
+	if receipts != 1 || events != 1 {
+		t.Fatalf("normal renewal receipts/events %d/%d", receipts, events)
+	}
+	f.read("renew rollback + normal success")
 }

@@ -31,7 +31,15 @@ const (
 type A3A4Store struct {
 	db *sql.DB
 	// Test probe at the host boundary and at the last lock before commit.
-	observe func(string, []string)
+	observe         func(string, []string)
+	observeDeadline func(string, time.Time, []string)
+}
+
+func (store *A3A4Store) checkpointDeadline(point string, deadline time.Time, trace []string) {
+	if store.observeDeadline != nil {
+		store.observeDeadline(point, deadline, append([]string(nil), trace...))
+	}
+	store.checkpoint(point, trace)
 }
 
 func (store *A3A4Store) checkpoint(point string, trace []string) {
