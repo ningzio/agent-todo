@@ -163,6 +163,68 @@ func TestPush(t *testing.T) {
 	}
 }
 
+func TestRenewalReplayReturnsCurrentBinding(t *testing.T) {
+	f := scenario(t)
+	p := subscriber(f.req.Actor)
+	initial, err := f.first.Bind(f.ctx, p, "subscribe", Subscription{Target: p.Destination}, time.Minute)
+	mustPG(t, err)
+	committed, err := f.first.Bind(f.ctx, p, "renew", initial, time.Minute)
+	mustPG(t, err)
+	if committed.ID != initial.ID || committed.Revision != initial.Revision+1 {
+		t.Fatalf("committed renewal = %+v, initial=%+v", committed, initial)
+	}
+	replayed, err := f.first.Bind(f.ctx, p, "renew", initial, time.Minute)
+	mustPG(t, err)
+	if replayed != committed {
+		t.Fatalf("stale renewal replay = %+v, current binding=%+v", replayed, committed)
+	}
+	current, err := f.first.Bind(f.ctx, p, "renew", committed, time.Minute)
+	mustPG(t, err)
+	if current.ID != committed.ID || current.Revision != committed.Revision+1 {
+		t.Fatalf("current renewal = %+v, previous=%+v", current, committed)
+	}
+}
+
+func TestSubscriptionRenewalUpgradesLegacyProjectFilter(t *testing.T) {
+	t.Run("adds missing project", func(t *testing.T) {
+		f := scenario(t)
+		p := subscriber(f.req.Actor)
+		initial, err := f.first.Bind(f.ctx, p, "subscribe", Subscription{Target: p.Destination}, time.Minute)
+		mustPG(t, err)
+		f.exec(`UPDATE subscriptions SET filters=jsonb_set(filters,'{authorization_binding}',(filters->'authorization_binding')-'project_id',true) WHERE owner_id=$1 AND subscription_id=$2`, p.OwnerID, initial.ID)
+		var before string
+		mustPG(t, f.db.QueryRowContext(f.ctx, `SELECT COALESCE(filters->'authorization_binding'->>'project_id','') FROM subscriptions WHERE owner_id=$1 AND subscription_id=$2`, p.OwnerID, initial.ID).Scan(&before))
+		if before != "" {
+			t.Fatalf("legacy project filter = %q, want empty", before)
+		}
+		renewed, err := f.first.Bind(f.ctx, p, "renew", initial, time.Minute)
+		mustPG(t, err)
+		var storedProject string
+		mustPG(t, f.db.QueryRowContext(f.ctx, `SELECT filters->'authorization_binding'->>'project_id' FROM subscriptions WHERE owner_id=$1 AND subscription_id=$2`, p.OwnerID, initial.ID).Scan(&storedProject))
+		if storedProject != string(p.ProjectID) || renewed.Revision != initial.Revision+1 {
+			t.Fatalf("renewed legacy filter project=%q revision=%d, want project=%s revision=%d", storedProject, renewed.Revision, p.ProjectID, initial.Revision+1)
+		}
+	})
+
+	t.Run("does not replace another project", func(t *testing.T) {
+		f := scenario(t)
+		p := subscriber(f.req.Actor)
+		initial, err := f.first.Bind(f.ctx, p, "subscribe", Subscription{Target: p.Destination}, time.Minute)
+		mustPG(t, err)
+		otherProject := fixtureID(t)
+		f.exec(`UPDATE subscriptions SET filters=jsonb_set(filters,'{authorization_binding,project_id}',to_jsonb($3::text),true) WHERE owner_id=$1 AND subscription_id=$2`, p.OwnerID, initial.ID, string(otherProject))
+		if _, err := f.first.Bind(f.ctx, p, "renew", initial, time.Minute); err == nil {
+			t.Fatal("renew accepted a filter bound to another project")
+		}
+		var storedProject string
+		var revision int64
+		mustPG(t, f.db.QueryRowContext(f.ctx, `SELECT filters->'authorization_binding'->>'project_id',revision FROM subscriptions WHERE owner_id=$1 AND subscription_id=$2`, p.OwnerID, initial.ID).Scan(&storedProject, &revision))
+		if storedProject != string(otherProject) || revision != initial.Revision {
+			t.Fatalf("rejected renewal changed legacy binding project=%q revision=%d", storedProject, revision)
+		}
+	})
+}
+
 func subscriber(a A3A4Actor) ProjectSubscriptionActor {
 	return ProjectSubscriptionActor{a.OwnerID, a.ProjectID, a.AgentID, a.CredentialID, a.GrantID, a.CredentialVersion, a.GrantVersion, a.RecoveryEpoch, "fixture", "dispatch.offered", a.OnlineVerifiedAt, a.OuterScopes}
 }

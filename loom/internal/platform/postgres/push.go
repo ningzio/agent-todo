@@ -97,6 +97,13 @@ func (s *A3A4Store) Bind(ctx context.Context, p ProjectSubscriptionActor, op str
 			return nil
 		}
 		if old.Revision != expected.Revision || old.ID != expected.ID {
+			if op == "renew" && expected.ID != "" && expected.ID == old.ID && expected.Revision > 0 && expected.Revision < old.Revision && expected.Target == p.Destination && old.Target == p.Destination && (old.Status == "active" || old.Status == "expired") {
+				// A renewal may have committed even when its HTTP response did not
+				// reach the worker. Replaying that older revision for the same
+				// current binding returns the current state without renewing again.
+				b = old
+				return nil
+			}
 			return operationError(model.ErrorConflict, nil)
 		}
 		if ttl.Microseconds() <= 0 && op != "unsubscribe" {
@@ -131,8 +138,11 @@ func (s *A3A4Store) Bind(ctx context.Context, p ProjectSubscriptionActor, op str
 			}
 		case "renew", "unsubscribe":
 			r, err := tx.ExecContext(ctx, `UPDATE subscriptions SET revision=revision+1,updated_at=now(),status=CASE WHEN $4 THEN 'unsubscribed' ELSE 'active' END,
- expires_at=CASE WHEN $4 THEN expires_at ELSE clock_timestamp()+$5*interval '1 microsecond' END
- WHERE owner_id=$1 AND subscription_id=$2 AND revision=$3 AND status='active' AND expires_at>clock_timestamp()`, a.OwnerID, old.ID, old.Revision, op == "unsubscribe", ttl.Microseconds())
+ expires_at=CASE WHEN $4 THEN expires_at ELSE clock_timestamp()+$5*interval '1 microsecond' END,
+ filters=CASE WHEN $4 THEN filters ELSE jsonb_set(filters,'{authorization_binding,project_id}',to_jsonb($6::text),true) END
+ WHERE owner_id=$1 AND subscription_id=$2 AND revision=$3 AND status='active' AND expires_at>clock_timestamp()
+ AND ($4 OR (jsonb_typeof(filters)='object' AND jsonb_typeof(filters->'authorization_binding')='object'
+ AND (filters->'authorization_binding'->>'project_id' IS NULL OR filters->'authorization_binding'->>'project_id'=$6::text)))`, a.OwnerID, old.ID, old.Revision, op == "unsubscribe", ttl.Microseconds(), string(p.ProjectID))
 			if err != nil {
 				return err
 			}

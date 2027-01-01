@@ -285,6 +285,96 @@ func TestWakeupStreamIsBoundToTheRevokedCredential(t *testing.T) {
 	}
 }
 
+func TestCommittedRenewalReplayRequiresCurrentCredentialBinding(t *testing.T) {
+	service, _ := openHTTPFixture(t)
+	ownerA, agentA := mustIdentity(t)
+	ownerB, agentB := mustIdentity(t)
+	projectID := mustModelID(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	patA, err := service.IssuePAT(ctx, ownerA, agentA, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patA2, err := service.IssuePAT(ctx, ownerA, agentA, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patB, err := service.IssuePAT(ctx, ownerB, agentB, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(New(service))
+	defer server.Close()
+	client := server.Client()
+	var instance hub.AgentInstance
+	if status := doHTTPJSON(t, client, http.MethodPost, server.URL+"/v1/agents/register", patA.Value, hub.AgentCard{
+		Name: "renewal replay credential binding", Capabilities: map[string]bool{"shell.exec": true}, SlotCapacity: 1,
+	}, &instance); status != http.StatusCreated {
+		t.Fatalf("Agent Card registration status = %d", status)
+	}
+	type subscriptionResponse struct {
+		ID       model.ID `json:"subscription_id"`
+		Revision int64    `json:"revision"`
+		Target   string   `json:"target"`
+	}
+	var initialA, initialA2 subscriptionResponse
+	for _, entry := range []struct {
+		pat    string
+		result *subscriptionResponse
+	}{{patA.Value, &initialA}, {patA2.Value, &initialA2}} {
+		if status := doHTTPJSON(t, client, http.MethodPost, server.URL+"/v1/subscriptions", entry.pat, map[string]any{
+			"operation": "subscribe", "project_id": projectID, "instance_id": instance.ID,
+		}, entry.result); status != http.StatusOK {
+			t.Fatalf("credential subscription status = %d", status)
+		}
+	}
+	if initialA.ID == "" || initialA2.ID == "" || initialA.ID == initialA2.ID {
+		t.Fatalf("credentials did not get separate bindings: A=%+v A2=%+v", initialA, initialA2)
+	}
+	var committed subscriptionResponse
+	if status := doHTTPJSON(t, client, http.MethodPost, server.URL+"/v1/subscriptions", patA.Value, map[string]any{
+		"operation": "renew", "project_id": projectID, "instance_id": instance.ID,
+		"subscription_id": initialA.ID, "revision": initialA.Revision,
+	}, &committed); status != http.StatusOK {
+		t.Fatalf("credential A renewal status = %d", status)
+	}
+	if committed.ID != initialA.ID || committed.Revision != initialA.Revision+1 {
+		t.Fatalf("committed renewal response = %+v, initial=%+v", committed, initialA)
+	}
+	var replay subscriptionResponse
+	if status := doHTTPJSON(t, client, http.MethodPost, server.URL+"/v1/subscriptions", patA.Value, map[string]any{
+		"operation": "renew", "project_id": projectID, "instance_id": instance.ID,
+		"subscription_id": initialA.ID, "revision": initialA.Revision,
+	}, &replay); status != http.StatusOK {
+		t.Fatalf("same-credential stale renewal replay status = %d", status)
+	}
+	if replay.ID != committed.ID || replay.Revision != committed.Revision {
+		t.Fatalf("stale renewal replay did not return current binding: %+v, current=%+v", replay, committed)
+	}
+	if status := doHTTPJSON(t, client, http.MethodPost, server.URL+"/v1/subscriptions", patA2.Value, map[string]any{
+		"operation": "renew", "project_id": projectID, "instance_id": instance.ID,
+		"subscription_id": initialA.ID, "revision": initialA.Revision,
+	}, nil); status == http.StatusOK {
+		t.Fatal("another credential renewed credential A's binding")
+	}
+	if status := doHTTPJSON(t, client, http.MethodPost, server.URL+"/v1/subscriptions", patB.Value, map[string]any{
+		"operation": "renew", "project_id": projectID, "instance_id": instance.ID,
+		"subscription_id": initialA.ID, "revision": initialA.Revision,
+	}, nil); status == http.StatusOK {
+		t.Fatal("another owner renewed credential A's binding")
+	}
+	if status := doHTTPJSON(t, client, http.MethodPost, server.URL+"/v1/tokens/revoke", patA.Value, nil, nil); status != http.StatusOK {
+		t.Fatalf("credential A revoke status = %d", status)
+	}
+	if status := doHTTPJSON(t, client, http.MethodPost, server.URL+"/v1/subscriptions", patA.Value, map[string]any{
+		"operation": "renew", "project_id": projectID, "instance_id": instance.ID,
+		"subscription_id": initialA.ID, "revision": initialA.Revision,
+	}, nil); status != http.StatusUnauthorized {
+		t.Fatalf("revoked credential stale renewal status = %d", status)
+	}
+}
+
 func TestAgentLifecycleHeartbeatAndDeregisterHTTP(t *testing.T) {
 	service, db := openHTTPFixture(t)
 	owner, agent := mustIdentity(t)

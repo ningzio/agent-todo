@@ -73,6 +73,7 @@ func (s *A3A4Store) requestRework(ctx context.Context, principal A3A4Actor, targ
 		if _, e = tx.ExecContext(ctx, `UPDATE workflows SET status='running',updated_at=now() WHERE owner_id=$1 AND workflow_id=$2 AND status IN ('succeeded','failed')`, a.OwnerID, a.WorkflowID); e != nil {
 			return e
 		}
+		s.checkpoint("rework_status", nil)
 		if _, e = tx.ExecContext(ctx, `INSERT INTO rework_requests(owner_id,task_id,generation,rejected_result_id,reason,acceptance,authorization_source) VALUES($1,$2,$3,$4,$5,jsonb_build_object('criteria',$6::text),$7)`, a.OwnerID, a.TaskID, generation, rejected, reason, acceptance, string(a.GrantID)); e != nil {
 			return e
 		}
