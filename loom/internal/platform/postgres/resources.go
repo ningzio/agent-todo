@@ -21,31 +21,22 @@ type Allocation struct {
 // refreshWorkflowStatus derives the durable Workflow outcome from its Tasks.
 // A cancelled Workflow keeps its established cancellation semantics.
 func refreshWorkflowStatus(ctx context.Context, tx *sql.Tx, owner, workflow model.ID) error {
-	// Acquire the shared Workflow lock before deriving status. Keep the task
-	// aggregate in a separate statement so READ COMMITTED takes a fresh
-	// snapshot after a transaction that held this lock has committed.
-	var current string
-	err := tx.QueryRowContext(ctx, `SELECT status FROM workflows
- WHERE owner_id=$1 AND workflow_id=$2 AND status IN ('open','running','cancelled') FOR UPDATE`, owner, workflow).Scan(&current)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+	// READ COMMITTED takes a new statement snapshot after the lock wait.
+	// Deriving the outcome in the locking statement could miss a rework
+	// committed by the previous lock holder.
+	if _, err := tx.ExecContext(ctx, `SELECT 1 FROM workflows
+ WHERE owner_id=$1 AND workflow_id=$2 FOR UPDATE`, owner, workflow); err != nil {
+		return fmt.Errorf("lock Workflow for status refresh: %w", err)
 	}
+	_, err := tx.ExecContext(ctx, `UPDATE workflows w SET status=CASE
+ WHEN w.status='cancelled' THEN 'cancelled'
+ WHEN EXISTS(SELECT 1 FROM tasks t WHERE t.owner_id=w.owner_id AND t.workflow_id=w.workflow_id AND t.status NOT IN ('succeeded','failed','cancelled')) THEN 'running'
+ WHEN EXISTS(SELECT 1 FROM tasks t WHERE t.owner_id=w.owner_id AND t.workflow_id=w.workflow_id AND t.status='failed') THEN 'failed'
+ WHEN NOT EXISTS(SELECT 1 FROM tasks t WHERE t.owner_id=w.owner_id AND t.workflow_id=w.workflow_id AND t.status<>'succeeded') THEN 'succeeded'
+ ELSE w.status END,updated_at=now()
+ WHERE w.owner_id=$1 AND w.workflow_id=$2 AND w.status IN ('open','running','cancelled')`, owner, workflow)
 	if err != nil {
 		return fmt.Errorf("refresh Workflow status: %w", err)
-	}
-	var next string
-	err = tx.QueryRowContext(ctx, `SELECT CASE
- WHEN $3='cancelled' THEN 'cancelled'
- WHEN EXISTS(SELECT 1 FROM tasks t WHERE t.owner_id=$1 AND t.workflow_id=$2 AND t.status NOT IN ('succeeded','failed','cancelled')) THEN 'running'
- WHEN EXISTS(SELECT 1 FROM tasks t WHERE t.owner_id=$1 AND t.workflow_id=$2 AND t.status='failed') THEN 'failed'
- WHEN NOT EXISTS(SELECT 1 FROM tasks t WHERE t.owner_id=$1 AND t.workflow_id=$2 AND t.status<>'succeeded') THEN 'succeeded'
- ELSE $3 END`, owner, workflow, current).Scan(&next)
-	if err != nil {
-		return fmt.Errorf("derive Workflow status: %w", err)
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE workflows SET status=$3,updated_at=now()
- WHERE owner_id=$1 AND workflow_id=$2 AND status=$4`, owner, workflow, next, current); err != nil {
-		return fmt.Errorf("persist Workflow status: %w", err)
 	}
 	return nil
 }
