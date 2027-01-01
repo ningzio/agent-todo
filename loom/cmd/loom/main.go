@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -62,28 +63,47 @@ func main() {
 		log.Print("Loom hub initialization failed")
 		os.Exit(1)
 	}
-	server := &http.Server{Addr: address, Handler: httpapi.New(service), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second}
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		_ = db.Close()
+		log.Print("loom hub listener could not start")
+		os.Exit(1)
+	}
+	handlerContext, cancelHandlers := context.WithCancel(context.Background())
+	defer cancelHandlers()
+	server := &http.Server{
+		Handler: httpapi.New(service), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return handlerContext },
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	serveErrors := make(chan error, 1)
-	go func() {
-		serveErrors <- server.ListenAndServe()
-	}()
 	log.Printf("loom hub listening on %s", address)
-	select {
-	case <-ctx.Done():
-	case err := <-serveErrors:
-		if !errors.Is(err, http.ErrServerClosed) {
-			log.Print("loom hub HTTP server stopped")
-		}
+	if err := serveUntilStopped(ctx, listener, server, cancelHandlers, 10*time.Second); err != nil {
+		log.Print("loom hub HTTP server stopped")
 	}
-	shutdown, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
-	if err := server.Shutdown(shutdown); err != nil {
-		log.Print("loom hub graceful shutdown timed out")
-		_ = server.Close()
-	}
-	cancelShutdown()
 	if err := db.Close(); err != nil {
 		log.Print("PostgreSQL pool close failed")
 	}
+}
+
+func serveUntilStopped(ctx context.Context, listener net.Listener, server *http.Server, cancelHandlers context.CancelFunc, shutdownTimeout time.Duration) error {
+	serveErrors := make(chan error, 1)
+	go func() { serveErrors <- server.Serve(listener) }()
+	var serveErr error
+	select {
+	case <-ctx.Done():
+	case serveErr = <-serveErrors:
+	}
+	cancelHandlers()
+	shutdown, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancelShutdown()
+	if err := server.Shutdown(shutdown); err != nil {
+		log.Print("loom hub graceful shutdown timed out")
+		_ = server.Close()
+		return err
+	}
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		return serveErr
+	}
+	return nil
 }
