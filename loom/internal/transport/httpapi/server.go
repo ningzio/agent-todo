@@ -276,7 +276,15 @@ func (server *Server) subscription(writer http.ResponseWriter, request *http.Req
 		writeError(writer, err)
 		return
 	}
-	if body.Operation != "subscribe" && body.Operation != "renew" && body.Operation != "unsubscribe" {
+	switch body.Operation {
+	case "subscribe", "renew", "unsubscribe":
+	case "current":
+		// Resolve by the authenticated binding only. No client-selected ID.
+		if body.ID != "" || body.Revision != 0 {
+			writeError(writer, errBadRequest)
+			return
+		}
+	default:
 		writeError(writer, hub.ErrForbidden)
 		return
 	}

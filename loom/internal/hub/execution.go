@@ -292,7 +292,21 @@ func (service *Service) Subscribe(ctx context.Context, principal Principal, proj
 	if !principal.Allows("subscription.manage") {
 		return postgres.Subscription{}, ErrForbidden
 	}
-	grant, err := service.ensureProjectGrant(ctx, principal, projectID)
+	var grant postgres.GrantState
+	var err error
+	if operation == "current" {
+		// Recovery is a lookup. Never provision a grant or mutate a binding.
+		if _, err = model.ParseID(string(projectID)); err != nil {
+			return postgres.Subscription{}, ErrForbidden
+		}
+		grant, err = service.projectGrant(ctx, principal, projectID)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && grant.Status != "active" {
+			return postgres.Subscription{}, ErrForbidden
+		}
+		operation = "" // Bind's existing query operation.
+	} else {
+		grant, err = service.ensureProjectGrant(ctx, principal, projectID)
+	}
 	if err != nil {
 		return postgres.Subscription{}, err
 	}
@@ -310,7 +324,19 @@ func (service *Service) Subscribe(ctx context.Context, principal Principal, proj
 		CredentialID: principal.CredentialID, GrantID: grant.GrantID, CredentialVersion: credentialVersion,
 		GrantVersion: grant.Version, RecoveryEpoch: service.epoch, Destination: string(instanceID), Filter: "dispatch.offered", OuterScopes: principal.Scopes,
 	}
-	return service.kernel.Bind(ctx, actor, operation, expected, instanceTTL)
+	binding, err := service.kernel.Bind(ctx, actor, operation, expected, instanceTTL)
+	if errors.Is(err, sql.ErrNoRows) {
+		return postgres.Subscription{}, ErrNotFound
+	}
+	if code, ok := postgres.ErrorCode(err); ok {
+		switch code {
+		case model.ErrorConflict:
+			return postgres.Subscription{}, ErrConflict
+		case model.ErrorPermissionDenied:
+			return postgres.Subscription{}, ErrForbidden
+		}
+	}
+	return binding, err
 }
 
 func (service *Service) Snapshot(ctx context.Context, principal Principal, taskID, instanceID model.ID, generation, sequence int64) (postgres.Page, error) {

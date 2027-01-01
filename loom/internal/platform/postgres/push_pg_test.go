@@ -163,7 +163,7 @@ func TestPush(t *testing.T) {
 	}
 }
 
-func TestRenewalReplayReturnsCurrentBinding(t *testing.T) {
+func TestRenewalRecoveryReadsCurrentBindingWithoutStaleWrites(t *testing.T) {
 	f := scenario(t)
 	p := subscriber(f.req.Actor)
 	initial, err := f.first.Bind(f.ctx, p, "subscribe", Subscription{Target: p.Destination}, time.Minute)
@@ -173,10 +173,16 @@ func TestRenewalReplayReturnsCurrentBinding(t *testing.T) {
 	if committed.ID != initial.ID || committed.Revision != initial.Revision+1 {
 		t.Fatalf("committed renewal = %+v, initial=%+v", committed, initial)
 	}
-	replayed, err := f.first.Bind(f.ctx, p, "renew", initial, time.Minute)
-	mustPG(t, err)
-	if replayed != committed {
-		t.Fatalf("stale renewal replay = %+v, current binding=%+v", replayed, committed)
+	for _, op := range []string{"renew", "subscribe", "unsubscribe"} {
+		got, err := f.second.Bind(f.ctx, p, op, initial, time.Minute)
+		f.reject("stale "+op, err, model.ErrorConflict, got)
+	}
+	for range 2 {
+		got, err := f.second.Bind(f.ctx, p, "", Subscription{}, 0)
+		mustPG(t, err)
+		if got != committed {
+			t.Fatalf("read changed current binding: got %+v, want %+v", got, committed)
+		}
 	}
 	current, err := f.first.Bind(f.ctx, p, "renew", committed, time.Minute)
 	mustPG(t, err)
@@ -223,6 +229,36 @@ func TestSubscriptionRenewalUpgradesLegacyProjectFilter(t *testing.T) {
 			t.Fatalf("rejected renewal changed legacy binding project=%q revision=%d", storedProject, revision)
 		}
 	})
+}
+
+func TestLegacySubscriptionRecoveryRejectsMismatchedBinding(t *testing.T) {
+	for _, test := range []struct{ name, change string }{
+		{"agent", "agent_id=gen_random_uuid()"},
+		{"target", "target_ref='elsewhere'"},
+		{"audience", "filters=jsonb_set(filters,'{audience}',to_jsonb('another'::text))"},
+		{"credential", "filters=jsonb_set(filters,'{authorization_binding,credential_id}',to_jsonb(gen_random_uuid()))"},
+		{"credential version", "filters=jsonb_set(filters,'{authorization_binding,credential_version}','2')"},
+		{"grant", "filters=jsonb_set(filters,'{authorization_binding,grant_id}',to_jsonb(gen_random_uuid()))"},
+		{"grant version", "filters=jsonb_set(filters,'{authorization_binding,grant_version}','2')"},
+		{"explicit null project", "filters=jsonb_set(filters,'{authorization_binding,project_id}','null')"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := scenario(t)
+			p := subscriber(f.req.Actor)
+			initial, err := f.first.Bind(f.ctx, p, "subscribe", Subscription{Target: p.Destination}, time.Minute)
+			mustPG(t, err)
+			f.exec(`UPDATE subscriptions SET filters=filters #- '{authorization_binding,project_id}' WHERE owner_id=$1`, p.OwnerID)
+			f.exec("UPDATE subscriptions SET "+test.change+" WHERE owner_id=$1", p.OwnerID)
+			for _, op := range []string{"", "renew", "subscribe"} {
+				got, err := f.first.Bind(f.ctx, p, op, initial, time.Minute)
+				f.reject("mismatched binding "+op, err, model.ErrorPermissionDenied, got)
+			}
+			if f.number(`SELECT count(*) FROM subscriptions WHERE owner_id=$1 AND subscription_id=$2 AND revision=$3
+ AND filters#>>'{authorization_binding,project_id}' IS NULL`, p.OwnerID, initial.ID, initial.Revision) != 1 {
+				t.Fatal("rejected recovery modified the stored binding")
+			}
+		})
+	}
 }
 
 func subscriber(a A3A4Actor) ProjectSubscriptionActor {
@@ -406,6 +442,12 @@ func TestRenewOutbox(t *testing.T) {
 					go func(id model.ID) { ack <- f.second.Acknowledge(c, p, event, id) }(b.ID)
 				}
 				b = bind("renew", b)
+				if mode == "pending" {
+					// Recover the committed revision before the first delivery.
+					if current := bind("", Subscription{}); current != b {
+						t.Fatal("current binding changed during recovery")
+					}
+				}
 				if mode == "ackRace" {
 					mustPG(t, <-ack)
 				}

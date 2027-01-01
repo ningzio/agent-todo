@@ -191,3 +191,58 @@ func mustJSON(t *testing.T, value any) string {
 	}
 	return string(encoded)
 }
+
+func TestWorkerSubscriptionRecoveryAfterEmptyRenewal(t *testing.T) {
+	for _, status := range []string{"expired", "unsubscribed"} {
+		t.Run(status, func(t *testing.T) {
+			id := func() model.ID {
+				id, err := model.NewID()
+				if err != nil {
+					t.Fatal(err)
+				}
+				return id
+			}
+			instance := id()
+			initial := subscriptionState{ID: id(), Revision: 3, Target: string(instance), Status: "active"}
+			current := initial
+			current.Revision++
+			current.Status = status
+			replacement := subscriptionState{ID: id(), Revision: 5, Target: string(instance), Status: "active"}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request struct {
+					Operation string `json:"operation"`
+					subscriptionState
+				}
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Error(err)
+					return
+				}
+				switch request.Operation {
+				case "renew":
+					_ = json.NewEncoder(w).Encode(map[string]string{"status": "active"})
+				case "current":
+					if request.ID != "" || request.Revision != 0 {
+						t.Error("lookup used the stale binding")
+					}
+					_ = json.NewEncoder(w).Encode(current)
+				case "subscribe":
+					if status != "expired" || request.ID != current.ID || request.Revision != current.Revision {
+						t.Error("resubscribe did not use the current expired binding")
+					}
+					_ = json.NewEncoder(w).Encode(replacement)
+				default:
+					t.Errorf("unexpected operation %q", request.Operation)
+				}
+			}))
+			defer server.Close()
+			worker := Worker{config: Config{ProjectID: id()}, client: &Client{BaseURL: server.URL, HTTP: server.Client()}}
+			got, err := worker.renewSubscription(t.Context(), instance, initial)
+			if status == "expired" && (got != replacement || err != nil) {
+				t.Fatalf("resubscribe: got %+v, %v", got, err)
+			}
+			if status == "unsubscribed" && (got.ID != "" || err == nil) {
+				t.Fatal("explicit unsubscribe must not be undone by recovery")
+			}
+		})
+	}
+}

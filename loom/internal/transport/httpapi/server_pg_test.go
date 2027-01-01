@@ -285,7 +285,7 @@ func TestWakeupStreamIsBoundToTheRevokedCredential(t *testing.T) {
 	}
 }
 
-func TestCommittedRenewalReplayRequiresCurrentCredentialBinding(t *testing.T) {
+func TestCommittedRenewalRecoveryRequiresCurrentCredentialBinding(t *testing.T) {
 	service, _ := openHTTPFixture(t)
 	ownerA, agentA := mustIdentity(t)
 	ownerB, agentB := mustIdentity(t)
@@ -342,37 +342,43 @@ func TestCommittedRenewalReplayRequiresCurrentCredentialBinding(t *testing.T) {
 	if committed.ID != initialA.ID || committed.Revision != initialA.Revision+1 {
 		t.Fatalf("committed renewal response = %+v, initial=%+v", committed, initialA)
 	}
-	var replay subscriptionResponse
-	if status := doHTTPJSON(t, client, http.MethodPost, server.URL+"/v1/subscriptions", patA.Value, map[string]any{
-		"operation": "renew", "project_id": projectID, "instance_id": instance.ID,
-		"subscription_id": initialA.ID, "revision": initialA.Revision,
-	}, &replay); status != http.StatusOK {
-		t.Fatalf("same-credential stale renewal replay status = %d", status)
+	lookup := func(value string, project, target model.ID, wantStatus int, want subscriptionResponse) {
+		t.Helper()
+		var got subscriptionResponse
+		status := doHTTPJSON(t, client, http.MethodPost, server.URL+"/v1/subscriptions", value, map[string]any{
+			"operation": "current", "project_id": project, "instance_id": target,
+		}, &got)
+		if status != wantStatus || got != want {
+			t.Fatalf("current binding status=%d got=%+v, want %d %+v", status, got, wantStatus, want)
+		}
 	}
-	if replay.ID != committed.ID || replay.Revision != committed.Revision {
-		t.Fatalf("stale renewal replay did not return current binding: %+v, current=%+v", replay, committed)
+	lookup(patA.Value, projectID, instance.ID, http.StatusOK, committed)
+	lookup(patA2.Value, projectID, instance.ID, http.StatusOK, initialA2)
+	lookup(patB.Value, projectID, instance.ID, http.StatusForbidden, subscriptionResponse{})
+	lookup(patA.Value, mustModelID(t), instance.ID, http.StatusForbidden, subscriptionResponse{})
+	lookup(patA.Value, projectID, mustModelID(t), http.StatusNotFound, subscriptionResponse{})
+	lookup("", projectID, instance.ID, http.StatusUnauthorized, subscriptionResponse{})
+	stale := func(value, op string, want int) {
+		t.Helper()
+		status := doHTTPJSON(t, client, http.MethodPost, server.URL+"/v1/subscriptions", value, map[string]any{
+			"operation": op, "project_id": projectID, "instance_id": instance.ID,
+			"subscription_id": initialA.ID, "revision": initialA.Revision,
+		}, nil)
+		if status != want {
+			t.Fatalf("stale %s status=%d, want %d", op, status, want)
+		}
 	}
-	if status := doHTTPJSON(t, client, http.MethodPost, server.URL+"/v1/subscriptions", patA2.Value, map[string]any{
-		"operation": "renew", "project_id": projectID, "instance_id": instance.ID,
-		"subscription_id": initialA.ID, "revision": initialA.Revision,
-	}, nil); status == http.StatusOK {
-		t.Fatal("another credential renewed credential A's binding")
-	}
-	if status := doHTTPJSON(t, client, http.MethodPost, server.URL+"/v1/subscriptions", patB.Value, map[string]any{
-		"operation": "renew", "project_id": projectID, "instance_id": instance.ID,
-		"subscription_id": initialA.ID, "revision": initialA.Revision,
-	}, nil); status == http.StatusOK {
-		t.Fatal("another owner renewed credential A's binding")
-	}
+	stale(patA.Value, "renew", http.StatusConflict)
+	stale(patA2.Value, "renew", http.StatusConflict)
+	stale(patB.Value, "renew", http.StatusNotFound)
+	stale(patA2.Value, "current", http.StatusBadRequest)
+	lookup(patA.Value, projectID, instance.ID, http.StatusOK, committed)
 	if status := doHTTPJSON(t, client, http.MethodPost, server.URL+"/v1/tokens/revoke", patA.Value, nil, nil); status != http.StatusOK {
 		t.Fatalf("credential A revoke status = %d", status)
 	}
-	if status := doHTTPJSON(t, client, http.MethodPost, server.URL+"/v1/subscriptions", patA.Value, map[string]any{
-		"operation": "renew", "project_id": projectID, "instance_id": instance.ID,
-		"subscription_id": initialA.ID, "revision": initialA.Revision,
-	}, nil); status != http.StatusUnauthorized {
-		t.Fatalf("revoked credential stale renewal status = %d", status)
-	}
+	stale(patA.Value, "renew", http.StatusUnauthorized)
+	lookup(patA.Value, projectID, instance.ID, http.StatusUnauthorized, subscriptionResponse{})
+	lookup(patA2.Value, projectID, instance.ID, http.StatusOK, initialA2)
 }
 
 func TestAgentLifecycleHeartbeatAndDeregisterHTTP(t *testing.T) {

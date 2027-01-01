@@ -73,11 +73,37 @@ type Subscription struct {
 	Expires  time.Time `json:"expires_at"`
 }
 
-func subscription(ctx context.Context, tx *sql.Tx, a A3A4Actor, key string) (Subscription, error) {
+func subscriptionFilters(a A3A4Actor) ([]byte, error) {
+	_, filters, err := digestJSON(map[string]any{
+		"audience": audience(a), "event": "dispatch.offered",
+		"authorization_binding": map[string]any{
+			"project_id": a.ProjectID, "credential_id": a.CredentialID, "credential_version": a.CredentialVersion,
+			"grant_id": a.GrantID, "grant_version": a.GrantVersion,
+		},
+	})
+	return filters, err
+}
+
+func subscription(ctx context.Context, tx *sql.Tx, p ProjectSubscriptionActor) (Subscription, error) {
+	filters, err := subscriptionFilters(p.principal())
+	if err != nil {
+		return Subscription{}, err
+	}
+	// The binding key and audience already include the project. Only a
+	// genuinely absent project_id can be upgraded from the legacy filter.
+	// Distinguish a mismatch from an absent row so subscribe cannot replace it.
 	var b Subscription
-	err := tx.QueryRowContext(ctx, `SELECT s.subscription_id,s.revision,CASE WHEN s.status='active' AND s.expires_at<=clock_timestamp() THEN 'expired' ELSE s.status END,s.target_ref,s.expires_at
+	var matches bool
+	err = tx.QueryRowContext(ctx, `SELECT s.subscription_id,s.revision,
+ CASE WHEN s.status='active' AND s.expires_at<=clock_timestamp() THEN 'expired' ELSE s.status END,s.target_ref,s.expires_at,
+ s.agent_id=$3 AND s.target_ref=$4 AND (s.filters @> $5::jsonb OR
+   (NOT (s.filters->'authorization_binding' ? 'project_id') AND s.filters @> ($5::jsonb #- '{authorization_binding,project_id}')))
  FROM subscriptions s JOIN subscription_bindings b ON b.owner_id=s.owner_id AND b.current_subscription_id=s.subscription_id AND b.binding_key=s.binding_key AND b.revision=s.revision
- WHERE s.owner_id=$1 AND s.binding_key=$2`, a.OwnerID, key).Scan(&b.ID, &b.Revision, &b.Status, &b.Target, &b.Expires)
+ WHERE s.owner_id=$1 AND s.binding_key=$2 FOR UPDATE OF s`, p.OwnerID, p.key(), p.AgentID, p.Destination, filters).
+		Scan(&b.ID, &b.Revision, &b.Status, &b.Target, &b.Expires, &matches)
+	if err == nil && !matches {
+		return Subscription{}, operationError(model.ErrorPermissionDenied, nil)
+	}
 	return b, err
 }
 
@@ -88,7 +114,7 @@ func (s *A3A4Store) Bind(ctx context.Context, p ProjectSubscriptionActor, op str
 	err := s.project(ctx, p, "assignment.subscribe", nil, func(tx *sql.Tx) error {
 		key := p.key()
 
-		old, err := subscription(ctx, tx, a, key)
+		old, err := subscription(ctx, tx, p)
 		if err != nil && (!errors.Is(err, sql.ErrNoRows) || op != "subscribe") {
 			return err
 		}
@@ -96,14 +122,7 @@ func (s *A3A4Store) Bind(ctx context.Context, p ProjectSubscriptionActor, op str
 			b = old
 			return nil
 		}
-		if old.Revision != expected.Revision || old.ID != expected.ID {
-			if op == "renew" && expected.ID != "" && expected.ID == old.ID && expected.Revision > 0 && expected.Revision < old.Revision && expected.Target == p.Destination && old.Target == p.Destination && (old.Status == "active" || old.Status == "expired") {
-				// A renewal may have committed even when its HTTP response did not
-				// reach the worker. Replaying that older revision for the same
-				// current binding returns the current state without renewing again.
-				b = old
-				return nil
-			}
+		if old.Revision != expected.Revision || old.ID != expected.ID || expected.Target != p.Destination {
 			return operationError(model.ErrorConflict, nil)
 		}
 		if ttl.Microseconds() <= 0 && op != "unsubscribe" {
@@ -111,7 +130,7 @@ func (s *A3A4Store) Bind(ctx context.Context, p ProjectSubscriptionActor, op str
 		}
 		switch op {
 		case "subscribe":
-			if old.Status == "active" || expected.Target != p.Destination {
+			if old.Status == "active" {
 				return operationError(model.ErrorConflict, nil)
 			}
 			if old.Status == "expired" {
@@ -123,7 +142,7 @@ func (s *A3A4Store) Bind(ctx context.Context, p ProjectSubscriptionActor, op str
 			if err != nil {
 				return err
 			}
-			_, filters, err := digestJSON(map[string]any{"audience": audience(a), "authorization_binding": map[string]any{"project_id": p.ProjectID, "credential_id": a.CredentialID, "credential_version": a.CredentialVersion, "grant_id": a.GrantID, "grant_version": a.GrantVersion}, "event": "dispatch.offered"})
+			filters, err := subscriptionFilters(a)
 			if err != nil {
 				return err
 			}
@@ -139,10 +158,8 @@ func (s *A3A4Store) Bind(ctx context.Context, p ProjectSubscriptionActor, op str
 		case "renew", "unsubscribe":
 			r, err := tx.ExecContext(ctx, `UPDATE subscriptions SET revision=revision+1,updated_at=now(),status=CASE WHEN $4 THEN 'unsubscribed' ELSE 'active' END,
  expires_at=CASE WHEN $4 THEN expires_at ELSE clock_timestamp()+$5*interval '1 microsecond' END,
- filters=CASE WHEN $4 THEN filters ELSE jsonb_set(filters,'{authorization_binding,project_id}',to_jsonb($6::text),true) END
- WHERE owner_id=$1 AND subscription_id=$2 AND revision=$3 AND status='active' AND expires_at>clock_timestamp()
- AND ($4 OR (jsonb_typeof(filters)='object' AND jsonb_typeof(filters->'authorization_binding')='object'
- AND (filters->'authorization_binding'->>'project_id' IS NULL OR filters->'authorization_binding'->>'project_id'=$6::text)))`, a.OwnerID, old.ID, old.Revision, op == "unsubscribe", ttl.Microseconds(), string(p.ProjectID))
+ filters=CASE WHEN $4 THEN filters ELSE jsonb_set(filters,'{authorization_binding,project_id}',to_jsonb($6::text)) END
+ WHERE owner_id=$1 AND subscription_id=$2 AND revision=$3 AND status='active' AND expires_at>clock_timestamp()`, a.OwnerID, old.ID, old.Revision, op == "unsubscribe", ttl.Microseconds(), string(p.ProjectID))
 			if err != nil {
 				return err
 			}
@@ -155,7 +172,7 @@ func (s *A3A4Store) Bind(ctx context.Context, p ProjectSubscriptionActor, op str
 		default:
 			return operationError(model.ErrorInvalidArgument, nil)
 		}
-		b, err = subscription(ctx, tx, a, key)
+		b, err = subscription(ctx, tx, p)
 		if err != nil {
 			return err
 		}
@@ -257,7 +274,7 @@ func (s *A3A4Store) Dequeue(ctx context.Context, p ProjectSubscriptionActor) (In
 	var event model.ID
 	err := s.project(ctx, p, "assignment.subscribe", nil, func(tx *sql.Tx) error {
 		var err error
-		b, err = subscription(ctx, tx, a, p.key())
+		b, err = subscription(ctx, tx, p)
 		if err != nil {
 			return err
 		}

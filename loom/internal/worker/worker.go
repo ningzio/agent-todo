@@ -86,14 +86,9 @@ func (worker *Worker) Run(ctx context.Context) error {
 	worker.instance = instance
 	worker.mu.Unlock()
 	defer worker.deregister()
-	var sub subscriptionState
-	if err := worker.client.JSON(ctx, http.MethodPost, "/v1/subscriptions", map[string]any{
-		"operation": "subscribe", "project_id": worker.config.ProjectID, "instance_id": instance.ID,
-	}, &sub); err != nil {
+	sub, err := worker.requestSubscription(ctx, instance.ID, "subscribe", subscriptionState{})
+	if err != nil {
 		return err
-	}
-	if sub.ID == "" {
-		return errors.New("hub returned an empty subscription ID")
 	}
 	worker.mu.Lock()
 	worker.subscription = sub
@@ -134,34 +129,60 @@ func (worker *Worker) keepAlive(ctx context.Context) {
 			instance, sub := worker.instance, worker.subscription
 			worker.mu.Unlock()
 			_ = worker.client.JSON(ctx, http.MethodPost, "/v1/agents/heartbeat", map[string]any{"instance_id": instance.ID, "instance_generation": instance.Generation}, nil)
-			var renewed subscriptionState
-			err := worker.client.JSON(ctx, http.MethodPost, "/v1/subscriptions", map[string]any{
-				"operation": "renew", "project_id": worker.config.ProjectID, "instance_id": instance.ID,
-				"subscription_id": sub.ID, "revision": sub.Revision,
-			}, &renewed)
-			if err == nil && renewed.ID == "" {
-				err = errors.New("hub returned an empty subscription ID while renewing")
-			}
+			renewed, err := worker.renewSubscription(ctx, instance.ID, sub)
 			if err != nil {
-				log.Printf("loom worker subscription renewal failed; attempting to resubscribe: %v", err)
-				renewed = subscriptionState{}
-				err = worker.client.JSON(ctx, http.MethodPost, "/v1/subscriptions", map[string]any{
-					"operation": "subscribe", "project_id": worker.config.ProjectID, "instance_id": instance.ID,
-					"subscription_id": sub.ID, "revision": sub.Revision,
-				}, &renewed)
-				if err == nil && renewed.ID == "" {
-					err = errors.New("hub returned an empty subscription ID while resubscribing")
+				if ctx.Err() != nil {
+					return
 				}
-				if err != nil {
-					log.Printf("loom worker subscription resubscribe failed; will retry: %v", err)
-					continue
-				}
+				log.Printf("loom worker subscription recovery failed, will retry: %v", err)
+				continue
 			}
 			worker.mu.Lock()
 			worker.subscription = renewed
 			worker.mu.Unlock()
 		}
 	}
+}
+
+func (worker *Worker) requestSubscription(ctx context.Context, instance model.ID, operation string, expected subscriptionState) (subscriptionState, error) {
+	body := map[string]any{"operation": operation, "project_id": worker.config.ProjectID, "instance_id": instance}
+	if expected.ID != "" {
+		body["subscription_id"], body["revision"] = expected.ID, expected.Revision
+	}
+	var sub subscriptionState
+	if err := worker.client.JSON(ctx, http.MethodPost, "/v1/subscriptions", body, &sub); err != nil {
+		return subscriptionState{}, err
+	}
+	if sub.ID == "" || sub.Revision < 1 || sub.Target != string(instance) {
+		return subscriptionState{}, errors.New("hub returned an invalid subscription binding")
+	}
+	return sub, nil
+}
+
+func (worker *Worker) renewSubscription(ctx context.Context, instance model.ID, sub subscriptionState) (subscriptionState, error) {
+	renewed, err := worker.requestSubscription(ctx, instance, "renew", sub)
+	if err == nil || ctx.Err() != nil {
+		return renewed, err
+	}
+	log.Printf("loom worker subscription renewal failed, checking current binding before resubscribe: %v", err)
+
+	// The renewal or a previous replacement may have committed before its
+	// reply was lost. Read the authenticated route once per heartbeat. Never
+	// guess a revision or replace a newer live subscription.
+	current, lookupErr := worker.requestSubscription(ctx, instance, "current", subscriptionState{})
+	if lookupErr == nil {
+		switch current.Status {
+		case "active":
+			if current.Revision > sub.Revision {
+				return current, nil
+			}
+		case "expired":
+			sub = current
+		default:
+			return subscriptionState{}, errors.New("subscription is no longer renewable")
+		}
+	}
+	return worker.requestSubscription(ctx, instance, "subscribe", sub)
 }
 
 func (worker *Worker) deregister() {

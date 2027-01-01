@@ -349,239 +349,253 @@ func TestWorkerResubscribesAfterExpiredSubscriptionAndRecoversWakeup(t *testing.
 }
 
 func TestWorkerRecoversAfterCommittedRenewalResponseIsLost(t *testing.T) {
-	service, db, _ := openWorkerFixtureWithData(t)
-	owner, agent, project := newWorkerIdentity(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
-	issued, err := service.IssuePAT(ctx, owner, agent, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewServer(httpapi.New(service))
-	defer server.Close()
-	type readyState struct {
-		instance hub.AgentInstance
-		sub      subscriptionState
-	}
-	ready := make(chan readyState, 1)
-	droppedRenewal := make(chan subscriptionState, 1)
-	var dropNext atomic.Bool
-	var worker *Worker
-	worker, err = New(Config{
-		HubURL: server.URL, PAT: issued.Value, ProjectID: project, Name: "lost renewal reply",
-		Capabilities: []string{"shell.exec"}, Heartbeat: 60 * time.Millisecond, RetryDelay: 10 * time.Millisecond,
-		OnReady: func(instance hub.AgentInstance) {
-			worker.mu.Lock()
-			sub := worker.subscription
-			worker.mu.Unlock()
-			ready <- readyState{instance: instance, sub: sub}
-			dropNext.Store(true)
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	worker.client.HTTP.Transport = roundTripperFunc(func(request *http.Request) (*http.Response, error) {
-		if request.Method == http.MethodPost && request.URL.Path == "/v1/subscriptions" && dropNext.CompareAndSwap(true, false) {
-			response, err := http.DefaultTransport.RoundTrip(request)
-			if err != nil {
-				return nil, err
-			}
-			if response.StatusCode < 200 || response.StatusCode >= 300 {
-				return response, nil
-			}
-			body, readErr := io.ReadAll(response.Body)
-			_ = response.Body.Close()
-			if readErr != nil {
-				return nil, readErr
-			}
-			var committed subscriptionState
-			if err := json.Unmarshal(body, &committed); err != nil {
-				return nil, err
-			}
-			droppedRenewal <- committed
-			return nil, errors.New("injected loss after committed renewal response")
+	for _, expire := range []bool{false, true} {
+		name := "live renewal"
+		if expire {
+			name = "expired renewal and lost replacement reply"
 		}
-		return http.DefaultTransport.RoundTrip(request)
-	})
-	finished := make(chan error, 1)
-	go func() { finished <- worker.Run(ctx) }()
-	stopped := false
-	defer func() {
-		if !stopped {
-			cancel()
-			select {
-			case err := <-finished:
-				if err != nil {
-					t.Errorf("worker returned after cancellation: %v", err)
+		t.Run(name, func(t *testing.T) {
+			f := newSubscriptionFixture(t)
+			dropped := make(chan subscriptionState, 1)
+			resume := make(chan struct{})
+			var lostRenewal, lostReplacement atomic.Bool
+			var reads atomic.Int32
+			f.worker.client.HTTP.Transport = roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+				if request.URL.Path != "/v1/subscriptions" {
+					return http.DefaultTransport.RoundTrip(request)
 				}
-			case <-time.After(2 * time.Second):
-				t.Error("worker did not stop after test cancellation")
+				body, err := request.GetBody()
+				if err != nil {
+					return nil, err
+				}
+				var operation struct {
+					Operation string   `json:"operation"`
+					ID        model.ID `json:"subscription_id"`
+				}
+				err = json.NewDecoder(body).Decode(&operation)
+				_ = body.Close()
+				if err != nil {
+					return nil, err
+				}
+				if operation.Operation == "current" {
+					reads.Add(1)
+				}
+				response, err := http.DefaultTransport.RoundTrip(request)
+				if err != nil || response.StatusCode != http.StatusOK {
+					return response, err
+				}
+				firstRenewal := operation.Operation == "renew" && lostRenewal.CompareAndSwap(false, true)
+				replacement := expire && operation.Operation == "subscribe" && operation.ID != "" && lostReplacement.CompareAndSwap(false, true)
+				if !firstRenewal && !replacement {
+					return response, nil
+				}
+				var committed subscriptionState
+				err = json.NewDecoder(response.Body).Decode(&committed)
+				_ = response.Body.Close()
+				if err != nil {
+					return nil, err
+				}
+				if firstRenewal {
+					dropped <- committed
+					select {
+					case <-resume:
+					case <-request.Context().Done():
+						return nil, request.Context().Err()
+					}
+				}
+				return nil, errors.New("injected lost committed " + operation.Operation + " response")
+			})
+			initial := f.start(t, nil)
+			var committed subscriptionState
+			select {
+			case committed = <-dropped:
+			case <-f.ctx.Done():
+				t.Fatal("no committed renewal to drop")
 			}
-		}
-	}()
-	var started readyState
-	select {
-	case started = <-ready:
-	case <-ctx.Done():
-		t.Fatal("worker did not become ready")
+			var stored int64
+			if err := f.db.QueryRowContext(f.ctx, `SELECT revision FROM subscriptions WHERE owner_id=$1 AND subscription_id=$2`, f.owner, initial.ID).Scan(&stored); err != nil {
+				t.Fatal(err)
+			}
+			if committed.ID != initial.ID || committed.Revision != initial.Revision+1 || stored != committed.Revision {
+				t.Fatalf("initial=%+v dropped=%+v stored revision=%d", initial, committed, stored)
+			}
+			// The transport holds the lost response until expiry and queueing
+			// are visible in PostgreSQL. Recovery cannot win a timing race.
+			if expire {
+				if _, err := f.db.ExecContext(f.ctx, `UPDATE subscriptions SET expires_at=clock_timestamp() WHERE owner_id=$1 AND subscription_id=$2`, f.owner, committed.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			queued := f.enqueue(t, "queued during recovery")
+			close(resume)
+			wantRows, wantReads := 1, int32(1)
+			if expire {
+				wantRows, wantReads = 2, 2
+			}
+			// A subsequent successful renewal proves the worker retained the
+			// recovered ID and revision, even if the replacement reply was lost.
+			minRev := committed.Revision + int64(wantRows)
+			f.await(t, func() bool {
+				sub := f.current()
+				return sub.Status == "active" && sub.Revision >= minRev && sub.Expires.After(time.Now()) &&
+					sub.ID != "" && (sub.ID != initial.ID) == expire
+			}, "worker did not renew its recovered binding")
+			if lostReplacement.Load() != expire || reads.Load() != wantReads {
+				t.Fatalf("lost replacement=%v binding reads=%d, want %v/%d", lostReplacement.Load(), reads.Load(), expire, wantReads)
+			}
+			var total, active, current int
+			if err := f.db.QueryRowContext(f.ctx, `SELECT count(*),
+ count(*) FILTER (WHERE s.status='active' AND s.expires_at>clock_timestamp()),
+ count(*) FILTER (WHERE s.subscription_id=$2 AND b.revision=s.revision)
+ FROM subscriptions s LEFT JOIN subscription_bindings b ON b.owner_id=s.owner_id AND b.binding_key=s.binding_key AND b.current_subscription_id=s.subscription_id
+ WHERE s.owner_id=$1`, f.owner, f.current().ID).Scan(&total, &active, &current); err != nil {
+				t.Fatal(err)
+			}
+			if total != wantRows || active != 1 || current != 1 {
+				t.Fatalf("subscriptions total/active/current = %d/%d/%d, want %d/1/1", total, active, current, wantRows)
+			}
+			f.awaitResult(t, queued)
+			f.awaitResult(t, f.enqueue(t, "new task after recovery"))
+		})
 	}
-	if started.sub.ID == "" {
-		t.Fatal("initial subscription ID is empty")
-	}
-	var committed subscriptionState
-	select {
-	case committed = <-droppedRenewal:
-	case <-ctx.Done():
-		t.Fatal("committed renewal response was not dropped")
-	}
-	if committed.ID != started.sub.ID || committed.Revision != started.sub.Revision+1 {
-		t.Fatalf("dropped response did not follow a committed renewal: initial=%+v committed=%+v", started.sub, committed)
-	}
-	var storedRevision int64
-	if err := db.QueryRowContext(ctx, `SELECT revision FROM subscriptions WHERE owner_id=$1 AND subscription_id=$2`, owner, committed.ID).Scan(&storedRevision); err != nil || storedRevision != committed.Revision {
-		t.Fatalf("persisted revision after lost reply = %d, want %d, %v", storedRevision, committed.Revision, err)
-	}
-	if _, err := db.ExecContext(ctx, `UPDATE subscriptions SET expires_at=clock_timestamp()+interval '30 milliseconds' WHERE owner_id=$1 AND subscription_id=$2`, owner, committed.ID); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	var recovered subscriptionState
-	for time.Now().Before(deadline) {
-		worker.mu.Lock()
-		recovered = worker.subscription
-		worker.mu.Unlock()
-		if recovered.ID != "" && recovered.ID != committed.ID && recovered.Revision > committed.Revision && recovered.Status == "active" && recovered.Expires.After(time.Now()) {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if recovered.ID == "" || recovered.ID == committed.ID || recovered.Revision <= committed.Revision || recovered.Status != "active" || !recovered.Expires.After(time.Now()) {
-		t.Fatalf("worker did not recover an active current binding: initial=%+v committed=%+v recovered=%+v", started.sub, committed, recovered)
-	}
-	client, err := NewClient(server.URL, issued.Value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var workflow hub.Workflow
-	if err := client.JSON(ctx, http.MethodPost, "/v1/workflows", hub.WorkflowRequest{
-		ProjectID: project, Name: "wake after lost renewal reply", RequiredCapabilities: []string{"shell.exec"},
-		Command: []string{"sh", "-c", `echo renewal-recovered`},
-	}, &workflow); err != nil {
-		t.Fatal(err)
-	}
-	deadline = time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if err := client.JSON(ctx, http.MethodGet, "/v1/workflows/"+string(workflow.ID), nil, &workflow); err == nil && workflow.Status == "succeeded" && workflow.ResultID != "" {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if workflow.Status != "succeeded" || workflow.TaskStatus != "succeeded" || workflow.ResultID == "" {
-		t.Fatalf("worker did not receive wake-up after lost committed renewal: %+v", workflow)
-	}
-	cancel()
-	if err := <-finished; err != nil {
-		t.Fatalf("worker returned after cancellation: %v", err)
-	}
-	stopped = true
 }
 
 func TestWorkerRenewsLegacySubscriptionFilterAndRecoversWakeup(t *testing.T) {
+	f := newSubscriptionFixture(t)
+	initial := f.start(t, func(sub subscriptionState) error {
+		// OnReady runs before both keepAlive and the first SSE request.
+		var present bool
+		err := f.db.QueryRowContext(f.ctx, `UPDATE subscriptions SET filters=filters #- '{authorization_binding,project_id}'
+ WHERE owner_id=$1 AND subscription_id=$2 RETURNING filters->'authorization_binding' ? 'project_id'`, f.owner, sub.ID).Scan(&present)
+		if err == nil && present {
+			return errors.New("legacy fixture still has project_id")
+		}
+		return err
+	})
+	f.await(t, func() bool {
+		var project string
+		var revision int64
+		err := f.db.QueryRowContext(f.ctx, `SELECT coalesce(filters#>>'{authorization_binding,project_id}',''),revision
+ FROM subscriptions WHERE owner_id=$1 AND subscription_id=$2`, f.owner, initial.ID).Scan(&project, &revision)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return project == string(f.project) && revision > initial.Revision && f.current().ID == initial.ID
+	}, "legacy subscription was not upgraded in place")
+	f.awaitResult(t, f.enqueue(t, "new task after filter upgrade"))
+}
+
+type subscriptionFixture struct {
+	ctx            context.Context
+	cancel         context.CancelFunc
+	db             *sql.DB
+	owner, project model.ID
+	worker         *Worker
+	client         *Client
+}
+
+func newSubscriptionFixture(t *testing.T) *subscriptionFixture {
+	t.Helper()
 	service, db, _ := openWorkerFixtureWithData(t)
 	owner, agent, project := newWorkerIdentity(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	issued, err := service.IssuePAT(ctx, owner, agent, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(httpapi.New(service))
-	defer server.Close()
-	type readyState struct {
-		subID model.ID
-		err   error
-	}
-	ready := make(chan readyState, 1)
-	var worker *Worker
-	worker, err = New(Config{
-		HubURL: server.URL, PAT: issued.Value, ProjectID: project, Name: "legacy subscription filter",
-		Capabilities: []string{"shell.exec"}, Heartbeat: 60 * time.Millisecond, RetryDelay: 10 * time.Millisecond,
-		OnReady: func(hub.AgentInstance) {
-			worker.mu.Lock()
-			sub := worker.subscription
-			worker.mu.Unlock()
-			_, err := db.ExecContext(ctx, `UPDATE subscriptions SET filters=jsonb_set(filters,'{authorization_binding}',(filters->'authorization_binding')-'project_id',true) WHERE owner_id=$1 AND subscription_id=$2`, owner, sub.ID)
-			ready <- readyState{subID: sub.ID, err: err}
-		},
+	t.Cleanup(server.Close)
+	worker, err := New(Config{
+		HubURL: server.URL, PAT: issued.Value, ProjectID: project, Name: "subscription recovery",
+		Capabilities: []string{"shell.exec"}, Heartbeat: 80 * time.Millisecond, RetryDelay: 20 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
-	}
-	finished := make(chan error, 1)
-	go func() { finished <- worker.Run(ctx) }()
-	stopped := false
-	defer func() {
-		if !stopped {
-			cancel()
-			select {
-			case err := <-finished:
-				if err != nil {
-					t.Errorf("worker returned after cancellation: %v", err)
-				}
-			case <-time.After(2 * time.Second):
-				t.Error("worker did not stop after test cancellation")
-			}
-		}
-	}()
-	var started readyState
-	select {
-	case started = <-ready:
-	case <-ctx.Done():
-		t.Fatal("worker did not become ready")
-	}
-	if started.err != nil {
-		t.Fatalf("construct legacy filter: %v", started.err)
-	}
-	var projectInFilter string
-	var revision int64
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		err := db.QueryRowContext(ctx, `SELECT COALESCE(filters->'authorization_binding'->>'project_id',''),revision FROM subscriptions WHERE owner_id=$1 AND subscription_id=$2`, owner, started.subID).Scan(&projectInFilter, &revision)
-		if err == nil && projectInFilter == string(project) && revision > 1 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if projectInFilter != string(project) || revision <= 1 {
-		t.Fatalf("legacy filter was not upgraded: project=%q revision=%d", projectInFilter, revision)
 	}
 	client, err := NewClient(server.URL, issued.Value)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return &subscriptionFixture{ctx: ctx, cancel: cancel, db: db, owner: owner, project: project, worker: worker, client: client}
+}
+
+func (f *subscriptionFixture) current() subscriptionState {
+	f.worker.mu.Lock()
+	defer f.worker.mu.Unlock()
+	return f.worker.subscription
+}
+
+func (f *subscriptionFixture) start(t *testing.T, prepare func(subscriptionState) error) subscriptionState {
+	t.Helper()
+	ready := make(chan error, 1)
+	f.worker.config.OnReady = func(hub.AgentInstance) {
+		var err error
+		if prepare != nil {
+			err = prepare(f.current())
+		}
+		ready <- err
+	}
+	finished := make(chan error, 1)
+	go func() { finished <- f.worker.Run(f.ctx) }()
+	t.Cleanup(func() {
+		f.cancel()
+		select {
+		case err := <-finished:
+			if err != nil {
+				t.Errorf("worker returned: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("worker shutdown timed out")
+		}
+	})
+	select {
+	case err := <-ready:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-f.ctx.Done():
+		t.Fatal("worker did not become ready")
+	}
+	return f.current()
+}
+
+func (f *subscriptionFixture) enqueue(t *testing.T, name string) model.ID {
+	t.Helper()
 	var workflow hub.Workflow
-	if err := client.JSON(ctx, http.MethodPost, "/v1/workflows", hub.WorkflowRequest{
-		ProjectID: project, Name: "wake after legacy filter upgrade", RequiredCapabilities: []string{"shell.exec"},
-		Command: []string{"sh", "-c", `echo legacy-filter-recovered`},
+	if err := f.client.JSON(f.ctx, http.MethodPost, "/v1/workflows", hub.WorkflowRequest{
+		ProjectID: f.project, Name: name, RequiredCapabilities: []string{"shell.exec"}, Command: []string{"echo", name},
 	}, &workflow); err != nil {
 		t.Fatal(err)
 	}
-	deadline = time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if err := client.JSON(ctx, http.MethodGet, "/v1/workflows/"+string(workflow.ID), nil, &workflow); err == nil && workflow.Status == "succeeded" && workflow.ResultID != "" {
-			break
+	return workflow.ID
+}
+
+func (f *subscriptionFixture) awaitResult(t *testing.T, id model.ID) {
+	t.Helper()
+	f.await(t, func() bool {
+		var workflow hub.Workflow
+		if err := f.client.JSON(f.ctx, http.MethodGet, "/v1/workflows/"+string(id), nil, &workflow); err != nil {
+			t.Fatal(err)
 		}
-		time.Sleep(20 * time.Millisecond)
+		return workflow.Status == "succeeded" && workflow.TaskStatus == "succeeded" && workflow.ResultID != ""
+	}, "worker did not complete "+string(id))
+}
+
+func (f *subscriptionFixture) await(t *testing.T, condition func() bool, failure string) {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for !condition() {
+		select {
+		case <-deadline:
+			t.Fatal(failure, f.current())
+		case <-f.ctx.Done():
+			t.Fatal(f.ctx.Err())
+		case <-ticker.C:
+		}
 	}
-	if workflow.Status != "succeeded" || workflow.TaskStatus != "succeeded" || workflow.ResultID == "" {
-		t.Fatalf("worker did not receive wake-up after legacy filter upgrade: %+v", workflow)
-	}
-	cancel()
-	if err := <-finished; err != nil {
-		t.Fatalf("worker returned after cancellation: %v", err)
-	}
-	stopped = true
 }
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)
