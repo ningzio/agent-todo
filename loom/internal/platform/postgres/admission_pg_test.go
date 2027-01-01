@@ -158,7 +158,6 @@ func TestAdmission(t *testing.T) {
 func (f *pgCase) finishStarted() {
 	_, e := f.first.SubmitResult(f.ctx, f.req.Actor, f.req.LeaseID, f.result, "finish", []byte("{}"))
 	mustPG(f.t, e)
-	mustPG(f.t, f.first.ConfirmStop(f.ctx, f.alloc(), f.proof("stop", f.alloc())))
 }
 
 func TestOwnerStreamPressure(t *testing.T) {

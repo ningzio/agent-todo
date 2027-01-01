@@ -157,7 +157,7 @@ func (f *pgCase) read(label string) readings {
  WHERE l.owner_id=$1 AND t.active_lease_id=l.lease_id AND t.fence=l.fence AND l.expires_at>clock_timestamp()
  AND g.status='active' AND c.status='active' AND s.status='active' AND g.version::text=l.permission_ceiling->>'grant_version'
  AND c.version::text=l.permission_ceiling->>'credential_version' AND s.version::text=l.permission_ceiling->>'session_version'),
- (SELECT count(*) FROM physical_slots WHERE owner_id=$1 AND status='occupied'),
+ (SELECT count(*) FROM physical_slots WHERE owner_id=$1 AND status IN ('occupied','quarantine')),
  (SELECT count(*) FROM budget_requests WHERE owner_id=$1 AND requested_units=3 AND status='reserved'),
  (SELECT count(*) FROM budget_reservations WHERE owner_id=$1 AND reserved_units=3 AND status='reserved'),
  (SELECT count(*) FROM budget_request_reservations WHERE owner_id=$1 AND reserved_units=3 AND status='reserved'),
@@ -167,7 +167,7 @@ func (f *pgCase) read(label string) readings {
 		Scan(&r.Grants, &r.ActiveGrants, &r.GrantV, &r.Generation, &r.GuardRows, &r.GuardV, &r.CredentialV, &r.SessionV, &r.Attempts, &r.Leases, &r.Effective, &r.Slots, &r.Requests, &r.Totals, &r.Shares, &r.Units, &r.Receipts, &r.Results, &r.ActiveSubscriptions)
 	mustPG(f.t, err)
 	f.t.Logf("%s %+v", label, r)
-	if r.Grants > 1 || r.GuardRows > 1 || r.GrantV != r.Generation || r.GuardV != r.GrantV || r.Leases > 1 || r.Leases != r.Attempts || r.Leases != r.Slots || r.Leases != r.Requests || r.Totals != 4*r.Leases || r.Shares != r.Totals || r.Units != 3*r.Totals {
+	if r.Grants > 1 || r.GuardRows > 1 || r.GrantV != r.Generation || r.GuardV != r.GrantV || r.Leases > 1 || r.Leases != r.Attempts || r.Slots > r.Leases || r.Leases != r.Requests || r.Totals != 4*r.Leases || r.Shares != r.Totals || r.Units != 3*r.Totals {
 		f.t.Fatal("inconsistent grant or reservations")
 	}
 	return r

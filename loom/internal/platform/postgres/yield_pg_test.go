@@ -45,10 +45,6 @@ func (f *pgCase) finish(r ClaimRequest) {
 	}
 	_, err = f.first.SubmitResult(f.ctx, r.Actor, r.LeaseID, fixtureID(f.t), string(r.LeaseID), raw)
 	mustPG(f.t, err)
-	p := f.alloc()
-	p.Attempt = r.AttemptID
-	p.Slot = r.SlotID
-	mustPG(f.t, f.first.ConfirmStop(f.ctx, p, f.proof("stop", p)))
 }
 
 func TestYield(t *testing.T) {

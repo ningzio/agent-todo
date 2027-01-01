@@ -286,7 +286,9 @@ func (s *A3A4Store) EditRound(ctx context.Context, a A3A4Actor, x Expansion, chi
 }
 
 // The workflow is locked for replacement. Withdraw old invitations and fence
-// workers before switching the parent pointer. Only ConfirmStop frees a slot.
+// workers before switching the parent pointer. ConfirmStop releases quarantine
+// after physical termination is verified, while successful submit releases its
+// own occupied slot in the Result transaction.
 func retireRound(ctx context.Context, tx *sql.Tx, a A3A4Actor) ([]model.ID, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT t.task_id FROM tasks t JOIN child_rounds r USING(owner_id,parent_task_id,round_id)
  WHERE t.owner_id=$1 AND t.parent_task_id=$2 AND r.status='active'

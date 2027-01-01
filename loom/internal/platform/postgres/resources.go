@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/ningzio/agent-todo/loom/model"
@@ -15,6 +16,22 @@ type Allocation struct {
 	Owner, Instance, Attempt model.ID
 	Domain, Slot             string
 	Generation               int64
+}
+
+// refreshWorkflowStatus derives the durable Workflow outcome from its Tasks.
+// A cancelled Workflow keeps its established cancellation semantics.
+func refreshWorkflowStatus(ctx context.Context, tx *sql.Tx, owner, workflow model.ID) error {
+	_, err := tx.ExecContext(ctx, `UPDATE workflows w SET status=CASE
+ WHEN w.status='cancelled' THEN 'cancelled'
+ WHEN EXISTS(SELECT 1 FROM tasks t WHERE t.owner_id=w.owner_id AND t.workflow_id=w.workflow_id AND t.status NOT IN ('succeeded','failed','cancelled')) THEN 'running'
+ WHEN EXISTS(SELECT 1 FROM tasks t WHERE t.owner_id=w.owner_id AND t.workflow_id=w.workflow_id AND t.status='failed') THEN 'failed'
+ WHEN NOT EXISTS(SELECT 1 FROM tasks t WHERE t.owner_id=w.owner_id AND t.workflow_id=w.workflow_id AND t.status<>'succeeded') THEN 'succeeded'
+ ELSE w.status END,updated_at=now()
+ WHERE w.owner_id=$1 AND w.workflow_id=$2 AND w.status IN ('open','running','cancelled')`, owner, workflow)
+	if err != nil {
+		return fmt.Errorf("refresh Workflow status: %w", err)
+	}
+	return nil
 }
 
 func (s *A3A4Store) ConfirmStop(ctx context.Context, p Allocation, evidence string) error {
@@ -194,6 +211,9 @@ WHERE t.owner_id=$1 AND t.workflow_id=$2 AND t.status NOT IN ('succeeded','faile
 		if _, err = tx.ExecContext(ctx, `UPDATE tasks SET active_lease_id=NULL,current_dispatch_id=NULL,current_dispatch_generation=NULL,current_result_id=$3,status=CASE WHEN $4 THEN 'cancelled' WHEN execution_failure_count>=3 THEN 'failed' ELSE 'ready' END WHERE owner_id=$1 AND task_id=$2`, a.OwnerID, i.task, result, cancel); err != nil {
 			return err
 		}
+	}
+	if err = refreshWorkflowStatus(ctx, tx, a.OwnerID, a.WorkflowID); err != nil {
+		return err
 	}
 	payload := map[string]any{"cancel_previous": true, "workflow": a.WorkflowID, "whole_workflow": cancel}
 	if lease != "" {

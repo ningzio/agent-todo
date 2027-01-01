@@ -52,8 +52,12 @@ func TestInput(t *testing.T) {
 			case "feedback":
 				_, e := s.SubmitResult(c, a, f.req.LeaseID, f.result, "submit", json.RawMessage("{}"))
 				mustPG(t, e)
-				mustPG(t, s.ConfirmStop(c, f.alloc(), f.proof("stop", f.alloc())))
 				mustPG(t, s.Rework(c, a, f.result, 1, "keep "+old, "use "+next))
+				var workflowStatus string
+				mustPG(t, f.db.QueryRowContext(c, `SELECT status FROM workflows WHERE owner_id=$1 AND workflow_id=$2`, a.OwnerID, a.WorkflowID).Scan(&workflowStatus))
+				if workflowStatus != "running" {
+					t.Fatalf("reworked Workflow status = %q", workflowStatus)
+				}
 				f.exec("UPDATE tasks SET status='ready' WHERE owner_id=$1", a.OwnerID)
 				r := f.offer(a.TaskID, "one")
 				_, e = s.Claim(c, r)

@@ -66,6 +66,11 @@ func TestCLI(t *testing.T) {
 	_, e = f.first.SubmitResult(f.ctx, f.req.Actor, f.req.LeaseID, f.result, "done", json.RawMessage("{}"))
 	mustPG(t, e)
 	call("reconcile", "approved-reconcile", "reconcile committed", true)
+	var workflowStatus string
+	mustPG(t, f.db.QueryRowContext(f.ctx, `SELECT status FROM workflows WHERE owner_id=$1 AND workflow_id=$2`, f.req.Actor.OwnerID, f.req.Actor.WorkflowID).Scan(&workflowStatus))
+	if workflowStatus != "succeeded" {
+		t.Fatalf("task reconciliation changed terminal Workflow status to %q", workflowStatus)
+	}
 	call("rework", "approved-rework", "rework committed", true)
 	call("cancel", "approved-cancel", "cancel committed", true)
 	call("revoke", "approved-revoke", "revoke committed", true)

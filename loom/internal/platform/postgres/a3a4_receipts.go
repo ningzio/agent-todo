@@ -704,6 +704,14 @@ WHERE owner_id = $1 AND attempt_id = $2 AND status = 'running'`, actor.OwnerID, 
 active_lease_id = NULL, updated_at = now() WHERE owner_id = $2 AND task_id = $3 AND active_lease_id = $4`, resultID, actor.OwnerID, actor.TaskID, leaseID); err != nil {
 		return "", fmt.Errorf("publish Task Result pointer: %w", err)
 	}
+	if _, err := tx.ExecContext(ctx, `UPDATE physical_slots SET status='free',attempt_id=NULL,instance_id=NULL,instance_generation=NULL,updated_at=now()
+WHERE owner_id=$1 AND resource_domain=$2 AND slot_id=$3 AND attempt_id=$4 AND instance_id=$5 AND instance_generation=$6 AND status='occupied'`,
+		actor.OwnerID, state.resourceDomain, state.slotID, state.hint.attemptID, actor.InstanceID, actor.InstanceGeneration); err != nil {
+		return "", fmt.Errorf("release completed physical slot: %w", err)
+	}
+	if err := refreshWorkflowStatus(ctx, tx, actor.OwnerID, actor.WorkflowID); err != nil {
+		return "", err
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE leases SET expires_at = now() WHERE owner_id = $1 AND lease_id = $2`, actor.OwnerID, leaseID); err != nil {
 		return "", fmt.Errorf("close completed logical lease: %w", err)
 	}

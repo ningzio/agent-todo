@@ -124,17 +124,17 @@ func TestManifest(t *testing.T) {
 				}
 				f.stop(oldParent)
 				_, A = f.publish(A.Task, m.Round, dir, base, a2)
-				if mode == "dependent" {
+				switch mode {
+				case "dependent":
 					_, B = f.publish(B.Task, m.Round, dir, base, b1)
 					B.Requires = []model.ID{A.Result}
 					if B.Version != 2 {
 						t.Fatal("B was reused")
 					}
-				} else if mode == "conflict" {
-
+				case "conflict":
 					mustPG(t, s.ReworkChild(c, a, ChildTarget{B.Task, m.Round, 1, rev}, B.Result, B.Version, "conflict fixture", "new B"))
 					_, B = f.publish(B.Task, m.Round, dir, base, a1)
-				} else {
+				default:
 					B.Reused = true
 					B.Revalidation = "independent"
 				}
@@ -233,7 +233,6 @@ func (f *pgCase) publish(id model.ID, round model.ID, dir, base, head string) (C
 	}
 	_, e := f.first.SubmitResult(f.ctx, a, r.LeaseID, change.Result, string(r.LeaseID), payload)
 	mustPG(f.t, e)
-	f.stop(r)
 	mustPG(f.t, f.db.QueryRow("SELECT version FROM results WHERE owner_id=$1 AND result_id=$2", a.OwnerID, change.Result).Scan(&change.Version))
 	return r, change
 }
