@@ -596,3 +596,81 @@ func responseStatus(response *http.Response) any {
 	}
 	return response.StatusCode
 }
+
+func TestStreamShutdownEndsAuthenticatedHandlers(t *testing.T) {
+	service, _ := openHTTPFixture(t)
+	owner, agent := mustIdentity(t)
+	project := mustModelID(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	issued, err := service.IssuePAT(ctx, owner, agent, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shutdown, stop := context.WithCancel(ctx)
+	api := NewWithStreamShutdown(shutdown, service)
+	finished := make(chan string, 3)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		api.ServeHTTP(w, r)
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			finished <- r.Method + " " + r.URL.Path
+		}
+	}))
+	defer server.Close()
+	defer stop()
+	client := server.Client()
+	post := func(path string, body, result any, want int) {
+		t.Helper()
+		if status := doHTTPJSON(t, client, http.MethodPost, server.URL+path, issued.Value, body, result); status != want {
+			t.Fatalf("%s status=%d, want %d", path, status, want)
+		}
+	}
+	var instance hub.AgentInstance
+	post("/v1/agents/register", hub.AgentCard{
+		Name: "stream shutdown", Capabilities: map[string]bool{"shell.exec": true}, SlotCapacity: 1,
+	}, &instance, http.StatusCreated)
+	post("/v1/subscriptions", map[string]any{
+		"operation": "subscribe", "project_id": project, "instance_id": instance.ID,
+	}, nil, http.StatusOK)
+	var workflow hub.Workflow
+	post("/v1/workflows", hub.WorkflowRequest{
+		ProjectID: project, Name: "stream shutdown", Command: []string{"echo", "done"}, RequiredCapabilities: []string{"shell.exec"},
+	}, &workflow, http.StatusCreated)
+	post("/v1/tasks/claim", hub.ClaimRequest{
+		WorkflowID: workflow.ID, TaskID: workflow.FinalTaskID, InstanceID: instance.ID, Generation: instance.Generation,
+	}, nil, http.StatusOK)
+
+	wakeups := "/v1/agents/wakeups?project_id=" + string(project) + "&instance_id=" + string(instance.ID)
+	events := "/v1/tasks/" + string(workflow.FinalTaskID) + "/events?instance_id=" + string(instance.ID) + "&instance_generation=" + strconv.FormatInt(instance.Generation, 10)
+	requests := []struct{ method, path string }{{http.MethodGet, wakeups}, {http.MethodGet, events}, {http.MethodHead, wakeups}}
+	for _, stream := range requests {
+		request, err := http.NewRequestWithContext(ctx, stream.method, server.URL+stream.path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Authorization", "Bearer "+issued.Value)
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = response.Body.Close() }()
+		if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != "text/event-stream" {
+			t.Fatalf("stream did not open: %s %s", stream.method, response.Status)
+		}
+	}
+	select {
+	case path := <-finished:
+		t.Fatalf("%s ended before shutdown", path)
+	default:
+	}
+	stop()
+	deadline := time.After(time.Second)
+	for range requests {
+		select {
+		case path := <-finished:
+			t.Logf("stream ended: %s", path)
+		case <-deadline:
+			t.Fatal("authenticated stream still running after shutdown")
+		}
+	}
+}

@@ -26,8 +26,14 @@ type Server struct {
 }
 
 func New(service *hub.Service) *Server {
+	return NewWithStreamShutdown(context.Background(), service)
+}
+
+// NewWithStreamShutdown stops the two long-lived streams when shutdown is
+// cancelled. Ordinary requests keep their original HTTP request contexts.
+func NewWithStreamShutdown(shutdown context.Context, service *hub.Service) *Server {
 	server := &Server{service: service, mux: http.NewServeMux()}
-	server.routes()
+	server.routes(shutdown)
 	return server
 }
 
@@ -35,13 +41,12 @@ func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 	server.mux.ServeHTTP(writer, request)
 }
 
-func (server *Server) routes() {
+func (server *Server) routes(shutdown context.Context) {
 	server.mux.HandleFunc("GET /healthz", server.health)
 	server.mux.HandleFunc("POST /v1/tokens/revoke", server.auth(server.revokeToken))
 	server.mux.HandleFunc("POST /v1/agents/register", server.auth(server.registerAgent))
 	server.mux.HandleFunc("POST /v1/agents/heartbeat", server.auth(server.heartbeat))
 	server.mux.HandleFunc("POST /v1/agents/deregister", server.auth(server.deregister))
-	server.mux.HandleFunc("GET /v1/agents/wakeups", server.auth(server.wakeups))
 	server.mux.HandleFunc("POST /v1/workflows", server.auth(server.createWorkflow))
 	server.mux.HandleFunc("GET /v1/workflows/{workflowID}", server.auth(server.getWorkflow))
 	server.mux.HandleFunc("DELETE /v1/workflows/{workflowID}", server.auth(server.cancelWorkflow))
@@ -50,11 +55,27 @@ func (server *Server) routes() {
 	server.mux.HandleFunc("POST /v1/tasks/progress", server.auth(server.progress))
 	server.mux.HandleFunc("POST /v1/tasks/renew", server.auth(server.renew))
 	server.mux.HandleFunc("POST /v1/tasks/submit", server.auth(server.submit))
-	server.mux.HandleFunc("GET /v1/tasks/{taskID}/events", server.auth(server.taskEvents))
+	RegisterStreamRoutes(shutdown, server.mux, server.auth(server.wakeups), server.auth(server.taskEvents))
 	server.mux.HandleFunc("POST /v1/subscriptions", server.auth(server.subscription))
 	server.mux.HandleFunc("POST /v1/blobs", server.auth(server.uploadBlob))
 	server.mux.HandleFunc("GET /v1/artifacts/{artifactID}", server.auth(server.readArtifact))
 	server.mux.HandleFunc("GET /v1/results/{resultID}", server.auth(server.getResult))
+}
+
+// RegisterStreamRoutes applies cancellation to the handlers selected by
+// ServeMux, including HEAD requests matched by its GET patterns.
+func RegisterStreamRoutes(shutdown context.Context, mux *http.ServeMux, wakeups, taskEvents http.HandlerFunc) {
+	stream := func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			ctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			stop := context.AfterFunc(shutdown, cancel)
+			defer stop()
+			next(w, r.WithContext(ctx))
+		}
+	}
+	mux.HandleFunc("GET /v1/agents/wakeups", stream(wakeups))
+	mux.HandleFunc("GET /v1/tasks/{taskID}/events", stream(taskEvents))
 }
 
 type principalKey struct{}

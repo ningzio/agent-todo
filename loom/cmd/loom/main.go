@@ -69,15 +69,16 @@ func main() {
 		log.Print("loom hub listener could not start")
 		os.Exit(1)
 	}
-	handlerContext, cancelHandlers := context.WithCancel(context.Background())
-	defer cancelHandlers()
+	streamContext, cancelStreams := context.WithCancel(context.Background())
+	defer cancelStreams()
 	server := &http.Server{
-		Handler: cancelSSEHandlersOnShutdown(httpapi.New(service), handlerContext), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second,
+		Handler:           httpapi.NewWithStreamShutdown(streamContext, service),
+		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	log.Printf("loom hub listening on %s", address)
-	if err := serveUntilStopped(ctx, listener, server, cancelHandlers, 10*time.Second); err != nil {
+	if err := serveUntilStopped(ctx, listener, server, cancelStreams, 10*time.Second); err != nil {
 		log.Print("loom hub HTTP server stopped")
 	}
 	if err := db.Close(); err != nil {
@@ -105,32 +106,4 @@ func serveUntilStopped(ctx context.Context, listener net.Listener, server *http.
 		return serveErr
 	}
 	return nil
-}
-
-func cancelSSEHandlersOnShutdown(handler http.Handler, shutdownContext context.Context) http.Handler {
-	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if !isSSEStreamRequest(request) {
-			handler.ServeHTTP(writer, request)
-			return
-		}
-		ctx, cancel := context.WithCancel(request.Context())
-		stopShutdown := context.AfterFunc(shutdownContext, cancel)
-		defer func() {
-			stopShutdown()
-			cancel()
-		}()
-		handler.ServeHTTP(writer, request.WithContext(ctx))
-	})
-}
-
-func isSSEStreamRequest(request *http.Request) bool {
-	if request.Method != http.MethodGet {
-		return false
-	}
-	path := strings.Trim(request.URL.Path, "/")
-	if path == "v1/agents/wakeups" {
-		return true
-	}
-	parts := strings.Split(path, "/")
-	return len(parts) == 4 && parts[0] == "v1" && parts[1] == "tasks" && parts[2] != "" && parts[3] == "events"
 }
