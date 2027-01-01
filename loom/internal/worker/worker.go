@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -40,10 +41,11 @@ type Worker struct {
 const leaseRenewInterval = 20 * time.Second
 
 type subscriptionState struct {
-	ID       model.ID `json:"subscription_id"`
-	Revision int64    `json:"revision"`
-	Status   string   `json:"status"`
-	Target   string   `json:"target"`
+	ID       model.ID  `json:"subscription_id"`
+	Revision int64     `json:"revision"`
+	Status   string    `json:"status"`
+	Target   string    `json:"target"`
+	Expires  time.Time `json:"expires_at"`
 }
 
 func New(config Config) (*Worker, error) {
@@ -90,6 +92,9 @@ func (worker *Worker) Run(ctx context.Context) error {
 	}, &sub); err != nil {
 		return err
 	}
+	if sub.ID == "" {
+		return errors.New("hub returned an empty subscription ID")
+	}
 	worker.mu.Lock()
 	worker.subscription = sub
 	worker.mu.Unlock()
@@ -130,14 +135,31 @@ func (worker *Worker) keepAlive(ctx context.Context) {
 			worker.mu.Unlock()
 			_ = worker.client.JSON(ctx, http.MethodPost, "/v1/agents/heartbeat", map[string]any{"instance_id": instance.ID, "instance_generation": instance.Generation}, nil)
 			var renewed subscriptionState
-			if err := worker.client.JSON(ctx, http.MethodPost, "/v1/subscriptions", map[string]any{
+			err := worker.client.JSON(ctx, http.MethodPost, "/v1/subscriptions", map[string]any{
 				"operation": "renew", "project_id": worker.config.ProjectID, "instance_id": instance.ID,
 				"subscription_id": sub.ID, "revision": sub.Revision,
-			}, &renewed); err == nil {
-				worker.mu.Lock()
-				worker.subscription = renewed
-				worker.mu.Unlock()
+			}, &renewed)
+			if err == nil && renewed.ID == "" {
+				err = errors.New("hub returned an empty subscription ID while renewing")
 			}
+			if err != nil {
+				log.Printf("loom worker subscription renewal failed; attempting to resubscribe: %v", err)
+				renewed = subscriptionState{}
+				err = worker.client.JSON(ctx, http.MethodPost, "/v1/subscriptions", map[string]any{
+					"operation": "subscribe", "project_id": worker.config.ProjectID, "instance_id": instance.ID,
+					"subscription_id": sub.ID, "revision": sub.Revision,
+				}, &renewed)
+				if err == nil && renewed.ID == "" {
+					err = errors.New("hub returned an empty subscription ID while resubscribing")
+				}
+				if err != nil {
+					log.Printf("loom worker subscription resubscribe failed; will retry: %v", err)
+					continue
+				}
+			}
+			worker.mu.Lock()
+			worker.subscription = renewed
+			worker.mu.Unlock()
 		}
 	}
 }

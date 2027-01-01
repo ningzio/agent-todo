@@ -9,10 +9,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -20,6 +22,7 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/ningzio/agent-todo/loom/internal/blobstore"
 	"github.com/ningzio/agent-todo/loom/internal/hub"
+	"github.com/ningzio/agent-todo/loom/internal/transport/httpapi"
 	"github.com/ningzio/agent-todo/loom/model"
 )
 
@@ -114,7 +117,7 @@ func TestCLIWorkerKilledLeaseExpiresAndAnotherWorkerCompletesTask(t *testing.T) 
 }
 
 func TestCLIWorkerEchoProducesQueryableResultAndStdoutArtifact(t *testing.T) {
-	service, _, dataDirectory := openWorkerFixtureWithData(t)
+	service, db, dataDirectory := openWorkerFixtureWithData(t)
 	owner, agent, project := newWorkerIdentity(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
@@ -145,9 +148,14 @@ func TestCLIWorkerEchoProducesQueryableResultAndStdoutArtifact(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if workflow.TaskStatus != "succeeded" || workflow.ResultID == "" {
+	if workflow.Status != "succeeded" || workflow.TaskStatus != "succeeded" || workflow.ResultID == "" {
 		t.Fatalf("echo Workflow did not complete: %+v", workflow)
 	}
+	var persistedWorkflowStatus string
+	if err := db.QueryRowContext(ctx, `SELECT status FROM workflows WHERE owner_id=$1 AND workflow_id=$2`, owner, workflow.ID).Scan(&persistedWorkflowStatus); err != nil || persistedWorkflowStatus != "succeeded" {
+		t.Fatalf("persisted Workflow status = %q, %v", persistedWorkflowStatus, err)
+	}
+	assertWorkerSlotFree(t, db, owner, agent)
 	var result hub.ResultRecord
 	if err := client.JSON(ctx, http.MethodGet, "/v1/results/"+string(workflow.ResultID), nil, &result); err != nil {
 		t.Fatal(err)
@@ -162,6 +170,39 @@ func TestCLIWorkerEchoProducesQueryableResultAndStdoutArtifact(t *testing.T) {
 	if string(body) != "loom-p1-e2e\n" {
 		t.Fatalf("echo stdout artifact = %q", body)
 	}
+
+	var second hub.Workflow
+	if err := client.JSON(ctx, http.MethodPost, "/v1/workflows", hub.WorkflowRequest{
+		ProjectID: project, Name: "second echo e2e", RequiredCapabilities: []string{"shell.exec"},
+		Command: []string{"sh", "-c", `echo loom-p1-e2e-second`},
+	}, &second); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := client.JSON(ctx, http.MethodGet, "/v1/workflows/"+string(second.ID), nil, &second); err == nil && second.TaskStatus == "succeeded" && second.ResultID != "" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if second.Status != "succeeded" || second.TaskStatus != "succeeded" || second.ResultID == "" {
+		t.Fatalf("second echo Workflow did not complete on the same worker: %+v", second)
+	}
+	var secondResult hub.ResultRecord
+	if err := client.JSON(ctx, http.MethodGet, "/v1/results/"+string(second.ResultID), nil, &secondResult); err != nil {
+		t.Fatal(err)
+	}
+	if secondResult.Status != "succeeded" || len(secondResult.Artifacts) != 1 {
+		t.Fatalf("second echo Result = status %q, artifacts %d", secondResult.Status, len(secondResult.Artifacts))
+	}
+	secondBody, err := authenticatedArtifact(client, hubURL, secondResult.Artifacts[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(secondBody) != "loom-p1-e2e-second\n" {
+		t.Fatalf("second echo stdout artifact = %q", secondBody)
+	}
+	assertWorkerSlotFree(t, db, owner, agent)
 	otherOwner, otherAgent, _ := newWorkerIdentity(t)
 	otherPAT, err := service.IssuePAT(ctx, otherOwner, otherAgent, nil)
 	if err != nil {
@@ -177,7 +218,139 @@ func TestCLIWorkerEchoProducesQueryableResultAndStdoutArtifact(t *testing.T) {
 	if _, err := authenticatedArtifact(otherClient, hubURL, result.Artifacts[0].ID); err == nil {
 		t.Fatal("cross-owner Artifact read was accepted")
 	}
-	t.Logf("workflow=%s task=%s result=%s artifact=%s bytes=%d", workflow.ID, workflow.FinalTaskID, result.ID, result.Artifacts[0].ID, len(body))
+	t.Logf("workflow=%s task=%s result=%s artifact=%s bytes=%d second_workflow=%s second_result=%s", workflow.ID, workflow.FinalTaskID, result.ID, result.Artifacts[0].ID, len(body), second.ID, secondResult.ID)
+}
+
+func assertWorkerSlotFree(t *testing.T, db *sql.DB, owner, agent model.ID) {
+	t.Helper()
+	var freeSlots int
+	if err := db.QueryRowContext(t.Context(), `SELECT count(*) FROM physical_slots p
+JOIN agent_instances i ON i.owner_id=p.owner_id AND i.resource_domain=p.resource_domain AND p.slot_id=i.instance_id::text||'/0'
+WHERE p.owner_id=$1 AND i.agent_id=$2 AND p.status='free' AND p.attempt_id IS NULL`, owner, agent).Scan(&freeSlots); err != nil {
+		t.Fatal(err)
+	}
+	if freeSlots != 1 {
+		t.Fatalf("worker free physical slot count = %d, want 1", freeSlots)
+	}
+}
+
+func TestWorkerResubscribesAfterExpiredSubscriptionAndRecoversWakeup(t *testing.T) {
+	service, db, _ := openWorkerFixtureWithData(t)
+	owner, agent, project := newWorkerIdentity(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var injectRenewFailure atomic.Bool
+	var observedRenewFailure atomic.Bool
+	issued, err := service.IssuePAT(ctx, owner, agent, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(httpapi.New(service))
+	defer server.Close()
+	ready := make(chan hub.AgentInstance, 1)
+	worker, err := New(Config{
+		HubURL: server.URL, PAT: issued.Value, ProjectID: project, Name: "renewal recovery",
+		Capabilities: []string{"shell.exec"}, Heartbeat: 80 * time.Millisecond, RetryDelay: 20 * time.Millisecond,
+		OnReady: func(instance hub.AgentInstance) {
+			injectRenewFailure.Store(true)
+			ready <- instance
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker.client.HTTP.Transport = roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		if request.Method == http.MethodPost && request.URL.Path == "/v1/subscriptions" && injectRenewFailure.CompareAndSwap(true, false) {
+			observedRenewFailure.Store(true)
+			return nil, errors.New("injected subscription renewal failure")
+		}
+		return http.DefaultTransport.RoundTrip(request)
+	})
+	finished := make(chan error, 1)
+	go func() { finished <- worker.Run(ctx) }()
+	stopped := false
+	defer func() {
+		if !stopped {
+			cancel()
+			select {
+			case err := <-finished:
+				if err != nil {
+					t.Errorf("worker returned after cancellation: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Error("worker did not stop after test cancellation")
+			}
+		}
+	}()
+	var instance hub.AgentInstance
+	select {
+	case instance = <-ready:
+	case <-ctx.Done():
+		t.Fatal("worker did not become ready")
+	}
+	worker.mu.Lock()
+	oldSubscription := worker.subscription
+	worker.mu.Unlock()
+	if oldSubscription.ID == "" {
+		t.Fatal("decoded subscription ID is empty")
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE subscriptions SET expires_at=clock_timestamp()+interval '30 milliseconds' WHERE owner_id=$1 AND subscription_id=$2`, owner, oldSubscription.ID); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		worker.mu.Lock()
+		current := worker.subscription
+		worker.mu.Unlock()
+		if current.ID != "" && current.ID != oldSubscription.ID && current.Revision > oldSubscription.Revision {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	worker.mu.Lock()
+	newSubscription := worker.subscription
+	worker.mu.Unlock()
+	if newSubscription.ID == "" || newSubscription.ID == oldSubscription.ID || newSubscription.Revision <= oldSubscription.Revision || !newSubscription.Expires.After(time.Now()) {
+		t.Fatalf("worker did not replace expired subscription: old=%+v new=%+v", oldSubscription, newSubscription)
+	}
+	if !observedRenewFailure.Load() {
+		t.Fatal("subscription renewal failure was not injected")
+	}
+	if instance.ID == "" {
+		t.Fatal("worker instance ID is empty")
+	}
+	client, err := NewClient(server.URL, issued.Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workflow hub.Workflow
+	if err := client.JSON(ctx, http.MethodPost, "/v1/workflows", hub.WorkflowRequest{
+		ProjectID: project, Name: "wake after subscription recovery", RequiredCapabilities: []string{"shell.exec"},
+		Command: []string{"sh", "-c", `echo subscription-recovered`},
+	}, &workflow); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := client.JSON(ctx, http.MethodGet, "/v1/workflows/"+string(workflow.ID), nil, &workflow); err == nil && workflow.Status == "succeeded" && workflow.ResultID != "" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if workflow.Status != "succeeded" || workflow.TaskStatus != "succeeded" || workflow.ResultID == "" {
+		t.Fatalf("worker did not receive wake-up after resubscribe: %+v", workflow)
+	}
+	cancel()
+	if err := <-finished; err != nil {
+		t.Fatalf("worker returned error: %v", err)
+	}
+	stopped = true
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
 }
 
 func openWorkerFixtureWithData(t *testing.T) (*hub.Service, *sql.DB, string) {
@@ -258,7 +431,9 @@ func startHubProcess(t *testing.T, dataDirectory string) string {
 			}
 		case <-time.After(5 * time.Second):
 			_ = command.Process.Kill()
-			<-finished
+			if err := <-finished; err == nil {
+				t.Error("killed hub process returned without an error")
+			}
 			t.Error("hub process did not shut down gracefully")
 		}
 	})

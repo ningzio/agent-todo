@@ -41,7 +41,9 @@ func (s *A3A4Store) protectedUntil(ctx context.Context, a A3A4Actor, action stri
 	if err != nil {
 		return err
 	}
-	if project != a.ProjectID || action != "grant.revoke" && status != "running" && status != "open" {
+	workflowMutable := status == "running" || status == "open" ||
+		(action == "task.rework" || action == "task.reconcile") && (status == "succeeded" || status == "failed")
+	if project != a.ProjectID || action != "grant.revoke" && !workflowMutable {
 		return operationError(model.ErrorAuthorizationChanged, nil)
 	}
 	if _, _, err = lockAgentAndInstance(ctx, tx, a, &trace); err != nil {
@@ -64,10 +66,11 @@ func (s *A3A4Store) protectedUntil(ctx context.Context, a A3A4Actor, action stri
 }
 
 type Subscription struct {
-	ID             model.ID
-	Revision       int64
-	Status, Target string
-	Expires        time.Time
+	ID       model.ID  `json:"subscription_id"`
+	Revision int64     `json:"revision"`
+	Status   string    `json:"status"`
+	Target   string    `json:"target"`
+	Expires  time.Time `json:"expires_at"`
 }
 
 func subscription(ctx context.Context, tx *sql.Tx, a A3A4Actor, key string) (Subscription, error) {
@@ -113,7 +116,7 @@ func (s *A3A4Store) Bind(ctx context.Context, p ProjectSubscriptionActor, op str
 			if err != nil {
 				return err
 			}
-			_, filters, err := digestJSON(map[string]any{"audience": audience(a), "authorization_binding": map[string]any{"credential_id": a.CredentialID, "credential_version": a.CredentialVersion, "grant_id": a.GrantID, "grant_version": a.GrantVersion}, "event": "dispatch.offered"})
+			_, filters, err := digestJSON(map[string]any{"audience": audience(a), "authorization_binding": map[string]any{"project_id": p.ProjectID, "credential_id": a.CredentialID, "credential_version": a.CredentialVersion, "grant_id": a.GrantID, "grant_version": a.GrantVersion}, "event": "dispatch.offered"})
 			if err != nil {
 				return err
 			}

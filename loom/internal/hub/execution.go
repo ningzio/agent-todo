@@ -329,7 +329,14 @@ func (service *Service) Wakeups(ctx context.Context, principal Principal, projec
 		return nil, ErrForbidden
 	}
 	var current bool
-	if err := service.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM subscriptions WHERE owner_id=$1 AND agent_id=$2 AND target_ref=$3 AND status='active' AND expires_at>clock_timestamp())`, principal.OwnerID, principal.AgentID, instanceID).Scan(&current); err != nil {
+	if err := service.db.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM subscriptions s
+ JOIN subscription_bindings b ON b.owner_id=s.owner_id AND b.binding_key=s.binding_key AND b.current_subscription_id=s.subscription_id AND b.revision=s.revision
+ JOIN credential_ceilings c ON c.owner_id=s.owner_id AND c.credential_id=$5
+ WHERE s.owner_id=$1 AND s.agent_id=$3 AND s.target_ref=$4 AND s.status='active' AND s.expires_at>clock_timestamp()
+ AND s.filters->'authorization_binding'->>'project_id'=$2::text
+ AND c.status='active' AND s.filters->'authorization_binding'->>'credential_id'=$5::text
+ AND s.filters->'authorization_binding'->>'credential_version'=c.version::text)`, principal.OwnerID, projectID, principal.AgentID, instanceID, principal.CredentialID).Scan(&current); err != nil {
 		return nil, err
 	}
 	if !current {

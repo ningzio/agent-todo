@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ningzio/agent-todo/loom/internal/hub"
+	"github.com/ningzio/agent-todo/loom/internal/platform/postgres"
 	"github.com/ningzio/agent-todo/loom/internal/result"
 	"github.com/ningzio/agent-todo/loom/model"
 )
@@ -160,6 +161,25 @@ func TestWorkerRunsCommandAcrossHTTPAndSubmitsStdout(t *testing.T) {
 	case <-deregistered:
 	default:
 		t.Fatal("worker did not deregister on shutdown")
+	}
+}
+
+func TestSubscriptionResponseJSONContract(t *testing.T) {
+	id, err := model.NewID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(postgres.Subscription{ID: id, Revision: 4, Status: "active", Target: "instance", Expires: time.Unix(123, 0).UTC()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded subscriptionState
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	wantExpiry := time.Unix(123, 0).UTC()
+	if decoded.ID != id || decoded.Revision != 4 || decoded.Status != "active" || decoded.Target != "instance" || !decoded.Expires.Equal(wantExpiry) {
+		t.Fatalf("subscription response decoded as %+v from %s", decoded, encoded)
 	}
 }
 

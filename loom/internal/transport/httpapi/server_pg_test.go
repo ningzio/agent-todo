@@ -205,6 +205,86 @@ func TestWakeupStreamClosesAfterPATRevocation(t *testing.T) {
 	}
 }
 
+func TestWakeupStreamIsBoundToTheRevokedCredential(t *testing.T) {
+	service, _ := openHTTPFixture(t)
+	owner, agent := mustIdentity(t)
+	projectID := mustModelID(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	patA, err := service.IssuePAT(ctx, owner, agent, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patB, err := service.IssuePAT(ctx, owner, agent, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(New(service))
+	defer server.Close()
+	client := server.Client()
+	var instance hub.AgentInstance
+	if status := doHTTPJSON(t, client, http.MethodPost, server.URL+"/v1/agents/register", patA.Value, hub.AgentCard{
+		Name: "credential-bound wakeups", Capabilities: map[string]bool{"shell.exec": true}, SlotCapacity: 1,
+	}, &instance); status != http.StatusCreated {
+		t.Fatalf("Agent Card registration status = %d", status)
+	}
+	for label, pat := range map[string]string{"A": patA.Value, "B": patB.Value} {
+		if status := doHTTPJSON(t, client, http.MethodPost, server.URL+"/v1/subscriptions", pat, map[string]any{
+			"operation": "subscribe", "project_id": projectID, "instance_id": instance.ID,
+		}, nil); status != http.StatusOK {
+			t.Fatalf("credential %s subscription status = %d", label, status)
+		}
+	}
+	endpoint := server.URL + "/v1/agents/wakeups?project_id=" + url.QueryEscape(string(projectID)) + "&instance_id=" + url.QueryEscape(string(instance.ID))
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer "+patA.Value)
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("credential A wake-up stream status = %d", response.StatusCode)
+	}
+	stream := make(chan struct {
+		body string
+		err  error
+	}, 1)
+	go func() {
+		body, err := io.ReadAll(response.Body)
+		stream <- struct {
+			body string
+			err  error
+		}{string(body), err}
+	}()
+	if status := doHTTPJSON(t, client, http.MethodPost, server.URL+"/v1/tokens/revoke", patA.Value, nil, nil); status != http.StatusOK {
+		t.Fatalf("credential A revoke status = %d", status)
+	}
+	if status := doHTTPJSON(t, client, http.MethodGet, server.URL+"/v1/workflows/"+string(mustModelID(t)), patA.Value, nil, nil); status != http.StatusUnauthorized {
+		t.Fatalf("credential A request after revoke status = %d", status)
+	}
+	var workflow hub.Workflow
+	if status := doHTTPJSON(t, client, http.MethodPost, server.URL+"/v1/workflows", patB.Value, hub.WorkflowRequest{
+		ProjectID: projectID, Name: "credential B workflow", Command: []string{"echo", "credential-b"},
+	}, &workflow); status != http.StatusCreated {
+		t.Fatalf("credential B Workflow create status = %d", status)
+	}
+	select {
+	case result := <-stream:
+		if result.err != nil && !errors.Is(result.err, context.Canceled) {
+			t.Fatalf("read credential A wake-up stream: %v", result.err)
+		}
+		if strings.Contains(result.body, string(workflow.ID)) || strings.Contains(result.body, "task-ready") {
+			t.Fatalf("revoked credential A received credential B wake-up: %q", result.body)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("credential A wake-up stream remained open using credential B's subscription")
+	}
+}
+
 func TestAgentLifecycleHeartbeatAndDeregisterHTTP(t *testing.T) {
 	service, db := openHTTPFixture(t)
 	owner, agent := mustIdentity(t)

@@ -398,7 +398,11 @@ func (server *Server) taskEvents(writer http.ResponseWriter, request *http.Reque
 }
 
 func (server *Server) wakeups(writer http.ResponseWriter, request *http.Request) {
-	principal := currentPrincipal(request)
+	authorization := request.Header.Get("Authorization")
+	credential, hasCredential := strings.CutPrefix(authorization, "Bearer ")
+	if !hasCredential || credential == "" {
+		return
+	}
 	projectID, err := model.ParseID(request.URL.Query().Get("project_id"))
 	if err != nil {
 		writeError(writer, hub.ErrForbidden)
@@ -419,6 +423,10 @@ func (server *Server) wakeups(writer http.ResponseWriter, request *http.Request)
 	}
 	seen := map[model.ID]struct{}{}
 	for {
+		principal, err := server.service.Authenticate(request.Context(), credential)
+		if err != nil {
+			return
+		}
 		items, err := server.service.Wakeups(request.Context(), principal, projectID, instanceID)
 		if err != nil {
 			return
