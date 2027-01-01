@@ -72,8 +72,7 @@ func main() {
 	handlerContext, cancelHandlers := context.WithCancel(context.Background())
 	defer cancelHandlers()
 	server := &http.Server{
-		Handler: httpapi.New(service), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second,
-		BaseContext: func(net.Listener) context.Context { return handlerContext },
+		Handler: cancelSSEHandlersOnShutdown(httpapi.New(service), handlerContext), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -86,7 +85,7 @@ func main() {
 	}
 }
 
-func serveUntilStopped(ctx context.Context, listener net.Listener, server *http.Server, cancelHandlers context.CancelFunc, shutdownTimeout time.Duration) error {
+func serveUntilStopped(ctx context.Context, listener net.Listener, server *http.Server, cancelSSE context.CancelFunc, shutdownTimeout time.Duration) error {
 	serveErrors := make(chan error, 1)
 	go func() { serveErrors <- server.Serve(listener) }()
 	var serveErr error
@@ -94,7 +93,7 @@ func serveUntilStopped(ctx context.Context, listener net.Listener, server *http.
 	case <-ctx.Done():
 	case serveErr = <-serveErrors:
 	}
-	cancelHandlers()
+	cancelSSE()
 	shutdown, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancelShutdown()
 	if err := server.Shutdown(shutdown); err != nil {
@@ -106,4 +105,32 @@ func serveUntilStopped(ctx context.Context, listener net.Listener, server *http.
 		return serveErr
 	}
 	return nil
+}
+
+func cancelSSEHandlersOnShutdown(handler http.Handler, shutdownContext context.Context) http.Handler {
+	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if !isSSEStreamRequest(request) {
+			handler.ServeHTTP(writer, request)
+			return
+		}
+		ctx, cancel := context.WithCancel(request.Context())
+		stopShutdown := context.AfterFunc(shutdownContext, cancel)
+		defer func() {
+			stopShutdown()
+			cancel()
+		}()
+		handler.ServeHTTP(writer, request.WithContext(ctx))
+	})
+}
+
+func isSSEStreamRequest(request *http.Request) bool {
+	if request.Method != http.MethodGet {
+		return false
+	}
+	path := strings.Trim(request.URL.Path, "/")
+	if path == "v1/agents/wakeups" {
+		return true
+	}
+	parts := strings.Split(path, "/")
+	return len(parts) == 4 && parts[0] == "v1" && parts[1] == "tasks" && parts[2] != "" && parts[3] == "events"
 }

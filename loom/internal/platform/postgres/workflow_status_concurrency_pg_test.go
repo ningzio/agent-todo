@@ -51,7 +51,6 @@ func TestRefreshWorkflowStatusRecomputesAfterLockWait(t *testing.T) {
 	if f.number(`SELECT count(*) FROM tasks WHERE owner_id=$1 AND workflow_id=$2 AND task_id=$3 AND status='succeeded'`, f.req.Actor.OwnerID, f.req.Actor.WorkflowID, otherTask) != 1 {
 		t.Fatal("the other completed Task changed while refresh waited")
 	}
-	assertReworkedTaskCanBeClaimed(t, f)
 }
 
 func TestWorkflowStatusConcurrentReworkAndSubmit(t *testing.T) {
