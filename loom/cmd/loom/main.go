@@ -1,4 +1,89 @@
-// Command loom is the future Loom kernel server entry point.
+// Command loom runs the single-node HTTP hub.
 package main
 
-func main() {}
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/ningzio/agent-todo/loom/internal/blobstore"
+	"github.com/ningzio/agent-todo/loom/internal/hub"
+	"github.com/ningzio/agent-todo/loom/internal/transport/httpapi"
+)
+
+func main() {
+	dsn := os.Getenv("LOOM_DATABASE_URL")
+	if strings.TrimSpace(dsn) == "" {
+		log.Print("LOOM_DATABASE_URL is required")
+		os.Exit(2)
+	}
+	address := os.Getenv("LOOM_LISTEN_ADDR")
+	if address == "" {
+		address = ":8080"
+	}
+	dataDirectory := os.Getenv("LOOM_DATA_DIR")
+	if dataDirectory == "" {
+		dataDirectory = "/var/lib/loom"
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		log.Print("open PostgreSQL pool failed")
+		os.Exit(1)
+	}
+	db.SetMaxOpenConns(32)
+	db.SetMaxIdleConns(8)
+	db.SetConnMaxIdleTime(5 * time.Minute)
+	startup, cancelStartup := context.WithTimeout(context.Background(), 30*time.Second)
+	if err := db.PingContext(startup); err != nil {
+		cancelStartup()
+		_ = db.Close()
+		log.Print("PostgreSQL is unavailable")
+		os.Exit(1)
+	}
+	blob, err := blobstore.NewLocal(dataDirectory + "/blobs")
+	if err != nil {
+		cancelStartup()
+		_ = db.Close()
+		log.Print("local Blob backend initialization failed")
+		os.Exit(1)
+	}
+	service, err := hub.New(startup, db, dataDirectory+"/audit", blob)
+	cancelStartup()
+	if err != nil {
+		_ = db.Close()
+		log.Print("Loom hub initialization failed")
+		os.Exit(1)
+	}
+	server := &http.Server{Addr: address, Handler: httpapi.New(service), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	serveErrors := make(chan error, 1)
+	go func() {
+		serveErrors <- server.ListenAndServe()
+	}()
+	log.Printf("loom hub listening on %s", address)
+	select {
+	case <-ctx.Done():
+	case err := <-serveErrors:
+		if !errors.Is(err, http.ErrServerClosed) {
+			log.Print("loom hub HTTP server stopped")
+		}
+	}
+	shutdown, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := server.Shutdown(shutdown); err != nil {
+		log.Print("loom hub graceful shutdown timed out")
+		_ = server.Close()
+	}
+	cancelShutdown()
+	if err := db.Close(); err != nil {
+		log.Print("PostgreSQL pool close failed")
+	}
+}

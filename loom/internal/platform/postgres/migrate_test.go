@@ -21,11 +21,11 @@ func TestEmbeddedMigrationPlanIsValidatedAndPaired(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load embedded migration plan: %v", err)
 	}
-	if len(plan) != 3 {
-		t.Fatalf("expected three migrations, got %d", len(plan))
+	if len(plan) != 4 {
+		t.Fatalf("expected four migrations, got %d", len(plan))
 	}
-	if plan[0].version != "0001_kernel_core" || plan[1].version != "0002_task_session_permissions" || plan[2].version != "0003_execution_evidence" {
-		t.Fatalf("unexpected migration versions %q and %q", plan[0].version, plan[1].version)
+	if plan[0].version != "0001_kernel_core" || plan[1].version != "0002_task_session_permissions" || plan[2].version != "0003_execution_evidence" || plan[3].version != "0004_hub_tokens" {
+		t.Fatalf("unexpected migration versions %q, %q, %q, and %q", plan[0].version, plan[1].version, plan[2].version, plan[3].version)
 	}
 	for _, item := range plan {
 		if len(item.checksum) != 64 {
@@ -42,6 +42,9 @@ func TestEmbeddedMigrationPlanIsValidatedAndPaired(t *testing.T) {
 	}
 	if !strings.Contains(plan[1].up, "CREATE TABLE IF NOT EXISTS task_session_permissions (") || !strings.Contains(plan[1].down, "DROP TABLE IF EXISTS task_session_permissions;") {
 		t.Fatal("Task/session permission migration is missing its paired up/down table operation")
+	}
+	if !strings.Contains(plan[3].up, "CREATE TABLE IF NOT EXISTS hub_tokens (") || !strings.Contains(plan[3].down, "DROP TABLE IF EXISTS hub_tokens;") {
+		t.Fatal("hub token migration is missing its paired up/down table operation")
 	}
 	if err := ValidateMigrationDDL(createMigrationLedger); err != nil {
 		t.Fatalf("migration ledger DDL is outside the whitelist: %v", err)

@@ -1,0 +1,5 @@
+.git
+**/*_test.go
+coverage.out
+*.log
+data/

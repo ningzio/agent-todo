@@ -44,6 +44,32 @@ func CreateJournal(dir string) (*AuditJournal, error) {
 	return j, nil
 }
 
+// OpenJournal validates and reopens an existing journal or creates an empty
+// journal at a path that does not yet exist. An existing but invalid directory
+// fails closed so a restart cannot replace or reset the audit history.
+func OpenJournal(dir string) (*AuditJournal, error) {
+	j := &AuditJournal{Directory: dir}
+	if err := os.Mkdir(dir, 0o700); err == nil {
+		if err := j.write("head", Watermark{}); err != nil {
+			return nil, fmt.Errorf("initialize audit journal: %w", err)
+		}
+		return j, nil
+	} else if !errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return nil, fmt.Errorf("inspect existing audit journal: %w", err)
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("existing audit journal path is not a directory")
+	}
+	if _, _, err := j.scan(nil); err != nil {
+		return nil, fmt.Errorf("validate existing audit journal: %w", err)
+	}
+	return j, nil
+}
+
 func (j *AuditJournal) write(name string, v any) error {
 	raw, err := json.Marshal(v)
 	if err != nil {

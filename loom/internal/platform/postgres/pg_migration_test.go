@@ -63,7 +63,7 @@ func TestPostgresMigrationLifecycle(t *testing.T) {
 		t.Fatalf("repeat embedded migrations: %v", err)
 	}
 	assertCoreSchema(t, ctx, db, true)
-	assertMigrationLedgerRows(t, ctx, db, 3)
+	assertMigrationLedgerRows(t, ctx, db, 4)
 	assertCoreStorageMappings(t, ctx, db)
 	assertIndexDriftDetected(t, ctx, db)
 
@@ -84,7 +84,7 @@ func TestPostgresMigrationLifecycle(t *testing.T) {
 		t.Fatalf("repeat re-applied migrations: %v", err)
 	}
 	assertCoreSchema(t, ctx, db, true)
-	assertMigrationLedgerRows(t, ctx, db, 3)
+	assertMigrationLedgerRows(t, ctx, db, 4)
 	assertLegacyMigrationLedgerRejected(t, ctx, db)
 }
 
@@ -97,7 +97,7 @@ WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name <> 'l
 	}
 	expectedTables := 0
 	if present {
-		expectedTables = 49
+		expectedTables = 50
 	}
 	if tableCount != expectedTables {
 		t.Fatalf("core table count = %d, want %d", tableCount, expectedTables)
@@ -120,7 +120,7 @@ WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name <> 'l
 		"artifact_links": {}, "blob_uploads": {}, "blob_upload_chunks": {}, "context_items": {},
 		"budget_ledgers": {}, "usage_updates": {}, "physical_slots": {}, "budget_requests": {}, "budget_reservations": {}, "budget_request_reservations": {},
 		"effects": {}, "command_receipts": {}, "once_use_consumptions": {}, "event_counters": {},
-		"events": {}, "wake_outbox": {}, "task_session_permissions": {},
+		"events": {}, "wake_outbox": {}, "task_session_permissions": {}, "hub_tokens": {},
 	}
 	rows, err := db.QueryContext(ctx, `SELECT table_name FROM information_schema.tables
 WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name <> 'loom_schema_migrations'`)
@@ -181,6 +181,9 @@ WHERE namespaces.nspname = 'public' AND constraints.contype IN ('c', 'f', 'p')`)
 	}
 
 	expectedUnique := map[string]string{
+		"hub_tokens.hub_tokens_owner_id_unique":                                         "owner_id,token_id",
+		"hub_tokens.hub_tokens_hash_unique":                                             "token_hash",
+		"hub_tokens.hub_tokens_credential_unique":                                       "owner_id,credential_id",
 		"supervisor_facts.supervisor_facts_ref_unique":                                  "owner_id,operation,evidence_ref",
 		"ref_issues.ref_issues_step_unique":                                             "repository,target_ref,expected_old_oid",
 		"ref_issues.ref_issues_effect_unique":                                           "owner_id,effect_id",
@@ -291,8 +294,8 @@ GROUP BY relation_rows.relname, constraint_rows.conname`)
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pg_indexes WHERE schemaname = 'public'`).Scan(&indexes); err != nil {
 		t.Fatalf("count indexes: %v", err)
 	}
-	if len(actualUnique) != len(expectedUnique) || len(actualUnique) != 62 || indexes != 77 {
-		t.Fatalf("schema catalog counts = unique:%d all_indexes:%d, want 62/77", len(actualUnique), indexes)
+	if len(actualUnique) != len(expectedUnique) || len(actualUnique) != 65 || indexes != 80 {
+		t.Fatalf("schema catalog counts = unique:%d all_indexes:%d, want 65/80", len(actualUnique), indexes)
 	}
 	var nullableUniqueKeys int
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM (
@@ -790,6 +793,6 @@ func TestMigrationAtomicFailure(t *testing.T) {
 	if !clean {
 		t.Fatal("partial schema or ledger survived failure")
 	}
-	assertMigrationLedgerRows(t, ctx, db, 3)
+	assertMigrationLedgerRows(t, ctx, db, 4)
 	assertCoreSchema(t, ctx, db, true)
 }

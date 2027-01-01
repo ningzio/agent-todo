@@ -1,0 +1,36 @@
+services:
+  postgres:
+    image: docker.io/library/postgres@sha256:d010eedf02d9fddccef1645e12d6ea4154b2b412606e130bc2149740613fcbc0
+    platform: linux/arm64
+    environment:
+      POSTGRES_DB: loom
+      POSTGRES_USER: loom_local
+      POSTGRES_PASSWORD: loom_local_only
+    ports:
+      - "127.0.0.1:${LOOM_PG_PORT:-55441}:5432"
+    volumes:
+      - loom_pg:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U loom_local -d loom"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  hub:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      LOOM_DATABASE_URL: postgres://loom_local:loom_local_only@postgres:5432/loom?sslmode=disable
+      LOOM_DATA_DIR: /var/lib/loom
+      LOOM_LISTEN_ADDR: :8080
+    ports:
+      - "127.0.0.1:${LOOM_HTTP_PORT:-18081}:8080"
+    volumes:
+      - loom_data:/var/lib/loom
+    init: true
+    restart: unless-stopped
+
+volumes:
+  loom_pg:
+  loom_data:

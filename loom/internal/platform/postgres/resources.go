@@ -123,7 +123,14 @@ func (s *A3A4Store) interrupt(ctx context.Context, a A3A4Actor, lease model.ID, 
 			return err
 		}
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT t.task_id,l.attempt_id FROM tasks t LEFT JOIN leases l ON l.owner_id=t.owner_id AND l.lease_id=t.active_lease_id WHERE t.owner_id=$1 AND t.workflow_id=$2 AND t.status NOT IN ('succeeded','failed','cancelled') AND ($3 OR (t.task_id=$6 AND l.lease_id=$4 AND ($5 OR l.expires_at<=clock_timestamp()))) ORDER BY t.task_id`, a.OwnerID, a.WorkflowID, cancel, lease, exit, a.TaskID)
+	var rows *sql.Rows
+	if cancel {
+		rows, err = tx.QueryContext(ctx, `SELECT t.task_id,l.attempt_id FROM tasks t LEFT JOIN leases l ON l.owner_id=t.owner_id AND l.lease_id=t.active_lease_id
+WHERE t.owner_id=$1 AND t.workflow_id=$2 AND t.status NOT IN ('succeeded','failed','cancelled') ORDER BY t.task_id`, a.OwnerID, a.WorkflowID)
+	} else {
+		rows, err = tx.QueryContext(ctx, `SELECT t.task_id,l.attempt_id FROM tasks t LEFT JOIN leases l ON l.owner_id=t.owner_id AND l.lease_id=t.active_lease_id
+WHERE t.owner_id=$1 AND t.workflow_id=$2 AND t.status NOT IN ('succeeded','failed','cancelled') AND t.task_id=$5 AND l.lease_id=$3 AND ($4 OR l.expires_at<=clock_timestamp()) ORDER BY t.task_id`, a.OwnerID, a.WorkflowID, lease, exit, a.TaskID)
+	}
 	if err != nil {
 		return err
 	}
@@ -188,7 +195,11 @@ func (s *A3A4Store) interrupt(ctx context.Context, a A3A4Actor, lease model.ID, 
 			return err
 		}
 	}
-	if err = appendA3A4Event(ctx, tx, a.OwnerID, a.WorkflowID, a.OwnerID, a.RecoveryEpoch, "cancel_requested", rev, map[string]any{"cancel_previous": true, "workflow": a.WorkflowID, "lease": lease, "whole_workflow": cancel}, new([]string)); err != nil {
+	payload := map[string]any{"cancel_previous": true, "workflow": a.WorkflowID, "whole_workflow": cancel}
+	if lease != "" {
+		payload["lease"] = lease
+	}
+	if err = appendA3A4Event(ctx, tx, a.OwnerID, a.WorkflowID, a.OwnerID, a.RecoveryEpoch, "cancel_requested", rev, payload, new([]string)); err != nil {
 		return err
 	}
 	if !exit {

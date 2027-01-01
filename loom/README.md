@@ -26,7 +26,7 @@ The Go module is rooted here at `github.com/ningzio/agent-todo/loom`.
 | `internal/store` | Transaction, locking, repository, and recovery ports | `model` |
 | package `loom` | Public use-case API boundary and orchestration | `model` and the seven domain packages |
 | `internal/platform/postgres` | Outer PostgreSQL and migration boundary | `database/sql`, `model` and grant transitions from `internal/agent`. The `pg` tests use the `pgx` stdlib driver. |
-| `cmd/loom`, `cmd/loom-cli` | Server and command-line entry points | Public API or wire client, added later |
+| `cmd/loom`, `cmd/loom-cli` | Single-node HTTP hub and host/worker command-line entry points | PostgreSQL platform adapter and HTTP wire client |
 
 The seven domain packages do not import each other. The root API is the orchestration boundary. Transport, Git, vendor SDKs, and database drivers stay outside the domain packages.
 
@@ -45,6 +45,33 @@ go test ./...
 ```
 
 `go test ./...` uses no PostgreSQL service. The eight depguard negative fixtures run separately and expect the configured linter to reject each import.
+
+## P1 single-node hub
+
+`cmd/loom` runs the HTTP hub, applies embedded PostgreSQL migrations at startup, and serves `/healthz`. Set `LOOM_DATABASE_URL` to the PostgreSQL DSN. `LOOM_LISTEN_ADDR` defaults to `:8080` and `LOOM_DATA_DIR` defaults to `/var/lib/loom`. The data directory holds the local SHA-256 Blob store and the fsynced audit journal. Hub restarts reopen and validate the existing journal instead of initializing it again.
+
+The example Compose file starts the hub and PostgreSQL on loopback-bound ports. It is a local example and uses development-only database credentials. It is not an Osaka deployment recipe.
+
+```sh
+docker compose -f compose.yaml up -d --build
+curl --fail http://127.0.0.1:18081/healthz
+```
+
+`loom-cli token-create -owner UUID -agent UUID` is the local host-administration path for issuing a PAT. It writes only a SHA-256 token digest to PostgreSQL and prints the plaintext in the creation response once. Protect that output as a credential. The PAT resolves to an owner and agent at the HTTP boundary. Kernel operations receive the resolved identity and current scopes.
+
+Run a worker with a PAT for its agent identity and a project UUID.
+
+```sh
+LOOM_PAT="$LOOM_PAT_VALUE" loom-cli worker \
+  -hub http://127.0.0.1:18081 \
+  -project 00000000-0000-4000-8000-000000000000 \
+  -name local-worker \
+  -capabilities shell.exec
+```
+
+The worker registers an Agent Card with named skills and boolean capabilities, renews its registration and subscription, consumes wake-up SSE events, claims matching ready tasks, and executes each command as an argument vector with task context in environment variables. It uploads bounded stdout as a content-addressed artifact before submitting the Result. `LOOM_PAT` is removed from the task subprocess environment. Commands execute with the worker's operating-system privileges, so only run workers on hosts appropriate for the trust level of submitted tasks.
+
+The HTTP surface includes Workflow create/read/cancel, Task claim/start/progress/lease renewal/submit, agent register/heartbeat/deregister, project wake-ups, task event SSE continuation using `Last-Event-ID`, Result and artifact reads, Blob upload, and self-revocation of the current PAT. MCP transport is not implemented in this phase. The hub service boundary is transport-neutral for a later adapter.
 
 ## Contract types and wire goldens
 
@@ -183,7 +210,7 @@ A parent saves a clean checkpoint before yielding children in dependency order. 
 
 Provision the fsynced audit directory once outside the PostgreSQL restore boundary. Reopen the same directory on restart. Missing or inconsistent coverage blocks admission. Recovery starts offline with an owner freeze and uses a separately resolved watermark, LSN range and isolation evidence. Reconciliation records observed facts only and never clears the freeze. The local tests use a fixture authority and local files. Production isolation, independent storage, remote Git, Blob and provider integration require separate acceptance.
 
-The operator host owns the Unix listener, authentication and approval resolution. `cmd/loom` remains a scaffold. With the isolated fixture running, `LOOM_PG_FIXTURE=1 go test -tags=pg -count=1 -run '^TestCLI$' ./internal/platform/postgres` builds the CLI and exercises an isolated socket through ServeOne, Control and PostgreSQL, including approval rejection and replay. Default package coverage excludes these tagged paths.
+The operator host owns the separate Unix listener, authentication and approval resolution. `cmd/loom` now runs the single-node HTTP hub, while `loom-cli` retains the local socket operator client and adds the HTTP worker. With the isolated fixture running, `LOOM_PG_FIXTURE=1 go test -tags=pg -count=1 -run '^TestCLI$' ./internal/platform/postgres` builds the CLI and exercises an isolated socket through ServeOne, Control and PostgreSQL, including approval rejection and replay. Default package coverage excludes these tagged paths.
 
 The transition gate measures only the encoded matrices. The complete persisted state inventory remains pending sign-off. Trace replay mutations, property generators and the deterministic simulator exercise synthetic observations and reference models. The tagged PostgreSQL tests exercise the store and local adapters separately.
 
