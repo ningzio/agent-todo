@@ -40,11 +40,14 @@ export PATH="/tmp/loom-toolchain/go/bin:/tmp/loom-toolchain/golangci-lint:$PATH"
 export GOTOOLCHAIN=local
 golangci-lint config verify
 golangci-lint run
+./scripts/check-ddl-review.py origin/loom
+./scripts/test-ddl-review.sh
 go test ./...
 ./scripts/test-depguard.sh
 ```
 
 `go test ./...` uses no PostgreSQL service. The eight depguard negative fixtures run separately and expect the configured linter to reject each import.
+The DDL review check only evaluates migration files changed from the selected base and new table names introduced by those migrations. Existing unchanged migrations are grandfathered. A changed migration starts with `-- DDL-Review: task=T-123 reviewed-by=@handle`, and every new table must be referenced by changed non-test Go source in the same change.
 
 ## P1 single-node hub
 

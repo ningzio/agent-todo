@@ -1,6 +1,18 @@
-name: Loom manual validation
+name: Loom validation
 
 on:
+  push:
+    branches:
+      - loom
+    paths:
+      - loom/**
+      - .github/workflows/loom.yml
+  pull_request:
+    branches:
+      - loom
+    paths:
+      - loom/**
+      - .github/workflows/loom.yml
   workflow_dispatch:
 
 permissions:
@@ -24,6 +36,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
 
       - name: Confirm native ARM64 runner
         run: |
@@ -39,11 +53,14 @@ jobs:
         env:
           GOTOOLCHAIN: local
           CGO_ENABLED: "1"
+          LOOM_DDL_BASE_REF: ${{ github.event_name == 'push' && github.event.before || 'origin/loom' }}
         run: |
           go version
           golangci-lint version
           golangci-lint config verify
           golangci-lint run
+          ./scripts/check-ddl-review.py "$LOOM_DDL_BASE_REF"
+          ./scripts/test-ddl-review.sh
           ./scripts/test-depguard.sh
           ./scripts/check-contract-coverage.sh
           go test ./...
