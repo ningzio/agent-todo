@@ -242,6 +242,145 @@ func TestMCPMainChainIdempotentSubmitAndCursorRecovery(t *testing.T) {
 	}
 }
 
+func TestMCPTaskAndManagementTools(t *testing.T) {
+	service, _ := openMCPFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	owner, agent := mustID(t), mustID(t)
+	issued, err := service.IssuePAT(ctx, owner, agent, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpServer := httptest.NewServer(New(context.Background(), service))
+	defer httpServer.Close()
+	client := httpServer.Client()
+	sessionID := initializeClient(t, client, httpServer.URL, issued.Value)
+	projectID := mustID(t)
+	workflow := decodeStructured[hub.Workflow](t, callTool(t, client, httpServer.URL, issued.Value, sessionID, "workflow_create", map[string]any{
+		"project_id": projectID, "name": "surface coverage", "command": []string{"/bin/echo", "root"}, "idempotency_key": "surface-workflow",
+	}))
+	created := decodeStructured[hub.TaskInfo](t, callTool(t, client, httpServer.URL, issued.Value, sessionID, "task_create", map[string]any{
+		"workflow_id": workflow.ID, "expected_revision": workflow.GraphRev, "name": "child", "command": []string{"/bin/echo", "child"}, "idempotency_key": "surface-task",
+	}))
+	replayed := decodeStructured[hub.TaskInfo](t, callTool(t, client, httpServer.URL, issued.Value, sessionID, "task_create", map[string]any{
+		"workflow_id": workflow.ID, "expected_revision": workflow.GraphRev, "name": "child", "command": []string{"/bin/echo", "child"}, "idempotency_key": "surface-task",
+	}))
+	if created.ID == "" || replayed.ID != created.ID {
+		t.Fatalf("task_create replay changed the task ID: first=%+v replay=%+v", created, replayed)
+	}
+	gotTask := decodeStructured[hub.TaskInfo](t, callTool(t, client, httpServer.URL, issued.Value, sessionID, "task_get", map[string]any{"task_id": created.ID}))
+	if gotTask.ID != created.ID || gotTask.WorkflowID != workflow.ID || gotTask.Brief.Name != "child" {
+		t.Fatalf("task_get returned %+v", gotTask)
+	}
+	filtered := decodeStructured[[]hub.TaskInfo](t, callTool(t, client, httpServer.URL, issued.Value, sessionID, "task_list", map[string]any{
+		"workflow_id": workflow.ID, "project_id": projectID, "offset": 0, "limit": 10,
+	}))
+	if len(filtered) != 2 {
+		t.Fatalf("filtered task_list returned %d tasks, expected root and child", len(filtered))
+	}
+	unfiltered := decodeStructured[[]hub.TaskInfo](t, callTool(t, client, httpServer.URL, issued.Value, sessionID, "task_list", map[string]any{"offset": 0, "limit": 100}))
+	if len(unfiltered) < len(filtered) {
+		t.Fatalf("unfiltered task_list returned %d tasks, expected at least %d", len(unfiltered), len(filtered))
+	}
+
+	instance := decodeStructured[hub.AgentInstance](t, callTool(t, client, httpServer.URL, issued.Value, sessionID, "agent_register", map[string]any{
+		"name": "surface worker", "capabilities": map[string]bool{"shell.exec": true}, "slot_capacity": 1, "idempotency_key": "surface-agent",
+	}))
+	claimed := decodeStructured[hub.ClaimedTask](t, callTool(t, client, httpServer.URL, issued.Value, sessionID, "task_claim", map[string]any{
+		"workflow_id": workflow.ID, "task_id": workflow.FinalTaskID, "instance_id": instance.ID, "instance_generation": instance.Generation,
+	}))
+	if claimed.LeaseID == "" || claimed.AttemptID == "" || claimed.Fence < 1 {
+		t.Fatalf("task_claim returned no attempt binding: %+v", claimed)
+	}
+	callTool(t, client, httpServer.URL, issued.Value, sessionID, "task_start", map[string]any{
+		"task_id": claimed.TaskID, "lease_id": claimed.LeaseID, "attempt_id": claimed.AttemptID, "fence": claimed.Fence, "idempotency_key": "surface-start",
+	})
+	resultID := mustID(t)
+	submitted := callTool(t, client, httpServer.URL, issued.Value, sessionID, "task_submit", map[string]any{
+		"task_id": claimed.TaskID, "lease_id": claimed.LeaseID, "attempt_id": claimed.AttemptID, "fence": claimed.Fence,
+		"result_id": resultID, "idempotency_key": "surface-submit", "exit_code": 0, "message": "surface test result",
+	})
+	if submitted.IsError {
+		t.Fatalf("task_submit failed: %+v", submitted)
+	}
+	approved := callTool(t, client, httpServer.URL, issued.Value, sessionID, "task_review", map[string]any{
+		"task_id": claimed.TaskID, "result_id": resultID, "expected_revision": created.WorkflowRevision,
+		"decision": "approve", "idempotency_key": "surface-review",
+	})
+	if approved.IsError {
+		t.Fatalf("task_review failed: %+v", approved)
+	}
+	reworked := callTool(t, client, httpServer.URL, issued.Value, sessionID, "task_rework", map[string]any{
+		"task_id": claimed.TaskID, "workflow_id": workflow.ID, "result_id": resultID, "expected_revision": created.WorkflowRevision,
+		"message": "exercise bound rework", "acceptance": "submit a replacement result", "instance_id": instance.ID, "instance_generation": instance.Generation,
+	})
+	if reworked.IsError {
+		t.Fatalf("task_rework failed: %+v", reworked)
+	}
+
+	secondaryAgentID := mustID(t)
+	secondary := decodeStructured[hub.AgentInstance](t, callTool(t, client, httpServer.URL, issued.Value, sessionID, "agent_register", map[string]any{
+		"agent_id": secondaryAgentID, "name": "scoped reader", "capabilities": map[string]bool{"shell.exec": true}, "slot_capacity": 1,
+		"permissions": []string{"workflow.read", "task.read", "task.list"}, "idempotency_key": "surface-secondary-agent",
+	}))
+	if secondary.ID == "" {
+		t.Fatal("agent_register returned an empty instance ID")
+	}
+	agents := decodeStructured[[]hub.AgentInfo](t, callTool(t, client, httpServer.URL, issued.Value, sessionID, "agent_list", map[string]any{}))
+	foundSecondary := false
+	for _, item := range agents {
+		if item.ID == secondaryAgentID {
+			foundSecondary = true
+		}
+	}
+	if !foundSecondary {
+		t.Fatalf("agent_list omitted the newly registered agent %s", secondaryAgentID)
+	}
+	childToken := decodeStructured[hub.IssuedPAT](t, callTool(t, client, httpServer.URL, issued.Value, sessionID, "token_create", map[string]any{
+		"agent_id": secondaryAgentID, "scopes": []string{"workflow.read"}, "idempotency_key": "surface-child-token",
+	}))
+	if childToken.ID == "" || childToken.Value == "" {
+		t.Fatal("token_create did not return a one-time child credential")
+	}
+	tokens := decodeStructured[[]hub.TokenInfo](t, callTool(t, client, httpServer.URL, issued.Value, sessionID, "token_list", map[string]any{"include_revoked": false}))
+	foundChild := false
+	for _, token := range tokens {
+		if token.ID == childToken.ID && token.AgentID == secondaryAgentID && len(token.Scopes) == 1 && token.Scopes[0] == "workflow.read" {
+			foundChild = true
+		}
+	}
+	if !foundChild {
+		t.Fatal("token_list did not return child token metadata")
+	}
+
+	grant := decodeStructured[hub.GrantInfo](t, callTool(t, client, httpServer.URL, issued.Value, sessionID, "grant_create", map[string]any{
+		"project_id": projectID, "agent_id": secondaryAgentID, "actions": []string{"task.read", "task.list"}, "idempotency_key": "surface-grant",
+	}))
+	grants := decodeStructured[[]hub.GrantInfo](t, callTool(t, client, httpServer.URL, issued.Value, sessionID, "grant_list", map[string]any{"project_id": projectID}))
+	if grant.ID == "" || len(grants) == 0 {
+		t.Fatalf("grant management did not list the created grant: grant=%+v grants=%+v", grant, grants)
+	}
+	revokedGrant := decodeStructured[hub.GrantInfo](t, callTool(t, client, httpServer.URL, issued.Value, sessionID, "grant_revoke", map[string]any{
+		"grant_id": grant.ID, "expected_version": grant.Version,
+	}))
+	if revokedGrant.Status != "revoked" {
+		t.Fatalf("grant_revoke status = %q", revokedGrant.Status)
+	}
+	if revoke := callTool(t, client, httpServer.URL, issued.Value, sessionID, "token_revoke", map[string]any{"token_id": childToken.ID}); revoke.IsError {
+		t.Fatalf("token_revoke failed: %+v", revoke)
+	}
+	allTokens := decodeStructured[[]hub.TokenInfo](t, callTool(t, client, httpServer.URL, issued.Value, sessionID, "token_list", map[string]any{"include_revoked": true}))
+	for _, token := range allTokens {
+		if token.ID == childToken.ID {
+			if token.RevokedAt == nil {
+				t.Fatal("token_list omitted the revoked timestamp")
+			}
+			return
+		}
+	}
+	t.Fatal("token_list with include_revoked did not return child token metadata")
+}
+
 func TestMCPDynamicScopeListAndRevocationClosesSSE(t *testing.T) {
 	service, _ := openMCPFixture(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
