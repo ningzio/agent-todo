@@ -1,0 +1,12 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "loom",
+  "displayName": "Loom",
+  "version": "0.1.0",
+  "description": "Use Loom workflows, tasks, artifacts, and asynchronous event tools with explicit attempt and security boundaries.",
+  "suggestedPrompts": [
+    "Use Loom to create and monitor a workflow for this request.",
+    "Inspect the Loom task and artifact references available to this agent."
+  ],
+  "keywords": ["loom", "workflow", "tasks", "mcp"]
+}
