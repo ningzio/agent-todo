@@ -41,6 +41,15 @@ type Workflow struct {
 }
 
 func (service *Service) CreateWorkflow(ctx context.Context, principal Principal, request WorkflowRequest) (Workflow, error) {
+	return service.createWorkflow(ctx, principal, request, "")
+}
+
+// CreateWorkflowIdempotent commits the Workflow and its replay response in one transaction.
+func (service *Service) CreateWorkflowIdempotent(ctx context.Context, principal Principal, request WorkflowRequest, key string) (Workflow, error) {
+	return service.createWorkflow(ctx, principal, request, key)
+}
+
+func (service *Service) createWorkflow(ctx context.Context, principal Principal, request WorkflowRequest, idempotencyKey string) (Workflow, error) {
 	if !principal.Allows("workflow.create") || strings.TrimSpace(request.Name) == "" || len(request.Name) > 200 || len(request.Command) == 0 || len(request.Command) > 64 {
 		return Workflow{}, ErrForbidden
 	}
@@ -63,6 +72,10 @@ func (service *Service) CreateWorkflow(ctx context.Context, principal Principal,
 		}
 	}
 	if _, err := service.ensureProjectGrant(ctx, principal, request.ProjectID); err != nil {
+		return Workflow{}, err
+	}
+	digest, err := requestDigest(request)
+	if err != nil {
 		return Workflow{}, err
 	}
 	workflowID, err := model.NewID()
@@ -95,6 +108,22 @@ func (service *Service) CreateWorkflow(ctx context.Context, principal Principal,
 		return Workflow{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if idempotencyKey != "" {
+		replay, found, err := beginIdempotent(ctx, tx, principal.OwnerID, principal.AgentID, "workflow.create", idempotencyKey, digest)
+		if err != nil {
+			return Workflow{}, err
+		}
+		if found {
+			var workflow Workflow
+			if err := json.Unmarshal(replay, &workflow); err != nil {
+				return Workflow{}, fmt.Errorf("decode workflow creation receipt: %w", err)
+			}
+			if err := tx.Commit(); err != nil {
+				return Workflow{}, err
+			}
+			return workflow, nil
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO workflows(owner_id,workflow_id,project_id,status,graph_rev,final_task_id,node_count)
 VALUES($1,$2,$3,'running',1,$4,1)`, principal.OwnerID, workflowID, request.ProjectID, taskID); err != nil {
 		return Workflow{}, fmt.Errorf("create Workflow: %w", err)
@@ -116,10 +145,16 @@ VALUES($1,$2,$3,$4,$5) ON CONFLICT(owner_id,scope_type,scope_id,period_key) DO N
 	if err := appendHostEvent(ctx, tx, principal.OwnerID, workflowID, taskID, principal.AgentID, service.epoch, "workflow.created", 1, map[string]any{"workflow_id": workflowID, "task_id": taskID}); err != nil {
 		return Workflow{}, err
 	}
+	workflow := Workflow{ID: workflowID, OwnerID: principal.OwnerID, ProjectID: request.ProjectID, Status: "running", GraphRev: 1, FinalTaskID: taskID, TaskStatus: "ready"}
+	if idempotencyKey != "" {
+		if err := finishIdempotent(ctx, tx, principal.OwnerID, principal.AgentID, "workflow.create", idempotencyKey, workflow); err != nil {
+			return Workflow{}, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return Workflow{}, fmt.Errorf("commit Workflow: %w", err)
 	}
-	return Workflow{ID: workflowID, OwnerID: principal.OwnerID, ProjectID: request.ProjectID, Status: "running", GraphRev: 1, FinalTaskID: taskID, TaskStatus: "ready"}, nil
+	return workflow, nil
 }
 
 func (service *Service) GetWorkflow(ctx context.Context, principal Principal, workflowID model.ID) (Workflow, error) {
@@ -131,6 +166,13 @@ func (service *Service) GetWorkflow(ctx context.Context, principal Principal, wo
 coalesce(t.status,''),coalesce(t.current_result_id::text,'') FROM workflows w LEFT JOIN tasks t ON t.owner_id=w.owner_id AND t.task_id=w.final_task_id
 WHERE w.owner_id=$1 AND w.workflow_id=$2`, principal.OwnerID, workflowID).Scan(&workflow.ID, &workflow.OwnerID, &workflow.ProjectID, &workflow.Status, &workflow.GraphRev, &workflow.FinalTaskID, &workflow.TaskStatus, &workflow.ResultID)
 	if errors.Is(err, sql.ErrNoRows) {
+		return Workflow{}, ErrNotFound
+	}
+	if err != nil {
+		return Workflow{}, err
+	}
+	grant, err := service.projectGrant(ctx, principal, workflow.ProjectID)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && grant.Status != "active" {
 		return Workflow{}, ErrNotFound
 	}
 	if err != nil {

@@ -38,16 +38,18 @@ const (
 )
 
 var kernelScopes = []string{
-	"assignment.read", "assignment.subscribe", "task.cancel", "task.claim", "task.effect",
+	"assignment.read", "assignment.subscribe", "task.cancel", "task.claim", "task.effect", "task.rework",
 	"task.expand", "task.progress", "task.reconcile", "task.renew", "task.start", "task.submit",
 }
 
 var defaultScopes = []string{
-	"agent.deregister", "agent.heartbeat", "agent.register", "artifact.read", "artifact.write",
-	"assignment.read", "assignment.subscribe", "subscription.manage", "task.cancel", "task.claim",
-	"task.progress", "task.renew", "task.start", "task.submit",
-	"workflow.cancel",
-	"workflow.create", "workflow.read",
+	"agent.deregister", "agent.heartbeat", "agent.list", "agent.manage", "agent.register",
+	"artifact.read", "artifact.write", "assignment.read", "assignment.subscribe",
+	"events.read", "events.subscribe", "grant.create", "grant.list", "grant.revoke",
+	"result.read", "subscription.manage", "task.block", "task.cancel", "task.claim",
+	"task.clarify", "task.create", "task.fail", "task.list", "task.progress", "task.read",
+	"task.reconcile", "task.renew", "task.rework", "task.review", "task.start", "task.submit",
+	"token.create", "token.list", "token.revoke", "workflow.cancel", "workflow.create", "workflow.read",
 }
 
 // Service is the single-node host boundary. Request credentials are resolved
@@ -91,6 +93,7 @@ func (service *Service) Database() *sql.DB           { return service.db }
 type Principal struct {
 	TokenID, OwnerID, AgentID, CredentialID model.ID
 	CredentialVersion                       int64
+	AgentPermissionVersion                  int64
 	Scopes                                  []string
 }
 
@@ -121,6 +124,14 @@ func (service *Service) IssuePAT(ctx context.Context, ownerID, agentID model.ID,
 	normalized, err := normalizeScopes(scopes)
 	if err != nil {
 		return IssuedPAT{}, err
+	}
+	agentScopes, err := json.Marshal(defaultScopes)
+	if err != nil {
+		return IssuedPAT{}, err
+	}
+	if _, err := service.db.ExecContext(ctx, `INSERT INTO hub_agent_permissions(owner_id,agent_id,version,scopes)
+VALUES($1,$2,1,$3) ON CONFLICT(owner_id,agent_id) DO NOTHING`, ownerID, agentID, agentScopes); err != nil {
+		return IssuedPAT{}, fmt.Errorf("initialize agent MCP permissions: %w", err)
 	}
 	tokenID, err := model.NewID()
 	if err != nil {
@@ -165,24 +176,26 @@ func (service *Service) Authenticate(ctx context.Context, value string) (Princip
 		return Principal{}, ErrUnauthorized
 	}
 	var principal Principal
-	var storedScopes, currentScopes []byte
+	var storedScopes, currentScopes, agentScopes []byte
 	var status string
-	err := service.db.QueryRowContext(ctx, `SELECT t.token_id,t.owner_id,t.agent_id,t.credential_id,c.version,t.scopes,c.scopes,c.status
+	err := service.db.QueryRowContext(ctx, `SELECT t.token_id,t.owner_id,t.agent_id,t.credential_id,c.version,t.scopes,c.scopes,c.status,
+COALESCE(p.scopes,c.scopes),COALESCE(p.version,0)
 FROM hub_tokens t JOIN credential_ceilings c ON c.owner_id=t.owner_id AND c.credential_id=t.credential_id
+LEFT JOIN hub_agent_permissions p ON p.owner_id=t.owner_id AND p.agent_id=t.agent_id
 WHERE t.token_hash=$1 AND t.revoked_at IS NULL`, HashPAT(value)).Scan(
 		&principal.TokenID, &principal.OwnerID, &principal.AgentID, &principal.CredentialID,
-		&principal.CredentialVersion, &storedScopes, &currentScopes, &status)
+		&principal.CredentialVersion, &storedScopes, &currentScopes, &status, &agentScopes, &principal.AgentPermissionVersion)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && status != "active" {
 		return Principal{}, ErrUnauthorized
 	}
 	if err != nil {
 		return Principal{}, fmt.Errorf("resolve PAT principal: %w", err)
 	}
-	var tokenScopes, credentialScopes []string
-	if json.Unmarshal(storedScopes, &tokenScopes) != nil || json.Unmarshal(currentScopes, &credentialScopes) != nil {
+	var tokenScopes, credentialScopes, permissions []string
+	if json.Unmarshal(storedScopes, &tokenScopes) != nil || json.Unmarshal(currentScopes, &credentialScopes) != nil || json.Unmarshal(agentScopes, &permissions) != nil {
 		return Principal{}, ErrUnauthorized
 	}
-	principal.Scopes = intersectScopes(tokenScopes, credentialScopes)
+	principal.Scopes = intersectScopes(intersectScopes(tokenScopes, credentialScopes), permissions)
 	return principal, nil
 }
 

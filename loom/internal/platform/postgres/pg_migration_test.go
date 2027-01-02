@@ -63,7 +63,7 @@ func TestPostgresMigrationLifecycle(t *testing.T) {
 		t.Fatalf("repeat embedded migrations: %v", err)
 	}
 	assertCoreSchema(t, ctx, db, true)
-	assertMigrationLedgerRows(t, ctx, db, 4)
+	assertMigrationLedgerRows(t, ctx, db, 5)
 	assertCoreStorageMappings(t, ctx, db)
 	assertIndexDriftDetected(t, ctx, db)
 
@@ -84,7 +84,7 @@ func TestPostgresMigrationLifecycle(t *testing.T) {
 		t.Fatalf("repeat re-applied migrations: %v", err)
 	}
 	assertCoreSchema(t, ctx, db, true)
-	assertMigrationLedgerRows(t, ctx, db, 4)
+	assertMigrationLedgerRows(t, ctx, db, 5)
 	assertLegacyMigrationLedgerRejected(t, ctx, db)
 }
 
@@ -97,7 +97,7 @@ WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name <> 'l
 	}
 	expectedTables := 0
 	if present {
-		expectedTables = 50
+		expectedTables = 55
 	}
 	if tableCount != expectedTables {
 		t.Fatalf("core table count = %d, want %d", tableCount, expectedTables)
@@ -121,6 +121,7 @@ WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name <> 'l
 		"budget_ledgers": {}, "usage_updates": {}, "physical_slots": {}, "budget_requests": {}, "budget_reservations": {}, "budget_request_reservations": {},
 		"effects": {}, "command_receipts": {}, "once_use_consumptions": {}, "event_counters": {},
 		"events": {}, "wake_outbox": {}, "task_session_permissions": {}, "hub_tokens": {},
+		"hub_agent_permissions": {}, "hub_idempotency": {}, "artifact_upload_sessions": {}, "task_questions": {}, "task_reviews": {},
 	}
 	rows, err := db.QueryContext(ctx, `SELECT table_name FROM information_schema.tables
 WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name <> 'loom_schema_migrations'`)
@@ -246,6 +247,11 @@ WHERE namespaces.nspname = 'public' AND constraints.contype IN ('c', 'f', 'p')`)
 		"usage_updates.usage_updates_owner_attempt_sequence_unique":                     "owner_id,attempt_id,usage_seq",
 		"wake_outbox.wake_outbox_owner_event_destination_unique":                        "owner_id,event_id,destination_key",
 		"workflows.workflows_owner_workflow_unique":                                     "owner_id,workflow_id",
+		"hub_agent_permissions.hub_agent_permissions_owner_agent_unique":                "owner_id,agent_id",
+		"hub_idempotency.hub_idempotency_unique":                                        "owner_id,agent_id,operation,idempotency_key",
+		"artifact_upload_sessions.artifact_upload_sessions_owner_upload_unique":         "owner_id,upload_id",
+		"task_questions.task_questions_owner_question_unique":                           "owner_id,question_id",
+		"task_reviews.task_reviews_owner_review_unique":                                 "owner_id,review_id",
 	}
 	actualUnique := make(map[string]string)
 	constraintRows, err := db.QueryContext(ctx, `SELECT relation_rows.relname, constraint_rows.conname,
@@ -294,8 +300,8 @@ GROUP BY relation_rows.relname, constraint_rows.conname`)
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pg_indexes WHERE schemaname = 'public'`).Scan(&indexes); err != nil {
 		t.Fatalf("count indexes: %v", err)
 	}
-	if len(actualUnique) != len(expectedUnique) || len(actualUnique) != 65 || indexes != 80 {
-		t.Fatalf("schema catalog counts = unique:%d all_indexes:%d, want 65/80", len(actualUnique), indexes)
+	if len(actualUnique) != len(expectedUnique) || len(actualUnique) != 70 || indexes != 87 {
+		t.Fatalf("schema catalog counts = unique:%d all_indexes:%d, want 70/87", len(actualUnique), indexes)
 	}
 	var nullableUniqueKeys int
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM (
@@ -325,6 +331,8 @@ type indexQuerier interface {
 func checkExplicitIndexes(t *testing.T, ctx context.Context, q indexQuerier) error {
 	t.Helper()
 	expected := map[string]string{
+		"hub_idempotency_created_idx":      "public.hub_idempotency USING btree (owner_id, created_at)",
+		"task_questions_task_created_idx":  "public.task_questions USING btree (owner_id, task_id, created_at)",
 		"assignments_task_generation_idx":  "public.assignments USING btree (owner_id, task_id, generation)",
 		"subscriptions_status_expiry_idx":  "public.subscriptions USING btree (owner_id, status, expires_at)",
 		"workflows_project_status_idx":     "public.workflows USING btree (owner_id, project_id, status)",
@@ -793,6 +801,6 @@ func TestMigrationAtomicFailure(t *testing.T) {
 	if !clean {
 		t.Fatal("partial schema or ledger survived failure")
 	}
-	assertMigrationLedgerRows(t, ctx, db, 4)
+	assertMigrationLedgerRows(t, ctx, db, 5)
 	assertCoreSchema(t, ctx, db, true)
 }

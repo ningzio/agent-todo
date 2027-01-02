@@ -257,12 +257,24 @@ WHERE a.owner_id=$1 AND a.artifact_id=$2 AND a.status='verified' AND l.subject_t
 }
 
 func (service *Service) GetResult(ctx context.Context, principal Principal, resultID model.ID) (ResultRecord, error) {
-	if !principal.Allows("workflow.read") && !principal.Allows("artifact.read") {
+	if !principal.Allows("workflow.read") && !principal.Allows("result.read") && !principal.Allows("artifact.read") {
 		return ResultRecord{}, ErrForbidden
 	}
 	var record ResultRecord
 	err := service.db.QueryRowContext(ctx, `SELECT result_id,task_id,version,status,cause,payload FROM results WHERE owner_id=$1 AND result_id=$2`, principal.OwnerID, resultID).Scan(&record.ID, &record.TaskID, &record.Version, &record.Status, &record.Cause, &record.Payload)
 	if errors.Is(err, sql.ErrNoRows) {
+		return ResultRecord{}, ErrNotFound
+	}
+	if err != nil {
+		return ResultRecord{}, err
+	}
+	var projectID model.ID
+	if err := service.db.QueryRowContext(ctx, `SELECT w.project_id FROM results r JOIN tasks t USING(owner_id,task_id) JOIN workflows w USING(owner_id,workflow_id)
+WHERE r.owner_id=$1 AND r.result_id=$2`, principal.OwnerID, resultID).Scan(&projectID); err != nil {
+		return ResultRecord{}, err
+	}
+	grant, err := service.projectGrant(ctx, principal, projectID)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && grant.Status != "active" {
 		return ResultRecord{}, ErrNotFound
 	}
 	if err != nil {

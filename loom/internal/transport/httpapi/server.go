@@ -13,6 +13,7 @@ import (
 
 	"github.com/ningzio/agent-todo/loom/internal/hub"
 	"github.com/ningzio/agent-todo/loom/internal/platform/postgres"
+	mcptransport "github.com/ningzio/agent-todo/loom/internal/transport/mcp"
 	"github.com/ningzio/agent-todo/loom/model"
 )
 
@@ -60,6 +61,7 @@ func (server *Server) routes(shutdown context.Context) {
 	server.mux.HandleFunc("POST /v1/blobs", server.auth(server.uploadBlob))
 	server.mux.HandleFunc("GET /v1/artifacts/{artifactID}", server.auth(server.readArtifact))
 	server.mux.HandleFunc("GET /v1/results/{resultID}", server.auth(server.getResult))
+	server.mux.Handle("/mcp", mcptransport.New(shutdown, server.service))
 }
 
 // RegisterStreamRoutes applies cancellation to the handlers selected by
