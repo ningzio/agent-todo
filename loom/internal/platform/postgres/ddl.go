@@ -2,9 +2,12 @@ package postgres
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 )
+
+var ddlReviewHeaderPattern = regexp.MustCompile(`^-- DDL-Review: task=T-[1-9][0-9]* reviewed-by=@[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 type ddlTokenKind uint8
 
@@ -91,6 +94,17 @@ func tokenizeDDL(source string) ([]ddlToken, error) {
 			continue
 		}
 		if current == '-' && index+1 < len(source) && source[index+1] == '-' {
+			if index == 0 {
+				lineEnd := strings.IndexByte(source, '\n')
+				if lineEnd < 0 {
+					lineEnd = len(source)
+				}
+				header := strings.TrimSuffix(source[:lineEnd], "\r")
+				if ddlReviewHeaderPattern.MatchString(header) {
+					index = lineEnd
+					continue
+				}
+			}
 			return nil, fmt.Errorf("DDL comments are outside the whitelist at byte %d", index)
 		}
 		if current == '/' && index+1 < len(source) && source[index+1] == '*' {

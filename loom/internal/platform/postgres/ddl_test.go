@@ -44,6 +44,18 @@ DROP SEQUENCE IF EXISTS event_sequence;
 	}
 }
 
+func TestDDLReviewHeaderIsAllowedAtTheBeginning(t *testing.T) {
+	const forward = "-- DDL-Review: task=T-872 reviewed-by=@reviewer\nCREATE TABLE reviewed_records (id uuid NOT NULL);"
+	if err := ValidateMigrationDDL(forward); err != nil {
+		t.Fatalf("ValidateMigrationDDL() rejected the review header: %v", err)
+	}
+
+	const rollback = "-- DDL-Review: task=T-872 reviewed-by=@reviewer\nDROP TABLE reviewed_records;"
+	if err := ValidateRollbackDDL(rollback); err != nil {
+		t.Fatalf("ValidateRollbackDDL() rejected the review header: %v", err)
+	}
+}
+
 func TestValidateMigrationDDLRejectsUnsupportedConstructs(t *testing.T) {
 	tests := map[string]string{
 		"table foreign key":                `CREATE TABLE tasks (owner_id uuid NOT NULL, workflow_id uuid NOT NULL, CONSTRAINT tasks_workflow_fk FOREIGN KEY (owner_id, workflow_id) REFERENCES workflows (owner_id, workflow_id))`,
@@ -71,6 +83,8 @@ func TestValidateMigrationDDLRejectsUnsupportedConstructs(t *testing.T) {
 		"serial alias variant":             `CREATE TABLE tasks (task_id bigserial NOT NULL)`,
 		"length type masquerade":           `CREATE TABLE tasks (label varchar ( 24 ) NOT NULL)`,
 		"comment marker inside expression": `CREATE TABLE tasks (label text DEFAULT ('x' || '-- not a comment'))`,
+		"invalid review header":            "-- DDL-Review: task=T-872 reviewed-by=\nCREATE TABLE tasks (id uuid)",
+		"review header after DDL":          "CREATE TABLE tasks (id uuid);\n-- DDL-Review: task=T-872 reviewed-by=@reviewer",
 		"malformed function nesting":       `CREATE TABLE tasks (created_at timestamptz DEFAULT now(()))`,
 	}
 	for name, ddl := range tests {
