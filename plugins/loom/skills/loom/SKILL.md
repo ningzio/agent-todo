@@ -12,8 +12,8 @@ description: >-
 Start by reading the live Loom MCP tool list and the task or workflow state.
 Use only operations actually exposed by that connection. The names below are
 the target list in the T-860 task description, not confirmed final runtime
-tools. T-860 is still running, so confirm the final list after its
-implementation is delivered.
+tools. T-860 is blocked pending an approved isolated test setup, so confirm
+the final list after its implementation is delivered.
 
 ## Choose the workflow
 
